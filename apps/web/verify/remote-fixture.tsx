@@ -107,6 +107,14 @@ const relayURL = accountParams.get("relay")
 const relayAddress = relayURL === null ? undefined : new URL(relayURL)
 if (relayAddress !== undefined && (relayAddress.protocol !== "ws:" || relayAddress.hostname !== "127.0.0.1")) throw new Error("Verification relay must be loopback")
 const remoteScenarioData = remoteScenario(accountParams)
+const parity = remoteScenarioData?.name === "connected-evidence" ? accountParams.get("parity") : undefined
+const roster = [
+  { sessionID, title: "Coordinate the v0.16 release", state: "running" },
+  { sessionID: "ses_relay", title: "Harden relay reconnect backoff", state: "waiting" },
+  { sessionID: "ses_carrier", title: "Keep the original cursor while the transport reconnects and newer replies arrive", state: "running" },
+  { sessionID: "ses_notes", title: "Document the release checks and summarize the remaining compatibility notes", state: "idle" },
+  { sessionID: "ses_bundle", title: "Verify the signed bundle", state: "failed" },
+]
 /** `?account=pending|signedout|unavailable` plus `?accountDelay=<ms>` for a slow answer. */
 const accountMode = remoteScenarioData?.account ?? accountParams.get("account") ?? "ok"
 const accountDelayMs = Number(accountParams.get("accountDelay") ?? 0)
@@ -460,7 +468,7 @@ let questionAssessment: FormAssessment | undefined = accountParams.get("question
 let childQuestionAnswered = false
 let releaseChildAnswer: (() => void) | undefined
 Object.assign(window, { remoteReleaseChildAnswer: () => releaseChildAnswer?.() })
-let probeText = "## Stable heading\n\nParagraph before streaming.\n\n```ts\nconst pending = 1"
+let probeText = remoteScenarioData?.name === "connected-evidence" ? "" : "## Stable heading\n\nParagraph before streaming.\n\n```ts\nconst pending = 1"
 let messages: readonly unknown[] = acceptedPreview ? [
   { id: "msg_user", type: "user", text: "Refactor the session sync and run the targeted tests.", time: { created: ago(40), consumed: ago(39) } },
   { id: "msg_assistant", type: "assistant", agent: "god", model, content: [{ type: "text", text: "Updated the session sync and verified the targeted tests." }], tokens: { input: 24_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, diagnostics: { contextLimit: 128_000, contextBreakdown: { system: 3_200, tools: 4_800, user: 2_400, assistant: 4_600, reasoning: 3_000, toolCalls: 5_200, other: 800 } }, time: { created: ago(38), completed: ago(5) } },
@@ -863,7 +871,10 @@ function createFixtureStore(): Fixture {
     { id: "cgrp_docs", name: "Docs sweep", active: false, pausedReason: "interrupted", revision: 1, created: ago(30), updated: ago(30), settings: { concurrency: null }, masterSessionID: "ses_spare", memberSessionIDs: [] },
     ...(ledger ? [{ id: "cgrp_ledger", name: "Ledger workspace", active: true, revision: 1, created: ago(90), updated: ago(3), settings: { concurrency: 2 }, masterSessionID: "ses_ledger_settings", memberSessionIDs: ["ses_ledger_awake", "ses_ledger_changelog"] }] : []),
   ]
+  if (parity === "project") coordinationGroups = [{ ...coordinationGroups[0]!, masterSessionID: sessionID, memberSessionIDs: roster.slice(1).map(entry => entry.sessionID) }]
   const participant = (id: string) => {
+    const member = parity === "project" && roster.find(entry => entry.sessionID === id)
+    if (member) return { ...member, lastActivity: ago(4), pending: [], location: { directory: id === "ses_notes" ? "/workspace/docs" : "/workspace/ycoding" } }
     const session = createdSessions.get(id) ?? sessions.find((entry) => entry.id === id)
     return { sessionID: id, title: session?.title ?? id, location: session?.location ?? { directory: "/workspace/ycoding" }, state: id === "ses_lead" || id === "ses_api" ? "running" : id === "ses_tests" ? "waiting" : id === "ses_audit" ? "failed" : "idle", lastActivity: coordinationTime === null ? id === "ses_api" ? Date.now() - 12_000 : ago(4) : Number(coordinationTime) + coordinationPulse, pending: id === "ses_tests" ? [{ kind: "question", requestID: "q_member", fingerprint: "fp_member", summary: "Which column should checkout read?" }] : [], ...(id === "ses_api" ? { drivenBy: { sessionID: "ses_driver", title: "Migration agent" } } : {}) }
   }
@@ -1498,6 +1509,13 @@ function createFixtureStore(): Fixture {
         return { status: "ok", value: { data: { data, summary: { total: data.length, active: running + waiting, running, waiting }, cursor: {} } } }
       }
       if (accountParams.get("team") === "unsupported") return { status: "failed", error: { code: "unknown_operation", message: "Unknown operation" } }
+      if (targetSessionID === sessionID && (parity === "partial" || parity === "project")) {
+        const partial = parity === "partial"
+        const names = partial ? [["ses_child", "Inspect ledger"]] : [["ses_child_build", "Verify the bundle"], ["ses_child_docs", "Update paging notes"]]
+        const data = names.map(([id, description]) => ({ sessionID: id, description, parentID: sessionID, state: "running", model, agent: "explore", background: false, revision: 1, time: { created: ago(5), updated: ago(1) } }))
+        const active = partial ? 7 : 2
+        return { status: "ok", value: { data: { data, summary: { total: partial ? 14 : 2, active, running: active, waiting: 0 }, cursor: partial ? { next: "more" } : {} } } }
+      }
       if (remoteScenarioData?.tasks !== undefined) {
         const data = targetSessionID === sessionID ? remoteScenarioData.tasks.map((task) => ({ ...task, model, background: true, revision: 1, time: { created: ago(5), updated: ago(1), ...(task.state === "completed" ? { completed: ago(2) } : {}) } })) : []
         const running = data.filter((task) => task.state === "running").length
@@ -1550,7 +1568,11 @@ function createFixtureStore(): Fixture {
       teamCancelState = "cancelling"
       return { status: "ok", value: { data: { sessionID: "ses_child", parentID: sessionID, description: "Fix flaky suite", agent: "general", model, background: true, state: "cancelling", revision: 2, time: { created: ago(30), updated: ago(1) } } } }
     }
-    if (operation === "session.team.shell.list") return { status: "ok", value: { data: teamShellKilled || remoteScenarioData?.name === "reading-room" ? [] : [{ id: "sh_team", ownerID: "ses_child", command: "bun test", status: "running", startedAt: ago(10) }] } }
+    if (operation === "session.team.shell.list" && (parity === "project" || parity === "partial")) return { status: "ok", value: { truncated: parity === "partial", data: [
+      { id: "sh_one", ownerID: sessionID, command: "bun test test/session-page.test.ts", status: "running", startedAt: ago(10) },
+      { id: "sh_two", ownerID: sessionID, command: "finished-check", status: "exited", startedAt: ago(20), completedAt: ago(19) },
+    ] } }
+    if (operation === "session.team.shell.list") return { status: "ok", value: { data: teamShellKilled || remoteScenarioData?.name === "reading-room" || remoteScenarioData?.name === "connected-evidence" ? [] : [{ id: "sh_team", ownerID: "ses_child", command: "bun test", status: "running", startedAt: ago(10) }] } }
     if (operation === "session.team.shell.kill") {
       if (targetSessionID !== sessionID || input?.shellID !== "sh_team") return { status: "failed", error: { code: "forbidden", message: "Shell is outside this family" } }
       teamShellKilled = true
@@ -1567,7 +1589,7 @@ function createFixtureStore(): Fixture {
       return { status: "ok", value: { data: created } }
     }
     if (operation === "session.family.activity" && accountParams.get("familyActivity") === "unsupported") return { status: "failed", error: { code: "unknown_operation", message: "Update YCoding" } }
-    if (operation === "session.family.activity" && remoteScenarioData?.name === "reading-room") return { status: "ok", value: { data: [{ sessionID, executing: false }] } }
+    if (operation === "session.family.activity" && (remoteScenarioData?.name === "reading-room" || remoteScenarioData?.name === "connected-evidence")) return { status: "ok", value: { data: [{ sessionID, executing: false }] } }
     if (operation === "session.family.activity") return { status: "ok", value: { data: [
       { sessionID, executing: accountParams.get("team") !== "two" && !accountParams.has("gathering"), ...(accountParams.get("team") === "two" || accountParams.has("gathering") ? {} : { activity: { kind: "tool", room: "developer", text: "Editing store.ts" } }) },
       ...(Array.isArray(input?.sessionIDs) ? input.sessionIDs.filter((id): id is string => typeof id === "string") : []).map((id) => ({ sessionID: id, executing: !accountParams.has("gathering"), activity: id === "ses_second"
@@ -2018,19 +2040,34 @@ function createFixtureStore(): Fixture {
     }, createdSideChatID: () => createdSideChatID,
     status, formRequests: () => formRequests, mutationRequests: () => mutationRequests, inventoryRequests: () => inventoryInputs.length, inventoryInputs: () => inventoryInputs,
     transcriptDelta: (delta) => {
+      const connected = remoteScenarioData?.name === "connected-evidence"
+      const assistantMessageID = connected ? "msg_follow" : "probe_tail"
       if (!probeStarted) {
         probeStarted = true
-        emitEvent(sessionID, { type: "session.step.started", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { assistantMessageID: "probe_tail", agent: "god", model } })
-        emitEvent(sessionID, { type: "session.text.started", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { assistantMessageID: "probe_tail", ordinal: 0 } })
-        emitEvent(sessionID, { type: "session.text.delta", data: { assistantMessageID: "probe_tail", ordinal: 0, delta: probeText } })
+        const agent = connected ? "YCoding" : "god"
+        const input = connected && promptOutcome !== "unknown" && promptOutcome !== "hold" ? mutationRequests.findLast(row => row.operation === "session.prompt")?.input : undefined
+        if (input && typeof input.id === "string" && typeof input.text === "string") {
+          const inputID = input.id
+          emitEvent(sessionID, { type: "session.input.admitted", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { sessionID, inputID, input: { type: "user", delivery: input.delivery, data: { text: input.text } } } })
+          emitEvent(sessionID, { type: "session.input.promoted", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { sessionID, inputID } })
+          emitEvent(sessionID, { type: "session.input.consumed", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { sessionID, inputIDs: [inputID] } })
+          messages = [...messages, { id: inputID, type: "user", text: input.text, time: { created: 9000 } }]
+        }
+        if (connected) {
+          emitEvent(sessionID, { type: "session.execution.started", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { sessionID } })
+          status([sessionID], [])
+        }
+        emitEvent(sessionID, { type: "session.step.started", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { assistantMessageID, agent, model } })
+        emitEvent(sessionID, { type: "session.text.started", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { assistantMessageID, ordinal: 0 } })
+        if (probeText) emitEvent(sessionID, { type: "session.text.delta", data: { assistantMessageID, ordinal: 0, delta: probeText } })
         if (accountParams.has("footerContext")) emitEvent(sessionID, { type: "session.diagnostics.updated", data: { sessionID, diagnostics: { model, context: { total: 74_000, limit: 258_000 } } } })
-        messages = [...messages, { id: "probe_tail", type: "assistant", agent: "god", model, content: [{ type: "text", text: probeText }], time: { created: 30 } }]
+        messages = [...messages, { id: assistantMessageID, type: "assistant", agent, model, content: [{ type: "text", text: probeText }], time: { created: connected ? 9100 : 30 } }]
         snapshotWatermark = nextSeq - 1
       }
       probeText += delta
-      messages = messages.map((message) => typeof message === "object" && message !== null && Reflect.get(message, "id") === "probe_tail"
+      messages = messages.map((message) => typeof message === "object" && message !== null && Reflect.get(message, "id") === assistantMessageID
         ? { ...message, content: [{ type: "text", text: probeText }] } : message)
-      emitEvent(sessionID, { type: "session.text.delta", data: { assistantMessageID: "probe_tail", ordinal: 0, delta } })
+      emitEvent(sessionID, { type: "session.text.delta", data: { assistantMessageID, ordinal: 0, delta } })
     },
     transcriptRefresh: async () => {
       probeClock += 11_000
@@ -2296,7 +2333,7 @@ function FixturePage() {
   })
   return (
     <div class="fixture">
-      <Show when={!acceptedPreview}>
+      <Show when={!acceptedPreview && remoteScenarioData?.name !== "connected-evidence"}>
       <p class="fixture__banner" role="status">
         {relayAddress === undefined
           ? "Synthetic fixture build — transport and account calls are local stubs. Not a real session, account, or relay."

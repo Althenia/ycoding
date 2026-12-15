@@ -3378,26 +3378,28 @@ pub(super) fn reading_patch(
                         && !line.starts_with("+++ ")
                         && !line.starts_with("--- ")
                 })
-                .map(|line| {
-                    let kind = match line.as_bytes().first() {
-                        Some(b'+') => Kind::Added,
-                        Some(b'-') => Kind::Removed,
-                        _ => Kind::Context,
-                    };
-                    div()
-                        .w_full()
-                        .px_1()
-                        .bg(rgb(diff_well(kind, palette)))
-                        .text_color(rgb(diff_color(kind, palette)))
-                        .when(matches!(kind, Kind::Added), |row| {
-                            row.scene_probe("reading-diff-added")
-                        })
-                        .when(matches!(kind, Kind::Removed), |row| {
-                            row.scene_probe("reading-diff-removed")
-                        })
-                        .child(line.to_owned())
-                }),
+                .map(|line| partial_line(line, palette)),
         )
+}
+
+pub(super) fn partial_line(line: &str, palette: presentation::ShellPalette) -> Div {
+    let kind = match line.as_bytes().first() {
+        Some(b'+') if !line.starts_with("+++ ") => Kind::Added,
+        Some(b'-') if !line.starts_with("--- ") => Kind::Removed,
+        _ => Kind::Context,
+    };
+    div()
+        .w_full()
+        .px_1()
+        .bg(rgb(diff_well(kind, palette)))
+        .text_color(rgb(diff_color(kind, palette)))
+        .when(matches!(kind, Kind::Added), |row| {
+            row.scene_probe("reading-diff-added")
+        })
+        .when(matches!(kind, Kind::Removed), |row| {
+            row.scene_probe("reading-diff-removed")
+        })
+        .child(line.to_owned())
 }
 
 fn display_patch(path: &str, input: &str, display: PatchDisplay) -> gpui::Stateful<Div> {
@@ -3430,6 +3432,33 @@ fn formatted_patch(
         } else {
             "captured-unified"
         });
+    body = body.child(diff_heading(split, true, display.palette));
+    if !display.wrap {
+        let longest = input
+            .lines()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or_default();
+        let width = longest as f32 * 12. + 112.;
+        body =
+            body.whitespace_nowrap()
+                .flex_none()
+                .min_w(px(if split { width * 2. } else { width }));
+    }
+    for row in rows {
+        body = body.child(diff_row(row, split, true, display.palette));
+    }
+    div()
+        .id(format!("captured-patch-{path}"))
+        .role(Role::Region)
+        .aria_label(format!("{label} · {}", view::safe_text(path)))
+        .min_w_0()
+        .w_full()
+        .when(!display.wrap, |region| region.flex().overflow_x_scroll())
+        .child(body)
+}
+
+pub(super) fn diff_heading(split: bool, numbers: bool, palette: presentation::ShellPalette) -> Div {
     let heading = if split {
         div()
             .flex()
@@ -3448,71 +3477,59 @@ fn formatted_patch(
         div()
             .flex()
             .w_full()
-            .child(diff_number("Before".into()))
-            .child(diff_number("After".into()))
+            .when(numbers, |row| {
+                row.child(diff_number("Before".into()))
+                    .child(diff_number("After".into()))
+            })
             .child("Code")
     };
-    body = body.child(
-        heading
-            .bg(rgb(display.palette.chrome))
-            .text_color(rgb(display.palette.secondary_ink))
-            .border_b_1()
-            .border_color(rgb(display.palette.divider)),
-    );
-    if !display.wrap {
-        let longest = input
-            .lines()
-            .map(|line| line.chars().count())
-            .max()
-            .unwrap_or_default();
-        let width = longest as f32 * 12. + 112.;
-        body =
-            body.whitespace_nowrap()
-                .flex_none()
-                .min_w(px(if split { width * 2. } else { width }));
-    }
-    for row in rows {
-        body = body.child(match row {
-            Row::Hunk(text) => div()
-                .bg(rgb(display.palette.current))
-                .text_color(rgb(display.palette.current_ink))
-                .child(view::safe_text(text)),
-            Row::Line { old, new } if split => div()
+    heading
+        .bg(rgb(palette.chrome))
+        .text_color(rgb(palette.secondary_ink))
+        .border_b_1()
+        .border_color(rgb(palette.divider))
+}
+
+pub(super) fn diff_row(
+    row: Row<'_>,
+    split: bool,
+    numbers: bool,
+    palette: presentation::ShellPalette,
+) -> Div {
+    match row {
+        Row::Hunk(text) => div()
+            .bg(rgb(palette.current))
+            .text_color(rgb(palette.current_ink))
+            .child(view::safe_text(text)),
+        Row::Line { old, new } if split => div()
+            .flex()
+            .w_full()
+            .child(diff_half().child(diff_cell(old, numbers, palette)))
+            .child(diff_half().child(diff_cell(new, numbers, palette))),
+        Row::Line { old, new } => {
+            let cell = old.or(new).expect("parsed patch line has a side");
+            let prefix = match cell.kind {
+                Kind::Context => ' ',
+                Kind::Added => '+',
+                Kind::Removed => '−',
+            };
+            div()
                 .flex()
                 .w_full()
-                .child(diff_half().child(diff_cell(old, display.palette)))
-                .child(diff_half().child(diff_cell(new, display.palette))),
-            Row::Line { old, new } => {
-                let cell = old.or(new).expect("parsed patch line has a side");
-                let prefix = match cell.kind {
-                    Kind::Context => ' ',
-                    Kind::Added => '+',
-                    Kind::Removed => '−',
-                };
-                div()
-                    .flex()
-                    .w_full()
-                    .bg(rgb(diff_well(cell.kind, display.palette)))
-                    .child(diff_line_number(old))
-                    .child(diff_line_number(new))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .text_color(rgb(diff_color(cell.kind, display.palette)))
-                            .child(format!("{prefix}{}", view::safe_text(cell.text))),
-                    )
-            }
-        });
+                .bg(rgb(diff_well(cell.kind, palette)))
+                .when(numbers, |line| {
+                    line.child(diff_line_number(old))
+                        .child(diff_line_number(new))
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_color(rgb(diff_color(cell.kind, palette)))
+                        .child(format!("{prefix}{}", view::safe_text(cell.text))),
+                )
+        }
     }
-    div()
-        .id(format!("captured-patch-{path}"))
-        .role(Role::Region)
-        .aria_label(format!("{label} · {}", view::safe_text(path)))
-        .min_w_0()
-        .w_full()
-        .when(!display.wrap, |region| region.flex().overflow_x_scroll())
-        .child(body)
 }
 
 fn diff_half() -> Div {
@@ -3530,12 +3547,12 @@ fn diff_line_number(cell: Option<Cell<'_>>) -> Div {
     )
 }
 
-fn diff_cell(cell: Option<Cell<'_>>, palette: presentation::ShellPalette) -> Div {
+fn diff_cell(cell: Option<Cell<'_>>, numbers: bool, palette: presentation::ShellPalette) -> Div {
     let mut body = div().flex().w_full().min_w_0();
     if let Some(cell) = cell {
         body = body
             .bg(rgb(diff_well(cell.kind, palette)))
-            .child(diff_line_number(Some(cell)))
+            .when(numbers, |line| line.child(diff_line_number(Some(cell))))
             .child(
                 div()
                     .flex_1()

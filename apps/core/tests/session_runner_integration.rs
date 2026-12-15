@@ -7789,6 +7789,7 @@ fn system_text(body: &ycoding_schema::JsonValue) -> String {
 
 #[compio::test]
 async fn session_steps_send_the_agent_or_model_family_prompt_before_initial_instructions() {
+    const COMPOSITION: &str = include_str!("../src/session/runner/composition.md");
     for (selected, id, model_id, expected) in prompt_cases() {
         let store = support::store();
         let service = Service::new(store.client());
@@ -7811,7 +7812,7 @@ async fn session_steps_send_the_agent_or_model_family_prompt_before_initial_inst
             .unwrap();
         assert_eq!(
             system_text(&requests.recv().await.unwrap()),
-            format!("{expected}\nInitial instructions"),
+            format!("{expected}\nInitial instructions\n{COMPOSITION}"),
             "{id}"
         );
         assert_eq!(
@@ -7819,7 +7820,8 @@ async fn session_steps_send_the_agent_or_model_family_prompt_before_initial_inst
             Some(
                 ycoding_core::session::prompt_cache::system_digest(&[
                     expected.into(),
-                    "Initial instructions".into()
+                    "Initial instructions".into(),
+                    COMPOSITION.into()
                 ])
                 .as_str()
             ),

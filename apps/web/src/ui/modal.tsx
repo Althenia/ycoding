@@ -66,6 +66,7 @@ export function Modal(props: {
   })
   onCleanup(() => {
     if (timer !== undefined) clearTimeout(timer)
+    setClosing(true)
     if (element?.open) element.close()
   })
   return (

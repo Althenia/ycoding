@@ -51,7 +51,9 @@ pub(super) fn brief(state: &State, now: u64) -> Option<Brief> {
             .flat_map(|message| {
                 std::iter::once(message.text.as_str())
                     .chain(message.parts.iter().filter_map(|part| match part {
-                        MessagePart::Text(text) => Some(text.as_str()),
+                        MessagePart::Text(text) | MessagePart::Reply { text, .. } => {
+                            Some(text.as_str())
+                        }
                         _ => None,
                     }))
                     .filter(|text| !text.trim().is_empty())

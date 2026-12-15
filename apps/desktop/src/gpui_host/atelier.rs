@@ -8,6 +8,7 @@ use crate::{
     presentation::ShellPalette,
 };
 
+pub(super) mod board;
 pub(super) mod living;
 mod timeline;
 
@@ -255,8 +256,19 @@ impl Desktop {
             } else {
                 spool
             };
-        let line = (self.atelier_view == View::Timeline && has_history)
-            .then(|| crate::timeline::history(&atelier::board(&input).groups));
+        let line = (self.atelier_view == View::Timeline && has_history).then(|| {
+            let line = crate::timeline::history(&atelier::board(&input).groups);
+            if self.evidence.reveal
+                && let Some(key) = &self.evidence.selected
+                && let Some(row) = line.rows.iter().find(|row| &row.key == key)
+            {
+                self.reading.reveal(row);
+                self.evidence.reveal = false;
+            }
+            let line = self.reading.filtered(line);
+            self.track_timeline_attempts(&line, cx);
+            line
+        });
         let selected = line.as_ref().and_then(|line| self.reading.selected(line));
         let changes = if state.project_panel {
             Some(self.reading_project(state, palette))
@@ -307,7 +319,19 @@ impl Desktop {
                 1.
             };
             let height = f32::from(window.viewport_size().height);
-            let board = atelier::board(&input);
+            let mut board = atelier::board(&input);
+            let total = board.groups.len();
+            self.board.filter.apply(&mut board);
+            let focused = self
+                .atelier_sheets
+                .iter()
+                .find(|(_, handle)| handle.is_focused(window))
+                .map(|(id, _)| id.clone());
+            board::show_attempts(
+                &mut board,
+                self.board.filter,
+                focused.as_deref().or(self.evidence.selected.as_deref()),
+            );
             let main_working = revision.is_some()
                 && state.chat.session.as_ref().is_some_and(|row| {
                     row.status_known
@@ -332,14 +356,30 @@ impl Desktop {
                 .iter()
                 .flat_map(|group| group.lanes.iter().flat_map(|(_, entries)| entries))
             {
-                sheets.insert(placed.id.as_str());
-                if !self.atelier_sheets.contains_key(&placed.id) {
-                    self.atelier_sheets
-                        .insert(placed.id.clone(), cx.focus_handle().tab_stop(true));
+                sheets.insert(placed.id.clone());
+                if let Sheet::Shells { shells, .. } = &placed.sheet {
+                    sheets.extend(shells.iter().map(atelier::Shell::key));
                 }
             }
-            self.atelier_sheets
-                .retain(|id, _| sheets.contains(id.as_str()));
+            self.atelier_sheets.retain(|id, _| sheets.contains(id));
+            for id in sheets {
+                self.atelier_sheets
+                    .entry(id)
+                    .or_insert_with(|| cx.focus_handle().tab_stop(true));
+            }
+            let hovered = self.board.hover.borrow().clone();
+            let active = hovered
+                .as_deref()
+                .filter(|_| !window.last_input_was_keyboard())
+                .or(focused.as_deref())
+                .or(self.board.inspected.as_deref())
+                .or(self.evidence.selected.as_deref())
+                .and_then(|id| {
+                    board
+                        .groups
+                        .iter()
+                        .find_map(|group| board::active_sheet(group, id))
+                });
             let stage_width = ((width - 2. * gutter).max(1.)) * scale;
             let last = board.groups.len().saturating_sub(1);
             let mut dock = dock;
@@ -349,16 +389,16 @@ impl Desktop {
                     continue;
                 };
                 let newest_group = position == last;
-                let preview = newest_group
+                let preview = (group.latest && scale >= 1.)
                     .then(|| self.atelier_image(state, unit, cx))
                     .flatten();
                 let rows = self.atelier_lanes(
                     group,
                     columns,
-                    (if newest_group { dock.take() } else { None }, gate_key),
+                    (if group.latest { dock.take() } else { None }, gate_key),
                     palette,
                     preview,
-                    (&geometry, &working, pulse.as_ref()),
+                    (&geometry, &working, pulse.as_ref(), active),
                 );
                 groups.push(
                     column()
@@ -402,9 +442,10 @@ impl Desktop {
                     .items_center()
                     .justify_between()
                     .px(px(gutter))
-                    .pt_1()
+                    .flex_wrap()
+                    .gap_2()
                     .flex_none()
-                    .min_h(px(28.))
+                    .min_h(px(32.))
                     .child(
                         div()
                             .id("atelier-board-count")
@@ -412,16 +453,15 @@ impl Desktop {
                             .font_family("Menlo")
                             .text_size(px(12.))
                             .text_color(rgb(palette.secondary_ink))
-                            .child(format!(
-                                "{} {}",
-                                board.groups.len(),
-                                if board.groups.len() == 1 {
-                                    "resident prompt"
-                                } else {
-                                    "resident prompts"
-                                }
-                            )),
+                            .child(if self.board.filter != board::Filter::All {
+                                format!("{} of {total} prompts", board.groups.len())
+                            } else if total == 1 {
+                                "1 resident prompt".into()
+                            } else {
+                                format!("{total} resident prompts")
+                            }),
                     )
+                    .child(self.board_controls(palette))
                     .children(jump),
             );
             if let Some(error) = older.and_then(|history| history.error.as_ref()) {
@@ -439,8 +479,11 @@ impl Desktop {
                     board
                         .groups
                         .iter()
-                        .flat_map(|group| &group.links)
-                        .map(|link| Wire::new(link, &working))
+                        .flat_map(|group| group.links.iter().map(move |link| (group, link)))
+                        .map(|(group, link)| Wire {
+                            highlighted: board::highlighted(group, link, active, input.session),
+                            ..Wire::new(link, &working)
+                        })
                         .collect(),
                     palette,
                     animate,
@@ -488,6 +531,13 @@ impl Desktop {
                                         .text_size(px(12.))
                                         .child(button)
                                 }))
+                                .when(groups.is_empty() && total > 0, |scroll| {
+                                    scroll.child(
+                                        kicker("No matching prompts. Choose All to return to the full Board.", palette)
+                                            .px_4()
+                                            .py_2(),
+                                    )
+                                })
                                 .children(groups)
                                 .children(dock.map(|dock| {
                                     div().flex_none().pb(px(floating + 24.)).child(dock)
@@ -498,7 +548,9 @@ impl Desktop {
                 .into_any_element(),
             );
         }
-        if let Some((from, _)) = &self.atelier_return {
+        if let Some((from, _)) = &self.atelier_return
+            && *from != self.atelier_view
+        {
             let label = from.label();
             desk = desk.child(
                 div().w_full().max_w(px(1024.)).mx_auto().child(
@@ -512,6 +564,25 @@ impl Desktop {
                     .text_size(px(12.)),
                 ),
             );
+        }
+        if let Some(panel) = self.evidence_panel(
+            state,
+            width,
+            f32::from(window.viewport_size().height),
+            palette,
+        ) {
+            desk = desk.child(panel);
+            if self.evidence.expanded {
+                return wrap(
+                    desk.child(footer(
+                        composer,
+                        spool,
+                        live,
+                        if focus { gpui_view::FOCUS_WIDTH } else { 768. },
+                    ))
+                    .into_any_element(),
+                );
+            }
         }
         if let Some(line) = line {
             desk = desk.child(
@@ -528,6 +599,7 @@ impl Desktop {
                     .pb_2()
                     .border_b_1()
                     .border_color(rgb(palette.divider))
+                    .child(self.timeline_controls(&line, palette))
                     .when_some(state.chat.session.as_ref(), |line, session| {
                         line.child(
                             div()
@@ -555,7 +627,7 @@ impl Desktop {
             );
             let mut decision = self.decision_dock(palette, window, cx);
             let scroll = &self.atelier_timeline_scroll;
-            if scroll.max_offset().y + scroll.offset().y <= px(24.) {
+            if self.reading.follows_tail() && scroll.max_offset().y + scroll.offset().y <= px(24.) {
                 scroll.scroll_to_bottom();
             }
             return wrap(
@@ -582,6 +654,7 @@ impl Desktop {
                                         .pt_2()
                                         .pb_2()
                                         .children(old_button)
+                                        .when(line.rows.is_empty(), |d| d.child("No matching events. Choose Follow latest to restore the full Timeline."))
                                         .child(self.atelier_chronology(
                                             &line,
                                             &gate_keys,
@@ -938,10 +1011,10 @@ impl Desktop {
         gate: (Option<AnyElement>, Option<&RequestKey>),
         palette: ShellPalette,
         mut preview: Option<AnyElement>,
-        paint: (&Geometry, &HashSet<&str>, Option<&BoardPulse>),
+        paint: (&Geometry, &HashSet<&str>, Option<&BoardPulse>, Option<&str>),
     ) -> Div {
         let (mut gate, key) = gate;
-        let (geometry, working, pulse) = paint;
+        let (geometry, working, pulse, active) = paint;
         let wide = columns.wired();
         let scale = if wide {
             f32::from(self.atelier_zoom) / 100.
@@ -1047,12 +1120,20 @@ impl Desktop {
                 for placed in entries {
                     let focus = &self.atelier_sheets[&placed.id];
                     let is_working = working.contains(placed.id.as_str());
+                    let selected = active == Some(placed.id.as_str());
+                    let inspected = self.board.inspected.as_ref() == Some(&placed.id);
+                    let zoom = if inspected {
+                        board::Zoom::Detail
+                    } else {
+                        board::Zoom::at(scale)
+                    };
                     let card = sheet_body(
                         &placed.sheet,
                         unit,
                         child_count,
                         palette,
                         scale,
+                        zoom,
                         pulse.filter(|_| is_working),
                     );
                     let action = match &placed.sheet {
@@ -1063,7 +1144,9 @@ impl Desktop {
                                 id: raised.key.clone(),
                             })
                         }),
-                        Sheet::More(_) => Some(Action::Intent(Intent::Show(Page::Team))),
+                        Sheet::More(_) => Some(Action::Companion(companion::Action::Show(
+                            crate::companion::Tab::Activity,
+                        ))),
                         Sheet::Diff { .. } if self.state.connection.revision().is_some() => {
                             Some(Action::Companion(companion::Action::Show(
                                 crate::companion::Tab::Changes,
@@ -1090,6 +1173,19 @@ impl Desktop {
                         .scene_probe(&selector)
                         .relative()
                         .min_w_0()
+                        .on_hover({
+                            let hover = self.board.hover.clone();
+                            let key = placed.id.clone();
+                            move |inside, window, _| {
+                                let mut hovered = hover.borrow_mut();
+                                if *inside {
+                                    *hovered = Some(key.clone());
+                                } else if hovered.as_ref() == Some(&key) {
+                                    *hovered = None;
+                                }
+                                window.refresh();
+                            }
+                        })
                         .when(!gate_sheet, |paper| {
                             let shadows = move |mut layers: Vec<gpui::BoxShadow>| {
                                 if is_working {
@@ -1106,7 +1202,7 @@ impl Desktop {
                             paper
                                 .rounded(px(8.))
                                 .border_1()
-                                .border_color(rgb(if is_working {
+                                .border_color(rgb(if is_working || selected || inspected {
                                     palette.accent_graphic
                                 } else {
                                     palette.divider
@@ -1240,41 +1336,101 @@ impl Desktop {
                                     .child(row),
                             );
                     } else if let Some(action) = action.filter(|_| !has_editor) {
+                        let inspectable = matches!(
+                            placed.sheet,
+                            Sheet::Prompt | Sheet::Agent | Sheet::Subagent(_) | Sheet::Diff { .. }
+                        );
+                        let label = sheet_label(placed, unit);
+                        let (trigger, name) = if inspectable {
+                            (
+                                Action::Board(board::Action::Inspect(placed.id.clone())),
+                                format!(
+                                    "{} {} sheet",
+                                    if inspected { "Collapse" } else { "Inspect" },
+                                    match &placed.sheet {
+                                        Sheet::Subagent(child) => view::safe_text(&child.title),
+                                        Sheet::Agent => view::safe_text(
+                                            unit.agent.as_deref().unwrap_or("Agent")
+                                        ),
+                                        Sheet::Diff { .. } => "captured changes".into(),
+                                        _ => "prompt".into(),
+                                    }
+                                ),
+                            )
+                        } else {
+                            (action.clone(), label.clone())
+                        };
                         let tx = self.sender.clone();
                         let activate = Rc::new(move || {
-                            let _ = tx.try_send(action.clone());
+                            let _ = tx.try_send(trigger.clone());
                         });
-                        let mut button = gpui_view::action_button_with_body(
+                        let button = gpui_view::action_button_with_body(
                             format!("atelier-open-{}", placed.id),
                             card,
-                            sheet_label(placed, unit),
-                            None,
+                            name,
+                            inspectable.then_some(inspected),
                             activate,
                         )
                         .track_focus(focus)
                         .w_full()
                         .min_w_0()
-                        .p(px(if matches!(placed.sheet, Sheet::Diff { .. }) {
-                            0.
-                        } else {
-                            16. * scale
+                        .p(px(match placed.sheet {
+                            Sheet::Diff { .. } => 0.,
+                            Sheet::Shells { .. } => 8.,
+                            _ => 16. * scale,
                         }))
                         .hover(|style| style.bg(rgb(palette.hover)));
-                        let targets = self.atelier_sheets.clone();
-                        button = button.on_key_down(move |event, window, cx| {
+                        let targets = neighbors
+                            .iter()
+                            .filter_map(|(key, id)| {
+                                self.atelier_sheets
+                                    .get(id)
+                                    .map(|focus| (*key, focus.clone()))
+                            })
+                            .collect::<Vec<_>>();
+                        let tx = self.sender.clone();
+                        let source = focus.clone();
+                        let sheet = placed.id.clone();
+                        paper = paper.child(button).on_key_down(move |event, window, cx| {
                             let stroke = &event.keystroke;
                             if stroke.modifiers != Default::default() {
                                 return;
                             }
-                            if let Some((_, id)) =
-                                neighbors.iter().find(|(key, _)| *key == stroke.key)
-                                && let Some(handle) = targets.get(id)
+                            if inspected && stroke.key == "escape" && !event.is_held {
+                                let _ = tx
+                                    .try_send(Action::Board(board::Action::Inspect(sheet.clone())));
+                                window.focus(&source, cx);
+                                cx.stop_propagation();
+                            } else if let Some((_, handle)) =
+                                targets.iter().find(|(key, _)| *key == stroke.key)
                             {
                                 window.focus(handle, cx);
                                 cx.stop_propagation();
                             }
                         });
-                        paper = paper.child(button);
+                        if let Sheet::Shells { shells, .. } = &placed.sheet {
+                            paper = paper.child(
+                                column().min_w_0().gap_1().px_2().pb_2().children(
+                                    shells
+                                        .iter()
+                                        .map(|attempt| self.board_attempt(attempt, zoom, palette)),
+                                ),
+                            );
+                        } else if inspected {
+                            paper = paper.child(
+                                shell::text_action(
+                                    self.button(
+                                        format!("board-open-{}", placed.id),
+                                        label,
+                                        None,
+                                        action,
+                                    ),
+                                    palette,
+                                )
+                                .mx_2()
+                                .mb_2(),
+                            );
+                        }
                     } else {
                         paper = paper.child(div().p_3().child(card));
                     }
@@ -1412,7 +1568,7 @@ fn sheet_label(placed: &Placed, unit: &atelier::Unit) -> String {
             unit.agent.as_deref().unwrap_or("response")
         ),
         Sheet::Subagent(child) => format!("Open {} in Focus Sheet", view::safe_text(&child.title)),
-        Sheet::More(count) => format!("Show {count} more in Team"),
+        Sheet::More(count) => format!("Show {count} more in Activity"),
         Sheet::Diff { .. } => "Open captured changes".into(),
         Sheet::Shells { .. } => "Open all shell calls in Focus".into(),
         Sheet::Gate(gate) => format!("Review {}", view::safe_text(&gate.title)),
@@ -1441,6 +1597,7 @@ fn sheet_body(
     child_count: usize,
     palette: ShellPalette,
     scale: f32,
+    zoom: board::Zoom,
     pulse: Option<&BoardPulse>,
 ) -> Div {
     let text = |label: &str| {
@@ -1448,7 +1605,7 @@ fn sheet_body(
             .text_size(px(13. * scale))
             .text_color(rgb(palette.secondary_ink))
             .line_height(px(19. * scale))
-            .line_clamp(3)
+            .line_clamp(zoom.lines())
             .text_ellipsis()
             .child(view::safe_text(label))
     };
@@ -1534,7 +1691,7 @@ fn sheet_body(
                     div()
                         .text_size(px(15. * scale))
                         .line_height(px(22. * scale))
-                        .line_clamp(3)
+                        .line_clamp(zoom.lines())
                         .text_ellipsis()
                         .child(view::safe_text(prompt)),
                 )
@@ -1548,9 +1705,12 @@ fn sheet_body(
                 unit.agent.as_deref().unwrap_or("Agent"),
                 pill(unit.status),
             ))
-            .when_some(unit.answer.as_deref(), |card, answer| {
-                card.child(text(answer))
-            })
+            .when_some(
+                unit.answer
+                    .as_deref()
+                    .filter(|_| zoom != board::Zoom::Overview),
+                |card, answer| card.child(text(answer)),
+            )
             .child(
                 div()
                     .flex()
@@ -1597,11 +1757,21 @@ fn sheet_body(
             };
             card.child(heading(child.agent.as_deref().unwrap_or("Subagent"), state))
                 .child(text(&child.title))
-                .when_some(child.progress.as_deref(), |card, progress| {
-                    card.child(code(progress).text_color(rgb(palette.secondary_ink)))
-                })
+                .when_some(
+                    child
+                        .progress
+                        .as_deref()
+                        .filter(|_| zoom != board::Zoom::Overview),
+                    |card, progress| {
+                        card.child(if zoom == board::Zoom::Detail {
+                            text(progress)
+                        } else {
+                            code(progress).text_color(rgb(palette.secondary_ink))
+                        })
+                    },
+                )
         }
-        Sheet::More(count) => card.child(text(&format!("+{count} more in Team"))),
+        Sheet::More(count) => card.child(text(&format!("+{count} more in Activity"))),
         Sheet::Diff {
             files,
             hidden,
@@ -1632,35 +1802,42 @@ fn sheet_body(
                         }))
                         .child(delta(*additions, *deletions)),
                 )
-                .when(!excerpt.is_empty(), |card| {
-                    card.child(
-                        column()
-                            .gap(px(2.))
-                            .bg(rgb(palette.recess))
-                            .rounded(px(6.))
-                            .p_2()
-                            .children(excerpt.iter().map(|change| {
-                                let (ink, well) = match change.kind {
-                                    DiffKind::Added => (palette.success_ink, palette.success_tonal),
-                                    DiffKind::Removed => (palette.danger_ink, palette.danger_tonal),
-                                    _ => (palette.secondary_ink, palette.recess),
-                                };
-                                div()
-                                    .min_w_0()
-                                    .px_2()
-                                    .py(px(1.))
-                                    .line_clamp(4)
-                                    .text_ellipsis()
-                                    .line_height(px(18. * scale))
-                                    .font_family("Menlo")
-                                    .text_size(px(11. * scale))
-                                    .bg(rgb(well))
-                                    .text_color(rgb(ink))
-                                    .child(view::safe_text(&change.text))
-                            })),
-                    )
-                })
-                .when(count > 1, |card| {
+                .when(
+                    !excerpt.is_empty() && zoom != board::Zoom::Overview,
+                    |card| {
+                        card.child(
+                            column()
+                                .gap(px(2.))
+                                .bg(rgb(palette.recess))
+                                .rounded(px(6.))
+                                .p_2()
+                                .children(excerpt.iter().map(|change| {
+                                    let (ink, well) = match change.kind {
+                                        DiffKind::Added => {
+                                            (palette.success_ink, palette.success_tonal)
+                                        }
+                                        DiffKind::Removed => {
+                                            (palette.danger_ink, palette.danger_tonal)
+                                        }
+                                        _ => (palette.secondary_ink, palette.recess),
+                                    };
+                                    div()
+                                        .min_w_0()
+                                        .px_2()
+                                        .py(px(1.))
+                                        .line_clamp(4)
+                                        .text_ellipsis()
+                                        .line_height(px(18. * scale))
+                                        .font_family("Menlo")
+                                        .text_size(px(11. * scale))
+                                        .bg(rgb(well))
+                                        .text_color(rgb(ink))
+                                        .child(view::safe_text(&change.text))
+                                })),
+                        )
+                    },
+                )
+                .when(count > 1 && zoom != board::Zoom::Overview, |card| {
                     card.child(
                         column()
                             .gap(px(2.))
@@ -1683,35 +1860,24 @@ fn sheet_body(
                     )
                 })
         }
-        Sheet::Shells { shells, hidden } => card.child(kicker("SHELL", palette)).child(
-            column()
+        Sheet::Shells { hidden, .. } => card.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
                 .gap_2()
-                .bg(rgb(palette.recess))
-                .rounded(px(6.))
-                .px_2()
-                .py_1()
-                .children(shells.iter().map(|shell| {
-                    div()
-                        .flex()
-                        .justify_between()
-                        .items_center()
-                        .min_w_0()
-                        .gap_2()
-                        .child(code(
-                            shell.command_preview.as_deref().unwrap_or("Shell command"),
-                        ))
-                        .child(code(&shell.status).flex_none().text_color(rgb(
-                            match shell.status.as_str() {
-                                "completed" => palette.success_ink,
-                                "failed" => palette.danger_ink,
-                                "running" => palette.current_ink,
-                                _ => palette.secondary_ink,
-                            },
-                        )))
-                }))
-                .when(*hidden > 0, |shells| {
-                    shells.child(code(&format!("+{hidden} more in Focus")))
-                }),
+                .child(kicker("SHELL", palette))
+                .child(
+                    kicker(
+                        if *hidden > 0 {
+                            format!("+{hidden} more in Focus")
+                        } else {
+                            "Open in Focus".into()
+                        },
+                        palette,
+                    )
+                    .text_color(rgb(palette.current_ink)),
+                ),
         ),
         Sheet::Gate(gate) => card
             .child(
@@ -2070,6 +2236,7 @@ fn paint_pending(
 struct Wire {
     link: atelier::Link,
     working: bool,
+    highlighted: bool,
 }
 
 impl Wire {
@@ -2077,6 +2244,7 @@ impl Wire {
         Self {
             link: link.clone(),
             working: link.tone == atelier::Tone::Structure && working.contains(link.to.as_str()),
+            highlighted: false,
         }
     }
 }
@@ -2103,7 +2271,12 @@ fn wires(
                 return;
             }
             let geometry = geometry.borrow();
-            for Wire { link, working } in wires.iter() {
+            for Wire {
+                link,
+                working,
+                highlighted,
+            } in wires.iter()
+            {
                 let Some((from, to)) = geometry.get(&link.from).zip(geometry.get(&link.to)) else {
                     continue;
                 };
@@ -2121,6 +2294,14 @@ fn wires(
                 }
                 if link.tone == atelier::Tone::Pending {
                     let curve = pending_curve(&link.from, from, to);
+                    if *highlighted {
+                        stroke_line(
+                            window,
+                            &curve,
+                            7.,
+                            shell::alpha(palette.danger_graphic, 0.22),
+                        );
+                    }
                     #[cfg(feature = "visual-fixture")]
                     super::visual_fixture::record_wire(
                         &format!("{}>{}", link.from, link.to),
@@ -2153,7 +2334,15 @@ fn wires(
                 } else {
                     &curve
                 };
-                stroke_line(window, shown, 1.25, rgb(color).into());
+                if *highlighted {
+                    stroke_line(window, shown, 7., shell::alpha(color, 0.2));
+                }
+                stroke_line(
+                    window,
+                    shown,
+                    if *highlighted { 2.5 } else { 1.25 },
+                    rgb(color).into(),
+                );
                 if *working && let Some(cycle) = motion.cycle {
                     let phase = (cycle + unit(key_hash(&link.to), 24)).fract();
                     let highlight = working_trace(&curve, phase);
@@ -2386,6 +2575,7 @@ mod tests {
                     0,
                     palette,
                     1.,
+                    board::Zoom::Reading,
                     pulse.as_ref(),
                 ))
             }

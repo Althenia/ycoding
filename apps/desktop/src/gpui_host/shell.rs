@@ -209,7 +209,7 @@ pub(crate) fn paper<E: Styled>(surface: E, palette: ShellPalette) -> E {
         .shadow(paper_shadow(palette))
 }
 
-pub(super) fn text_action(button: Stateful<Div>, palette: ShellPalette) -> Stateful<Div> {
+pub(crate) fn text_action(button: Stateful<Div>, palette: ShellPalette) -> Stateful<Div> {
     button
         .flex()
         .items_center()
@@ -429,6 +429,7 @@ impl Desktop {
         };
         let (from, to) = (index(self.atelier_view), index(view));
         if from != to {
+            self.transcript_ui.dismiss_workspace();
             self.tab_slide = (from, to, self.tab_slide.2 + 1);
         }
         self.atelier_view = view;

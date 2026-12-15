@@ -1,10 +1,110 @@
-import { For, Show, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, createUniqueId, on, onCleanup, onMount, type JSX } from "solid-js"
+import { CustomSelect } from "../../ui/custom-select"
+import { Icon } from "../../ui/icon"
 import type { PromptUnit } from "./prompt-units"
-import { relativeStamp, type Swimlanes, type TimelineLane, type TimelineNode } from "./timeline-model"
+import { historyKey, historyMatches, relativeStamp, type Swimlanes, type TimelineLane, type TimelineNode, type TimelineRange } from "./timeline-model"
 import "./timeline.css"
 
 const laneWord: Readonly<Record<TimelineNode["state"], string>> = { interrupted: "Interrupted", done: "Done", running: "Running", waiting: "Waiting on you", failed: "Failed" }
 const kindLabel = { prompt: "Prompt", reply: "Reply", artifact: "Changes", tool: "Tool", fork: "Delegation", merge: "Return", gate: "Request" } as const
+const filters = [
+  { value: "all", label: "All events" },
+  { value: "checks", label: "Checks" },
+  { value: "failed", label: "Failed" },
+  { value: "changes", label: "Changes" },
+] as const
+
+export function createTimelineHistory(scope: () => string) {
+  type Selection = TimelineRange & { readonly expanded: boolean }
+  const [saved, setSaved] = createSignal<Selection & { readonly scope: string }>()
+  const current = () => saved()?.scope === scope() ? saved() : undefined
+  const reset = () => setSaved(undefined)
+  createEffect(on(createMemo(scope), reset, { defer: true }))
+  const update = (patch: Partial<Selection>) => {
+    const previous = current()
+    if (previous) setSaved({ ...previous, ...patch })
+  }
+  const toggle = (nodes: readonly TimelineNode[]) => {
+    const previous = current()
+    if (previous) return update({ expanded: !previous.expanded })
+    const first = nodes.find(node => node.kind !== "gate")
+    const last = nodes.findLast(node => node.kind !== "gate")
+    if (first && last) setSaved({ scope: scope(), expanded: true, from: historyKey(first), through: historyKey(last), filter: "all" })
+  }
+  return { current, reset, toggle, update }
+}
+
+export type TimelineHistoryState = ReturnType<typeof createTimelineHistory>
+
+const historyOption = (node: TimelineNode) => ({
+  value: historyKey(node),
+  label: `${node.label} · ${laneWord[node.state]} · ${node.id}`,
+  detail: [node.at === undefined ? undefined : relativeStamp(node.at), node.summary].filter(Boolean).join(" · "),
+})
+
+export function TimelineHistory(props: {
+  readonly lanes: Swimlanes
+  readonly selectedID?: string
+  readonly onSelect: (node: TimelineNode) => void
+  readonly onLive: () => void
+  readonly history: TimelineHistoryState
+}): JSX.Element {
+  const id = createUniqueId()
+  let trigger: HTMLButtonElement | undefined
+  const open = () => {
+    const range = props.history.current()
+    return range?.expanded ? range : undefined
+  }
+  const live = () => {
+    props.history.reset()
+    trigger?.focus({ preventScroll: true })
+    props.onLive()
+  }
+  return <section class="timeline-history" aria-label="Timeline history" onKeyDown={event => {
+    if (event.key !== "Escape" || event.defaultPrevented || !open() || event.target instanceof Element && event.target.closest("dialog")) return
+    event.preventDefault()
+    event.stopPropagation()
+    props.history.update({ expanded: false })
+    trigger?.focus({ preventScroll: true })
+  }}>
+    <div class="timeline-history__actions">
+      <button ref={trigger} class="button button--ghost button--small" type="button" aria-expanded={!!open()} aria-controls={id}
+        disabled={!props.history.current() && !props.lanes.nodes.some(node => node.kind !== "gate")} onClick={() => props.history.toggle(props.lanes.nodes)}>
+        <Icon name={open() ? "chevron-up" : "chevron-down"} size={16} />Inspect history
+      </button>
+      <Show when={props.history.current() || props.selectedID}>
+        <button class="button button--ghost button--small" type="button" onClick={live}>Return to live<Icon name="arrow-down" size={16} /></button>
+      </Show>
+    </div>
+    <div id={id} hidden={!open()}>
+      <Show when={open()}>{range => {
+        const bounds = createMemo(() => props.lanes.nodes.filter(node => node.kind !== "gate").map(historyOption))
+        const matches = createMemo(() => historyMatches(props.lanes.nodes, range()))
+        const selected = () => {
+          const node = matches().events.find(event => event.id === props.selectedID)
+          return node && historyKey(node)
+        }
+        const inspect = (key: string) => {
+          const node = matches().events.find(event => historyKey(event) === key)
+          if (node) props.onSelect(node)
+        }
+        return <div class="timeline-history__sheet">
+          <div class="timeline-history__range">
+            <div><span class="timeline-history__label">From event</span><CustomSelect label="From event" placeholder="Unavailable" surfaceClass="timeline-options" value={range().from} options={bounds()} onChange={from => props.history.update({ from })} /></div>
+            <div><span class="timeline-history__label">Through event</span><CustomSelect label="Through event" placeholder="Unavailable" surfaceClass="timeline-options" value={range().through} options={bounds()} onChange={through => props.history.update({ through })} /></div>
+          </div>
+          <div class="timeline-history__filters" role="group" aria-label="Filter history">
+            <For each={filters}>{filter => <button class="button button--ghost button--small" type="button" aria-pressed={range().filter === filter.value} onClick={() => props.history.update({ filter: filter.value })}>{filter.label}</button>}</For>
+          </div>
+          <div><span class="timeline-history__label">Inspect event</span><CustomSelect label="Inspect event" placeholder="Choose an event" surfaceClass="timeline-options"
+            disabled={!matches().events.length} value={selected()} options={matches().events.map(historyOption)} onChange={inspect} /></div>
+          <p role="status">{matches().error ?? (matches().events.length ? `${matches().events.length} matching ${matches().events.length === 1 ? "event" : "events"}` : "No matches. Change the range or filter.")}</p>
+        </div>
+      }}</Show>
+    </div>
+  </section>
+}
+
 const ROW = 64
 const COLUMN = 28
 const ORIGIN = 18
@@ -75,7 +175,15 @@ export function SwimlaneGraph(props: { readonly selectedID?: string; readonly la
         <NodeMark node={node} cy={y(row())} />
       </>}</For>
     </svg>
-    <ol ref={list} class="swimlanes__rows">
+    <ol ref={list} class="swimlanes__rows" onKeyDown={event => {
+      if (event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return
+      if (!(event.target instanceof HTMLButtonElement) || !event.target.matches(".swimlanes__card")) return
+      const cards = [...event.currentTarget.querySelectorAll<HTMLButtonElement>(".swimlanes__card")]
+      const next = cards[cards.indexOf(event.target) + (event.key === "ArrowUp" ? -1 : 1)]
+      if (!next) return
+      event.preventDefault()
+      next.focus()
+    }}>
       <For each={props.lanes.nodes}>{(node) => <li class="swimlanes__row" classList={{ "swimlanes__row--gate": gate(node) !== undefined }} data-kind={node.kind}>
         <span class="swimlanes__time">{node.at === undefined ? "" : relativeStamp(node.at)}</span>
         <Show when={gate(node)} fallback={

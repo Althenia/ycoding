@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./src/remote/index.ts",
+    "./atelier": "./src/remote/atelier.ts",
     "./transport": "./src/remote/transport.ts",
     "./wire": "./src/remote/wire.ts",
     "./endpoint": "./src/remote/endpoint.ts"

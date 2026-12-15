@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack, useContext, type JSX } from "solid-js"
 import { Portal } from "solid-js/web"
 import { createDebouncer, createThrottler } from "@tanstack/solid-pacer"
 import { appUpdate } from "../../pwa/update"
@@ -11,7 +11,7 @@ import { useRemote } from "../context"
 import { defaultComposerModel, readPreferredModel, readRecentModels, rememberRecentModel, writePreferredModel } from "../preferences"
 import { contextWindowDisplay, generationSpeedDisplay } from "../projection"
 import { processingGlowActive } from "./status-footer-model"
-import { nextMessagePrediction, acceptNextMessagePrediction, heldModelSwitch } from "../view-model"
+import { nextMessagePrediction, acceptNextMessagePrediction, heldModelSwitch, recordedPrompt } from "../view-model"
 import type { ModelRefView } from "../projection"
 import { applyMention, autocompleteBound, effortLabel, footerModelName, modelSelection, modelSelectionKey, modelSpeeds, needsCatalogRead, optionsForTrigger, promptGenerateModes, queuedDraftDelivery, queuedPromptIndicator, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, type MentionPart, type PromptGenerateMode } from "./composer-logic"
 import { ComposerPicker } from "./composer-picker"
@@ -22,6 +22,8 @@ import { ComposerToolbar } from "./composer-toolbar"
 import { composerDockCollapsed, composerReserve, type ComposerDockEvent } from "./composer-dock"
 import { SharedComposerSurface } from "./shared-workspace"
 import { PendingTray } from "./pending-tray"
+import { EvidenceContext } from "./evidence-context"
+import { EvidenceTray } from "./evidence-desk"
 import { RemotePathPicker, type PathSelection } from "./path-picker"
 import type { PaletteModelBinding } from "./command-palette-model"
 import "./composer.css"
@@ -58,6 +60,8 @@ export function MiniComposer(props: {
   readonly glow?: boolean
 }): JSX.Element {
   const remote = useRemote()
+  const evidence = useContext(EvidenceContext)
+  const context = () => !props.allowEmpty && props.target && "sessionID" in props.target && props.target.sessionID === remote.state().activeSessionID && evidence?.attached().length ? evidence : undefined
   const [drafts, setDrafts] = createSignal<Record<string, { readonly agent?: string; readonly attachments: readonly ComposerAttachment[]; readonly parts: readonly MentionPart[] }>>({})
   const emptyAttachments: readonly ComposerAttachment[] = []
   const emptyParts: readonly MentionPart[] = []
@@ -91,7 +95,7 @@ export function MiniComposer(props: {
   onCleanup(appUpdate.holdWhile(() => reading() > 0 || Object.values(drafts()).some(item => item.attachments.length > 0)))
   const hasSubmission = () => props.allowEmpty === true || props.text.trim() !== "" || attachments().length > 0
   const interruptAction = () => props.running && props.onInterrupt && !hasSubmission()
-  const sendUnavailable = () => props.sendDisabled || reading() > 0 || !hasSubmission()
+  const sendUnavailable = () => props.sendDisabled || reading() > 0 || !hasSubmission() || context()?.preparing() === true
   const [dragging, setDragging] = createSignal(false)
   const parts = () => draft()?.parts ?? emptyParts
   const setParts = (value: readonly MentionPart[]) => updateDraft((current) => ({ ...current, parts: value }))
@@ -601,6 +605,10 @@ export function MiniComposer(props: {
     const pendingModel = current() === undefined || modelPending() ? chosenModel : undefined
     const requested = submission(props.text, parts(), targetCatalog(), queuedDraftDelivery(props.text, queuedDraft(), delivery()), pendingAgent, pendingModel, modelPending() && forcedModelSwitches()[modelKey() ?? ""] !== undefined)
     if (requested.kind === "invalid") { setAttachmentError(requested.message); return }
+    if (context() && (requested.kind !== "prompt" || !requested.input.text.trim())) {
+      setAttachmentError("Write a question or remove the recorded context before using a command.")
+      return
+    }
     if (requested.kind === "promptGenerate") {
       const intent = requested.input.intent
       if (!intent) {
@@ -721,7 +729,9 @@ export function MiniComposer(props: {
         setDragging(false)
         if (!event.defaultPrevented && event.dataTransfer) receiveFiles(event.dataTransfer, event)
       }}
-      tray={<Show when={attachments().length}><div class="composer__attachments" aria-label="Attachments"><For each={attachments()}>{(item) => <div class="composer__attachment" classList={{ "composer__attachment--image": attachmentIsImage(item) }}><Show when={attachmentIsImage(item)}><img src={item.uri} alt={`${item.name} preview`} draggable={false} /></Show><span class="composer__attachment-name">{item.name}</span><span class="composer__attachment-size">{item.size < 1024 ? `${item.size} B` : `${(item.size / 1024).toFixed(1)} KiB`}</span><button type="button" aria-label={`Remove ${item.name}`} onClick={() => { setAttachments((items) => items.filter((entry) => entry.id !== item.id)); setAttachmentError(undefined) }}><Icon name="close" /></button></div>}</For><span class="composer__attachments-summary">{attachmentCapacitySummary(attachments())}</span></div></Show>}
+      tray={<Show when={attachments().length || context()}><div class="composer__attachments" aria-label="Attachments">
+        <Show when={context()}>{desk => <EvidenceTray desk={desk()} />}</Show>
+        <For each={attachments()}>{(item) => <div class="composer__attachment" classList={{ "composer__attachment--image": attachmentIsImage(item) }}><Show when={attachmentIsImage(item)}><img src={item.uri} alt={`${item.name} preview`} draggable={false} /></Show><span class="composer__attachment-name">{item.name}</span><span class="composer__attachment-size">{item.size < 1024 ? `${item.size} B` : `${(item.size / 1024).toFixed(1)} KiB`}</span><button type="button" aria-label={`Remove ${item.name}`} onClick={() => { setAttachments((items) => items.filter((entry) => entry.id !== item.id)); setAttachmentError(undefined) }}><Icon name="close" /></button></div>}</For><Show when={attachments().length}><span class="composer__attachments-summary">{attachmentCapacitySummary(attachments())}</span></Show></div></Show>}
       fieldRef={(element) => { inputWrap = element }} accessories={<Show when={!props.allowEmpty}><PendingTray /></Show>} field={<>
         <Show when={glowWanted()}><span class="composer-glow" aria-hidden="true" /></Show>
         <input ref={fileInput} class="composer__file-input" type="file" multiple aria-label="Choose files" onChange={(event) => { void addFiles(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = "" }} />
@@ -754,7 +764,7 @@ export function MiniComposer(props: {
       <Show when={heldSwitches().length > 0}><div class="composer__held-switches">
         <For each={heldSwitches()}>{(item) => <div class="composer__held-switch">
           <p class="field__hint" role="status">{item.label} not sent. {item.detail}</p>
-          <span class="composer__held-preview">{typeof item.input.text === "string" && item.input.text || (typeof item.input.arguments === "string" ? item.input.arguments : item.label)}</span>
+          <span class="composer__held-preview">{typeof item.input.text === "string" && recordedPrompt(item.input.text).text || (typeof item.input.arguments === "string" ? item.input.arguments : item.label)}</span>
           <button type="button" class="button button--secondary button--small" disabled={props.disabled || remote.state().transport.kind !== "open" || remote.state().connection.kind !== "connected"} onClick={() => void remote.store.retryMutation(item.id)}>Retry model switch and send</button>
           <button type="button" class="button button--ghost button--small" onClick={() => remote.store.dismissMutation(item.id)}>Discard unsent {item.label}</button>
         </div>}</For>
@@ -850,6 +860,7 @@ export function Composer(props: { readonly footer?: JSX.Element; readonly glow?:
     if (autonomyCategories.every((category) => current.autonomy?.[category] === mode)) return true
     return remote.store.setAutonomous({ permissions: mode, guardrails: mode, answers: mode })
   }
+  const evidence = useContext(EvidenceContext)
   let composerMount: HTMLDivElement | undefined
   const text = () => props.sessionID ? remote.state().drafts[props.sessionID] ?? "" : ""
   const toggleKeepAwake = async () => {
@@ -877,7 +888,9 @@ export function Composer(props: { readonly footer?: JSX.Element; readonly glow?:
         return true
       }
       const result = value.kind === "command" ? await remote.store.runCommand(value.input)
-        : value.kind === "prompt" ? await remote.store.sendPrompt(value.input)
+        : value.kind === "prompt" ? evidence?.attached().length
+          ? await evidence.submit(sessionID, value.input.text, text => remote.store.sendPrompt({ ...value.input, text }))
+          : await remote.store.sendPrompt(value.input)
           : value.kind === "compact" ? await remote.store.compactSession()
           : value.kind === "goal" ? await remote.store.setGoal(value.input.goal)
             : value.kind === "skill" ? await remote.store.activateSkill(value.input.skill)

@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test"
+import { createRoot, createSignal } from "solid-js"
 import type { AssistantPart, RemoteMessageView } from "../projection"
 import { promptUnits } from "./prompt-units"
-import { relativeStamp, swimlanes, timelineLive, timelineScrollTarget } from "./timeline-model"
+import { createTimelineHistory } from "./timeline"
+import { historyKey, historyMatches, relativeStamp, swimlanes, timelineLive, timelineScrollTarget } from "./timeline-model"
 
 const t0 = 1_000_000
 const tool = (callID: string, name: string, status: "completed" | "running" | "failed", started: number, extra: Partial<Extract<AssistantPart, { kind: "tool" }>> = {}): AssistantPart =>
@@ -133,6 +135,61 @@ describe("continuous Timeline", () => {
     expect(timelineLive({ visible: true, running: false, waiting: false })).toBe(false)
     expect(timelineLive({ visible: false, running: true, waiting: true })).toBe(false)
   })
+})
+
+describe("Timeline history inspection", () => {
+  const history: readonly RemoteMessageView[] = [messages[0]!, {
+    kind: "assistant", id: "work", created: t0, parts: [
+      tool("before", "shell", "completed", t0, { input: { command: "bun test" }, structured: { exit: 0 } }),
+      tool("edit", "edit", "completed", t0 + 6_000),
+      tool("after", "shell", "completed", t0 + 12_000, { input: { command: "bun test" }, structured: { exit: 1 } }),
+    ],
+  }]
+  const graph = swimlanes({ units: promptUnits(history), messages: history, tasks: [], gates: [{ key: "q", kind: "question", title: "Question" }],
+    changes: [{ placementMessageID: "work", files: [{ path: "src/page.ts", additions: 2, deletions: 1 }] }] })
+  const first = graph.nodes.find(node => node.id === "tool:before")!
+  const last = graph.nodes.find(node => node.id === "tool:after")!
+  const range = { from: historyKey(first), through: historyKey(last), filter: "checks" } as const
+
+  test("filters an inclusive range by recorded outcome without cutting the graph or its pending decision", () => {
+    const ids = graph.nodes.map(node => node.id)
+    expect(historyMatches(graph.nodes, range).events.map(node => node.id)).toEqual(["tool:before", "tool:after"])
+    expect(historyMatches(graph.nodes, { ...range, filter: "failed" }).events.map(node => node.id)).toEqual(["tool:after"])
+    expect(historyMatches(graph.nodes, { ...range, filter: "changes" }).events).toEqual([])
+    expect(historyMatches(graph.nodes, { ...range, filter: "all", from: range.through }).events).toEqual([last])
+    expect(graph.nodes.map(node => node.id)).toEqual(ids)
+    expect(graph.nodes[graph.lanes[0]!.to]?.gateKey).toBe("q")
+  })
+
+  test("does not widen or retarget history after prepend, append, replacement or reordering", () => {
+    const older = { ...first, id: "tool:older" }
+    const newer = { ...last, id: "tool:newer" }
+    expect(historyMatches([older, ...graph.nodes, newer], range).events).toEqual([first, last])
+    expect(historyMatches([last, first], range).error).toBeDefined()
+    expect(historyMatches([first, newer], range).error).toBeDefined()
+    expect(historyMatches([first, { ...last, messageID: "replacement" }], range).error).toBeDefined()
+    expect(historyMatches([first, last, last], range).error).toBeDefined()
+    expect(historyMatches([first, last, { ...last, messageID: "another" }], range).error).toBeDefined()
+  })
+
+  test("keeps a closed inspection within its source and clears both bounds on return to live", () => createRoot(dispose => {
+    const [source, setSource] = createSignal("device/session/source")
+    const state = createTimelineHistory(source)
+    state.toggle(graph.nodes)
+    expect(state.current()?.through).toBe(historyKey(graph.nodes.at(-2)!))
+    state.update(range)
+    state.toggle(graph.nodes)
+    expect(state.current()?.expanded).toBe(false)
+    state.toggle([...graph.nodes, { ...last, id: "tool:another" }])
+    expect(state.current()).toMatchObject({ ...range, expanded: true })
+    setSource("device/session/next-source")
+    expect(state.current()).toBeUndefined()
+    state.toggle(graph.nodes)
+    expect(state.current()?.filter).toBe("all")
+    state.reset()
+    expect(state.current()).toBeUndefined()
+    dispose()
+  }))
 })
 
 test("a long running Timeline keeps row identities stable, even across resumed delegations and streamed text", () => {

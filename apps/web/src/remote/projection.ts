@@ -655,7 +655,17 @@ export function toolSummary(part: Extract<AssistantPart, { kind: "tool" }>): str
   return toolDisplayName(part.name, part.structured)
 }
 
+export function shellFailure(part: Pick<Extract<AssistantPart, { kind: "tool" }>, "name" | "status" | "structured">) {
+  if (part.status !== "completed" || !/^(shell|bash)$/i.test(part.name)) return undefined
+  const output = part.structured
+  if (output?.timeout === true) return "Timed out"
+  if (output?.memoryLimit === true) return "Memory limit"
+  const exit = output?.exit
+  return typeof exit === "number" && Number.isSafeInteger(exit) && exit !== 0 ? `Failed · exit ${exit}` : undefined
+}
+
 export function toolTone(part: Extract<AssistantPart, { kind: "tool" }>): "success" | "error" | "attention" | "running" {
+  if (shellFailure(part)) return "error"
   if (part.name.toLowerCase() === "subagent" && part.structured?.status === "running") return "running"
   if (part.status === "completed") return "success"
   if (part.status === "streaming" || part.status === "running") return "running"

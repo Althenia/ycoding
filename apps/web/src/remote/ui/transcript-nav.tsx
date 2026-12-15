@@ -1,4 +1,5 @@
-import { For, Show, createComputed, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { For, Show, createComputed, createEffect, createMemo, createSignal, on, onCleanup, onMount, useContext, type JSX } from "solid-js"
+import { EvidenceContext } from "./evidence-context"
 import { Portal } from "solid-js/web"
 import { TranscriptActivityRow } from "./conversation"
 import { createDebouncer, createThrottler } from "@tanstack/solid-pacer"
@@ -26,7 +27,7 @@ export function estimateRowHeight(message: RemoteMessageView | undefined): numbe
   return 192
 }
 
-export type TranscriptPosition = { readonly top: number; readonly key?: string; readonly offset?: number }
+export type TranscriptPosition = { readonly top: number; readonly key?: string; readonly offset?: number; readonly callID?: string }
 
 export function TranscriptNavigation(props: { readonly messages: () => readonly RemoteMessageView[]; readonly decisions?: readonly GuardrailDecisionView[]; readonly active?: boolean; readonly waiting?: boolean; readonly position?: TranscriptPosition; readonly onPositioned?: () => void }): JSX.Element {
   const remote = useRemote()
@@ -197,7 +198,8 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     sessionID = activeSession()
     contentUpdate = false
     const root = scrollRoot
-    const drift = () => row ? row.getBoundingClientRect().top - root.getBoundingClientRect().top - (position.offset ?? 0) : position.top - root.scrollTop
+    const target = position.callID ? row?.querySelector<HTMLElement>(`[data-call-id="${CSS.escape(position.callID)}"]`) ?? row : row
+    const drift = () => target ? target.getBoundingClientRect().top - root.getBoundingClientRect().top - (position.offset ?? 0) : position.top - root.scrollTop
     virtual.write(root, root.scrollTop + drift())
     setScrollTop(root.scrollTop)
     if (settling !== undefined) cancelAnimationFrame(settling)
@@ -227,7 +229,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   }
   const onScroll = () => {
     if (!active() || !scrollRoot || virtual.writing()) return
-    if (intent() === "leaving" && distance() <= 1) return
+    if (distance() <= 1 && (intent() === "leaving" || !following() && document.activeElement?.closest(".native-card"))) return
     if (contentUpdate && following()) {
       pin()
       return
@@ -282,6 +284,18 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     jumpingTop = false
     scrollRoot.scrollTo({ top: scrollRoot.scrollHeight, behavior: jumpBehavior() })
   }
+  const evidence = useContext(EvidenceContext)
+  if (evidence) createEffect(on(evidence.follow, () => {
+    jumping = false
+    jumpingTop = false
+    selecting = false
+    setFollowing(true)
+    queueMicrotask(() => {
+      if (!mounted || !active() || !following()) return
+      measureRows()
+      pin()
+    })
+  }, { defer: true }))
   const jumpToTop = () => {
     if (!scrollRoot) return
     setFollowing(followState(following(), { kind: "top", distance: distance() }))
@@ -303,6 +317,11 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     row?.focus({ preventScroll: true })
     virtual.virtualizer.scrollToIndex(index, { align: "start", behavior: jumpBehavior() })
   }
+  const measureRows = () => {
+    if (!list) return
+    const sizes = [...list.querySelectorAll<HTMLElement>(":scope > [data-index]")].map(row => ({ index: Number(row.dataset.index), height: row.offsetHeight }))
+    for (const row of sizes) virtual.virtualizer.resizeItem(row.index, row.height)
+  }
   onMount(() => {
     mounted = true
     const root = scrollRoot ??= wrapper?.closest<HTMLElement>(".workspace__scroll") ?? undefined
@@ -318,10 +337,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     const layout = new MutationObserver((changes) => {
       if (changes.some(change => change.target === root)) virtual.measureLayout()
       if (!following() || jumping || !list) return
-      if (changes.some(change => change.target === list)) {
-        const sizes = [...list.querySelectorAll<HTMLElement>(":scope > [data-index]")].map(row => ({ index: Number(row.dataset.index), height: row.offsetHeight }))
-        for (const row of sizes) virtual.virtualizer.resizeItem(row.index, row.height)
-      }
+      if (changes.some(change => change.target === list)) measureRows()
       pin()
     })
     let observing = false
@@ -463,7 +479,12 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     pin()
   })
 
-  return <div class="transcript-navigation" classList={{ "transcript-navigation--empty": ids().length === 0 }} ref={wrapper} data-running={status() === "running" ? "" : undefined} data-waiting={props.waiting ? "" : undefined} data-live={live() ? "" : undefined}>
+  const readComponent = (event: Event) => {
+    if (!(event.target instanceof Element) || !event.target.closest(".native-card")) return
+    jumping = false
+    setFollowing(false)
+  }
+  return <div class="transcript-navigation" classList={{ "transcript-navigation--empty": ids().length === 0 }} ref={wrapper} data-running={status() === "running" ? "" : undefined} data-waiting={props.waiting ? "" : undefined} data-live={live() ? "" : undefined} onFocusIn={readComponent} onPointerDown={readComponent}>
     <PromptRail prompts={ticks()} visible={visible()} onSelect={selectPrompt} />
     <Show when={historyHeader() === "loading"}><div class="transcript-navigation__history-loading"><LoadingPlaceholder kind="history" label="Loading older messages…" /></div></Show>
     <Show when={historyHeader() === "beginning"}><p class="transcript-navigation__beginning">Beginning of conversation</p></Show>
@@ -487,6 +508,20 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
           onFocusOut={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) virtual.release(id) }}
           ref={(element) => {
             row.measure(element)
+            const hasComposition = createMemo(() => {
+              const value = message()
+              return value?.kind === "assistant" && value.parts.some(part => part.kind === "text" && part.text.includes("```ycoding-ui"))
+            })
+            createEffect(() => {
+              if (!hasComposition()) return
+              const measure = () => {
+                if (active() && element.offsetParent && row.index() >= 0) virtual.virtualizer.resizeItem(row.index(), element.offsetHeight)
+              }
+              const observer = new MutationObserver(measure)
+              observer.observe(element, { childList: true, subtree: true })
+              queueMicrotask(measure)
+              onCleanup(() => observer.disconnect())
+            })
             onMount(() => {
               if (pendingFocus !== id) return
               pendingFocus = undefined

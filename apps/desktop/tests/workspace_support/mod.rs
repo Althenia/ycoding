@@ -12,6 +12,8 @@ type Reply = ClientFuture<'static, Result<v5::Result, ClientError>>;
 pub struct Script {
     calls: Mutex<Vec<v5::Request>>,
     handle: Box<dyn Fn(v5::Request) -> Reply + Send + Sync>,
+    pub snapshot_source: Option<(url::Url, String)>,
+    pub conditional: bool,
 }
 
 impl Script {
@@ -19,6 +21,8 @@ impl Script {
         Arc::new(Self {
             calls: Mutex::new(vec![]),
             handle: Box::new(handle),
+            snapshot_source: None,
+            conditional: true,
         })
     }
 
@@ -28,6 +32,16 @@ impl Script {
 }
 
 impl Client for Script {
+    fn snapshot_head_source(&self) -> Option<(&url::Url, &str)> {
+        self.snapshot_source().filter(|_| self.conditional)
+    }
+
+    fn snapshot_source(&self) -> Option<(&url::Url, &str)> {
+        self.snapshot_source
+            .as_ref()
+            .map(|(url, epoch)| (url, epoch.as_str()))
+    }
+
     fn read_attachment<'a>(
         &'a self,
         _: &'a str,

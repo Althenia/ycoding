@@ -188,7 +188,7 @@ fn paint_graph(
                     );
                 }
             }
-            None => {
+            None if lane.state == Phase::Running => {
                 let fork = &line.rows[lane.fork];
                 let last = line.rows[lane.fork..]
                     .iter()
@@ -201,6 +201,7 @@ fn paint_graph(
                 thread(window, &[at(x, begin), at(x, solid)], color, true);
                 active |= tip(window, at(x, solid), at(x, bottom), color, motion);
             }
+            None => {}
         }
     }
     let lanes = model::lane_count(line);
@@ -284,7 +285,32 @@ fn kicker_color(event: Event, state: Option<Phase>, palette: ShellPalette) -> u3
     }
 }
 
+fn focus_key(row: &model::Row) -> String {
+    if row.shell_part.is_some() {
+        row.key.clone()
+    } else if let Some(owner) = &row.gate_owner {
+        format!("timeline-{owner}-{}", row.key)
+    } else {
+        format!(
+            "timeline-{}-{:?}-{}-{:?}",
+            row.unit, row.event, row.key, row.artifact
+        )
+    }
+}
+
 impl Desktop {
+    pub(in crate::gpui_host) fn track_timeline_attempts(&mut self, line: &Timeline, cx: &mut App) {
+        let keys = line.rows.iter().map(focus_key).collect::<HashSet<_>>();
+        let origin = self.atelier_return.as_ref().map(|(_, key)| key);
+        self.atelier_sheets
+            .retain(|key, _| keys.contains(key) || Some(key) == origin);
+        for key in keys {
+            self.atelier_sheets
+                .entry(key)
+                .or_insert_with(|| cx.focus_handle().tab_stop(true));
+        }
+    }
+
     pub(super) fn atelier_chronology(
         &self,
         line: &Timeline,
@@ -310,6 +336,11 @@ impl Desktop {
             .or(self.collapsed_decision.as_ref());
         let tops = Rc::new(RefCell::new(vec![0.; line.rows.len()]));
         let positions = tops.clone();
+        let timeline_scroll = self.reading.timeline_scroll.clone();
+        let scroll = self.atelier_timeline_scroll.clone();
+        let follow = self.reading.follows_tail();
+        let focused_row = Rc::new(Cell::new(None));
+        let focused = focused_row.clone();
         let graph = Rc::new(line.clone());
         let visible = Rc::new(Cell::new(false));
         let painted = visible.clone();
@@ -317,6 +348,9 @@ impl Desktop {
             let active = painted.clone();
             let graph = graph.clone();
             let positions = positions.clone();
+            let timeline_scroll = timeline_scroll.clone();
+            let scroll = scroll.clone();
+            let focused = focused.clone();
             drawing(
                 |_, _, _| (),
                 move |bounds, (), window, _| {
@@ -328,6 +362,15 @@ impl Desktop {
                         palette,
                         motion,
                     ));
+                    if timeline_scroll.borrow_mut().adjust(
+                        &graph,
+                        &positions.borrow(),
+                        &scroll,
+                        follow,
+                        focused.take(),
+                    ) {
+                        window.on_next_frame(|window, _| window.refresh());
+                    }
                 },
             )
             .absolute()
@@ -357,13 +400,23 @@ impl Desktop {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(ROW_GAP))
+            .gap(px(if self.evidence.selected.is_some() {
+                8.
+            } else {
+                ROW_GAP
+            }))
             .pt(px(PAD))
             .pb(px(PAD + TAIL))
             .child(threads);
         let selection = self.reading.selected(line);
         for (index, row) in line.rows.iter().enumerate() {
-            let selected = selection == Some(row);
+            let selected = if !self.reading.right
+                && let Some(key) = &self.evidence.selected
+            {
+                row.shell_part.is_some() && row.key == *key
+            } else {
+                selection == Some(row)
+            };
             let tx = self.sender.clone();
             let action = if let Some(owner) = &row.gate_owner {
                 gates
@@ -378,7 +431,7 @@ impl Desktop {
                 Some(if self.reading.right {
                     Action::Reading(crate::gpui_host::reading::Action::Select(row.into()))
                 } else {
-                    Action::AtelierSheet(row.unit.clone(), row.key.clone())
+                    reading::open_event(row)
                 })
             };
             let editor = match &action {
@@ -415,15 +468,20 @@ impl Desktop {
                 .when(!embedded, |card| card.h(px(CARD_HEIGHT)).px_3())
                 .rounded(px(8.))
                 .when(selected, |card| {
-                    card.relative().scene_probe("reading-selected").child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top_1()
-                            .bottom_1()
-                            .w(px(3.))
-                            .bg(rgb(palette.accent_graphic)),
-                    )
+                    card.relative()
+                        .scene_probe("reading-selected")
+                        .when_some(row.shell_part.as_ref(), |card, part| {
+                            card.scene_probe(&format!("selected-{part}"))
+                        })
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_1()
+                                .bottom_1()
+                                .w(px(3.))
+                                .bg(rgb(palette.accent_graphic)),
+                        )
                 })
                 .bg(rgb(if selected || row.state == Some(Phase::Running) {
                     palette.current
@@ -517,9 +575,14 @@ impl Desktop {
             let record = tops.clone();
             let keyboard = action.clone();
             let sender = tx.clone();
+            let id = focus_key(row);
+            let focus = self.atelier_sheets.get(&id);
+            let handle = focus.cloned();
+            let focused = focused_row.clone();
+            let selectable = row.event != Event::Gate;
             graph = graph.child(
                 div()
-                    .id(format!("atelier-tl-{}-{}-{index}", row.unit, row.key))
+                    .id(format!("atelier-tl-{id}"))
                     .scene_probe(&format!("atelier-event-{}", row.key))
                     .scene_probe(&format!("atelier-tl-row-{index}"))
                     .aria_label(view::safe_text(&label))
@@ -531,8 +594,15 @@ impl Desktop {
                     .rounded(px(10.))
                     .child(
                         drawing(
-                            move |bounds, _, _| {
+                            move |bounds, window, _| {
                                 record.borrow_mut()[index] = f32::from(bounds.top());
+                                if window.last_input_was_keyboard()
+                                    && handle
+                                        .as_ref()
+                                        .is_some_and(|focus| focus.is_focused(window))
+                                {
+                                    focused.set(Some((index, f32::from(bounds.size.height))));
+                                }
                             },
                             |_, (), _, _| {},
                         )
@@ -544,20 +614,37 @@ impl Desktop {
                         row.role(Role::Button)
                             .focusable()
                             .tab_stop(true)
+                            .when_some(focus, |row, focus| row.track_focus(focus))
+                            .when(selectable, |row| {
+                                row.aria_toggled(if selected {
+                                    gpui::Toggled::True
+                                } else {
+                                    gpui::Toggled::False
+                                })
+                            })
                             .cursor_pointer()
                             .hover(move |style| style.bg(shell::alpha(palette.hover, 0.4)))
                             .focus_visible(move |style| style.shadow(shell::glow(palette)))
-                            .on_key_down(move |event, _, cx| {
-                                if event.keystroke.modifiers == Default::default()
-                                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                                    && let Some(action) = &keyboard
-                                {
-                                    let _ = sender.try_send(action.clone());
-                                    cx.stop_propagation();
+                            .on_key_down(move |event, window, cx| {
+                                if event.keystroke.modifiers != Default::default() {
+                                    return;
                                 }
+                                match event.keystroke.key.as_str() {
+                                    "enter" | "space" => {
+                                        if let Some(action) = &keyboard {
+                                            let _ = sender.try_send(action.clone());
+                                        }
+                                    }
+                                    "up" => window.focus_prev(cx),
+                                    "down" => window.focus_next(cx),
+                                    _ => return,
+                                }
+                                cx.stop_propagation();
                             })
-                            .on_click(move |_, _, cx| {
-                                if let Some(action) = &action {
+                            .on_click(move |event, _, cx| {
+                                if !event.is_keyboard()
+                                    && let Some(action) = &action
+                                {
                                     let _ = tx.try_send(action.clone());
                                 }
                                 cx.stop_propagation();

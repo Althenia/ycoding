@@ -1806,8 +1806,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
             if (latest && latest.revision > item.revision && latest.revision !== startingTasks.find((old) => old.sessionID === item.sessionID)?.revision) return latest
             return { ...item, ...retainedEconomics(latest) }
           }),
-            ...(typeof total === "number" && Number.isInteger(total) && total >= 0 ? { total } : {}),
-            ...(typeof active === "number" && Number.isInteger(active) && active >= 0 ? { activeTotal: active } : {}),
+            total: typeof total === "number" && Number.isSafeInteger(total) && total >= 0 ? total : undefined,
+            activeTotal: typeof active === "number" && Number.isSafeInteger(active) && active >= 0 ? active : undefined,
             next: typeof next === "string" && next.length > 0 ? next : undefined, pageLoading: false, refreshing: false } })
           if (activityWatching && container.state.familyActivity?.status !== "unsupported") void loadFamilyActivity(owner, rootID)
           void loadTeamEconomics(owner, token, rootID, tasks.map((task) => task.sessionID), "accounting")
@@ -2001,7 +2001,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         const shell = readTeamShell(item)
         return shell ? [shell] : []
       })
-      setState({ team: { ...team, shells, shellTruncated: result !== undefined && Reflect.get(result, "truncated") === true, shellStatus: "ready" } })
+      setState({ team: { ...team, shells, shellTruncated: shells.length < data.length || result !== undefined && Reflect.get(result, "truncated") === true, shellStatus: "ready" } })
     }).finally(() => {
       if (teamShellRead !== read) return
       teamShellRead = undefined

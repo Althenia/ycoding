@@ -6,10 +6,14 @@ import { Modal } from "../../ui/modal"
 import { useRemote } from "../context"
 import { actionableDecisions } from "../decision-dock"
 import type { AtelierViewStore } from "./atelier-view"
+import { createBoardExplore } from "./board"
 import { boardGates } from "./board-gates"
+import { createEvidenceContext } from "./evidence-context"
+import { EvidenceDesk } from "./evidence-desk"
 import { FileChangeCard } from "./file-change-card"
 import { FocusInspector } from "./focus-inspector"
 import { promptUnits } from "./prompt-units"
+import { createTimelineHistory } from "./timeline"
 import { relativeStamp, swimlanes, type TimelineNode } from "./timeline-model"
 import "./reading-room.css"
 
@@ -56,24 +60,34 @@ export function createReadingRoom(atelier: AtelierViewStore, active: () => boole
     writeStored(storage, key, `${current}:${intent}`)
   })
   const decisions = createMemo(() => active() ? actionableDecisions({ view: state().view, team: state().team, activeSessionID: state().activeSessionID }) : [])
-  const graph = createMemo(() => {
-    if (!enabled() || !timeline() && !changes()) return undefined
+  const identity = createMemo(() => JSON.stringify([state().activeDeviceID, state().activeSessionID, state().view?.sourceEpoch]))
+  const explore = createBoardExplore(identity)
+  const history = createTimelineHistory(identity)
+  const readGraph = () => {
     const view = state().view
     const messages = view?.messages ?? []
     return swimlanes({ units: promptUnits(messages, view?.status), messages, tasks: state().team?.tasks ?? [],
       changes: (view?.capturedChanges ?? []).map(change => ({ placementMessageID: change.placementMessageID, files: change.files.length ? change.files : [change] })),
       gates: boardGates(decisions(), view?.id) })
-  })
+  }
+  const graph = createMemo(() => enabled() && (timeline() || changes()) ? readGraph() : undefined)
   const events = () => graph()?.nodes ?? []
-  const current = createMemo(() => timeline() ? events().find(node => node.id === selected()) ?? events().at(-1) : undefined)
+  const evidence = createEvidenceContext(atelier, state, () => (graph() ?? readGraph()).nodes)
+  const current = createMemo(() => {
+    if (!timeline()) return undefined
+    if (selected()) return events().find(node => node.id === selected())
+    const item = evidence.selected()?.item
+    return item ? events().find(node => node.id === item.node.id && node.messageID === item.node.messageID && evidence.current(item)) : events().at(-1)
+  })
   const open = (node: TimelineNode) => {
     const id = state().activeSessionID
     if (!id) return
     close("changes")
+    evidence.clear()
     atelier.set("focus")
     atelier.remember(id, { anchor: { top: 0, key: node.messageID ?? node.unitID }, origin: { view: "timeline", sheet: `event:${node.id}` } })
   }
-  return { enabled, phone, timeline, sessions, changes, label, opened, trigger, close, toggle, select, graph, events, current, open, decisions }
+  return { enabled, phone, timeline, sessions, changes, label, opened, trigger, close, toggle, select, graph, events, current, open, decisions, evidence, explore, history }
 }
 
 export type ReadingRoom = ReturnType<typeof createReadingRoom>
@@ -132,7 +146,10 @@ function ReaderEvidence(props: { readonly room: ReadingRoom }): JSX.Element {
       <FileChangeCard inCompanion previewFirst files={files} />
     </Show>
     <Show when={checks().length}><section><h3>Checks</h3>{rows(checks())}</section></Show>
-    <Show when={room.current()}>{node => <button class="button button--ghost" type="button" onClick={() => room.open(node())}>Open in Focus<Icon name="arrow-right" size={16} /></button>}</Show>
+    <Show when={room.current()}>{node => <>
+      <button class="button button--ghost" type="button" onClick={() => room.open(node())}>Open in Focus<Icon name="arrow-right" size={16} /></button>
+      <Show when={node().messageID && node().kind !== "gate"}><button class="button button--ghost" type="button" onClick={() => { room.close("changes"); room.evidence.open(node().id, node().messageID) }}>Inspect evidence<Icon name="target" size={16} /></button></Show>
+    </>}</Show>
   </div>
 }
 
@@ -140,7 +157,9 @@ export function ReaderPanels(props: { readonly room: ReadingRoom; readonly sessi
   const room = props.room
   const content = (side: Side) => side === "sessions" ? props.sessions() :
     <Show when={room.timeline()} fallback={<FocusInspector room={room} />}><ReaderEvidence room={room} /></Show>
-  return <For each={["sessions", "changes"] as const}>{side => <Show when={room.opened(side)}>
+  return <>
+  <Show when={!room.changes() && (!room.phone() || !room.sessions()) && room.evidence.visible()}><EvidenceDesk desk={room.evidence} phone={room.phone()} /></Show>
+  <For each={["sessions", "changes"] as const}>{side => <Show when={room.opened(side)}>
     <Show when={!room.phone()} fallback={<Modal class="overlay--sheet reader-sheet" label={room.label(side)} returnFocus={room.trigger(side)!} onClose={() => room.close(side)}>
       <div id={`reader-${side}`} class="reader-panel__body">{content(side)}</div>
     </Modal>}>
@@ -156,5 +175,5 @@ export function ReaderPanels(props: { readonly room: ReadingRoom; readonly sessi
         <div class="reader-panel__body">{content(side)}</div>
       </aside>
     </Show>
-  </Show>}</For>
+  </Show>}</For></>
 }

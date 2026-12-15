@@ -7,6 +7,7 @@ import { WORKSPACE_DESTINATIONS } from "./shared-workspace"
 import {
   connectionDetail,
   lostResultLabel,
+  recordedPrompt,
   relayCloseText,
   sessionActivityGroup,
   sessionStateChips,
@@ -199,7 +200,7 @@ export function transcriptContextMessages(messages: readonly RemoteMessageView[]
     return line.length === 0 ? "No text" : line.length > 96 ? `${line.slice(0, 95)}…` : line
   }
   return messages.flatMap((message) => {
-    if (message.kind === "user") return [{ id: message.id, role: "User", summary: excerpt(message.text) }]
+    if (message.kind === "user") return [{ id: message.id, role: "User", summary: excerpt(recordedPrompt(message.text).text) }]
     const steer = dotSteerDisplay(message)
     if (steer !== undefined) return [{ id: message.id, role: "Dot steer", summary: excerpt(steer.text) }]
     if (message.kind === "assistant") return [{ id: message.id, role: message.agent ?? "Assistant", summary: excerpt(message.parts.flatMap((part) => part.kind === "text" ? [part.text] : []).join(" ")) }]

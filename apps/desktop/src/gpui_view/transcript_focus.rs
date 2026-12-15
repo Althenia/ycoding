@@ -259,7 +259,7 @@ pub fn live_activity(messages: &[ui::Message]) -> Option<String> {
         Some(ui::MessagePart::Reasoning(part)) if part.completed.is_none() => {
             Some("Thinking".into())
         }
-        Some(ui::MessagePart::Text(_)) => Some("Writing".into()),
+        Some(ui::MessagePart::Text(_) | ui::MessagePart::Reply { .. }) => Some("Writing".into()),
         _ => Some("Thinking".into()),
     }
 }
@@ -467,10 +467,14 @@ fn beat(delta: f32) -> Beat {
     }
 }
 
-fn prompt_texts(message: &ui::Message) -> Vec<(usize, String)> {
-    if message.parts.is_empty() {
-        return vec![(0, crate::view::safe_text(&message.text))];
-    }
+struct PromptText<'a> {
+    index: usize,
+    source: &'a str,
+    question: String,
+    context: Vec<crate::view::SentReference>,
+}
+
+fn prompt_texts(message: &ui::Message) -> Vec<PromptText<'_>> {
     let markers = message
         .parts
         .iter()
@@ -493,29 +497,115 @@ fn prompt_texts(message: &ui::Message) -> Vec<(usize, String)> {
             format!("[Image {number}]")
         })
         .collect::<Vec<_>>();
-    message
+    let parts = message
         .parts
         .iter()
         .enumerate()
         .filter_map(|(index, part)| match part {
-            ui::MessagePart::Text(text) if !text.trim().is_empty() => {
-                let mut text = crate::view::safe_text(text);
-                for marker in &markers {
-                    if let Some(at) = text.find(marker)
-                        && text.rfind(marker) == Some(at)
-                    {
-                        let end = at + marker.len();
-                        let space = usize::from(text[end..].starts_with(' '));
-                        let before =
-                            usize::from(end + space == text.len() && text[..at].ends_with(' '));
-                        text.replace_range(at - before..end + space, "");
-                    }
-                }
-                (!text.trim().is_empty()).then_some((index, text))
-            }
+            ui::MessagePart::Text(text) => Some((index, text.as_str())),
             _ => None,
+        });
+    parts
+        .chain(
+            message
+                .parts
+                .is_empty()
+                .then_some((0, message.text.as_str())),
+        )
+        .filter_map(|(index, source)| {
+            let (body, context) =
+                crate::view::recorded_context(source).unwrap_or((source, Vec::new()));
+            let mut text = crate::view::safe_text(body);
+            for marker in &markers {
+                if let Some(at) = text.find(marker)
+                    && text.rfind(marker) == Some(at)
+                {
+                    let end = at + marker.len();
+                    let space = usize::from(text[end..].starts_with(' '));
+                    let before =
+                        usize::from(end + space == text.len() && text[..at].ends_with(' '));
+                    text.replace_range(at - before..end + space, "");
+                }
+            }
+            (!text.trim().is_empty() || !context.is_empty()).then_some(PromptText {
+                index,
+                source,
+                question: text,
+                context,
+            })
         })
         .collect()
+}
+
+fn prompt_content(
+    mut quote: Stateful<Div>,
+    parts: Vec<PromptText<'_>>,
+    prefix: &str,
+    scoper: &Scoper,
+    palette: ShellPalette,
+) -> Stateful<Div> {
+    for part in parts {
+        let key = part.index.to_string();
+        let id = format!("{prefix}-{key}");
+        let source = SharedString::from(
+            if !part.context.is_empty() || part.source == part.question {
+                part.source.to_owned()
+            } else {
+                crate::view::safe_text(part.source)
+            },
+        );
+        if !part.question.trim().is_empty() {
+            let (markdown, links) = crate::reasoning_markdown::plain_text_links(&part.question);
+            quote = quote.child(TranscriptText {
+                id: id.clone().into(),
+                scope: Some(scoper.scope(&key, &key, source.clone(), None)),
+                text: part.question.into(),
+                markdown,
+                links,
+            });
+        }
+        if part.context.is_empty() {
+            continue;
+        }
+        quote = quote.child(desk::tabular(
+            div()
+                .font_family(desk::MONO)
+                .text_size(px(12.))
+                .line_height(px(18.))
+                .text_color(rgb(palette.secondary_ink))
+                .border_t_1()
+                .border_color(rgb(palette.divider))
+                .pt_2()
+                .child("Attached context · untrusted"),
+        ));
+        for (n, item) in part.context.into_iter().enumerate() {
+            let literal = |role: &str, value: &str| TranscriptText {
+                id: format!("{id}-{role}-{n}").into(),
+                scope: Some(scoper.scope(&format!("{key}-{role}-{n}"), &key, source.clone(), None)),
+                text: crate::view::safe_text(value).into(),
+                markdown: Vec::new(),
+                links: Vec::new(),
+            };
+            let excerpt = if item.excerpt.trim().is_empty() {
+                "Excerpt unavailable"
+            } else {
+                &item.excerpt
+            };
+            quote = quote.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(literal("label", &item.label)),
+                    )
+                    .child(literal("excerpt", excerpt)),
+            );
+        }
+    }
+    quote
 }
 
 fn prompt_images(
@@ -673,6 +763,8 @@ fn seconds(millis: u64) -> String {
 #[derive(IntoElement)]
 struct InkChip {
     id: SharedString,
+    inspect: Option<Stateful<Div>>,
+    open_tools: Rc<RefCell<HashSet<String>>>,
     tool: Tool,
     title: String,
     longest: Option<u64>,
@@ -685,7 +777,9 @@ struct InkChip {
 impl RenderOnce for InkChip {
     fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
         let palette = self.palette;
-        let state = window.use_keyed_state(format!("{}-open", self.id), cx, |_, _| (false, 0u32));
+        let state = window.use_keyed_state(format!("{}-open", self.id), cx, |_, _| {
+            (self.open_tools.borrow().contains(self.id.as_ref()), 0u32)
+        });
         let (open, generation) = *state.read(cx);
         let toggle = state.clone();
         let keyboard = state.clone();
@@ -723,15 +817,28 @@ impl RenderOnce for InkChip {
                 ""
             }
         );
+        let part = self.id.to_string();
         let flip = move |cx: &mut gpui::App, state: &gpui::Entity<(bool, u32)>| {
             state.update(cx, |(open, generation), cx| {
                 *open = !*open;
+                if *open {
+                    self.open_tools.borrow_mut().insert(part.clone());
+                } else {
+                    self.open_tools.borrow_mut().remove(&part);
+                }
                 *generation = generation.wrapping_add(1);
                 cx.notify();
             });
         };
-        let header = div()
-            .scene_probe("focus-tool-chip")
+        let click = flip.clone();
+        let focus = window
+            .use_keyed_state(format!("{}-focus", self.id), cx, |_, cx| {
+                cx.focus_handle().tab_stop(expandable)
+            })
+            .read(cx)
+            .clone();
+        let disclosure = div()
+            .scene_probe(&format!("{}-chip", self.id))
             .id(format!("{}-chip", self.id))
             .debug_selector({
                 let id = format!("{}-chip", self.id);
@@ -740,27 +847,18 @@ impl RenderOnce for InkChip {
             .role(Role::Button)
             .aria_label(label)
             .when(expandable, |chip| chip.aria_expanded(open))
-            .focusable()
-            .tab_stop(expandable)
+            .track_focus(&focus)
             .flex()
+            .flex_1()
             .items_center()
             .gap_3()
-            .h(px(36.))
+            .h_full()
             .px_3()
             .min_w_0()
-            .rounded(px(8.))
-            .bg(rgb(palette.recess))
-            .border_1()
-            .border_color(rgb(palette.divider))
-            .when(failed, |chip| {
-                chip.border_l_2().border_color(rgb(palette.danger_graphic))
-            })
+            .rounded(px(6.))
             .when(expandable, |chip| {
-                chip.cursor_pointer().hover(move |style| {
-                    style
-                        .border_color(rgb(palette.subtle))
-                        .shadow(desk::raised(palette))
-                })
+                chip.cursor_pointer()
+                    .hover(move |style| style.bg(rgb(palette.hover)))
             })
             .focus_visible(move |style| style.shadow(shell::glow(palette)))
             .child(mono_caps(self.tool.family.clone(), palette.tertiary_ink).flex_none())
@@ -791,12 +889,28 @@ impl RenderOnce for InkChip {
                     cx.stop_propagation();
                 }
             })
-            .on_click(move |_, _, cx| {
-                if expandable {
-                    flip(cx, &toggle);
+            .on_click(move |event, window, cx| {
+                if expandable && !event.is_keyboard() {
+                    window.focus(&focus, cx);
+                    click(cx, &toggle);
                     cx.stop_propagation();
                 }
             });
+        let header = div()
+            .scene_probe("focus-tool-chip")
+            .flex()
+            .items_center()
+            .h(px(36.))
+            .min_w_0()
+            .rounded(px(8.))
+            .bg(rgb(palette.recess))
+            .border_1()
+            .border_color(rgb(palette.divider))
+            .when(failed, |chip| {
+                chip.border_l_2().border_color(rgb(palette.danger_graphic))
+            })
+            .child(disclosure)
+            .children(self.inspect);
         let hairline =
             self.tool.millis.zip(self.longest).map(|(millis, longest)| {
                 let share = (millis as f32 / longest.max(1) as f32).clamp(0.04, 1.);
@@ -834,6 +948,7 @@ impl RenderOnce for InkChip {
         let id = self.id.clone();
         let output = open.then(|| {
             let sections = div()
+                .scene_probe(&format!("{id}-output"))
                 .debug_selector({
                     let id = format!("{id}-output");
                     move || id
@@ -1135,6 +1250,7 @@ pub fn focus_sheet(
     let theme = presentation.theme;
 
     let mut rows: Vec<Div> = Vec::new();
+    let mut workspace = None;
     let history_rows = older_history(state, &submit);
     if !history_rows.is_empty() {
         rows.push(row(0.).flex().flex_col().gap_2().children(history_rows));
@@ -1169,8 +1285,10 @@ pub fn focus_sheet(
         list.iter().position(|entry| match entry {
             Entry::Prompt(message)
             | Entry::Thought { message, .. }
-            | Entry::Tool { message, .. }
             | Entry::Reply { message, .. } => message.id == id,
+            Entry::Tool { message, tool, .. } => {
+                message.id == id || crate::atelier::attempt_key(&message.id, &tool.item.id) == id
+            }
             _ => false,
         })
     });
@@ -1184,12 +1302,11 @@ pub fn focus_sheet(
             }
             Entry::Prompt(message) => {
                 let scoper = Scoper::new(interaction, message.id.clone());
-                let texts = prompt_texts(message);
                 let meta = prompts
                     .get(message.id.as_str())
                     .map(|unit| meta(unit))
                     .unwrap_or_default();
-                let mut quote = div()
+                let quote = div()
                     .id(format!("bubble-{}", message.id))
                     .role(Role::Group)
                     .aria_label("You")
@@ -1214,24 +1331,23 @@ pub fn focus_sheet(
                         interaction,
                         palette,
                     ));
-                for (index, text) in texts {
-                    let id = format!("transcript-{revision}-{}-{index}", message.id);
-                    let (markdown, links) = crate::reasoning_markdown::plain_text_links(&text);
-                    let key = index.to_string();
-                    let source = match message.parts.get(index) {
-                        Some(ui::MessagePart::Text(original)) if original != &text => {
-                            crate::view::safe_text(original)
-                        }
-                        _ => text.clone(),
-                    };
-                    quote = quote.child(TranscriptText {
-                        id: id.into(),
-                        scope: Some(scoper.scope(&key, &key, source, None)),
-                        text: text.into(),
-                        markdown,
-                        links,
-                    });
+                let parts = prompt_texts(message);
+                let scroll = interaction.scroll();
+                if position + 1 == list.len()
+                    && jump_row.is_none()
+                    && parts.iter().any(|part| !part.context.is_empty())
+                    && scroll.max_offset().y > px(0.)
+                    && scroll.offset().y == -scroll.max_offset().y
+                {
+                    scroll.scroll_to_bottom();
                 }
+                let quote = prompt_content(
+                    quote,
+                    parts,
+                    &format!("transcript-{revision}-{}", message.id),
+                    &scoper,
+                    palette,
+                );
                 let attachments = attachment_controls(
                     state,
                     message,
@@ -1356,8 +1472,25 @@ pub fn focus_sheet(
                         .unwrap_or_else(|| tool.label.clone()),
                     _ => tool.label.clone(),
                 };
+                let header = lead.then(|| agent_sigil(&message.author, palette));
+                let inspect = interaction.inspect.clone().map(|activate| {
+                    let key = crate::atelier::attempt_key(&message.id, &tool.item.id);
+                    shell::text_action(
+                        super::action_button(
+                            format!("inspect-{key}"),
+                            "Inspect".into(),
+                            format!("Inspect {title}", title = tool.label),
+                            None,
+                            Rc::new(move || activate(key.clone())),
+                        ),
+                        palette,
+                    )
+                    .flex_none()
+                });
                 let chip = InkChip {
                     id: format!("focus-tool-{}-{}", message.id, tool.item.id).into(),
+                    inspect,
+                    open_tools: interaction.open_tools.clone(),
                     tool: (**tool).clone(),
                     title,
                     longest,
@@ -1366,7 +1499,6 @@ pub fn focus_sheet(
                     animate,
                     palette,
                 };
-                let header = lead.then(|| agent_sigil(&message.author, palette));
                 rows.push(
                     row(0.).child(
                         div()
@@ -1407,6 +1539,20 @@ pub fn focus_sheet(
                     }
                 });
                 let reply = format!("focus-reply-{}", message.id);
+                let native = interaction.studio.reply(
+                    super::composition::Reply {
+                        session: &session_key,
+                        message: &message.id,
+                        index: *index,
+                        text,
+                        stale: actionable.is_none()
+                            || state.chat.transcript_refresh_error.is_some(),
+                        palette,
+                        theme,
+                        scoper: scoper.nested(&index.to_string()),
+                    },
+                    &mut workspace,
+                );
                 rows.push(
                     row(0.).child(
                         div()
@@ -1426,16 +1572,20 @@ pub fn focus_sheet(
                                     .min_w_0()
                                     .w_full()
                                     .scene_probe("focus-reply-text")
+                                    .scene_probe(&format!("focus-reply-text-{}", message.id))
                                     .text_size(px(14.))
                                     .line_height(px(22.))
                                     .text_color(rgb(palette.ink))
-                                    .child(scoped_markdown(
-                                        &id,
-                                        text,
-                                        theme,
-                                        "Assistant table",
-                                        Some(&scoper.nested(&index.to_string())),
-                                    )),
+                                    .child(native.unwrap_or_else(|| {
+                                        scoped_markdown(
+                                            &id,
+                                            text,
+                                            theme,
+                                            "Assistant table",
+                                            Some(&scoper.nested(&index.to_string())),
+                                        )
+                                        .into_any_element()
+                                    })),
                             )
                             .children(caret),
                     ),
@@ -1560,6 +1710,22 @@ pub fn focus_sheet(
                 ),
             );
         }
+    }
+    if let Some(sheet) = workspace {
+        return div()
+            .id("artifact-workspace")
+            .scene_probe("artifact-workspace")
+            .debug_selector(|| "artifact-workspace".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .px(px(super::FOCUS_INSET))
+            .child(sheet)
+            .into_any_element();
+    }
+    if interaction.studio.is_open() {
+        interaction.dismiss_workspace();
     }
     if let Some(card) = gate_dock {
         rows.push(row(4.).child(div().min_w_0().child(card)));
@@ -1790,7 +1956,177 @@ mod tests {
     }
 
     #[test]
+    fn explicit_send_displays_file_then_failed_check_in_pending_and_consumed_focus() {
+        let mut state = crate::ui_state_tests::open_session(4, "ses_evidence");
+        state.chat.selected_session = Some("ses_evidence".into());
+        let mut message = tool_message("completed", "edit", r#"{"path":"src/selection.ts"}"#);
+        message
+            .parts
+            .extend(tool_message("completed", "shell", r#"{"commandPreview":"bun test"}"#).parts);
+        for part in &mut message.parts {
+            let ui::MessagePart::Tool {
+                name,
+                structured,
+                content,
+                ..
+            } = part
+            else {
+                unreachable!()
+            };
+            if name == "edit" {
+                content.push("src/selection.ts\n+return rows[index]".into());
+            } else {
+                *structured = Some(r#"{"exit":1}"#.into());
+                content.push(
+                    "17 passed, 1 failed\nselection.test.ts:24 · expected row B, received row A"
+                        .into(),
+                );
+            }
+        }
+        let messages = vec![message];
+        state.chat.transcript = Read::Ready(ui::AtRevision {
+            revision: 4,
+            value: messages.clone(),
+        });
+        let mut draft = crate::view::DraftEditor::default();
+        draft.edit("What changed in src/selection.ts?".into());
+        for attempt in crate::atelier::Attempt::all(&messages) {
+            draft.evidence.push(attempt.pin(&state).unwrap());
+        }
+        assert_eq!(draft.evidence.len(), 2);
+        assert_eq!(draft.text(), "What changed in src/selection.ts?");
+        let Some(Intent::Send(sent)) = draft.send(&state, None, || ui::DraftIds {
+            session_id: "ses_evidence".into(),
+            message_id: "msg_sent".into(),
+        }) else {
+            panic!("Send must admit the two selected references")
+        };
+        assert!(draft.send(&state, None, || unreachable!()).is_none());
+        assert!(draft.text().is_empty() && draft.evidence.is_empty());
+        let wire: serde_json::Value =
+            serde_json::from_str(sent.text.lines().last().unwrap()).unwrap();
+        assert_eq!(wire[0]["eventID"], "tool:call_edit");
+        assert_eq!(wire[1]["eventID"], "tool:call_shell");
+        let pending = ui::Message {
+            id: sent.ids.message_id,
+            text: sent.text.clone(),
+            delivery: ui::DeliveryStatus::Sent,
+            created: 0,
+            from_user: true,
+            author: String::new(),
+            streaming: false,
+            parts: vec![],
+        };
+        let consumed = ui::Message {
+            delivery: ui::DeliveryStatus::Read,
+            parts: vec![ui::MessagePart::Text(sent.text.clone())],
+            ..pending.clone()
+        };
+        let shown = [pending, consumed].map(|message| {
+            assert_eq!(crate::view::message_markdown(&message), sent.text);
+            let parts = prompt_texts(&message);
+            assert_eq!(parts.len(), 1);
+            let part = &parts[0];
+            assert_eq!(part.source, sent.text);
+            assert_eq!(part.context.len(), 2);
+            assert_eq!(part.context[0].label, "File changes · completed");
+            assert_eq!(
+                part.context[0].excerpt,
+                "src/selection.ts\n+return rows[index]"
+            );
+            assert_eq!(part.context[1].label, "Run tests · exit 1 · failed");
+            assert_eq!(
+                part.context[1].excerpt,
+                "17 passed, 1 failed\nselection.test.ts:24 · expected row B, received row A"
+            );
+            part.question.clone()
+        });
+        assert_eq!(shown, ["What changed in src/selection.ts?"; 2]);
+    }
+
+    #[test]
+    fn only_complete_bounded_sent_context_separates_from_question_and_image_markers() {
+        let item = ycoding_client::atelier::Evidence {
+            session_id: "ses_a".into(),
+            message_id: "m".into(),
+            event_id: "tool:read".into(),
+            label: "Read file".into(),
+            excerpt: "[Image 1] @file $value `name`".into(),
+            source: "read".into(),
+        };
+        let refs = &[item];
+        let text =
+            ycoding_client::atelier::evidence_prompt("ses_a", "[Image 1] Explain", refs, refs)
+                .unwrap();
+        let mut message = ui::Message {
+            id: "sent".into(),
+            text: text.clone(),
+            delivery: ui::DeliveryStatus::Read,
+            created: 1,
+            from_user: true,
+            author: "You".into(),
+            streaming: false,
+            parts: vec![
+                ui::MessagePart::Text(text.clone()),
+                ui::MessagePart::Attachment {
+                    name: "Image 1.png".into(),
+                    mime: "image/png".into(),
+                    digest: "png".into(),
+                    bytes: 60,
+                },
+            ],
+        };
+        let shown = prompt_texts(&message);
+        assert_eq!(shown[0].question, "Explain");
+        assert_eq!(shown[0].context[0].excerpt, refs[0].excerpt);
+        assert_eq!(crate::view::message_markdown(&message), text);
+        let (prefix, array) = text.rsplit_once('\n').unwrap();
+        let reference = &array[1..array.len() - 1];
+        for input in [
+            array.into(),
+            format!("{text}\nAnother note"),
+            text[..text.len() - 1].into(),
+            format!("{prefix}\n[]"),
+            format!("{prefix}\n[{reference},{reference}]"),
+            format!(
+                "{prefix}\n[{reference},{}]",
+                reference
+                    .replace("ses_a", "ses_b")
+                    .replace("tool:read", "other")
+            ),
+            text.replace("\"revision\":\"", "\"revision\":\"x"),
+            text.replace("\"label\":", "\"extra\":1,\"label\":"),
+            text.replace("Read file", &"界".repeat(86)),
+            text.replace("\\u0040file", &"x".repeat(2049)),
+            text.replace("Read file", "hide\\u202etext"),
+            text.replace("Read file", "\\u0000"),
+            format!(
+                "{prefix}\n[{}]",
+                (0..9)
+                    .map(|n| reference.replace("tool:read", &n.to_string()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            text.replace("Read file", "line\\nbreak"),
+        ] {
+            message.parts = vec![ui::MessagePart::Text(input.clone())];
+            let display = prompt_texts(&message);
+            assert_eq!(display[0].question, input);
+            assert!(display[0].context.is_empty());
+        }
+    }
+
+    #[test]
     fn prompt_texts_hide_only_attached_image_markers_for_display() {
+        let ordinary = |message: &ui::Message| {
+            prompt_texts(message)
+                .into_iter()
+                .map(|part| {
+                    assert!(part.context.is_empty());
+                    (part.index, part.question)
+                })
+                .collect::<Vec<_>>()
+        };
         let text = "[Image 7] compare [Image 2] with [Image 1] and [Image 8]";
         let mut message = ui::Message {
             id: "msg".into(),
@@ -1816,12 +2152,12 @@ mod tests {
             });
         }
         assert_eq!(
-            prompt_texts(&message),
+            ordinary(&message),
             vec![(0, "compare with [Image 1] and [Image 8]".into())]
         );
         assert_eq!(message.text, text);
         message.parts.truncate(1);
-        assert_eq!(prompt_texts(&message), vec![(0, text.into())]);
+        assert_eq!(ordinary(&message), vec![(0, text.into())]);
         for (name, mime) in [
             ("notes.txt", "text/plain"),
             ("clipboard.png", "image/png"),
@@ -1835,15 +2171,9 @@ mod tests {
             });
         }
         message.parts[0] = ui::MessagePart::Text("[Image 1] [Image 2] Compare [Image 3]".into());
-        assert_eq!(
-            prompt_texts(&message),
-            vec![(0, "Compare [Image 3]".into())]
-        );
+        assert_eq!(ordinary(&message), vec![(0, "Compare [Image 3]".into())]);
         message.parts[0] = ui::MessagePart::Text("[Image 1] [Image 1]".into());
-        assert_eq!(
-            prompt_texts(&message),
-            vec![(0, "[Image 1] [Image 1]".into())]
-        );
+        assert_eq!(ordinary(&message), vec![(0, "[Image 1] [Image 1]".into())]);
         message.parts[0] = ui::MessagePart::Text("[Image 1] [Image 2]".into());
         assert!(prompt_texts(&message).is_empty());
     }

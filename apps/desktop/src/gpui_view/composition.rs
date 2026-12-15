@@ -1,0 +1,588 @@
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
+use gpui::{
+    AnyElement, App, Div, FontWeight, IntoElement, RenderOnce, Role, ScrollHandle, Stateful,
+    Window, div, prelude::*, px, relative, rgb,
+};
+use ycoding_client::atelier::{Component, calculate, composition};
+
+use super::{
+    SceneProbe, Scoper, Section, TranscriptDisclosure, action_button_with_context, scoped_markdown,
+};
+use crate::{
+    gpui_host::shell,
+    presentation::ShellPalette,
+    reasoning_markdown::{self, Block},
+    view::safe_text,
+};
+
+#[derive(Clone, Default)]
+pub(super) struct Studio(Rc<RefCell<Views>>);
+
+#[derive(Default)]
+struct Views {
+    records: HashMap<String, Controls>,
+    expanded: Option<String>,
+    focus: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct Controls {
+    sort: Option<(usize, bool)>,
+    selected: Option<usize>,
+    plain: bool,
+    after: bool,
+    parameter: Option<i32>,
+}
+
+impl Studio {
+    pub(crate) fn dismiss(&self) -> bool {
+        let mut state = self.0.borrow_mut();
+        let Some(key) = state.expanded.take() else {
+            return false;
+        };
+        state.focus = Some(key);
+        true
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.0.borrow().expanded.is_some()
+    }
+
+    pub(crate) fn clear(&self) {
+        *self.0.borrow_mut() = Views::default();
+    }
+
+    fn update(&self, key: &str, update: impl FnOnce(&mut Controls), cx: &mut App) {
+        let mut state = self.0.borrow_mut();
+        if state.records.len() >= 64
+            && !state.records.contains_key(key)
+            && let Some(old) = state
+                .records
+                .keys()
+                .find(|k| state.expanded.as_ref() != Some(*k))
+                .cloned()
+        {
+            state.records.remove(&old);
+        }
+        update(state.records.entry(key.into()).or_default());
+        drop(state);
+        cx.refresh_windows();
+    }
+}
+
+#[derive(IntoElement)]
+struct Sheet {
+    key: String,
+    item: Component,
+    studio: Studio,
+    palette: ShellPalette,
+    expanded: bool,
+    stale: bool,
+}
+
+fn mono(text: &str, ink: u32) -> Div {
+    shell::mono()
+        .min_w_0()
+        .text_size(px(12.))
+        .line_height(px(18.))
+        .text_color(rgb(ink))
+        .child(safe_text(text))
+}
+
+fn probe(id: String) -> Stateful<Div> {
+    div()
+        .id(id.clone())
+        .scene_probe(&id)
+        .debug_selector(move || id)
+}
+
+impl Sheet {
+    fn button(
+        &self,
+        name: &str,
+        text: &str,
+        pressed: Option<bool>,
+        change: impl Fn(&mut Controls) + 'static,
+    ) -> Stateful<Div> {
+        let key = self.key.clone();
+        let studio = self.studio.clone();
+        shell::text_action(
+            action_button_with_context(
+                format!("{name}-{}", self.item.id),
+                text.to_owned(),
+                format!("{text}: {}", safe_text(&self.item.title)),
+                pressed,
+                Rc::new(move |cx| studio.update(&key, &change, cx)),
+            ),
+            self.palette,
+        )
+    }
+
+    fn calculation(&self, controls: &Controls) -> Div {
+        let p = self.palette;
+        let parameter = controls.parameter.unwrap_or(1);
+        let result = calculate(&self.item, f64::from(parameter))
+            .map_or_else(|| "Undefined".to_owned(), |value| value.to_string());
+        let operation = match self.item.operation.as_deref() {
+            Some("multiply") => "×",
+            Some("divide") => "÷",
+            Some("add") => "+",
+            Some("subtract") => "−",
+            _ => "",
+        };
+        let base = self
+            .item
+            .rows
+            .first()
+            .and_then(|row| row.last())
+            .map_or("", String::as_str);
+        div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .bg(rgb(p.recess))
+            .rounded(px(6.))
+            .px_3()
+            .py_1()
+            .child(mono(&format!("{base}  {operation}"), p.secondary_ink))
+            .child(
+                self.button("decrease", "−", None, |s| {
+                    s.parameter = Some(s.parameter.unwrap_or(1).saturating_sub(1))
+                })
+                .aria_label("Decrease parameter"),
+            )
+            .child(
+                mono(&parameter.to_string(), p.ink)
+                    .min_w(px(32.))
+                    .text_center(),
+            )
+            .child(
+                self.button("increase", "+", None, |s| {
+                    s.parameter = Some(s.parameter.unwrap_or(1).saturating_add(1))
+                })
+                .aria_label("Increase parameter"),
+            )
+            .child(
+                probe(format!("result-{}-{result}", self.item.id))
+                    .min_w_0()
+                    .text_size(px(18.))
+                    .text_color(rgb(p.current_ink))
+                    .child(format!("= {result}")),
+            )
+            .child(div().flex_1())
+            .child(self.button("reset", "Reset", None, |s| s.parameter = None))
+    }
+
+    fn grid(&self, controls: &Controls, width: f32) -> Div {
+        let p = self.palette;
+        let item = &self.item;
+        let chart = item.kind == "chart" && !controls.plain;
+        let diagram = item.kind == "diagram" && !controls.plain;
+        let stack = width < 152. * item.columns.len() as f32;
+        let mut order = (0..item.rows.len()).collect::<Vec<_>>();
+        if let Some((index, descending)) = controls.sort.filter(|(i, _)| *i < item.columns.len()) {
+            order.sort_by(|a, b| {
+                let (a, b) = (&item.rows[*a][index], &item.rows[*b][index]);
+                let ord = if item.kind == "chart" && index == 1 {
+                    a.parse::<f64>()
+                        .ok()
+                        .partial_cmp(&b.parse::<f64>().ok())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                } else {
+                    a.cmp(b)
+                };
+                if descending { ord.reverse() } else { ord }
+            });
+        }
+        let peak = item
+            .rows
+            .iter()
+            .filter_map(|row| row.last()?.parse::<f64>().ok())
+            .map(f64::abs)
+            .fold(0., f64::max);
+        let mut grid = div().w_full().flex().flex_col().gap_1();
+        let header = div().flex().items_center().gap_2().flex_wrap().children(
+            item.columns.iter().enumerate().map(|(i, column)| {
+                let active = controls.sort.filter(|(index, _)| i == *index);
+                let mark = active.map_or("", |(_, desc)| if desc { " ↓" } else { " ↑" });
+                self.button(
+                    &format!("sort-{i}"),
+                    &format!("{}{mark}", safe_text(column)),
+                    Some(active.is_some()),
+                    move |s| {
+                        s.sort = match s.sort {
+                            Some((j, false)) if i == j => Some((i, true)),
+                            Some((j, true)) if i == j => None,
+                            _ => Some((i, false)),
+                        };
+                    },
+                )
+                .flex_1()
+                .min_w_0()
+                .aria_label(format!("Sort by {}", safe_text(column)))
+            }),
+        );
+        grid = grid.child(header);
+        let selected = controls.selected.and_then(|index| item.rows.get(index));
+        for index in order {
+            let row = &item.rows[index];
+            let marked = controls.selected == Some(index);
+            let linked =
+                diagram && selected.is_some_and(|other| row[0] == other[1] || row[1] == other[0]);
+            let mut cells = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .gap_2()
+                .when(stack, |d| d.flex_col());
+            for (i, value) in row.iter().enumerate() {
+                if diagram && i == 1 {
+                    cells = cells.child(mono("→", p.current_ink));
+                }
+                let cell = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .min_w_0()
+                    .when(!stack, |d| d.flex_1())
+                    .when(stack, |d| d.child(mono(&item.columns[i], p.secondary_ink)))
+                    .child(mono(value, p.ink));
+                let cell = if chart
+                    && i == 1
+                    && let Ok(v) = value.parse::<f64>()
+                {
+                    let share = if peak > 0. {
+                        (v.abs() / peak) as f32
+                    } else {
+                        0.
+                    };
+                    cell.child(div().w_full().bg(rgb(p.divider)).h(px(4.)).child(
+                        div().h_full().w(relative(share)).bg(rgb(if v < 0. {
+                            p.warning_graphic
+                        } else {
+                            p.accent_graphic
+                        })),
+                    ))
+                } else {
+                    cell
+                };
+                cells = cells.child(cell);
+            }
+            let key = self.key.clone();
+            let studio = self.studio.clone();
+            let label = row
+                .iter()
+                .zip(&item.columns)
+                .map(|(cell, column)| format!("{column}: {cell}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            grid = grid.child(
+                action_button_with_context(
+                    format!("select-{}-{index}", item.id),
+                    cells,
+                    safe_text(&label),
+                    Some(marked),
+                    Rc::new(move |cx| {
+                        studio.update(&key, |s| s.selected = (!marked).then_some(index), cx);
+                    }),
+                )
+                .flex_none()
+                .min_h(px(32.))
+                .min_w_0()
+                .px_2()
+                .py_1()
+                .border_l_2()
+                .border_color(rgb(if marked || linked {
+                    p.accent_graphic
+                } else {
+                    p.recess
+                }))
+                .bg(rgb(if marked { p.current } else { p.recess }))
+                .hover(move |s| s.bg(rgb(p.hover)))
+                .when(linked, |d| d.child(mono("Linked", p.current_ink))),
+            );
+        }
+        grid
+    }
+
+    fn lines(&self, controls: &Controls) -> Div {
+        let p = self.palette;
+        let diff = self.item.kind == "diff";
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .py_2()
+            .min_w_0()
+            .rounded(px(6.))
+            .bg(rgb(p.recess));
+        for (index, line) in self.item.text.split('\n').enumerate() {
+            let (ink, background) = match line.as_bytes().first() {
+                Some(b'+') if diff => (p.success_ink, p.success_tonal),
+                Some(b'-') if diff && controls.after => continue,
+                Some(b'-') if diff => (p.danger_ink, p.danger_tonal),
+                _ => (p.ink, p.recess),
+            };
+            body = body.child(
+                div()
+                    .px_2()
+                    .flex()
+                    .min_h(px(18.))
+                    .bg(rgb(background))
+                    .gap_2()
+                    .when(!controls.plain, |d| {
+                        d.child(
+                            mono(&(index + 1).to_string(), p.tertiary_ink)
+                                .w(px(38.))
+                                .flex_none()
+                                .text_right(),
+                        )
+                    })
+                    .child(mono(line, ink).flex_1()),
+            );
+        }
+        body
+    }
+}
+
+impl RenderOnce for Sheet {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = self.palette;
+        let item = &self.item;
+        let expanded = self.expanded;
+        let key = self.key.clone();
+        let studio = self.studio.clone();
+        let controls = studio
+            .0
+            .borrow()
+            .records
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        let scroll =
+            window.use_keyed_state(format!("composition-scroll-{}", self.key), cx, |_, _| {
+                ScrollHandle::new()
+            });
+        let focus = window
+            .use_keyed_state(format!("focus-{}-{expanded}", self.key), cx, |_, cx| {
+                cx.focus_handle().tab_stop(true)
+            })
+            .read(cx)
+            .clone();
+        let opener = if expanded {
+            "Close workspace"
+        } else {
+            "Expand"
+        };
+        let expand = shell::text_action(
+            action_button_with_context(
+                format!("expand-{}", item.id),
+                opener,
+                format!("{opener}: {}", safe_text(&item.title)),
+                Some(expanded),
+                Rc::new(move |cx| {
+                    let mut views = studio.0.borrow_mut();
+                    views.expanded = (!expanded).then(|| key.clone());
+                    views.focus = Some(key.clone());
+                    drop(views);
+                    cx.refresh_windows();
+                }),
+            ),
+            p,
+        )
+        .aria_expanded(expanded)
+        .track_focus(&focus);
+        if self.studio.0.borrow().focus.as_ref() == Some(&self.key) {
+            self.studio.0.borrow_mut().focus = None;
+            window.focus(&focus, cx);
+        }
+        let origin = "MODEL";
+        let mut header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_wrap()
+            .flex_none()
+            .child(mono(
+                &format!("{origin} · {}", item.kind.to_uppercase()),
+                p.secondary_ink,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(safe_text(&item.title)),
+            )
+            .when(self.stale, |d| d.child(mono("Stale", p.warning_ink)));
+        if matches!(item.kind.as_str(), "chart" | "diagram") {
+            header = header.child(self.button(
+                "data",
+                if controls.plain { "Visual" } else { "Table" },
+                Some(controls.plain),
+                |s| s.plain = !s.plain,
+            ));
+        }
+        if item.columns.is_empty() {
+            header = header.child(self.button(
+                "numbers",
+                "Line numbers",
+                Some(!controls.plain),
+                |s| s.plain = !s.plain,
+            ));
+        }
+        if item.kind == "diff" {
+            header = header.child(self.button(
+                "after",
+                "Hide deletions",
+                Some(controls.after),
+                |s| s.after = !s.after,
+            ));
+        }
+        header = header.child(expand);
+        let width = f32::from(window.viewport_size().width).min(super::FOCUS_WIDTH) - 100.;
+        let mut body = div()
+            .id(format!("cells-{}-{expanded}", self.key))
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .gap_2()
+            .overflow_y_scroll()
+            .track_scroll(scroll.read(cx))
+            .when(!expanded, |d| d.max_h(px(272.)))
+            .when(expanded, |d| d.flex_1());
+        if !item.columns.is_empty() {
+            body = body.child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(p.secondary_ink))
+                    .child(safe_text(&item.text)),
+            );
+            if item.operation.is_some() {
+                body = body.child(self.calculation(&controls).flex_none());
+            }
+            body = body.child(self.grid(&controls, width).flex_none());
+        } else {
+            body = body.child(self.lines(&controls).flex_none());
+        }
+        let studio = self.studio.clone();
+        probe(format!("model-ui-{}", item.id))
+            .role(Role::Group)
+            .aria_label(format!(
+                "{origin} {}: {}",
+                item.kind,
+                safe_text(&item.title)
+            ))
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .p_3()
+            .min_h_0()
+            .when(expanded, |d| {
+                d.flex_1().on_key_down(move |event, _, cx| {
+                    if event.keystroke.key == "escape" && studio.dismiss() {
+                        cx.stop_propagation();
+                        cx.refresh_windows();
+                    }
+                })
+            })
+            .text_color(rgb(p.ink))
+            .bg(rgb(p.sheet))
+            .rounded(px(8.))
+            .shadow(shell::paper_shadow(p))
+            .border_1()
+            .border_color(rgb(p.divider))
+            .child(header)
+            .child(body)
+    }
+}
+
+pub(super) struct Reply<'a> {
+    pub session: &'a str,
+    pub message: &'a str,
+    pub index: usize,
+    pub text: &'a str,
+    pub stale: bool,
+    pub palette: ShellPalette,
+    pub theme: &'static str,
+    pub scoper: Scoper,
+}
+
+impl Studio {
+    pub(super) fn reply(
+        &self,
+        reply: Reply<'_>,
+        workspace: &mut Option<AnyElement>,
+    ) -> Option<AnyElement> {
+        let text = reply.text;
+        if !text.contains("```ycoding-ui") {
+            return None;
+        }
+        let parsed = composition(text);
+        if parsed.components.is_empty() && parsed.issue.is_none() {
+            return None;
+        }
+        let mut prose = text.to_owned();
+        for block in reasoning_markdown::parse(text).into_iter().rev() {
+            if let Block::Code { source, .. } = block
+                && text[source.clone()].starts_with("```ycoding-ui")
+            {
+                prose.replace_range(source, "");
+            }
+        }
+        let id = format!("native-{}-{}-{}", reply.session, reply.message, reply.index);
+        let mut stack = div().id(id.clone()).flex().flex_col().min_w_0().gap_3();
+        if !prose.trim().is_empty() {
+            stack = stack.child(scoped_markdown(
+                &id,
+                &prose,
+                reply.theme,
+                "Assistant table",
+                Some(&reply.scoper),
+            ));
+        }
+        for item in parsed.components {
+            let key = format!("{id}-{}", item.id);
+            let expanded = self.0.borrow().expanded.as_ref() == Some(&key);
+            let sheet = Sheet {
+                key,
+                item,
+                studio: self.clone(),
+                palette: reply.palette,
+                expanded,
+                stale: reply.stale,
+            };
+            if expanded {
+                *workspace = Some(sheet.into_any_element());
+            } else {
+                stack = stack.child(sheet);
+            }
+        }
+        if let Some(issue) = parsed.issue {
+            stack = stack.child(probe("model-ui-issue".into()).child(mono(
+                &format!("{issue} · original text retained"),
+                reply.palette.warning_ink,
+            )));
+        }
+        Some(
+            stack
+                .child(probe("model-ui-source".into()).child(TranscriptDisclosure {
+                    id: format!("{id}-source").into(),
+                    summary: "Original response".into(),
+                    sections: vec![Section::Code {
+                        language: "text",
+                        text: text.into(),
+                    }],
+                    reasoning: false,
+                    theme: reply.theme,
+                    initially_open: false,
+                    scoper: Some(reply.scoper),
+                }))
+                .into_any_element(),
+        )
+    }
+}

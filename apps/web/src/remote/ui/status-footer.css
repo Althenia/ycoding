@@ -57,9 +57,14 @@
 @media (hover: hover) { .status-footer__action:hover { color: var(--yc-ink); } }
 .status-footer__action[aria-expanded="true"] { color: var(--yc-accent-ink); }
 
+:is(.status-footer, .composer-toolbar__items):not([data-fit]) .status-footer__item[data-key="team"] {
+  min-inline-size: calc(24ch + var(--yc-icon-sm) + 2 * var(--yc-space-1) + var(--status-footer-gap));
+}
 @container status-footer (max-width: 1100px) {
+  :is(.status-footer, .composer-toolbar__items):not([data-fit]) .status-footer__item[data-key="team"] { min-inline-size: 14ch; }
   .status-footer__item:is([data-key="subagents"], [data-key="shells"]) { display: none; }
   .status-footer__item[data-key="team"] > span[data-key="shells"] { display: none; }
+  .status-footer__item[data-key="team"]:not(:has([data-key="subagents"])) .status-footer__team-label { display: inline; }
 }
 @container status-footer (max-width: 880px) {
   .status-footer__item:is([data-key="defer"], [data-key="goal"]) { display: none; }

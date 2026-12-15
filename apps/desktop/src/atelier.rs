@@ -56,7 +56,7 @@ impl Status {
         match self {
             Self::Running => "Running",
             Self::Done => "Done",
-            Self::Failed => "Tool failed",
+            Self::Failed => "Failed",
             Self::Interrupted => "Interrupted",
         }
     }
@@ -81,11 +81,323 @@ impl Attachment {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Shell {
+    pub message: String,
+    pub part: String,
     pub title: String,
     pub command_preview: Option<String>,
     pub summary: Option<String>,
     pub status: String,
     pub started: Option<u64>,
+}
+
+impl Shell {
+    pub fn key(&self) -> String {
+        attempt_key(&self.message, &self.part)
+    }
+}
+
+pub(crate) fn attempt_key(message: &str, part: &str) -> String {
+    format!("shell:{message}:{part}")
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Pin {
+    pub reference: std::sync::Arc<ycoding_client::atelier::Evidence>,
+    pub part: String,
+    pub status: String,
+}
+
+impl Pin {
+    pub fn resolve(&self, state: &crate::ui::State) -> Option<ycoding_client::atelier::Evidence> {
+        let revision = state.connection.revision()?;
+        let chat = &state.chat;
+        let pages = chat.transcript_pages.as_ref();
+        let session = &self.reference.session_id;
+        if chat.selected_session.as_ref() != Some(session)
+            || &chat.session.as_ref()?.id != session
+            || chat.transcript_refresh_error.is_some()
+            || pages.is_some_and(|p| {
+                p.revision != revision
+                    || p.generation != state.connection.generation
+                    || &p.page.session != session
+            })
+        {
+            return None;
+        }
+        let messages = crate::view::visible(&chat.transcript, Some(revision))?;
+        let key = attempt_key(&self.reference.message_id, &self.part);
+        let actual = Attempt::find(messages, &key)?.reference(state)?;
+        (actual == *self.reference).then_some(actual)
+    }
+}
+
+pub(crate) struct Attempt<'a> {
+    pub message: &'a Message,
+    pub part: &'a MessagePart,
+    pub id: &'a str,
+    pub title: String,
+    pub status: &'a str,
+    pub summary: Option<String>,
+    pub shell: bool,
+}
+
+impl<'a> Attempt<'a> {
+    fn new(message: &'a Message, part: &'a MessagePart) -> Option<Self> {
+        let MessagePart::Tool {
+            id,
+            name,
+            status,
+            input,
+            time,
+            structured,
+            error,
+            executed,
+            ..
+        } = part
+        else {
+            return None;
+        };
+        let (status, outcome) = tool_outcome(name, status, structured.as_deref(), error.is_some());
+        let shell = matches!(name.as_str(), "shell" | "bash");
+        let title = if shell {
+            tool_field(input, "commandPreview")
+                .or_else(|| tool_field(input, "description"))
+                .unwrap_or_else(|| "Shell".into())
+        } else {
+            crate::view::format_tool_name(name, *executed).0
+        };
+        let summary = [outcome, crate::view::format_tool_duration(*time)]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+        Some(Self {
+            message,
+            part,
+            id,
+            title,
+            status,
+            shell,
+            summary: (!summary.is_empty()).then_some(summary),
+        })
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn key(&self) -> String {
+        attempt_key(&self.message.id, self.id)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn all(messages: &'a [Message]) -> impl DoubleEndedIterator<Item = Self> {
+        messages.iter().flat_map(|message| {
+            message
+                .parts
+                .iter()
+                .filter_map(move |part| Self::new(message, part))
+        })
+    }
+
+    pub fn find(messages: &'a [Message], key: &str) -> Option<Self> {
+        let mut matching = messages.iter().filter(|message| key.strip_prefix("shell:").and_then(|s| s.strip_prefix(&message.id)).is_some_and(|suffix| suffix.starts_with(':')))
+            .flat_map(|message| message.parts.iter().filter_map(move |part| {
+                if matches!(part, MessagePart::Tool { id, .. } if attempt_key(&message.id, id) == key) { Self::new(message, part) } else { None }
+            }));
+        let first = matching.next()?;
+        matching.next().is_none().then_some(first)
+    }
+
+    pub fn component(&self) -> ycoding_client::atelier::Component {
+        let MessagePart::Tool {
+            name,
+            input,
+            content,
+            structured,
+            result,
+            error,
+            ..
+        } = self.part
+        else {
+            unreachable!()
+        };
+        let output = content
+            .first()
+            .or(result.as_ref())
+            .or_else(|| error.as_ref().map(|err| &err.message))
+            .map_or("", String::as_str);
+        let mut component =
+            ycoding_client::atelier::tool_component(name, input, structured.as_deref(), output);
+        component.text = crate::view::safe_text(&component.text);
+        component
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn previous_success(
+        &self,
+        messages: &'a [Message],
+        state: &crate::ui::State,
+    ) -> Option<Self> {
+        let pages = state.chat.transcript_pages.as_ref()?;
+        if !self.shell
+            || Some(pages.revision) != state.connection.revision()
+            || pages.generation != state.connection.generation
+            || state.chat.selected_session.as_ref() != Some(&pages.page.session)
+            || state.chat.transcript_refresh_error.is_some()
+        {
+            return None;
+        }
+        let mut selected = None;
+        for message in pages.page.messages.iter().rev() {
+            let Some(parts) = message["content"].as_array() else {
+                continue;
+            };
+            for part in parts.iter().rev() {
+                if part["type"] != "tool"
+                    || !matches!(part["name"].as_str(), Some("shell" | "bash"))
+                {
+                    continue;
+                }
+                let status = &part["state"];
+                let input = &status["input"];
+                let Some(command) = input["command"].as_str().filter(|s| !s.trim().is_empty())
+                else {
+                    continue;
+                };
+                let identity = (command, &input["workdir"]);
+                if message["id"] == self.message.id && part["id"] == self.id {
+                    selected = Some(identity);
+                    continue;
+                }
+                let result = &status["structured"];
+                if selected == Some(identity)
+                    && status["status"] == "completed"
+                    && status["error"].is_null()
+                    && result["exit"].as_f64() == Some(0.)
+                    && result["timeout"] != true
+                    && result["memoryLimit"] != true
+                {
+                    let prior = Self::find(
+                        messages,
+                        &attempt_key(message["id"].as_str()?, part["id"].as_str()?),
+                    )?;
+                    return (prior.status == "completed" && prior.shell).then_some(prior);
+                }
+            }
+        }
+        None
+    }
+
+    fn reference(&self, state: &crate::ui::State) -> Option<ycoding_client::atelier::Evidence> {
+        let session = state.chat.selected_session.as_deref()?;
+        let MessagePart::Tool {
+            name,
+            status,
+            input,
+            content,
+            structured,
+            result,
+            error,
+            time,
+            executed,
+            ..
+        } = self.part
+        else {
+            return None;
+        };
+        if !matches!(self.status, "completed" | "failed" | "error") || self.id.is_empty() {
+            return None;
+        }
+        let component = self.component();
+        let revision = if let Some(history) = &state.chat.transcript_pages {
+            let page = &history.page;
+            let message = page
+                .messages
+                .iter()
+                .find(|message| message["id"] == self.message.id)?;
+            let mut parts = message["content"]
+                .as_array()?
+                .iter()
+                .filter(|p| p["type"] == "tool" && p["id"] == self.id);
+            let part = parts.next()?;
+            if parts.next().is_some() || part["name"] != *name || part["state"]["status"] != *status
+            {
+                return None;
+            }
+            let bytes = serde_json::to_vec(&(
+                page.origin.as_ref().map(url::Url::as_str),
+                &page.epoch,
+                part,
+            ))
+            .ok()?;
+            Some(ycoding_protocol::transcript::segment_revision(&bytes))
+        } else {
+            None
+        };
+        let source = serde_json::to_string(&(
+            revision,
+            name,
+            status,
+            input,
+            content,
+            structured,
+            result,
+            error.as_ref().map(|err| (&err.kind, &err.message)),
+            time.created,
+            time.ran,
+            time.completed,
+            executed,
+        ))
+        .ok()?;
+        if source.len() > 1024 * 1024 {
+            return None;
+        }
+        Some(ycoding_client::atelier::Evidence {
+            session_id: session.into(),
+            message_id: self.message.id.clone(),
+            event_id: format!("tool:{}", self.id),
+            label: format!(
+                "{} · {}",
+                crate::view::safe_text(&component.title),
+                self.status
+            ),
+            excerpt: component.text,
+            source,
+        })
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn pin(&self, state: &crate::ui::State) -> Option<Pin> {
+        let pin = Pin {
+            reference: std::sync::Arc::new(self.reference(state)?),
+            part: self.id.into(),
+            status: self.status.into(),
+        };
+        pin.resolve(state).map(|_| pin)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Recorded {
+    Shell(usize),
+    Tool {
+        key: String,
+        title: String,
+        status: String,
+        started: Option<u64>,
+        duration: Option<String>,
+    },
+    Reply {
+        ordinal: usize,
+        title: String,
+        status: Status,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Step {
+    pub message: usize,
+    pub agent: Option<String>,
+    pub completed: Option<u64>,
+    pub parts: Vec<Recorded>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -100,6 +412,7 @@ pub struct Unit {
     pub answer: Option<String>,
     pub tool_children: Vec<String>,
     pub shells: Vec<Shell>,
+    pub(crate) recorded: Vec<Step>,
     pub message_ids: Vec<String>,
     pub started: u64,
     pub ended: Option<u64>,
@@ -205,6 +518,7 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
                 answer: None,
                 tool_children: Vec::new(),
                 shells: Vec::new(),
+                recorded: Vec::new(),
                 message_ids: vec![message.id.clone()],
                 started: message.created,
                 ended: None,
@@ -223,6 +537,7 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
                 answer: None,
                 tool_children: Vec::new(),
                 shells: Vec::new(),
+                recorded: Vec::new(),
                 message_ids: Vec::new(),
                 started: message.created,
                 ended: None,
@@ -232,38 +547,57 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
         unit.message_ids.push(message.id.clone());
         unit.steps += 1;
         unit.agent = Some(message.author.clone()).filter(|author| !author.trim().is_empty());
-        unit.ended = Some(message.created);
-        if !message.text.trim().is_empty() {
-            unit.answer = Some(message.text.clone());
-        }
-        for part in &message.parts {
+        let mut step = Step {
+            message: unit.message_ids.len() - 1,
+            agent: unit.agent.clone(),
+            completed: None,
+            parts: Vec::new(),
+        };
+        let mut has_text = false;
+        for (ordinal, part) in message.parts.iter().enumerate() {
             match part {
-                MessagePart::Text(text) if !text.trim().is_empty() => {
-                    unit.answer = Some(text.clone());
+                MessagePart::Text(text) | MessagePart::Reply { text, .. }
+                    if !text.trim().is_empty() =>
+                {
+                    has_text = true;
+                    let failed = if let MessagePart::Reply {
+                        completed, failed, ..
+                    } = part
+                    {
+                        step.completed = *completed;
+                        *failed
+                    } else {
+                        step.completed = (!message.streaming).then_some(message.created);
+                        false
+                    };
+                    unit.record_reply(&mut step, ordinal, text, failed, message.streaming);
                 }
                 MessagePart::Tool {
+                    id,
                     name,
                     status,
                     input,
                     structured,
                     error,
                     time,
+                    executed,
                     ..
                 } => {
                     unit.tools += 1;
                     let (status, outcome) =
                         tool_outcome(name, status, structured.as_deref(), error.is_some());
-                    if matches!(status, "failed" | "error") {
+                    if unit.answer.is_none() && matches!(status, "failed" | "error") {
                         unit.status = Status::Failed;
                     }
-                    match name.as_str() {
-                        "subagent" | "task" => {
-                            if let Some(id) = child_session(structured.as_deref())
-                                && !unit.tool_children.contains(&id)
-                            {
-                                unit.tool_children.push(id);
-                            }
+                    if matches!(name.as_str(), "subagent" | "task")
+                        && let Some(child) = child_session(structured.as_deref())
+                    {
+                        if !unit.tool_children.contains(&child) {
+                            unit.tool_children.push(child);
                         }
+                        continue;
+                    }
+                    match name.as_str() {
                         "shell" | "bash" => {
                             let duration = crate::view::format_tool_duration(*time);
                             let summary = [outcome, duration]
@@ -271,7 +605,10 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
                                 .flatten()
                                 .collect::<Vec<_>>()
                                 .join(" · ");
+                            step.parts.push(Recorded::Shell(unit.shells.len()));
                             unit.shells.push(Shell {
+                                message: message.id.clone(),
+                                part: id.clone(),
                                 title: tool_field(input, "description")
                                     .filter(|s| !s.trim().is_empty())
                                     .unwrap_or_else(|| {
@@ -283,12 +620,38 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
                                 started: time.created.or(time.ran),
                             });
                         }
-                        _ => {}
+                        _ => step.parts.push(Recorded::Tool {
+                            key: format!("tool:{}:{id}", message.id),
+                            title: match name.as_str() {
+                                "edit" => "Edit file".into(),
+                                "write" => "Write file".into(),
+                                "patch" | "apply_patch" => "Apply patch".into(),
+                                "read" => "Read file".into(),
+                                _ => crate::view::safe_text(
+                                    &crate::view::format_tool_name(name, *executed).0,
+                                ),
+                            },
+                            status: status.into(),
+                            started: time.created.or(time.ran),
+                            duration: crate::view::format_tool_duration(*time),
+                        }),
                     }
                 }
                 _ => {}
             }
         }
+        if !has_text && !message.text.trim().is_empty() {
+            step.completed = (!message.streaming).then_some(message.created);
+            unit.record_reply(
+                &mut step,
+                message.parts.len(),
+                &message.text,
+                false,
+                message.streaming,
+            );
+        }
+        unit.ended = step.completed.or(Some(message.created));
+        unit.recorded.push(step);
     }
     let last = units.len().saturating_sub(1);
     units
@@ -296,6 +659,31 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
         .enumerate()
         .map(|(index, unit)| finish(unit, running, index == last))
         .collect()
+}
+
+impl Unit {
+    fn record_reply(
+        &mut self,
+        step: &mut Step,
+        ordinal: usize,
+        text: &str,
+        failed: bool,
+        streaming: bool,
+    ) {
+        self.answer = Some(text.to_owned());
+        self.status = if failed {
+            Status::Failed
+        } else if streaming {
+            Status::Running
+        } else {
+            Status::Done
+        };
+        step.parts.push(Recorded::Reply {
+            ordinal,
+            title: crate::timeline::first_line(text, 72),
+            status: self.status,
+        });
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -341,6 +729,7 @@ pub struct DiffLine {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DiffFile {
+    pub message: String,
     pub path: String,
     pub additions: u64,
     pub deletions: u64,
@@ -469,6 +858,7 @@ fn diff_sheet(unit: &Unit, origins: Option<&CapturedOrigins>) -> Option<Placed> 
     for group in &groups {
         if group.files.is_empty() {
             files.push(DiffFile {
+                message: group.message.clone(),
                 path: group.path.clone(),
                 additions: group.additions,
                 deletions: group.deletions,
@@ -478,6 +868,7 @@ fn diff_sheet(unit: &Unit, origins: Option<&CapturedOrigins>) -> Option<Placed> 
         for file in &group.files {
             let (additions, deletions) = file.patch.as_deref().map_or((0, 0), count_patch);
             files.push(DiffFile {
+                message: group.message.clone(),
                 path: file.path.clone(),
                 additions,
                 deletions,
@@ -890,6 +1281,8 @@ mod tests {
         assert_eq!(
             units[0].shells,
             [Shell {
+                message: "a1".into(),
+                part: "call".into(),
                 title: "Run tests".into(),
                 command_preview: None,
                 summary: None,

@@ -3,6 +3,16 @@ import { readCapturedChangesPage } from "../src/remote/projection"
 import { REMOTE_SCENARIOS, remoteScenario } from "./remote-scenarios"
 
 describe("remote product-state scenarios", () => {
+  test("Atelier parity keeps the two sort attempts and the single linked patch in the same order on Web and Desktop", () => {
+    for (const width of [1440, 390]) {
+      const fixture = remoteScenario(new URLSearchParams(`scenario=connected-evidence-${width}`))!
+      expect(fixture.messages.map(row => row.id)).toEqual(["msg_baseline", "msg_control", "msg_reverse", "msg_candidate"])
+      const calls = fixture.messages.flatMap(row => Array.isArray(row.content) ? row.content.filter(part => part.name === "shell") : [])
+      expect(calls.map(call => [call.id, call.state.input.command, call.state.structured.exit])).toEqual([["call_before", "bun test selection.test.ts", 0], ["call_after", "bun test selection.test.ts", 1]])
+      expect(readCapturedChangesPage({ data: fixture.capturedChanges })?.data).toEqual([expect.objectContaining({ placementMessageID: "msg_candidate", path: "src/selection.ts", additions: 1, deletions: 1 })])
+    }
+  })
+
   test("both Reading Room fixtures are idle with inspectable captured edits and completed check outcomes", () => {
     for (const viewport of [1440, 390]) {
       const room = remoteScenario(new URLSearchParams({ scenario: `reading-room-${viewport}` }))!
@@ -16,7 +26,7 @@ describe("remote product-state scenarios", () => {
   })
 
   test("defines product states on the handoff viewport matrix with unique IDs", () => {
-    expect(REMOTE_SCENARIOS).toHaveLength(41)
+    expect(REMOTE_SCENARIOS).toHaveLength(43)
     expect(REMOTE_SCENARIOS.filter((scenario) => scenario.name === "reading-room").map((scenario) => scenario.viewport)).toEqual([1440, 390])
     expect(new Set(REMOTE_SCENARIOS.map((scenario) => scenario.id)).size).toBe(REMOTE_SCENARIOS.length)
     expect(REMOTE_SCENARIOS.filter((scenario) => scenario.name === "atelier-showcase").map((scenario) => scenario.viewport)).toEqual([1440, 390])

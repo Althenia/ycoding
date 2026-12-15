@@ -3,7 +3,7 @@ import { renderToString } from "solid-js/web"
 import { RemoteProvider } from "../context"
 import { createRemoteHttp } from "../http"
 import { createRemoteStore } from "../store"
-import { SheetView } from "./board"
+import { SheetView, createBoardExplore } from "./board"
 import { boardLayout } from "./board-model"
 import type { PromptUnit } from "./prompt-units"
 
@@ -46,4 +46,35 @@ test("a prompt with no attachments renders neither", () => {
   expect(html).not.toContain("board-sheet__images")
   expect(html).not.toContain("board-sheet__chips")
   expect(html).not.toContain(" #1")
+})
+
+test("every terminal attempt, including one before the preview limit, has its own named action", () => {
+  const html = renderToString(() => <SheetView sheet={{
+    kind: "shell", lane: "artifacts", id: "shell:u", unitID: "u", shells: [
+      { id: "one", eventID: "tool:one", messageID: "a", command: "cd 'fixture dir' && bun test fixture-argument", status: "completed", exit: 1 },
+      { id: "two", eventID: "tool:two", messageID: "a", command: "custom fixture-argument", status: "completed", exit: 0 },
+      { id: "three", eventID: "shell:three", messageID: "three", status: "unknown" },
+    ],
+  }} handlers={{ now: () => 0, renderGate: () => null, onOpen: () => {}, onOpenSession: () => {}, onOpenTeam: () => {}, onAttempt: () => {} }} />)
+  expect(html.match(/data-attempt="[^"]+"/g)).toEqual(['data-attempt="tool:one"', 'data-attempt="tool:two"', 'data-attempt="shell:three"'])
+  expect(html).toMatch(/<button[^>]+aria-label="Inspect command 1:[^"]+exit 1/)
+  expect(html).toContain("Failed · exit 1")
+  expect(html).toContain("Done · exit 0")
+  expect(html).toContain("Command unreported")
+  expect(html).toContain("Inspect command 1: bun test · Failed")
+  expect(html).not.toContain("fixture-argument")
+  expect(html).not.toContain("fixture dir")
+})
+
+test("selection is additive and reversible without changing the filter", () => {
+  const explore = createBoardExplore(() => "source")
+  explore.setQuery("compile")
+  explore.toggle("prompt:a")
+  explore.toggle("agent:b")
+  expect([...explore.selected()]).toEqual(["prompt:a", "agent:b"])
+  explore.toggle("prompt:a")
+  expect([...explore.selected()]).toEqual(["agent:b"])
+  explore.clear()
+  expect(explore.selected().size).toBe(0)
+  expect(explore.query()).toBe("compile")
 })

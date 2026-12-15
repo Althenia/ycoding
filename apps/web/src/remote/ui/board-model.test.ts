@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { CANVAS, allWithin, boardLayout, boardNeighbor, canvasWires, neighborSheet, revealDelta, type CanvasInput, type Rect } from "./board-model"
+import { CANVAS, allWithin, boardDetail, boardLayout, boardNeighbor, boardRelations, boardSheetKey, canvasWires, filterBoard, neighborSheet, revealDelta, type CanvasInput, type Rect } from "./board-model"
 import type { PromptUnit } from "./prompt-units"
 
 const unit = (index: number, extra: Partial<PromptUnit> = {}): PromptUnit => ({
@@ -10,11 +10,53 @@ const unit = (index: number, extra: Partial<PromptUnit> = {}): PromptUnit => ({
 const input = (units: readonly PromptUnit[], extra: Partial<CanvasInput> = {}): CanvasInput =>
   ({ units, tasks: [], changes: [], gates: [], olderHistory: false, ...extra })
 
+const shell = { id: "sh", eventID: "shell:sh", messageID: "sh", command: "make", status: "exited", exit: 0 }
+
+describe("Board exploration", () => {
+  test("zoom changes the level of detail at the neighbouring zoom stops", () => {
+    expect([0.5, 0.85, 1, 1.15, 1.3].map(boardDetail)).toEqual(["overview", "overview", "standard", "detail", "detail"])
+  })
+
+  test("filters resident groups reversibly without losing decisions or bridging hidden prompts", () => {
+    const board = boardLayout(input([unit(1, { shells: [{ ...shell, exit: 1 }] }), unit(2), unit(3)], {
+      changes: [{ placementMessageID: "a2", files: [{ path: "src/page.ts", additions: 1, deletions: 1 }] }],
+      gates: [{ key: "live", kind: "question", title: "Question" }],
+    }))
+    const filtered = filterBoard(board, " FAILED ")
+    expect(filtered.groups.map(group => group.id)).toEqual(["u1", "u3"])
+    expect(filtered.links.some(link => link.tone === "chronology")).toBe(false)
+    expect(boardNeighbor(filtered, "prompt:u1", "down")).toBe("prompt:u3")
+    expect(filterBoard(board, "Page.ts").groups.map(group => group.id)).toEqual(["u2", "u3"])
+    expect(filterBoard(board, "missing").groups.map(group => group.id)).toEqual(["u3"])
+    expect(filterBoard(board, "")).toBe(board)
+  })
+
+  test("recorded neighbours exclude chronology, timestamp-only delegation and an unverified gate raiser", () => {
+    const board = boardLayout(input([unit(1, { started: 1 }), unit(2, { started: 2, children: [{ sessionID: "named" }] })], {
+      rootSessionID: "root", tasks: [{ sessionID: "timed", startedAt: 3 }],
+      gates: [{ key: "q", kind: "question", title: "Question", sessionID: "outside" }],
+    }))
+    expect(boardRelations(board, new Set(["agent:u2"])).sheets).toEqual(new Set(["prompt:u2", "subagent:named"]))
+    expect(boardRelations(board, new Set(["prompt:u2"])).sheets).toEqual(new Set(["agent:u2"]))
+    expect(boardRelations(board, new Set(["gate:q"])).links.size).toBe(0)
+    expect(board.groups[1]?.lanes.at(-1)?.sheets[0]?.id).toBe("gate:q")
+  })
+
+  test("paging an earlier delegation cannot transfer a selection to that earlier sheet", () => {
+    const child = { children: [{ sessionID: "same" }] }
+    const initial = boardLayout(input([unit(2, child)]))
+    const paged = boardLayout(input([unit(1, child), unit(2, child)]))
+    const key = boardSheetKey(initial.groups[0]!.lanes[1]!.sheets[1]!)
+    expect(key).toBe(boardSheetKey(paged.groups[1]!.lanes[1]!.sheets[1]!))
+    expect(key).not.toBe(boardSheetKey(paged.groups[0]!.lanes[1]!.sheets[1]!))
+  })
+})
+
 describe("canvas composition", () => {
   test("lays the displayed unit out as role lanes: prompt, agents, artifacts, then the gate", () => {
     const canvas = boardLayout(input([unit(1, {
       children: [{ sessionID: "ses_child", agent: "zeus", description: "Write tests" }],
-      shells: [{ id: "sh", command: "make", status: "exited", exit: 0 }],
+      shells: [shell],
     })], {
       tasks: [{ sessionID: "ses_child", state: "completed", modelLabel: "Model A" }],
       changes: [{ placementMessageID: "a1", files: [{ path: "a.ts", additions: 3, deletions: 1 }, { path: "b.ts", additions: 2, deletions: 0 }] }],
@@ -36,7 +78,7 @@ describe("canvas composition", () => {
   })
 
   test("a unit with no Steps has no agent sheet and artifacts link from its prompt", () => {
-    const canvas = boardLayout(input([unit(1, { steps: 0, shells: [{ id: "sh", command: "make", status: "exited", exit: 0 }] })]))
+    const canvas = boardLayout(input([unit(1, { steps: 0, shells: [shell] })]))
     expect(canvas.groups[0]!.lanes.map((lane) => lane.id)).toEqual(["prompt", "artifacts"])
     expect(canvas.links.map((link) => [link.from, link.to])).toEqual([["prompt:u1", "shell:u1"]])
   })
@@ -87,7 +129,7 @@ describe("links", () => {
   })
 
   test("join prompt to agent, agent to its subagents and artifacts, and the gate to whoever raised it", () => {
-    const canvas = boardLayout(input([unit(1, { status: "running", children: [{ sessionID: "ses_c" }], shells: [{ id: "sh", command: "make", status: "running" }] })], {
+    const canvas = boardLayout(input([unit(1, { status: "running", children: [{ sessionID: "ses_c" }], shells: [{ ...shell, status: "running", exit: undefined }] })], {
       gates: [{ key: "k", kind: "permission", title: "Permission", sessionID: "ses_c" }, { key: "j", kind: "permission", title: "Permission" }],
     }))
     expect(canvas.links.map((link) => [link.from, link.to, link.tone])).toEqual([
@@ -122,7 +164,7 @@ describe("links", () => {
 
 describe("timeline and keyboard", () => {
   test("arrow travel changes lane keeping the row and moves within a lane", () => {
-    const canvas = boardLayout(input([unit(1, { children: [{ sessionID: "a" }, { sessionID: "b" }], shells: [{ id: "sh", command: "make", status: "exited", exit: 0 }] })]))
+    const canvas = boardLayout(input([unit(1, { children: [{ sessionID: "a" }, { sessionID: "b" }], shells: [shell] })]))
     expect(neighborSheet(canvas.groups[0]!, "prompt:u1", "right")).toBe("agent:u1")
     expect(neighborSheet(canvas.groups[0]!, "subagent:b", "right")).toBe("shell:u1")
     expect(neighborSheet(canvas.groups[0]!, "subagent:b", "left")).toBe("prompt:u1")
@@ -152,7 +194,7 @@ describe("continuous board", () => {
   const gates = [{ key: "live:req", kind: "permission", title: "Permission · shell" }]
 
   test("lays every resident unit out oldest first, each with its own lanes, and places gates once on the newest", () => {
-    const board = boardLayout(input([unit(1), unit(2, { shells: [{ id: "sh", command: "make", status: "exited", exit: 0 }] }), unit(3, { status: "running" })], { gates }))
+    const board = boardLayout(input([unit(1), unit(2, { shells: [shell] }), unit(3, { status: "running" })], { gates }))
     expect(board.groups.map((group) => [group.id, group.latest])).toEqual([["u1", false], ["u2", false], ["u3", true]])
     expect(board.groups[1]!.lanes.map((lane) => lane.id)).toEqual(["prompt", "agents", "artifacts"])
     const gateSheets = board.groups.flatMap((group) => group.lanes.filter((lane) => lane.id === "gate").flatMap((lane) => lane.sheets.map((sheet) => sheet.id)))

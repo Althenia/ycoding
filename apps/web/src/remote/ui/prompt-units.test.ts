@@ -50,9 +50,23 @@ describe("prompt units", () => {
       tool("s2", "shell", "running"),
     ], 2)], "running")
     expect(unit?.shells).toEqual([
-      { id: "s1", command: "bun run lint && bun run typecheck", status: "completed", exit: 0 },
-      { id: "s2", status: "running" },
+      { id: "s1", eventID: "tool:s1", messageID: "a", command: "bun run lint && bun run typecheck", status: "completed", exit: 0 },
+      { id: "s2", eventID: "tool:s2", messageID: "a", status: "running" },
     ])
+  })
+
+  test("retains the exact attempt across retries and deduplicates only a reported shell correlation", () => {
+    const input = { command: "bun test" }
+    const [unit] = promptUnits([user("u", "Check", 1), assistant("a", [
+      tool("failed", "shell", "completed", input, { exit: 1 }),
+      tool("retry", "bash", "completed", input, { exit: 0 }),
+      tool("background", "shell", "completed", input, { shellID: "sh_1" }),
+    ], 2), { kind: "shell", id: "record", shellID: "sh_1", ...input, status: "exited", exit: 2, created: 3 },
+    assistant("b", [tool("retry", "shell", "completed", input, { timeout: true, exit: "invalid" })], 4)])
+    expect(unit?.shells.map(shell => [shell.eventID, shell.messageID, shell.exit])).toEqual([
+      ["tool:failed", "a", 1], ["tool:retry", "a", 0], ["shell:record", "record", 2], ["tool:retry", "b", undefined],
+    ])
+    expect(unit?.shells.at(-1)?.timeout).toBe(true)
   })
 
   test("a prompt that never got a reply is interrupted, never done", () => {
@@ -81,6 +95,8 @@ describe("prompt units", () => {
     const part = (name: string, input: Record<string, unknown>) => tool("c", name, "running", input)
     expect(activityLabel(part("read", { path: "a.ts" }))).toBe("Reading a.ts")
     expect(activityLabel(part("shell", { command: "cargo test" }))).toBe("Running cargo test")
+    expect(activityLabel(part("shell", { command: "cd fixture && bun test selection.test.ts" }))).toBe("Running bun test")
+    expect(activityLabel(part("shell", { command: "custom fixture-argument" }))).toBe("Running a command")
     expect(activityLabel(part("grep", { pattern: "x" }))).toBe("Searching for x")
   })
 })

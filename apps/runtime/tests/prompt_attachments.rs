@@ -230,6 +230,67 @@ fn oversized_png() -> Vec<u8> {
 }
 
 #[compio::test]
+async fn recorded_evidence_is_ordinary_prompt_text_across_remote_admission_and_local_reconciliation()
+ {
+    use ycoding_client::atelier::{Evidence, evidence_prompt};
+
+    let fixture = Fixture::new().await;
+    let environment = fixture.environment(true);
+    let dispatcher = standard().unwrap();
+    let id = "msg_compared";
+    let attempt = |event: &str, result: &str| Evidence {
+        session_id: fixture.root.clone(),
+        message_id: "msg_reply".into(),
+        event_id: event.into(),
+        source: result.into(),
+        label: "Run tests".into(),
+        excerpt: result.into(),
+    };
+    let refs = [
+        attempt("tool:fail", "1 failed · $example"),
+        attempt("tool:pass", "All passed"),
+    ];
+    let question = evidence_prompt(&fixture.root, "Why did sorting change?", &refs, &refs).unwrap();
+    let mut body =
+        v5::SessionPromptRequest::decode(prompt(&fixture.root, id, &[]).as_slice()).unwrap();
+    body.payload.text = text(&question);
+    body.payload.files = None;
+    let admitted: v5::SessionPromptResult = success(
+        dispatcher
+            .invoke_remote(
+                environment.clone(),
+                "remote-a".into(),
+                &peer(),
+                request("session.prompt", &fixture.root, body.encode_to_vec()),
+            )
+            .await,
+    );
+    body.payload.text = text("a later, different text");
+    let receipt: v5::SessionPromptResult = success(
+        dispatcher
+            .invoke(
+                environment.clone(),
+                "local-a".into(),
+                request("session.prompt", &fixture.root, body.encode_to_vec()),
+            )
+            .await,
+    );
+    assert_eq!(admitted.data.admitted_seq, receipt.data.admitted_seq);
+    let projected = pending(&environment, &fixture.root, id).await;
+    assert_eq!(projected.admitted_seq, admitted.data.admitted_seq);
+    assert_eq!(units(&projected.data.text), question);
+    assert!(projected.data.files.is_none());
+    assert!(projected.data.agents.is_none());
+    let [origin] = projected.data.metadata.unwrap().entries.try_into().unwrap();
+    assert_eq!(units(&origin.key), "inputOrigin");
+    assert_eq!(
+        origin.value.kind,
+        Some(v5::value::Kind::String(text("direct")))
+    );
+    fixture.close().await;
+}
+
+#[compio::test]
 async fn local_prompt_reports_one_safe_info_outcome_per_request() {
     use std::{io, sync::Mutex};
 

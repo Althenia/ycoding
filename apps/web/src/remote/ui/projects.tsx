@@ -75,9 +75,10 @@ export function createProjectsData(enabled: () => boolean, open: (sessionID: str
     } finally { setPending(false) }
   }
   const refresh = () => { const scope = remote.scope(); if (scope) void remote.queries.refreshCoordination(scope) }
-  const membership = () => projectOf(groups(), remote.state().activeSessionID ?? "")
+  const currentSessionID = remote.select(state => state.activeSessionID)
+  const membership = () => projectOf(groups(), currentSessionID() ?? "")
   const freshness = () => ({ ...freshnessLabel({ updatedAt: query().dataUpdatedAt, failedAt: query().isError ? query().errorUpdatedAt : undefined }, now()), cause: query().isError ? query().error?.message : undefined, lastGood: freshnessLabel({ updatedAt: query().dataUpdatedAt, failedAt: undefined }, now()).text })
-  return { remote, query, connected, ready, groups, now, creating, setCreating, pending, setPending, notice, setNotice, dialog, setDialog, overviewOpen, toggleOverview, run, report, refresh, membership, freshness, open }
+  return { remote, query, connected, ready, groups, now, creating, setCreating, pending, setPending, notice, setNotice, dialog, setDialog, overviewOpen, toggleOverview, run, report, refresh, currentSessionID, membership, freshness, open }
 }
 export type ProjectsData = ReturnType<typeof createProjectsData>
 
@@ -367,11 +368,8 @@ function ProjectDetails(props: {
                 const entry = () => participants().get(id)!
                 return <li data-selected={selectedCoordMember() === id}>
                   <button type="button" aria-pressed={selectedCoordMember() === id} onClick={() => setSelectedCoordMember((cur) => cur === id ? undefined : id)}>
-                    <strong>{entry().title}</strong>
-                    <Show when={id === project().master.sessionID}><span class="project-badge project-badge--master">Master</span></Show>
+                    <RosterIdentity entry={entry()} master={id === project().master.sessionID} data={data} />
                     <code>{entry().directory}</code>
-                    <LiveState participant={entry()} />
-                    <span class="project-meta">{ageLabel(entry(), data.now())}</span>
                   </button>
                 </li>
               }}</For>
@@ -528,12 +526,23 @@ function LiveState(props: { readonly participant: ParticipantView }) {
   return <span class="project-live" data-state={props.participant.state}><Show when={props.participant.state === "running"} fallback={<span aria-hidden="true">{props.participant.state === "waiting" ? "△" : props.participant.state === "failed" ? "×" : "○"}</span>}><DotTrail /></Show>{liveLabel(props.participant)}</span>
 }
 
+function RosterIdentity(props: { readonly entry: ParticipantView; readonly master: boolean; readonly data: ProjectsData }) {
+  return <span class="project-member__head" aria-current={props.entry.sessionID === props.data.currentSessionID() ? "true" : undefined}>
+    <span class="project-member__meta">
+      <span class="project-badge" classList={{ "project-badge--master": props.master }}>{props.master ? "Master" : "Member"}</span>
+      <LiveState participant={props.entry} />
+      <span class="project-meta">{ageLabel(props.entry, props.data.now())}</span>
+      <Show when={props.entry.sessionID === props.data.currentSessionID()}><span class="project-meta">Current session</span></Show>
+    </span>
+    <strong class="project-member__title">{props.entry.title}</strong>
+  </span>
+}
+
 function ProjectMember(props: { readonly entry: ParticipantView; readonly master: boolean; readonly data: ProjectsData; readonly onOpen: () => void; readonly onRemove: () => void; readonly onDelete: (trigger: HTMLElement) => void }) {
   const [expanded, setExpanded] = createSignal(false)
   const id = createUniqueId()
   return <li class="project-member" data-master={props.master} data-state={props.entry.state}>
-    <div class="project-member__head"><strong>{props.entry.title}</strong><Show when={props.master}><span class="project-badge project-badge--master">Master</span></Show></div>
-    <div class="project-actions"><LiveState participant={props.entry} /><span class="project-meta">{ageLabel(props.entry, props.data.now())}</span></div>
+    <RosterIdentity entry={props.entry} master={props.master} data={props.data} />
     <For each={props.entry.pending}>{(request) => <p class="project-member__ask">{request.summary}</p>}</For>
     <div class="project-actions"><button class={`button button--${props.entry.state === "waiting" ? "primary" : "secondary"} button--small`} aria-label={`Open session ${props.entry.title}`} onClick={props.onOpen}>Open session<Icon name="chevron-right" size={16} /></button><button type="button" class="button button--ghost button--small" aria-label={`Details for ${props.entry.title}`} aria-expanded={expanded()} aria-controls={id} onClick={() => setExpanded((value) => !value)}>Details<Icon name={expanded() ? "chevron-up" : "chevron-down"} size={16} /></button></div>
     <Collapsible id={id} open={expanded()}><div class="project-member__details"><p class="project-meta">{props.entry.directory}</p><Show when={props.entry.drivenBy}>{(driver) => <p class="project-meta">driven by <b>{driver().title}</b> · master subagent</p>}</Show><Show when={!props.master}><div class="project-member__actions"><button class="button button--ghost button--small" disabled={props.data.pending()} aria-label={`Remove ${props.entry.title} from project`} onClick={props.onRemove}>Remove</button><button class="button button--danger button--small" disabled={props.data.pending()} aria-label={`Delete session ${props.entry.title}`} onClick={(event) => props.onDelete(event.currentTarget)}>Delete…</button></div></Show></div></Collapsible>
@@ -591,14 +600,17 @@ export function ProjectPanel(props: { readonly data: ProjectsData; readonly proj
       <details class="project-coordination__board" aria-label="Swarm Board" onToggle={(event) => setBoardOpen(event.currentTarget.open)}><summary>Swarm Board</summary><Show when={boardOpen()}><ProjectBoard data={data} project={props.project} onOpenSession={(id) => { setExpanded(undefined); props.onManage?.(); data.open(id) }} /></Show></details>
       <div class="project-coordination" classList={{ "project-coordination--inspecting": inspected() !== undefined }}>
         <section class="project-coordination__master" aria-label="Project master"><span class="project-badge project-badge--master">Master</span><h3>{props.project.master.title}</h3><LiveState participant={props.project.master} /><p class="project-meta">{props.project.master.directory}</p><Meter project={props.project} /><p class="field__hint">The master owns this Project. Members retain their own Sessions and histories.</p></section>
-        <section class="project-coordination__members" aria-label="Project member sessions"><div class="project-pagehead"><h3>Member sessions</h3><span class="project-meta">{sessionsLabel(props.project)}</span></div>
+        <section class="project-coordination__members" aria-label="Project member sessions"><div class="project-pagehead"><h3>Project roster</h3><span class="project-meta">{sessionsLabel(props.project)}</span></div>
           <ul class="project-coordination__list"><For each={[...participants().keys()]}>{(id) => {
             const entry = () => participants().get(id)!
-            return <li data-selected={selected() === id}><button type="button" data-action="inspect-member" aria-pressed={selected() === id} onClick={(event) => { memberTrigger = event.currentTarget; memberScroll = event.currentTarget.closest<HTMLElement>(".overlay__body"); memberTop = memberScroll?.scrollTop ?? 0; setSelected(id); if (window.matchMedia("(max-width: 767px), (max-height: 599px) and (pointer: coarse)").matches) queueMicrotask(() => { if (memberScroll) { memberScroll.scrollTop = 0; memberScroll.querySelector<HTMLButtonElement>('.project-coordination__inspector button')?.focus({ preventScroll: true }) } }) }}><strong>{entry().title}</strong><Show when={id === props.project.master.sessionID}><span class="project-badge project-badge--master">Master</span></Show><code>{entry().directory}</code><LiveState participant={entry()} /><span class="project-meta">{ageLabel(entry(), data.now())}</span></button></li>
+            return <li data-selected={selected() === id}><button type="button" data-action="inspect-member" aria-pressed={selected() === id} onClick={(event) => { memberTrigger = event.currentTarget; memberScroll = event.currentTarget.closest<HTMLElement>(".overlay__body"); memberTop = memberScroll?.scrollTop ?? 0; setSelected(id); if (window.matchMedia("(max-width: 767px), (max-height: 599px) and (pointer: coarse)").matches) queueMicrotask(() => { if (memberScroll) { memberScroll.scrollTop = 0; memberScroll.querySelector<HTMLButtonElement>('.project-coordination__inspector button')?.focus({ preventScroll: true }) } }) }}>
+              <RosterIdentity entry={entry()} master={id === props.project.master.sessionID} data={data} />
+              <code>{entry().directory}</code>
+            </button></li>
           }}</For></ul>
         </section>
         <section class="project-coordination__pending" aria-label="Project pending requests"><h3>Pending requests</h3><Show when={[...participants().values()].some((entry) => entry.pending.length > 0)} fallback={<p class="field__hint">No pending requests reported.</p>}><For each={[...participants().keys()]}>{(id) => <For each={participants().get(id)!.pending}>{(request) => <article class="project-coordination__request"><header><Icon name="shield" size={16} /><strong>{participants().get(id)!.title}</strong><span class="project-meta">{request.kind}</span></header><p>{request.summary}</p><button type="button" class="button button--secondary button--small" onClick={() => { setExpanded(undefined); props.onManage?.(); data.open(id) }}>Open session to review<Icon name="external" size={16} /></button></article>}</For>}</For></Show></section>
-        <Show when={inspected()}>{(entry) => <aside class="project-coordination__inspector" aria-label="Selected project member"><div class="project-pagehead"><span class="project-meta">Selected member</span><button type="button" class="button button--ghost button--icon project-coordination__close" aria-label="Close member inspector" onClick={backToMembers}><Icon name="close" size={16} /></button></div><button type="button" class="button button--ghost project-coordination__back" onClick={backToMembers}><Icon name="arrow-left" size={16} />Back to members</button><h3>{entry().title}</h3><LiveState participant={entry()} /><p class="project-meta">{entry().directory}</p><Show when={entry().drivenBy}>{(driver) => <p>Driven by {driver().title} · master subagent</p>}</Show><For each={entry().pending}>{(request) => <p class="project-member__ask">{request.summary}</p>}</For><button type="button" class="button button--primary" onClick={() => { const id = entry().sessionID; setExpanded(undefined); props.onManage?.(); data.open(id) }}>Open session<Icon name="external" size={16} /></button></aside>}</Show>
+        <Show when={inspected()}>{(entry) => <aside class="project-coordination__inspector" aria-label="Selected project member"><div class="project-pagehead"><span class="project-meta">{entry().sessionID === props.project.master.sessionID ? "Selected Master" : "Selected member"}</span><button type="button" class="button button--ghost button--icon project-coordination__close" aria-label="Close member inspector" onClick={backToMembers}><Icon name="close" size={16} /></button></div><button type="button" class="button button--ghost project-coordination__back" onClick={backToMembers}><Icon name="arrow-left" size={16} />Back to members</button><h3>{entry().title}</h3><LiveState participant={entry()} /><p class="project-meta">{entry().directory}</p><Show when={entry().drivenBy}>{(driver) => <p>Driven by {driver().title} · master subagent</p>}</Show><For each={entry().pending}>{(request) => <p class="project-member__ask">{request.summary}</p>}</For><button type="button" class="button button--primary" onClick={() => { const id = entry().sessionID; setExpanded(undefined); props.onManage?.(); data.open(id) }}>Open session<Icon name="external" size={16} /></button></aside>}</Show>
       </div>
     </Modal>}</Show>
   </>

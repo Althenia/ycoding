@@ -1,3 +1,4 @@
+pub mod atelier;
 pub mod draft_editor;
 mod driver;
 pub mod editor;

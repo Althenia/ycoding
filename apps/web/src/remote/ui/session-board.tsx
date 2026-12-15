@@ -50,6 +50,8 @@ export function SessionBoard(props: {
   const board = () => boardLayout({ units: units(), tasks: tasks(), changes: changes(), gates: boardGates(props.decisions, state().view?.id), rootSessionID: props.sessionID, olderHistory: olderHistory() })
   const handlers: SheetHandlers = {
     now,
+    explore: props.reader.explore,
+    onAttempt: props.reader.evidence.open,
     renderGate: (key) => <Show when={props.decisions.find((decision) => decision.key === key)}>{(decision) => props.renderDecision(decision)}</Show>,
     onOpen: props.onOpenUnit,
     onOpenSession: props.onOpenSession,
@@ -61,7 +63,13 @@ export function SessionBoard(props: {
     void remote.store.loadOlderMessages().finally(() => setOlderLoading(false))
   }
   const lanes = () => props.reader.graph() ?? { nodes: [], lanes: [], running: false }
-  return <Show when={props.mode === "board"} fallback={<TimelineView title={state().selectedSessionInfo?.title} selectedID={props.reader.changes() ? props.reader.current()?.id : undefined} onInspect={props.reader.changes() ? props.reader.select : undefined} sessionID={props.sessionID} position={() => props.scrollTop("timeline")} olderHistory={olderHistory()} lanes={lanes()} handlers={handlers} onLoadOlder={loadOlder} olderLoading={olderLoading()} returned={props.returned} onReturned={props.onReturned} pending={props.decisions[0] === undefined ? undefined : boardGate(props.decisions[0], state().view?.id)} pendingCount={props.decisions.length} />}>
+  const desk = props.reader.evidence
+  const selected = () => desk.selected()?.item
+  return <Show when={props.mode === "board"} fallback={<TimelineView title={state().selectedSessionInfo?.title}
+    history={props.reader.history} onHistory={node => { if (props.reader.changes()) props.reader.close("changes"); desk.open(node.id, node.messageID) }}
+    onLive={() => { props.reader.select(undefined); desk.clear() }} inspection={!!selected() && !props.reader.changes()}
+    selectedID={props.reader.changes() ? props.reader.current()?.id : selected() && desk.current(selected()!) ? selected()!.node.id : undefined}
+    onInspect={props.reader.changes() ? props.reader.select : undefined} sessionID={props.sessionID} position={() => props.scrollTop("timeline")} olderHistory={olderHistory()} lanes={lanes()} handlers={handlers} onLoadOlder={loadOlder} olderLoading={olderLoading()} returned={props.returned} onReturned={props.onReturned} pending={props.decisions[0] === undefined ? undefined : boardGate(props.decisions[0], state().view?.id)} pendingCount={props.decisions.length} />}>
     <CanvasView board={board()} sessionID={props.sessionID} position={() => props.scrollTop("board")} zoom={props.zoom} onZoom={props.onZoom} handlers={handlers} onLoadOlder={loadOlder} olderLoading={olderLoading()} returned={props.returned} onReturned={props.onReturned} />
   </Show>
 }

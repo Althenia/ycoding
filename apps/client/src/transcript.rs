@@ -401,6 +401,14 @@ pub struct Coverage {
     pub older_rows: usize,
 }
 
+fn retained_floor(row: &serde_json::Value) -> bool {
+    (row["type"] == "synthetic" && row["metadata"]["compactionCheckpoint"].is_object())
+        || (row["type"] == "compaction"
+            && row["status"] == "completed"
+            && row["reason"].is_string()
+            && row["summary"].is_string())
+}
+
 impl Coverage {
     pub async fn refresh<E, Fut>(
         &self,
@@ -411,58 +419,85 @@ impl Coverage {
     where
         Fut: std::future::Future<Output = Result<serde_json::Value, E>>,
     {
-        let messages =
-            |value: &mut serde_json::Value| value["messages"].as_array_mut().map(std::mem::take);
-        let upper = head["watermark"]["seq"].as_u64();
-        let mut chunk = messages(head).ok_or_else(&invalid)?;
+        let session = head["session"]["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(&invalid)?;
+        let epoch = head["sourceEpoch"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(&invalid)?;
+        let mut watermark = None;
         let mut seen = HashSet::new();
         let mut cursors = HashSet::new();
-        let mut chunks = Vec::new();
-        let mut older_rows = 0;
-        let mut before = head["before"].as_str().map(str::to_owned);
-        loop {
-            for message in &chunk {
-                if !message["id"]
-                    .as_str()
-                    .is_some_and(|id| seen.insert(id.to_owned()))
-                {
-                    return Err(invalid());
-                }
-            }
-            let done = seen.contains(&self.oldest)
-                || before == self.before
-                || older_rows >= self.older_rows.saturating_add(100)
-                || chunk.iter().any(|message| {
-                    message["type"] == "compaction" && message["status"] == "completed"
-                        || message["type"] == "synthetic"
-                            && message["metadata"].get("compactionCheckpoint").is_some()
-                });
-            chunks.push(chunk);
-            let Some(cursor) = before.clone().filter(|_| !done) else {
-                break;
+        let mut validate = |page: &serde_json::Value| {
+            let seq = match &page["watermark"]["seq"] {
+                serde_json::Value::Null => None,
+                value => Some(value.as_u64().ok_or_else(&invalid)?),
             };
-            if !cursors.insert(cursor.clone()) {
-                return Err(invalid());
-            }
-            let mut older = fetch(cursor.clone()).await?;
-            if older["sourceEpoch"] != head["sourceEpoch"]
-                || older["session"]["id"] != head["session"]["id"]
-                || older["watermark"]["aggregateID"] != head["session"]["id"]
-                || older["watermark"]["seq"].as_u64() < upper
-                || older["session"]["revert"] != head["session"]["revert"]
-                || older["headUnchanged"] == true
-                || older["before"] == cursor
+            let chunk = page["messages"].as_array().ok_or_else(&invalid)?;
+            let before = match &page["before"] {
+                serde_json::Value::Null => None,
+                serde_json::Value::String(cursor)
+                    if !cursor.is_empty()
+                        && cursor.len() <= 256
+                        && !chunk.is_empty()
+                        && cursors.insert(cursor.clone()) =>
+                {
+                    Some(cursor.clone())
+                }
+                _ => return Err(invalid()),
+            };
+            if page["sourceEpoch"] != epoch
+                || page["session"]["id"] != session
+                || page["watermark"]["aggregateID"] != session
+                || seq < watermark
+                || page["session"]["revert"] != head["session"]["revert"]
+                || page["headUnchanged"] == true
+                || chunk.len() > 200
             {
                 return Err(invalid());
             }
-            before = older["before"].as_str().map(str::to_owned);
-            chunk = messages(&mut older).ok_or_else(&invalid)?;
-            if chunk.is_empty() && before.is_some() {
-                return Err(invalid());
+            watermark = seq;
+            for message in chunk {
+                let id = message["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(&invalid)?;
+                if !seen.insert(id.to_owned()) {
+                    return Err(invalid());
+                }
             }
+            if chunk.iter().any(retained_floor) {
+                return Ok((None, true));
+            }
+            let done = seen.contains(&self.oldest) || before == self.before;
+            Ok((before, done))
+        };
+        let (mut before, mut done) = validate(head)?;
+        let mut chunks = Vec::new();
+        let mut older_rows = 0;
+        let mut extra_pages = 0;
+        while !done && let Some(cursor) = before.as_ref() {
+            if older_rows >= self.older_rows.saturating_add(100) {
+                if extra_pages == PAGES {
+                    break;
+                }
+                extra_pages += 1;
+            }
+            let mut page = fetch(cursor.clone()).await?;
+            (before, done) = validate(&page)?;
+            let chunk = std::mem::take(page["messages"].as_array_mut().ok_or_else(&invalid)?);
             older_rows += chunk.len();
+            chunks.push(chunk);
         }
-        head["messages"] = serde_json::Value::Array(chunks.into_iter().rev().flatten().collect());
+        if !chunks.is_empty() {
+            let messages = head["messages"].as_array_mut().ok_or_else(&invalid)?;
+            let mut combined = Vec::with_capacity(older_rows + messages.len());
+            combined.extend(chunks.into_iter().rev().flatten());
+            combined.append(messages);
+            *messages = combined;
+        }
         if let Some(before) = before {
             head["before"] = serde_json::Value::String(before);
         } else if let Some(head) = head.as_object_mut() {
@@ -576,6 +611,133 @@ mod tests {
             start + 2,
             "revised row was not decoded"
         );
+    }
+
+    #[compio::test]
+    async fn shrinking_head_keeps_the_prompt_beyond_a_full_page_of_new_tool_results() {
+        use serde_json::json;
+        let page = |messages, before: Option<&str>| json!({"sourceEpoch":"epoch", "session":{"id":"ses_test"}, "watermark":{"aggregateID":"ses_test","seq":400}, "messages":messages,"before":before});
+        let mut head = page(json!([{"id":"msg_last"}]), Some("c2"));
+        let coverage = Coverage {
+            oldest: "msg_prompt".into(),
+            before: None,
+            older_rows: 0,
+        };
+        let mut reads = vec![];
+        let older = coverage
+            .refresh(
+                &mut head,
+                |cursor| {
+                    reads.push(cursor.clone());
+                    let result = match cursor.as_str() {
+                        "c2" => page(
+                            serde_json::Value::Array(
+                                (0..100)
+                                    .map(|i| json!({"type":"assistant","id":format!("tool_{i}")}))
+                                    .collect(),
+                            ),
+                            Some("c1"),
+                        ),
+                        "c1" => page(
+                            json!([{"type":"user","id":"msg_prompt","text":"Sort rows"}]),
+                            None,
+                        ),
+                        _ => panic!("read beyond the loaded window"),
+                    };
+                    std::future::ready(Ok(result))
+                },
+                || "invalid",
+            )
+            .await
+            .unwrap();
+        assert_eq!(head["messages"][0]["id"], "msg_prompt");
+        assert_eq!(head["messages"][101]["id"], "msg_last");
+        assert_eq!(reads, ["c2", "c1"]);
+        assert_eq!(older, 101);
+    }
+
+    #[compio::test]
+    async fn job_lifecycle_does_not_hide_post_boundary_rows_or_resurrect_pruned_history() {
+        use serde_json::json;
+        let coverage = Coverage {
+            oldest: "removed".into(),
+            before: Some("obsolete".into()),
+            older_rows: 3,
+        };
+        for status in ["pending", "running", "failed", "completed"] {
+            let mut head = json!({
+                "sourceEpoch":"epoch", "session":{"id":"ses_one"}, "watermark":{"aggregateID":"ses_one","seq":9},
+                "messages":[{"id":"job", "type":"compaction", "jobID":"cmp_1", "status":status,"boundary":{"messageID":"removed","seq":1}}, {"id":"new"}],
+                "before":"current"
+            });
+            let older = coverage.refresh(&mut head, async |cursor| {
+                assert_eq!(cursor, "current");
+                Ok(json!({
+                    "sourceEpoch":"epoch", "session":{"id":"ses_one"}, "watermark":{"aggregateID":"ses_one","seq":9},
+                    "messages":[{"id":"checkpoint", "type":"synthetic", "metadata":{"compactionCheckpoint":{"manifestDigest":"digest","through":1}}}, {"id":"after", "type":"user"}],
+                    "before":"never-follow"
+                }))
+            }, || "invalid").await.unwrap();
+            assert_eq!(older, 2);
+            assert_eq!(head["messages"][1]["id"], "after");
+            assert_eq!(head["messages"][2]["id"], "job");
+            assert!(head.get("before").is_none());
+        }
+    }
+
+    #[compio::test]
+    async fn invalid_cursor_chains_do_not_publish_partial_or_mixed_history() {
+        use serde_json::json;
+        let coverage = Coverage {
+            oldest: "old".into(),
+            before: None,
+            older_rows: 1,
+        };
+        let fresh = json!({"sourceEpoch":"e","session":{"id":"s"},"watermark":{"aggregateID":"s","seq":4},"messages":[{"id":"current"}],"before":"head"});
+        for change in [
+            json!({"sourceEpoch":"other"}),
+            json!({"session":{"id":"other"}}),
+            json!({"session":{"id":"s","revert":{"messageID":"current"}}}),
+            json!({"watermark":{"aggregateID":"other","seq":5}}),
+            json!({"watermark":{"aggregateID":"s","seq":4}}),
+            json!({"messages":[{"id":"current"}]}),
+            json!({"before":"head"}),
+            json!({"before":""}),
+            json!({"headUnchanged":true}),
+            json!({"messages":[],"before":"more"}),
+        ] {
+            let mut head = fresh.clone();
+            let result = coverage.refresh(&mut head, async |cursor| {
+                let mut page = json!({"sourceEpoch":"e","session":{"id":"s"},"watermark":{"aggregateID":"s","seq":5},"messages":[{"id":"middle"}],"before":"second"});
+                if cursor == "second" {
+                    page["messages"] = json!([{"id":"old"}]);
+                    page["before"] = serde_json::Value::Null;
+                    page.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+                }
+                Ok(page)
+            }, || "invalid").await;
+            assert_eq!(result, Err("invalid"), "{change}");
+            assert_eq!(head, fresh);
+        }
+    }
+
+    #[compio::test]
+    async fn a_missing_anchor_keeps_a_bounded_continuation_not_an_unverified_prefix() {
+        use serde_json::json;
+        let mut head = json!({"sourceEpoch":"e", "session":{"id":"s"}, "watermark":{"aggregateID":"s","seq":3}, "messages":[{"id":"tail"}],"before":"1"});
+        let coverage = Coverage {
+            oldest: "gone".into(),
+            before: Some("gone-too".into()),
+            older_rows: 0,
+        };
+        let count = coverage.refresh(&mut head, async |cursor| {
+            let index = cursor.parse::<usize>().unwrap();
+            assert!(index <= 100 + PAGES);
+            Ok(json!({"sourceEpoch":"e", "session":{"id":"s"}, "watermark":{"aggregateID":"s","seq":3}, "messages":[{"id":cursor}], "before":(index+1).to_string()}))
+        }, || "invalid").await.unwrap();
+        assert_eq!(count, 100 + PAGES);
+        assert_eq!(head["messages"][0]["id"], count.to_string());
+        assert_eq!(head["before"], (count + 1).to_string());
     }
 
     #[compio::test]

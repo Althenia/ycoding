@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     atelier::{Unit, View},
     presentation::ShellPalette,
-    timeline::{Event, Row, Timeline},
+    timeline::{Event, Row, State as Phase, Timeline},
 };
 
 #[derive(Clone)]
@@ -11,14 +11,120 @@ pub(super) enum Action {
     Left,
     Right,
     Project,
+    Activity,
     Select(EventKey),
+    Shells,
+    Failures,
+    From(Option<EventKey>),
+    Through(Option<EventKey>),
 }
 
 #[derive(Clone, PartialEq)]
-pub(super) struct EventKey(String, Event, String, Option<usize>);
+pub(super) enum EventKey {
+    Attempt(String),
+    Item(String, Event, String, Option<usize>),
+}
+
 impl From<&Row> for EventKey {
     fn from(row: &Row) -> Self {
-        Self(row.unit.clone(), row.event, row.key.clone(), row.artifact)
+        if row.shell_part.is_some() {
+            Self::Attempt(row.key.clone())
+        } else {
+            Self::Item(row.unit.clone(), row.event, row.key.clone(), row.artifact)
+        }
+    }
+}
+
+impl EventKey {
+    fn matches(&self, row: &Row) -> bool {
+        match self {
+            Self::Attempt(key) => row.shell_part.is_some() && row.key == *key,
+            Self::Item(unit, event, key, artifact) => {
+                row.unit == *unit
+                    && row.event == *event
+                    && row.key == *key
+                    && row.artifact == *artifact
+            }
+        }
+    }
+
+    fn index(&self, line: &Timeline) -> Option<usize> {
+        line.rows.iter().position(|row| self.matches(row))
+    }
+}
+
+pub(super) fn open_event(row: &Row) -> super::Action {
+    if row.shell_part.is_some() {
+        super::Action::Evidence(evidence::Action::Inspect(row.key.clone()))
+    } else {
+        super::Action::AtelierSheet(row.unit.clone(), row.key.clone())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct TimelineScroll {
+    jump: Option<EventKey>,
+    anchor: Option<(EventKey, f32)>,
+    focused: Option<EventKey>,
+}
+
+impl TimelineScroll {
+    pub(super) fn adjust(
+        &mut self,
+        line: &Timeline,
+        tops: &[f32],
+        scroll: &ScrollHandle,
+        follow: bool,
+        focused: Option<(usize, f32)>,
+    ) -> bool {
+        let bounds = scroll.bounds();
+        let top = f32::from(bounds.top());
+        let height = f32::from(bounds.size.height);
+        let mut offset = scroll.offset();
+        let old = f32::from(offset.y);
+        let max = f32::from(scroll.max_offset().y);
+        let position = |i: usize| tops[i] - top - old;
+        let newly_focused = focused.filter(|(i, _)| {
+            self.focused
+                .as_ref()
+                .is_none_or(|key| !key.matches(&line.rows[*i]))
+        });
+        self.focused = focused.map(|(i, _)| (&line.rows[i]).into());
+        let next = if let Some(index) = self.jump.as_ref().and_then(|key| key.index(line)) {
+            self.jump = None;
+            let target = height / 3.;
+            if index > 0
+                && line.rows[index].shell_part.is_some()
+                && line.rows[index - 1].event == Event::Tool
+                && line.rows[index - 1].unit == line.rows[index].unit
+            {
+                target.min(tops[index] - tops[index - 1] + 4.) - position(index)
+            } else {
+                target - position(index)
+            }
+        } else if let Some((i, row_height)) = newly_focused {
+            let y = position(i) + old;
+            old + y.clamp(4., (height - row_height - 4.).max(4.)) - y
+        } else if (!follow || max + old > 24.)
+            && let Some((key, prior)) = &self.anchor
+            && let Some(index) = key.index(line)
+        {
+            old + prior - position(index)
+        } else {
+            old
+        }
+        .clamp(-max, 0.);
+        let first = tops
+            .iter()
+            .rposition(|y| *y + next - old <= top)
+            .unwrap_or(0);
+        self.anchor = Some(((&line.rows[first]).into(), position(first)));
+        if (next - old).abs() < 0.5 {
+            return false;
+        }
+        offset.y = px(next);
+        scroll.set_offset(offset);
+        true
     }
 }
 
@@ -28,6 +134,11 @@ pub(super) struct Panels {
     pub(super) left: bool,
     pub(super) right: bool,
     pub(super) selection: Option<EventKey>,
+    pub(super) timeline_scroll: Rc<RefCell<TimelineScroll>>,
+    from: Option<EventKey>,
+    through: Option<EventKey>,
+    shells: bool,
+    failures: bool,
 }
 
 pub(super) struct Layout {
@@ -38,6 +149,73 @@ pub(super) struct Layout {
 }
 
 impl Panels {
+    pub(super) fn follow_latest(&mut self) {
+        self.selection = None;
+        self.from = None;
+        self.through = None;
+        self.shells = false;
+        self.failures = false;
+        *self.timeline_scroll.borrow_mut() = TimelineScroll::default();
+    }
+
+    pub(super) fn follows_tail(&self) -> bool {
+        self.selection.is_none() && !self.is_filtered()
+    }
+
+    fn is_filtered(&self) -> bool {
+        self.from.is_some() || self.through.is_some() || self.shells || self.failures
+    }
+
+    pub(super) fn reveal(&mut self, row: &Row) {
+        self.jump_to(row.into());
+    }
+
+    pub(super) fn return_to_attempt(&mut self, key: &str) {
+        self.jump_to(EventKey::Attempt(key.into()));
+    }
+
+    fn jump_to(&mut self, key: EventKey) {
+        self.selection = Some(key);
+        self.timeline_scroll.borrow_mut().jump = self.selection.clone();
+    }
+
+    pub(super) fn filtered(&mut self, line: Timeline) -> Timeline {
+        if !self.is_filtered() {
+            return line;
+        }
+        let mut start = self
+            .from
+            .as_ref()
+            .map_or(0, |key| key.index(&line).unwrap_or(line.rows.len()));
+        let mut end = self
+            .through
+            .as_ref()
+            .map_or(line.rows.len(), |key| key.index(&line).map_or(0, |i| i + 1));
+        if let Some(i) = self
+            .timeline_scroll
+            .borrow()
+            .jump
+            .as_ref()
+            .and_then(|key| key.index(&line))
+        {
+            if i < start {
+                self.from = None;
+                start = 0;
+            }
+            if i >= end {
+                self.through = None;
+                end = line.rows.len();
+            }
+            self.shells &= line.rows[i].shell_part.is_some();
+            self.failures &= line.rows[i].state == Some(Phase::Failed);
+        }
+        line.filtered(|i, row| {
+            (start..end).contains(&i)
+                && (!self.shells || row.shell_part.is_some())
+                && (!self.failures || row.state == Some(Phase::Failed))
+        })
+    }
+
     pub(super) fn layout(&self, width: f32, view: View, project: bool) -> Layout {
         let left = if self.left { 248. } else { 0. };
         let right = if !self.right && !project {
@@ -57,16 +235,11 @@ impl Panels {
         }
     }
     pub(super) fn selected<'a>(&self, line: &'a Timeline) -> Option<&'a Row> {
-        if !self.right {
+        if !self.right && !matches!(self.selection, Some(EventKey::Attempt(_))) {
             return None;
         }
-        if let Some(EventKey(unit, event, key, artifact)) = &self.selection {
-            return line.rows.iter().find(|row| {
-                row.unit == *unit
-                    && row.event == *event
-                    && row.key == *key
-                    && row.artifact == *artifact
-            });
+        if let Some(key) = &self.selection {
+            return line.rows.iter().find(|row| key.matches(row));
         }
         line.rows
             .iter()
@@ -221,6 +394,14 @@ impl Desktop {
                     }
                 }
             }
+            Action::Activity => {
+                self.focus_panel_switch(3, window, cx);
+                self.handle_companion(
+                    companion::Action::Show(crate::companion::Tab::Activity),
+                    window,
+                    cx,
+                );
+            }
             Action::Right => {
                 if self.state.project_panel {
                     self.write(Intent::ProjectPanel(false));
@@ -233,10 +414,117 @@ impl Desktop {
                 }
             }
             Action::Select(key) if self.reading.right && self.atelier_view == View::Timeline => {
+                let selected = match &key {
+                    EventKey::Attempt(key) => Some(key.clone()),
+                    EventKey::Item(..) => None,
+                };
+                if self.evidence.selected != selected {
+                    if self.evidence.selected.is_none() {
+                        self.reading.timeline_scroll.borrow_mut().jump = Some(key.clone());
+                    }
+                    self.evidence.close();
+                    self.evidence.selected = selected;
+                }
                 self.reading.selection = Some(key);
             }
             Action::Select(_) => {}
+            Action::Shells => self.reading.shells = !self.reading.shells,
+            Action::Failures => self.reading.failures = !self.reading.failures,
+            Action::From(key) => self.reading.from = key,
+            Action::Through(key) => self.reading.through = key,
         }
+    }
+
+    pub(in crate::gpui_host) fn timeline_controls(
+        &self,
+        line: &Timeline,
+        palette: ShellPalette,
+    ) -> AnyElement {
+        let panels = &self.reading;
+        let target = panels.selected(line).map(EventKey::from);
+        let control = |id: &str, text: &str, hint: &str, active: bool, action: Option<Action>| {
+            let button = if let Some(action) = action {
+                shell::text_action(
+                    self.button(id, text, Some(active), super::Action::Reading(action)),
+                    palette,
+                )
+                .aria_label(hint.to_owned())
+                .when(!active, |button| {
+                    button.text_color(rgb(palette.secondary_ink))
+                })
+            } else {
+                gpui_view::disabled_button(
+                    id.into(),
+                    text,
+                    format!("{hint}. Select an event in Inspector first"),
+                )
+                .text_color(rgb(palette.secondary_ink))
+            };
+            button
+                .flex_none()
+                .min_h(px(32.))
+                .flex()
+                .items_center()
+                .px_1()
+                .text_size(px(12.))
+                .tooltip(icons::hint(hint, palette))
+        };
+        let endpoint = |id, text, name, active, update: fn(Option<EventKey>) -> Action| {
+            let (hint, action) = if active {
+                (format!("Clear range {name}"), Some(update(None)))
+            } else {
+                (
+                    format!("Set range {name} at selected event"),
+                    target.clone().map(|key| update(Some(key))),
+                )
+            };
+            control(id, text, &hint, active, action)
+        };
+        div()
+            .id("timeline-controls")
+            .role(Role::Group)
+            .aria_label("Inspect and filter resident events. Pending decisions stay visible.")
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .min_w_0()
+            .gap_1()
+            .child(control(
+                "timeline-inspect",
+                "Inspect",
+                "Inspect events in Timeline",
+                panels.right,
+                Some(Action::Right),
+            ))
+            .child(control(
+                "timeline-shells",
+                "Shells",
+                "Show only shell attempts",
+                panels.shells,
+                Some(Action::Shells),
+            ))
+            .child(control(
+                "timeline-failed",
+                "Failed",
+                "Show only failed events",
+                panels.failures,
+                Some(Action::Failures),
+            ))
+            .child(endpoint(
+                "timeline-from",
+                "From here",
+                "start",
+                panels.from.is_some(),
+                Action::From,
+            ))
+            .child(endpoint(
+                "timeline-through",
+                "To here",
+                "end",
+                panels.through.is_some(),
+                Action::Through,
+            ))
+            .into_any_element()
     }
 
     fn focus_panel_switch(&self, index: usize, window: &mut Window, cx: &mut App) {
@@ -386,7 +674,7 @@ impl Desktop {
     pub(super) fn reading_project(&self, state: &State, palette: ShellPalette) -> Div {
         let revision = state.connection.revision();
         let selected = state.chat.selected_session.as_deref();
-        let mut body = column().px_4().gap_3();
+        let mut body = column().px_4().gap_1();
         let mut found = false;
         let mut project_home = None;
         if let (Some(groups), Some(revision)) = (view::visible(&state.projects, revision), revision)
@@ -401,37 +689,72 @@ impl Desktop {
                 }
                 found = true;
                 project_home = Some(group.id.clone());
-                body = body
-                    .child(
-                        div()
-                            .text_size(px(20.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(view::safe_text(&group.name)),
-                    )
-                    .child(label("SESSIONS", palette));
-                for (member, role) in roster {
+                body = body.child(
+                    div()
+                        .text_size(px(20.))
+                        .line_height(px(26.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(view::safe_text(&group.name)),
+                );
+                for (index, (member, role)) in roster.into_iter().enumerate() {
+                    if index == 0 {
+                        body = body.child(
+                            label("MASTER", palette)
+                                .mt_2()
+                                .scene_probe("project-masters"),
+                        );
+                    } else if index == 1 {
+                        body = body.child(
+                            label("MEMBERS", palette)
+                                .scene_probe("project-members")
+                                .mt_2()
+                                .border_t_1()
+                                .border_color(rgb(palette.divider))
+                                .pt_3(),
+                        );
+                    }
                     let current = Some(member.session_id.as_str()) == selected;
                     let title = view::safe_text(&member.title);
                     let session_id = member.session_id.clone();
                     let tx = self.sender.clone();
-                    let item = column()
-                        .gap_1()
-                        .child(div().truncate().text_size(px(14.)).child(title.clone()))
+                    let status = if member.state.trim().is_empty() {
+                        "Unreported".into()
+                    } else {
+                        crate::team::state_label(&view::safe_text(&member.state))
+                    };
+                    let (ink, dot) = match member.state.as_str() {
+                        "running" => (palette.current_ink, palette.accent_graphic),
+                        "waiting" => (palette.warning_ink, palette.warning_graphic),
+                        "failed" => (palette.danger_ink, palette.danger_graphic),
+                        "completed" => (palette.success_ink, palette.success_graphic),
+                        _ => (palette.secondary_ink, palette.tertiary_ink),
+                    };
+                    let item = div()
+                        .flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_start()
+                        .gap_3()
                         .child(
-                            shell::mono()
-                                .text_size(px(12.))
-                                .text_color(rgb(if current {
-                                    palette.current_ink
-                                } else {
-                                    palette.secondary_ink
-                                }))
-                                .child(format!("{role} · {}", view::safe_text(&member.state))),
+                            div()
+                                .scene_probe(&format!("project-title-{session_id}"))
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(gpui::rems(0.875))
+                                .line_height(gpui::rems(1.25))
+                                .child(title.clone()),
+                        )
+                        .child(
+                            shell::state_mark(status.clone(), ink, dot)
+                                .scene_probe(&format!("project-state-{session_id}"))
+                                .w(px(86.)),
                         );
                     body = body.child(
                         gpui_view::action_button_with_body(
                             format!("reading-member-{}-{session_id}", group.id),
                             item,
-                            format!("{role}: {title}"),
+                            format!("{role}: {title}, {status}"),
                             Some(current),
                             Rc::new(move || {
                                 if !current {
@@ -444,10 +767,13 @@ impl Desktop {
                             }),
                         )
                         .w_full()
+                        .flex_none()
+                        .border_l_2()
+                        .border_color(gpui::transparent_black())
                         .py_2()
                         .when(current, |row| {
-                            row.bg(rgb(palette.selected))
-                                .border_l_2()
+                            row.scene_probe("project-current")
+                                .bg(rgb(palette.selected))
                                 .border_color(rgb(palette.accent_graphic))
                         })
                         .hover(move |style| style.bg(rgb(palette.hover))),
@@ -476,6 +802,13 @@ impl Desktop {
                     .items_center()
                     .px_3()
                     .child(label("PROJECT", palette).flex_1())
+                    .child(self.icon_button(
+                        "project-panel-activity",
+                        "Open Session Activity",
+                        icons::Icon::Inspector,
+                        palette,
+                        super::Action::Reading(Action::Activity),
+                    ))
                     .child(self.icon_button(
                         "project-panel-refresh",
                         "Refresh projects",
@@ -695,7 +1028,19 @@ impl Desktop {
             );
             if row.event != Event::Artifact || files.is_empty() {
                 let text = match row.event {
-                    Event::Reply => unit.and_then(|unit| unit.answer.as_ref()),
+                    Event::Reply => row.key.strip_prefix("reply:").and_then(|key| {
+                        let (message, ordinal) = key.rsplit_once(':')?;
+                        let message = view::displayable(&state.chat.transcript, &state.connection)?
+                            .iter()
+                            .find(|entry| entry.id == message)?;
+                        match message.parts.get(ordinal.parse::<usize>().ok()?) {
+                            Some(
+                                ui::MessagePart::Text(text) | ui::MessagePart::Reply { text, .. },
+                            ) => Some(text),
+                            None => Some(&message.text),
+                            _ => None,
+                        }
+                    }),
                     Event::Prompt => unit.and_then(|unit| unit.prompt.as_ref()),
                     _ => None,
                 }
@@ -712,7 +1057,11 @@ impl Desktop {
                 body = body.child(shell::mono().child(crate::timeline::pill_label(status)));
             }
         } else if inspector {
-            body = body.child("Select an event to inspect it.");
+            body = body.child(if self.reading.selection.is_some() {
+                "The selected event is not in this view. Clear filters or load older history."
+            } else {
+                "Select an event to inspect it."
+            });
         } else if files.is_empty() {
             body = body.child(match &state.chat.captured_origins {
                 Read::Loading => "Loading captured changes…",
@@ -786,6 +1135,9 @@ impl Desktop {
             .iter()
             .filter(|candidate| !inspector || unit.is_some_and(|unit| unit.id == candidate.id))
             .flat_map(|unit| &unit.shells)
+            .filter(|shell| {
+                selection.is_none_or(|row| row.shell_part.is_none() || row.key == shell.key())
+            })
             .filter(|shell| matches!(shell.title.as_str(), "Run tests" | "Build project"))
             .collect::<Vec<_>>();
         if !checks.is_empty() {
@@ -809,7 +1161,7 @@ impl Desktop {
                         "reading-open-focus",
                         "Open in Focus  →",
                         None,
-                        super::Action::AtelierSheet(row.unit.clone(), row.key.clone()),
+                        open_event(row),
                     ),
                     palette,
                 )
@@ -861,5 +1213,112 @@ impl Desktop {
                     )),
             )
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn attempt(unit: &str, message: &str, part: &str, phase: Phase) -> Row {
+        Row {
+            unit: unit.into(),
+            key: crate::atelier::attempt_key(message, part),
+            shell_part: Some(part.into()),
+            event: Event::Tool,
+            state: Some(phase),
+            title: "Run tests".into(),
+            kicker: "Shell".into(),
+            lane: 0,
+            summary: None,
+            gate_owner: None,
+            artifact: None,
+            offset: None,
+        }
+    }
+
+    fn history(rows: Vec<Row>) -> Timeline {
+        Timeline {
+            rows,
+            lanes: Vec::new(),
+            running: false,
+        }
+    }
+
+    #[test]
+    fn selection_follows_the_attempt_when_paging_finds_its_prompt_and_never_substitutes_a_sibling()
+    {
+        let mut panels = Panels {
+            right: true,
+            ..Panels::default()
+        };
+        let partial = attempt("reply", "reply", "check", Phase::Failed);
+        panels.reveal(&partial);
+        let other = attempt("prompt", "earlier", "check", Phase::Done);
+        let failed = attempt("prompt", "reply", "check", Phase::Failed);
+        let loaded = panels.filtered(history(vec![other.clone(), failed.clone()]));
+        assert_eq!(panels.selected(&loaded), Some(&failed));
+        assert!(panels.selected(&history(vec![other])).is_none());
+        assert!(!panels.follows_tail());
+        panels.right = false;
+        panels.follow_latest();
+        panels.return_to_attempt(&failed.key);
+        assert_eq!(panels.selected(&loaded), Some(&failed));
+    }
+
+    #[test]
+    fn timeline_range_and_filters_follow_exact_boundaries_until_follow_latest() {
+        let setup = attempt("a", "setup", "check", Phase::Failed);
+        let pass = attempt("a", "pass", "check", Phase::Done);
+        let fail = attempt("b", "reply", "check", Phase::Failed);
+        let retry = attempt("b", "retry", "check", Phase::Running);
+        let line = history(vec![setup, pass.clone(), fail.clone(), retry]);
+        let mut panels = Panels {
+            right: true,
+            selection: Some((&fail).into()),
+            from: Some((&pass).into()),
+            through: Some((&fail).into()),
+            shells: true,
+            failures: true,
+            ..Panels::default()
+        };
+        let filtered = panels.filtered(line.clone());
+        assert_eq!(filtered.rows.as_slice(), std::slice::from_ref(&fail));
+        assert_eq!(panels.selected(&filtered), Some(&fail));
+        panels.failures = false;
+        assert_eq!(panels.filtered(line.clone()).rows, [pass, fail]);
+        assert!(!panels.follows_tail());
+        panels.follow_latest();
+        assert!(panels.follows_tail());
+        assert!(panels.selection.is_none());
+        assert_eq!(panels.filtered(line.clone()), line);
+    }
+
+    #[test]
+    fn revealing_evidence_crosses_only_hiding_filters_once() {
+        let pass = attempt("a", "pass", "check", Phase::Done);
+        let fail = attempt("b", "reply", "check", Phase::Failed);
+        let line = history(vec![pass.clone(), fail.clone()]);
+        let mut panels = Panels {
+            from: Some((&fail).into()),
+            through: Some((&fail).into()),
+            shells: true,
+            failures: true,
+            ..Panels::default()
+        };
+        panels.reveal(&pass);
+        let visible = panels.filtered(line.clone());
+        assert_eq!(visible, line);
+        assert!(panels.from.is_none() && panels.through.is_some());
+        assert!(panels.shells && !panels.failures);
+        panels.timeline_scroll.borrow_mut().adjust(
+            &visible,
+            &[0., 80.],
+            &ScrollHandle::new(),
+            false,
+            None,
+        );
+        panels.failures = true;
+        assert_eq!(panels.filtered(line).rows, [fail]);
     }
 }

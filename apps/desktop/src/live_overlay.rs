@@ -376,7 +376,7 @@ impl TranscriptOverlay {
             message.text.clear();
             let mut separator = "";
             for part in &message.parts {
-                if let ui::MessagePart::Text(text) = part {
+                if let ui::MessagePart::Text(text) | ui::MessagePart::Reply { text, .. } = part {
                     message.text.push_str(separator);
                     message.text.push_str(text);
                     separator = "\n";
@@ -455,7 +455,9 @@ fn apply_text_part(parts: &mut Vec<ui::MessagePart>, ordinal: usize, content: &s
     }
     let mut seen = 0usize;
     for part in parts.iter_mut() {
-        if let ui::MessagePart::Text(existing) = part {
+        if let ui::MessagePart::Text(existing) | ui::MessagePart::Reply { text: existing, .. } =
+            part
+        {
             if seen == ordinal {
                 content.clone_into(existing);
                 return;
@@ -674,7 +676,7 @@ mod tests {
         let mut parts = Vec::new();
         for input in [
             r#"{"command":"bun run build private_"#,
-            r#"{"command":"bun run build private_path"}"#,
+            r#"{"command":"bun run build private_path","workdir":"private_folder"}"#,
         ] {
             apply_tool_input(&mut parts, "call_1", "shell", None, input);
             assert!(!format!("{parts:?}").contains("private_"));

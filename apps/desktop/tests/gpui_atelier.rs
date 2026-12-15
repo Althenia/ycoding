@@ -453,6 +453,185 @@ fn default_view_follows_the_window_width() {
     );
 }
 
+const CANDIDATE_EVENTS: [&str; 4] = [
+    "tool:msg_candidate:call_edit",
+    "shell:msg_candidate:call_after",
+    "reply:msg_candidate:2",
+    "diff:msg_reverse",
+];
+
+#[test]
+fn evidence_workspace_reflows_with_both_references_outside_the_composer() {
+    for (name, size) in [
+        ("atelier-evidence-compare", (1440, 900)),
+        ("atelier-evidence-compare-daylight", (1000, 600)),
+    ] {
+        let scene = capture(name, size);
+        let current = scene.rect("output-call_after");
+        let previous = scene.rect("output-call_before");
+        let panel = scene.rect("evidence-panel");
+        let tray = scene.rect("evidence-tray");
+        assert!(left(panel) >= 0. && right(panel) <= scene.viewport.0);
+        assert_inside(current, panel, "selected attempt");
+        assert_inside(previous, panel, "comparison");
+        if size.0 >= 1200 {
+            assert!(right(current) <= left(previous));
+        } else {
+            assert!(bottom(current) <= top(previous));
+        }
+        assert!(bottom(panel) <= top(tray) && bottom(tray) <= top(scene.rect("composer-dock")));
+        assert!(bottom(scene.rect("composer-dock")) < top(scene.rect("status-footer")));
+        assert!(right(scene.rect("remove-call_after")) <= left(scene.rect("remove-call_before")));
+        assert_eq!(scene.glow, "off");
+        assert_eq!(scene.animating, 0);
+    }
+    let large = capture("atelier-evidence-compare-large", (1440, 900));
+    assert!(large.rect("subject-call_after")[3] >= 30.);
+    assert_inside(
+        large.rect("output-call_after"),
+        large.rect("evidence-body"),
+        "enlarged selected attempt",
+    );
+    assert_inside(
+        large.rect("output-call_before"),
+        large.rect("evidence-body"),
+        "enlarged comparison",
+    );
+    assert!(right(large.rect("output-call_after")) <= left(large.rect("output-call_before")));
+    assert!(bottom(large.rect("evidence-panel")) <= top(large.rect("evidence-tray")));
+    let code = capture("atelier-evidence-code", (1000, 600));
+    assert!(code.has("evidence-patch") && code.has("evidence-expand"));
+    assert!(bottom(code.rect("evidence-panel")) <= top(code.rect("composer-dock")));
+    let timeline = capture("atelier-evidence-timeline", (1280, 840));
+    assert!(timeline.has("selected-call_after") && !timeline.has("selected-call_before"));
+    let events = CANDIDATE_EVENTS.map(|key| timeline.rect(&format!("atelier-event-{key}")));
+    assert!(
+        events
+            .windows(2)
+            .all(|pair| bottom(pair[0]) <= top(pair[1]))
+    );
+}
+
+#[test]
+fn locating_the_failed_check_keeps_its_edit_reply_and_change_visible() {
+    let scene = capture("atelier-evidence-timeline", (1440, 900));
+    let track = scene.rect("atelier-timeline-stack");
+    for key in CANDIDATE_EVENTS {
+        assert_inside(scene.rect(&format!("atelier-event-{key}")), track, key);
+    }
+    assert!(bottom(track) <= top(scene.rect("composer-dock")));
+}
+
+#[test]
+fn first_open_board_keeps_project_members_and_live_activity_distinct() {
+    let scene = capture("atelier-first-project", (2000, 1256));
+    assert_eq!(scene.view.as_deref(), Some("Board"));
+    assert_status_footer(&scene);
+    for id in ["footer-subagents-2", "footer-shells-1"] {
+        assert_inside(scene.rect(id), scene.rect("status-footer"), id);
+    }
+    assert!(bottom(scene.rect("project-masters")) <= top(scene.rect("project-current")));
+    assert!(bottom(scene.rect("project-current")) <= top(scene.rect("project-members")));
+    for member in ["ses_carrier", "ses_notes"] {
+        let title = scene.rect(&format!("project-title-{member}"));
+        let status = scene.rect(&format!("project-state-{member}"));
+        assert!(
+            title[3] >= 40. && right(title) <= left(status) && right(status) <= scene.viewport.0,
+            "{title:?} {status:?}"
+        );
+        assert!(bottom(title) <= top(scene.rect("status-footer")));
+    }
+    assert!(!scene.has("project-title-ses_child_build"));
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let result = Command::new(fixture())
+        .arg("--offscreen")
+        .args(["--activity-journey", "2000x1256"])
+        .output()
+        .expect("drive native Activity");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&result.stdout)
+            .contains("activity: scoped counts and native entry points")
+    );
+}
+
+#[test]
+fn native_composition_has_inline_controls_and_a_readable_fallback() {
+    let scene = capture("atelier-composition", (1440, 1000));
+    let batch = scene.rect("model-ui-batch");
+    assert_inside(scene.rect("increase-batch"), batch, "increase");
+    assert_inside(scene.rect("result-batch-18"), batch, "result");
+    assert!(bottom(batch) <= top(scene.rect("model-ui-times")));
+    assert!(scene.has("model-ui-source") && !scene.has("model-ui-issue"));
+}
+
+#[test]
+fn running_history_survives_changes_to_the_head_in_every_view() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let result = Command::new(fixture())
+        .arg("--offscreen")
+        .args(["--history-journey", "1440x900"])
+        .output()
+        .expect("run the history journey");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&result.stdout).contains("history: retained 20 steps / 21 tools")
+    );
+}
+
+#[test]
+fn recorded_failure_to_explicit_question() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let result = Command::new(fixture())
+        .arg("--offscreen")
+        .arg("--evidence-journey")
+        .arg("1440x900")
+        .output()
+        .expect("drive the recorded evidence journey");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("one explicit edited question sent"));
+}
+
+#[test]
+fn sent_context_stays_readable_through_consumption() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let result = Command::new(fixture())
+        .arg("--offscreen")
+        .args(["--sent-context-journey", "1000x900"])
+        .output()
+        .expect("drive the sent context journey");
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&result.stdout)
+            .contains("one explicit Send, readable pending and consumed Focus")
+    );
+}
+
 #[test]
 fn unavailable_timeline_keeps_retry_and_pending_rows_above_the_composer() {
     let scene = capture("atelier-recovery", (1000, 600));

@@ -1,4 +1,4 @@
-import { For, Index, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from "solid-js"
+import { For, Index, Show, createComputed, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from "solid-js"
 import { createStore, reconcile } from "solid-js/store"
 import { Icon } from "../../ui/icon"
 import { useRemote } from "../context"
@@ -6,9 +6,10 @@ import { parseUnifiedPatch } from "../file-change-diff"
 import { formatPartDuration } from "../projection"
 import { userMessageDisplay } from "../view-model"
 import { UserImage } from "./image"
-import { CANVAS, allWithin, boardNeighbor, canvasWires, revealDelta, type Board, type BoardGate, type BoardGroup, type CanvasSheet, type CanvasWire, type Frame, type Rect } from "./board-model"
+import { CANVAS, allWithin, boardDetail, boardNeighbor, boardRelations, boardSheetKey, canvasWires, filterBoard, revealDelta, type Board, type BoardGate, type BoardGroup, type CanvasSheet, type CanvasWire, type Frame, type Rect } from "./board-model"
 import { wiresLive } from "./board-gates"
-import { SwimlaneGraph } from "./timeline"
+import { BoardInspection, TerminalAttempts } from "./board-inspection"
+import { SwimlaneGraph, TimelineHistory, type TimelineHistoryState } from "./timeline"
 import { createDocumentVisibility } from "./visibility"
 import { timelineLive, timelineScrollTarget, type Swimlanes, type TimelineNode } from "./timeline-model"
 import { liveStatusLine, stepsLabel } from "./unit-status"
@@ -54,12 +55,30 @@ export function AtelierViewTabs(props: { readonly value: AtelierView; readonly o
   </div>
 }
 
+export function createBoardExplore(scope: () => string) {
+  const source = createMemo(scope)
+  const [query, setQuery] = createSignal("")
+  const [selected, setSelected] = createSignal<ReadonlySet<string>>(new Set())
+  const clear = () => setSelected(new Set<string>())
+  const toggle = (key: string) => setSelected(current => {
+    const next = new Set(current)
+    if (!next.delete(key)) next.add(key)
+    return next
+  })
+  createComputed(on(source, () => { setQuery(""); clear() }, { defer: true }))
+  return { scope: source, query, setQuery, selected, toggle, clear }
+}
+
+export type BoardExplore = ReturnType<typeof createBoardExplore>
+
 export type SheetHandlers = {
   readonly now: () => number
   readonly renderGate: (key: string) => JSX.Element
   readonly onOpen: (unitID: string, sheetID: string, messageID?: string) => void
   readonly onOpenSession: (sessionID: string) => void
   readonly onOpenTeam: () => void
+  readonly onAttempt?: (eventID: string, messageID: string, sheetID: string) => void
+  readonly explore?: BoardExplore
 }
 
 function StatusMark(props: { readonly status: string; readonly label: string }): JSX.Element {
@@ -93,7 +112,7 @@ function PromptAttachments(props: { readonly attachments: PromptUnit["attachment
 const leaf = (path: string) => path.split("/").at(-1) ?? path
 
 /** The content of one sheet; every value shown is reported Session state. */
-function SheetBody(props: { readonly sheet: CanvasSheet; readonly handlers: SheetHandlers }): JSX.Element {
+function SheetBody(props: { readonly sheet: CanvasSheet; readonly handlers: SheetHandlers; readonly detail?: ReturnType<typeof boardDetail> }): JSX.Element {
   const sheet = props.sheet
   if (sheet.kind === "prompt") {
     const unit = sheet.unit
@@ -131,21 +150,24 @@ function SheetBody(props: { readonly sheet: CanvasSheet; readonly handlers: Shee
     <p class="board-sheet__actions"><button type="button" class="button button--secondary button--small" onClick={props.handlers.onOpenTeam}>Open Team</button></p>
   </>
   if (sheet.kind === "diff") {
-    const preview = sheet.files.find((file) => file.diff && !file.unavailable)
-    const diff = preview?.diff ? parseUnifiedPatch(preview.diff)?.unified : undefined
+    const preview = () => sheet.files.find((file) => file.diff && !file.unavailable)
+    const diff = createMemo(() => {
+      const patch = preview()?.diff
+      return patch ? parseUnifiedPatch(patch)?.unified : undefined
+    })
+    const limit = () => props.detail === "detail" ? CANVAS.files * 2 : CANVAS.files
     return <>
     <header class="board-sheet__head"><p class="board-sheet__kicker">Diff<span class="board-sheet__more"> · {sheet.files.length === 1 ? leaf(sheet.files[0]!.path) : `${sheet.files.length} files`}</span></p><span class="board-sheet__delta"><span class="board-sheet__added">+{sheet.additions}</span> <span class="board-sheet__removed">−{sheet.deletions}</span></span></header>
-    <Show when={diff?.length}><div class="board-sheet__patch recess" role="region" aria-label={`Diff preview: ${preview?.path ?? "file"}`}>
-      <For each={diff?.slice(0, 7)}>{(line) => <code data-line={line.kind}>{line.kind === "added" ? "+ " : line.kind === "removed" ? "− " : ""}{line.text}</code>}</For>
+    <Show when={diff()?.length}><div class="board-sheet__patch recess" role="region" aria-label={`Diff preview: ${preview()?.path ?? "file"}`}>
+      <For each={diff()?.slice(0, props.detail === "detail" ? 14 : 7)}>{(line) => <code data-line={line.kind}>{line.kind === "added" ? "+ " : line.kind === "removed" ? "− " : ""}{line.text}</code>}</For>
     </div></Show>
-    <ul class="board-sheet__well recess"><For each={sheet.files.slice(0, CANVAS.files)}>{(file) => <li><code>{file.path}</code><span><span class="board-sheet__added">+{file.additions}</span> <span class="board-sheet__removed">−{file.deletions}</span></span></li>}</For></ul>
-    <Show when={sheet.files.length > CANVAS.files}><p class="board-sheet__meta">+{sheet.files.length - CANVAS.files} more files</p></Show>
+    <ul class="board-sheet__well recess"><For each={sheet.files.slice(0, limit())}>{(file) => <li><code>{file.path}</code><span><span class="board-sheet__added">+{file.additions}</span> <span class="board-sheet__removed">−{file.deletions}</span></span></li>}</For></ul>
+    <Show when={sheet.files.length > limit()}><p class="board-sheet__meta">+{sheet.files.length - limit()} more files</p></Show>
     </>
   }
   if (sheet.kind === "shell") return <>
-    <header class="board-sheet__head"><p class="board-sheet__kicker">Terminal</p></header>
-    <ul class="board-sheet__well board-sheet__terminal recess"><For each={sheet.shells.slice(-CANVAS.shells)}>{(shell) => <li><code title={shell.command}>{shell.command ?? "Command unreported"}</code><span class="board-sheet__exit" data-ok={shell.exit === 0 ? "" : undefined}>{shell.exit === undefined ? shell.status : `exit ${shell.exit}`}</span></li>}</For></ul>
-    <Show when={sheet.shells.length > CANVAS.shells}><p class="board-sheet__meta">+{sheet.shells.length - CANVAS.shells} more commands</p></Show>
+    <header class="board-sheet__head"><p class="board-sheet__kicker"><Icon name="terminal" size={16} />Shell</p><span class="board-sheet__meta">{sheet.shells.length === 1 ? "1 command" : `${sheet.shells.length} commands`}</span></header>
+    <TerminalAttempts sheet={sheet} handlers={props.handlers} />
   </>
   return props.handlers.renderGate(sheet.gate.key)
 }
@@ -180,9 +202,21 @@ function restoreSheet(root: HTMLElement | undefined, id: string, settled: () => 
 }
 
 /** One paper sheet; Enter or click opens its unit in Focus unless the press lands on a control inside it. */
-export function SheetView(props: { readonly sheet: CanvasSheet; readonly handlers: SheetHandlers; readonly onKey?: (event: KeyboardEvent, sheet: CanvasSheet) => void }): JSX.Element {
+export function SheetView(props: {
+  readonly sheet: CanvasSheet
+  readonly handlers: SheetHandlers
+  readonly detail?: ReturnType<typeof boardDetail>
+  readonly related?: boolean
+  readonly explore?: BoardExplore
+  readonly inspect?: (trigger: HTMLElement, keys: readonly string[]) => void
+  readonly onKey?: (event: KeyboardEvent, sheet: CanvasSheet) => void
+}): JSX.Element {
   const interactive = (target: EventTarget | null) => target instanceof Element && target.closest("button, a, input, textarea, select, [role='radio'], [contenteditable='true'], .request") !== null
+  const key = () => boardSheetKey(props.sheet)
+  const selected = () => props.explore?.selected().has(key()) === true
+  const selectable = () => props.explore && props.sheet.kind !== "gate" && props.sheet.kind !== "more"
   return <article class="board-sheet sheet" data-kind={props.sheet.kind} data-lane={props.sheet.lane} data-sheet-id={props.sheet.id} data-status={props.sheet.kind === "prompt" || props.sheet.kind === "agent" ? props.sheet.unit.status : props.sheet.kind === "subagent" ? props.sheet.task.state : undefined}
+    data-selected={selected() ? "" : undefined} data-related={props.related ? "" : undefined}
     data-working={(props.sheet.kind === "agent" || props.sheet.kind === "subagent") && props.sheet.working ? "" : undefined}
     tabindex="0" aria-label={sheetLabel(props.sheet)} data-cursor={props.sheet.kind === "gate" ? "surface" : "action"}
     aria-description={props.sheet.kind === "gate" ? "When this gate is focused, y allows once, a allows for this Session and n denies, for the actions it offers." : undefined}
@@ -194,10 +228,21 @@ export function SheetView(props: { readonly sheet: CanvasSheet; readonly handler
         return
       }
       if (event.target !== event.currentTarget) return
+      if (event.key === " " && !event.altKey && !event.ctrlKey && !event.metaKey && selectable()) {
+        event.preventDefault()
+        if (!event.repeat) props.explore?.toggle(key())
+        return
+      }
       if (event.key === "Enter") { event.preventDefault(); activate(props.sheet, props.handlers); return }
       props.onKey?.(event, props.sheet)
     }}>
-    <SheetBody sheet={props.sheet} handlers={props.handlers} />
+    <SheetBody sheet={props.sheet} handlers={props.handlers} detail={props.detail} />
+    <Show when={selectable()}>
+      <div class="board-sheet__actions">
+        <button type="button" class="button button--small button--ghost" aria-label={`Inspect ${sheetLabel(props.sheet)}`} aria-haspopup="dialog" onClick={event => props.inspect?.(event.currentTarget, [key()])}><Icon name="search" size={14} />Inspect</button>
+        <button type="button" class="button button--small button--ghost" aria-pressed={selected()} aria-label={`Select ${sheetLabel(props.sheet)}`} onClick={() => props.explore?.toggle(key())}><Icon name={selected() ? "check" : "plus"} size={14} />Select</button>
+      </div>
+    </Show>
   </article>
 }
 
@@ -262,9 +307,9 @@ function NeedsYou(props: { readonly gate: BoardGate; readonly count: number; rea
   </button>
 }
 
-function WireMark(props: { readonly wire: CanvasWire; readonly leaving?: () => void }): JSX.Element {
+function WireMark(props: { readonly wire: CanvasWire; readonly leaving?: () => void; readonly related?: boolean }): JSX.Element {
   const pending = () => props.wire.tone === "pending"
-  return <g class="canvas__wire" data-tone={props.wire.tone} data-from={props.wire.from} data-to={props.wire.to} data-leaving={props.leaving === undefined ? undefined : ""} onAnimationEnd={() => props.leaving?.()}>
+  return <g class="canvas__wire" data-tone={props.wire.tone} data-from={props.wire.from} data-to={props.wire.to} data-related={props.related ? "" : undefined} data-leaving={props.leaving === undefined ? undefined : ""} onAnimationEnd={() => props.leaving?.()}>
     <Show when={pending()}>
       <path class="canvas__wire-glow" d={props.wire.path} />
       <path class="canvas__wire-body" d={props.wire.outline} />
@@ -319,8 +364,25 @@ export function CanvasView(props: {
   let connectors: SVGSVGElement | undefined
   const [board, setBoard] = createStore<{ value: Board }>({ value: props.board })
   createEffect(on(() => props.board, (next) => setBoard("value", reconcile(next, { key: "id" })), { defer: true }))
+  const explore = props.handlers.explore ?? createBoardExplore(() => props.sessionID)
+  const filtered = createMemo(() => filterBoard(board.value, explore.query()))
+  const sheets = createMemo(() => new Map(board.value.groups.flatMap(group => group.lanes.flatMap(lane => lane.sheets.map(sheet => [boardSheetKey(sheet), sheet] as const)))))
+  const [inspection, setInspection] = createSignal<{ readonly trigger: HTMLElement; readonly keys: readonly string[] }>()
+  const inspect = (trigger: HTMLElement, keys: readonly string[]) => setInspection({ trigger, keys })
+  const [hover, setHover] = createSignal<string>()
+  const [focus, setFocus] = createSignal<string>()
+  const selectedIDs = createMemo(() => new Set([...explore.selected()].flatMap(key => sheets().get(key)?.id ?? [])))
+  const related = createMemo(() => {
+    const active = new Set(selectedIDs())
+    const target = hover() ?? focus()
+    if (target) active.add(target)
+    return boardRelations(filtered(), active)
+  })
+  const sheetAt = (target: EventTarget | null) => target instanceof Element ? target.closest<HTMLElement>("[data-sheet-id]")?.dataset.sheetId : undefined
+  createEffect(on(explore.scope, () => { setInspection(undefined); setHover(undefined); setFocus(undefined) }, { defer: true }))
   const [entering, setEntering] = createSignal(true)
   const zoom = () => props.zoom
+  const detail = createMemo(() => boardDetail(zoom()))
   const [rects, setRects] = createSignal<ReadonlyMap<string, Rect>>(new Map())
   const [size, setSize] = createSignal({ width: 0, height: 0, stage: 0 })
   const [view, setView] = createSignal({ top: 0, height: 0, newest: true })
@@ -343,7 +405,7 @@ export function CanvasView(props: {
     const target = scroller()
     if (element && target) target.scrollTop += element.getBoundingClientRect().top - viewportTop() - 12
   }
-  const newestID = () => board.value.groups.at(-1)?.id
+  const newestID = () => filtered().groups.at(-1)?.id
   const track = () => {
     const target = scroller()
     if (!plane || !target || !positioned) return
@@ -399,6 +461,8 @@ export function CanvasView(props: {
     observer = new ResizeObserver(schedule)
     observer.observe(plane)
     if (stage) observer.observe(stage)
+    const bar = root?.querySelector(".canvas__bar")
+    if (bar) observer.observe(bar)
     const target = scroller()
     const release = () => { pinned = false }
     const inputs = ["wheel", "touchstart", "keydown", "pointerdown"] as const
@@ -416,14 +480,23 @@ export function CanvasView(props: {
     if (props.returned !== undefined) restoreSheet(plane, props.returned, props.onReturned)
   })
   const session = createMemo(() => props.sessionID)
-  createEffect(on(session, () => { positioned = false; pinned = false; anchor = undefined; schedule() }, { defer: true }))
+  let unfilteredAnchor: typeof anchor
+  createEffect(on(session, () => { positioned = false; pinned = false; anchor = undefined; unfilteredAnchor = undefined; schedule() }, { defer: true }))
+  createEffect(on(explore.query, (query, previous) => {
+    if (!previous?.trim()) unfilteredAnchor = anchor
+    anchor = query.trim() ? undefined : unfilteredAnchor
+    pinned = false
+    const target = scroller()
+    if (target && query.trim()) target.scrollTop = 0
+    queueMicrotask(measure)
+  }, { defer: true }))
   createEffect(on(() => board.value.groups.length, () => {
-    if (anchor?.newest === true && anchor.id !== newestID()) pinned = true
+    if (!explore.query().trim() && anchor?.newest === true && anchor.id !== newestID()) pinned = true
     schedule()
   }, { defer: true }))
   createEffect(on(() => [board.value, zoom()] as const, schedule))
   const [wires, setWires] = createStore<{ value: readonly CanvasWire[] }>({ value: [] })
-  createEffect(() => setWires("value", reconcile(canvasWires(board.value, rects(), 16), { key: "id" })))
+  createEffect(() => setWires("value", reconcile(canvasWires(filtered(), rects(), 16), { key: "id" })))
   const [leaving, setLeaving] = createSignal<readonly CanvasWire[]>([])
   let shown: readonly CanvasWire[] = []
   createEffect(() => {
@@ -443,7 +516,7 @@ export function CanvasView(props: {
     const direction = event.key === "ArrowLeft" ? "left" : event.key === "ArrowRight" ? "right" : event.key === "ArrowUp" ? "up" : event.key === "ArrowDown" ? "down" : undefined
     if (direction === undefined) return
     event.preventDefault()
-    const next = boardNeighbor(board.value, sheet.id, direction)
+    const next = boardNeighbor(filtered(), sheet.id, direction)
     if (next !== undefined) focusSheet(next)
   }
   /** Zooms keeping the desk point under the given client position where it is. */
@@ -455,11 +528,17 @@ export function CanvasView(props: {
     const point = at ?? { x: box.left + box.width / 2, y: (Math.max(box.top, viewportTop()) + Math.min(box.bottom, target.getBoundingClientRect().bottom)) / 2 }
     const before = plane.getBoundingClientRect()
     const desk = { x: (point.x - before.left) / zoom(), y: (point.y - before.top) / zoom() }
+    const subject = boardDetail(next) === detail() ? undefined : document.elementFromPoint(point.x, point.y)?.closest<HTMLElement>("[data-sheet-id], [data-group-id]")
+    const boxBefore = subject?.getBoundingClientRect()
+    const fraction = boxBefore && boxBefore.height > 0 ? (point.y - boxBefore.top) / boxBefore.height : undefined
     props.onZoom(next)
     const after = plane.getBoundingClientRect()
     stage.scrollLeft += after.left + desk.x * next - point.x
-    target.scrollTop += after.top + desk.y * next - point.y
-    schedule()
+    const boxAfter = subject?.getBoundingClientRect()
+    target.scrollTop += (boxAfter && fraction !== undefined ? boxAfter.top + boxAfter.height * fraction : after.top + desk.y * next) - point.y
+    track()
+    if (at) schedule()
+    else queueMicrotask(measure)
   }
   const step = (direction: 1 | -1) => {
     const next = direction === 1 ? ZOOM_STEPS.find((value) => value > zoom() + 0.001) : [...ZOOM_STEPS].reverse().find((value) => value < zoom() - 0.001)
@@ -501,8 +580,8 @@ export function CanvasView(props: {
     if (next) revealPending(next)
     reach.schedule()
   })
-  const laneCount = createMemo(() => new Set(board.value.groups.flatMap((group) => group.lanes.map((lane) => lane.id))).size)
-  const groupBoxes = createMemo(() => board.value.groups.flatMap((group) => {
+  const laneCount = createMemo(() => new Set(filtered().groups.flatMap((group) => group.lanes.map((lane) => lane.id))).size)
+  const groupBoxes = createMemo(() => filtered().groups.flatMap((group) => {
     const boxes = group.lanes.flatMap((lane) => lane.sheets.flatMap((sheet) => rects().get(sheet.id) ?? []))
     if (boxes.length === 0) return []
     const top = Math.min(...boxes.map((box) => box.y))
@@ -532,48 +611,59 @@ export function CanvasView(props: {
     const desk = (event.clientY - box.top + mapOffset()) / scale()
     target.scrollTop += plane.getBoundingClientRect().top + desk * zoom() - viewportTop() - view().height * zoom() / 2
   }
-  return <div ref={root} class="canvas" data-live={live() ? "" : undefined} data-visible={visible() ? "" : undefined} data-entering={entering() ? "" : undefined} onAnimationEnd={(event) => { if (event.animationName === "sheet-rise") setEntering(false) }}>
+  return <div ref={root} class="canvas" data-detail={detail()} data-live={live() ? "" : undefined} data-visible={visible() ? "" : undefined} data-entering={entering() ? "" : undefined} onAnimationEnd={(event) => { if (event.animationName === "sheet-rise") setEntering(false) }}>
     <div class="canvas__bar" role="group" aria-label="Board">
-      <Show when={!view().newest && board.value.groups.length > 1}><button type="button" class="button button--ghost button--small canvas__newest" onClick={() => { pinned = true; revealGroup(newestID()); track() }}><Icon name="arrow-down" size={16} />Newest prompt</button></Show>
+      <div class="board-controls">
+        <input class="input" type="search" aria-label="Filter Board" placeholder="Filter Board" value={explore.query()} onInput={event => explore.setQuery(event.currentTarget.value)} />
+        <button type="button" class="button button--ghost button--small" disabled={!explore.query()} aria-label="Clear filter" data-tooltip="Clear filter" onClick={() => explore.setQuery("")}><Icon name="close" size={14} /></button>
+        <button type="button" class="button button--ghost button--small" disabled={!explore.selected().size} aria-label="Inspect selected sheets" aria-description={`${explore.selected().size} selected`} data-tooltip="Inspect selected sheets" aria-haspopup="dialog" onClick={event => inspect(event.currentTarget, [...explore.selected()])}><Icon name="check-all" size={16} /><span>{explore.selected().size}<span> selected</span></span></button>
+        <button type="button" class="button button--ghost button--small" disabled={!explore.selected().size} aria-label="Clear selection" data-tooltip="Clear selection" onClick={() => explore.clear()}><Icon name="reset" size={14} /></button>
+      </div>
+      <Show when={!view().newest && filtered().groups.length > 1}><button type="button" class="button button--ghost button--small canvas__newest" onClick={() => { pinned = true; revealGroup(newestID()); track() }}><Icon name="arrow-down" size={16} />{explore.query().trim() ? "Last shown prompt" : "Newest prompt"}</button></Show>
       <Show when={pending() !== undefined && !reach.clear() ? pending() : undefined}>{(sheet) => <NeedsYou gate={sheet().gate} count={gateCount()} onJump={revealGate} />}</Show>
     </div>
-    <Show when={latest()}>{(last) => <header class="canvas__thread">
+    <Show when={explore.query().trim()} fallback={<Show when={latest()}>{(last) => <header class="canvas__thread">
       <span>Thread</span>
       <span>{board.value.groups.length === 1 ? "1 prompt" : `${board.value.groups.length} prompts`}</span>
       <Icon name="arrow-right" size={14} />
       <Show when={gateCount() > 0} fallback={<StatusMark status={last().unit.status} label={statusWord[last().unit.status]} />}>
         <span class="canvas__pending">{gateCount() === 1 ? "1 request" : `${gateCount()} requests`}</span>
       </Show>
-    </header>}</Show>
+    </header>}</Show>}>
+      <p class="board-filter-status" role="status">{filtered().groups.length ? `${filtered().groups.length} of ${board.value.groups.length} prompts shown` : "No matching prompts"}{gateCount() ? " · Pending requests stay visible" : ""}</p>
+    </Show>
     <div ref={stage} class="canvas__stage" data-cursor={panning() ? "panning" : "pan"} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={endPan} onPointerCancel={endPan} onLostPointerCapture={endPan}>
       <div class="canvas__sizer" style={zoom() === 1 ? undefined : { "inline-size": `${size().stage * zoom()}px`, "block-size": `${size().height * zoom()}px` }}>
-        <div ref={plane} class="canvas__plane" role="region" aria-label="Board" style={zoom() === 1 ? undefined : { transform: `scale(${zoom()})`, position: "absolute", "inline-size": `${size().stage}px` }}>
+        <div ref={plane} class="canvas__plane" role="region" aria-label="Board" style={zoom() === 1 ? undefined : { transform: `scale(${zoom()})`, position: "absolute", "inline-size": `${size().stage}px` }}
+          onPointerOver={event => { if (event.pointerType === "mouse") setHover(sheetAt(event.target)) }} onPointerLeave={() => setHover(undefined)}
+          onFocusIn={event => setFocus(sheetAt(event.target))} onFocusOut={event => setFocus(sheetAt(event.relatedTarget))}>
           <Show when={board.value.olderHistory}>
             <p class="canvas__older"><button type="button" class="button button--ghost button--small" disabled={props.olderLoading} onClick={props.onLoadOlder}>{props.olderLoading ? "Loading older…" : "Load older history"}</button></p>
           </Show>
           <svg ref={connectors} class="canvas__wires" width={size().width} height={size().height} aria-hidden="true">
             <defs><marker id="canvas-arrowhead" class="canvas__arrowhead" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" /></marker></defs>
-            <For each={wires.value}>{(wire) => <WireMark wire={wire} />}</For>
+            <For each={wires.value}>{(wire) => <WireMark wire={wire} related={related().links.has(wire.id)} />}</For>
             <For each={leaving()}>{(wire) => <WireMark wire={wire} leaving={() => setLeaving((current) => current.filter((entry) => entry.id !== wire.id))} />}</For>
           </svg>
-          <For each={board.value.groups}>{(group) =>
+          <For each={filtered().groups}>{(group) =>
             <section class="canvas__group" data-group-id={group.id} data-latest={group.latest ? "" : undefined} aria-label={groupLabel(group)}>
               <For each={group.lanes}>{(lane) => <div class="canvas__lane" data-lane={lane.id}>
                 <header class="canvas__lane-head"><span>{laneLabels[lane.id]}</span><Show when={lane.id === "gate"} fallback={<Show when={lane.sheets.length > 1}><span>{lane.sheets.length}</span></Show>}><span>Action required</span></Show></header>
-                <For each={lane.sheets}>{(sheet) => <SheetView sheet={sheet} handlers={props.handlers} onKey={onKey} />}</For>
+                <For each={lane.sheets}>{(sheet) => <SheetView sheet={sheet} handlers={props.handlers} onKey={onKey} detail={detail()} explore={explore} inspect={inspect} related={related().sheets.has(sheet.id)} />}</For>
               </div>}</For>
             </section>
           }</For>
         </div>
       </div>
     </div>
-    <Show when={board.value.groups.length > 0}>
+    <Show when={inspection()}>{current => <BoardInspection keys={current().keys} trigger={current().trigger} sheets={sheets()} board={board.value} handlers={props.handlers} onClose={() => setInspection(undefined)} />}</Show>
+    <Show when={filtered().groups.length > 0}>
       <div class="canvas__dock">
         <div class="canvas__map">
           <div class="minimap__caption"><span>Minimap</span><span>{laneCount() === 1 ? "1 lane" : `${laneCount()} lanes`}</span></div>
           <nav class="minimap" data-cursor="action" aria-label="Board minimap" style={{ "inline-size": `${MINIMAP_WIDTH}px`, "block-size": `${mapHeight()}px` }} onClick={jumpMap}>
           <svg class="minimap__plan" preserveAspectRatio="none" width={MINIMAP_WIDTH} height={mapHeight()} viewBox={`0 ${mapOffset() / scale()} ${Math.max(1, size().width)} ${Math.max(1, mapHeight() / scale())}`} aria-hidden="true">
-            <Index each={[...rects()]}>{(entry) => <rect class="minimap__sheet" data-kind={entry()[0].slice(0, entry()[0].indexOf(":"))} x={entry()[1].x} y={entry()[1].y} width={entry()[1].width} height={entry()[1].height} rx="12" />}</Index>
+            <Index each={[...rects()]}>{(entry) => <rect class="minimap__sheet" data-selected={selectedIDs().has(entry()[0]) ? "" : undefined} data-kind={entry()[0].slice(0, entry()[0].indexOf(":"))} x={entry()[1].x} y={entry()[1].y} width={entry()[1].width} height={entry()[1].height} rx="12" />}</Index>
             <rect class="minimap__view" x="0" y={view().top} width={Math.max(1, size().width)} height={view().height} rx="16" />
           </svg>
           <ol class="minimap__targets">
@@ -598,6 +688,10 @@ export function CanvasView(props: {
 }
 
 export function TimelineView(props: {
+  readonly history?: TimelineHistoryState
+  readonly onHistory?: (node: TimelineNode) => void
+  readonly onLive?: () => void
+  readonly inspection?: boolean
   readonly title?: string
   readonly selectedID?: string
   readonly onInspect?: (id: string) => void
@@ -622,12 +716,14 @@ export function TimelineView(props: {
   const settle = () => {
     const target = scroller()
     if (!target) return
-    const top = timelineScrollTarget(target, following())
+    const top = timelineScrollTarget(target, following() && !props.history?.current()?.expanded && !props.inspection)
     if (top !== undefined) target.scrollTop = top
   }
   const newest = () => {
+    props.history?.reset()
+    props.onLive?.()
     setFollowing(true)
-    settle()
+    queueMicrotask(settle)
   }
   const pending = () => [...(root?.querySelectorAll<HTMLElement>(".swimlanes__decision") ?? [])]
   const reach = createPendingReach(pending, () => [graph.nodes.length, props.pending?.key])
@@ -641,7 +737,7 @@ export function TimelineView(props: {
     if (!root || !target) return
     const top = props.position()
     const track = () => setFollowing(target.scrollHeight - target.clientHeight - target.scrollTop <= 1)
-    if (top === undefined) newest()
+    if (top === undefined) settle()
     else { target.scrollTop = top; track() }
     const resize = () => {
       settle()
@@ -664,7 +760,23 @@ export function TimelineView(props: {
   })
   const visible = createDocumentVisibility()
   const live = () => timelineLive({ visible: visible(), running: graph.running, waiting: props.pending !== undefined })
-  const openEvent = (node: TimelineNode) => props.onInspect ? props.onInspect(node.id) : props.handlers.onOpen(node.unitID, `event:${node.id}`, node.messageID)
+  createEffect(on(() => props.inspection && props.selectedID, id => {
+    if (!id) return
+    setFollowing(false)
+    const reveal = () => {
+      const el = root?.querySelector<HTMLElement>(`[data-sheet-id="event:${CSS.escape(id)}"]`)
+      const target = scroller()
+      if (!target || !el) return
+      const height = target.clientHeight - (Number.parseFloat(getComputedStyle(target).paddingBottom) || 0)
+      target.scrollTop += el.getBoundingClientRect().top - target.getBoundingClientRect().top - Math.max(0, height - el.offsetHeight) / 2
+    }
+    queueMicrotask(reveal)
+    const frame = requestAnimationFrame(reveal)
+    onCleanup(() => cancelAnimationFrame(frame))
+  }))
+  const openEvent = (node: TimelineNode) => props.onInspect ? props.onInspect(node.id)
+    : props.onHistory && (props.inspection || props.history?.current()?.expanded) ? props.onHistory(node)
+      : props.handlers.onOpen(node.unitID, `event:${node.id}`, node.messageID)
   return <div ref={root} class="timeline-view" data-live={live() ? "" : undefined} data-entering={entering() ? "" : undefined} onAnimationEnd={(event) => { if (event.animationName === "sheet-rise") setEntering(false) }}>
     <div class="canvas__bar" role="group" aria-label="Timeline controls">
       <Show when={!following()}><button type="button" class="button button--ghost button--small canvas__newest" onClick={newest}><Icon name="arrow-down" size={16} />Newest prompt</button></Show>
@@ -672,6 +784,7 @@ export function TimelineView(props: {
     </div>
     <Show when={props.olderHistory}><p class="canvas__older"><button type="button" class="button button--ghost button--small" disabled={props.olderLoading} onClick={props.onLoadOlder}>{props.olderLoading ? "Loading older…" : "Load older history"}</button></p></Show>
     <Show when={props.title}><header class="timeline-view__head"><h2>{props.title}</h2><button type="button" class="button button--ghost" onClick={newest}><Icon name="arrow-down" size={14} />Follow latest</button></header></Show>
+    <Show when={props.history}>{history => <TimelineHistory lanes={graph} selectedID={props.selectedID} history={history()} onSelect={node => props.onHistory?.(node)} onLive={newest} />}</Show>
     <Show when={graph.nodes.length > 0} fallback={<p class="timeline-view__empty">No units in this Session yet.</p>}>
       <SwimlaneGraph selectedID={props.selectedID} lanes={graph} onOpen={openEvent} renderGate={props.handlers.renderGate} renderAttachments={attachments => <PromptAttachments attachments={attachments} />} />
     </Show>

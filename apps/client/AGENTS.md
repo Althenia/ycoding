@@ -24,6 +24,7 @@ It does not own protocol definitions (`apps/protocol`), the carrier (`apps/moq`)
 | `src/project.rs` | TUI and Desktop Project brief and inbox presentation, scoped to the selected group, Master, revision and active state |
 | `src/quota.rs` | Match windows to forecast evidence within one Usage dashboard publication |
 | `src/usage.rs` | Present token-reporting coverage for native Usage reports |
+| `src/atelier.rs` | Bounded tool-result components, local calculation and revision checks for prompt evidence; re-exports Schema's assistant composition decoder |
 | `src/lifecycle.rs`, `src/live_deltas.rs`, `src/recall.rs` | Folds of lifecycle and recall events and the subgroup-independent live delta overlay for rendering |
 | `src/transcript.rs` | Bounded conditional snapshot cache, whole-row/segment validation and cursor-chain revalidation for native clients |
 | `src/draft_editor.rs`, `src/editor.rs`, `src/editor_socket.rs` | Composer draft files and editor selection (`editor` and `editor_socket` build on Unix only) |
@@ -42,6 +43,7 @@ It does not own protocol definitions (`apps/protocol`), the carrier (`apps/moq`)
 - Report the observed cause through `Error` (close category, settlement, refusal type and typed `message`, or stream end). `Error::Server`'s `Display` appends a nonempty payload `message` alongside `type_name`, except that service unavailability displays its diagnosis without an invalid-request label. `Error::service_unavailable` recognizes both declared `ServiceUnavailableError` and `InvalidRequestError.kind = "unavailable"`. `Debug` omits the payload. Callers display the concrete failure; never collapse it into a generic failure.
 - Remove dead and unused code in the same change; keep `ycoding-client` clean under Clippy and `-D dead_code -D unused`.
 - The recall and lifecycle folds render what events carry. They never retrieve, rank or persist.
+- Treat composition as display data. Check selected evidence against the current Session and source before sending; never resolve model-supplied IDs as authority or substitute a different tool attempt.
 - The conditional transcript cache charges both retained segments and decoded rows. A whole-row hit reuses the validated row without decoding its segments; a valid response that exceeds the resident cache budget is returned without retaining its page.
 - Keep the connection generation rules: clones share one connection and `Client::shutdown` retires it for every clone.
 

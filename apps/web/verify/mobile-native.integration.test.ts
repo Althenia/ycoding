@@ -304,7 +304,7 @@ test("Projects and Coordination show phone detail with explicit return and prese
     await click(page, "Project")
     await until(page, `!!document.querySelector('dialog[open].project-sheet .project-sheet__phone-details')`)
     expect(await page.evaluate(`document.querySelector('dialog[open].project-sheet').innerText`)).toContain("Master of Release train")
-    for (const action of ["Project home", "Session companion", "Refresh project"]) expect(await page.evaluate(`!!${named(action)}`)).toBe(true)
+    for (const action of ["Project home", "Activity", "Refresh project"]) expect(await page.evaluate(`!!${named(action)}`)).toBe(true)
     await closeProjectSheet()
     expect(await page.evaluate(`document.activeElement?.getAttribute('aria-label')`)).toBe("Project")
     expect(await page.evaluate(`document.querySelector('.composer-resident textarea').value`)).toBe("Retain project draft")

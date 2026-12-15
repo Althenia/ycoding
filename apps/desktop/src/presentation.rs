@@ -522,8 +522,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn signal_text_and_action_contrast_hold_across_the_paper_stack() {
+    fn contrast(foreground: u32, background: u32) -> f64 {
         fn luminance(rgb: u32) -> f64 {
             let [r, g, b] = [16, 8, 0].map(|shift| {
                 let channel = f64::from((rgb >> shift) & 255u32) / 255.;
@@ -535,10 +534,19 @@ mod tests {
             });
             0.2126 * r + 0.7152 * g + 0.0722 * b
         }
-        let contrast = |foreground, background| {
-            let (a, b) = (luminance(foreground), luminance(background));
-            (a.max(b) + 0.05) / (a.min(b) + 0.05)
-        };
+        let (a, b) = (luminance(foreground), luminance(background));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn daylight_success_ink_matches_sage_and_reads_on_success_tonal() {
+        let palette = shell_palette("light", false);
+        assert_eq!(palette.success_ink, 0x245c3e);
+        assert!(contrast(palette.success_ink, palette.success_tonal) >= 4.5);
+    }
+
+    #[test]
+    fn signal_text_and_action_contrast_hold_across_the_paper_stack() {
         for palette in [DARK, LIGHT] {
             for plane in [
                 palette.canvas,

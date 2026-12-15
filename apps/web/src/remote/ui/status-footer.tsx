@@ -4,7 +4,7 @@ import { effortLabel, footerModelName, modelSpeeds } from "./composer-logic"
 import { useRemote } from "../context"
 import { footerIdentity, footerStatus, type FooterItem } from "./status-footer-model"
 import { Icon } from "../../ui/icon"
-import { teamActivityLabel } from "./team-model"
+import { activityCounts } from "./team-model"
 import "./status-footer.css"
 
 export const COMMAND_PALETTE_EVENT = "ycoding:command-palette"
@@ -55,14 +55,20 @@ export function StatusFooterTail(props: StatusFooterActions & { readonly context
   const remote = useRemote()
   const status = createMemo<ReturnType<typeof footerStatus>>((previous) => props.session === false ? footerStatus(undefined, undefined) : footerStatus(remote.state().view, remote.state().team, remote.state().selectedSessionInfo?.model, previous))
   const running = () => status().tail.filter((item) => item.key === "subagents" || item.key === "shells")
+  const activity = createMemo(() => {
+    const team = remote.state().team
+    const counts = team && activityCounts(team)
+    const say = (n?: number, partial?: boolean) => n === undefined || partial && !n ? "unreported" : `${partial ? "at least " : ""}${n}`
+    return `Activity · Active direct subagents: ${say(counts?.subagents, counts?.partialTasks)} · Running shells: ${say(counts?.shells, counts?.partialShells)}`
+  })
   return <>
     <For each={status().tail.filter((item) => item.key === "defer")}>{(item) => <Item item={item} />}</For>
     <Show when={props.onTeam} fallback={<For each={running()}>{(item) => <Item item={item} />}</For>}>{(open) =>
       <button type="button" class="status-footer__item status-footer__action app-header__team" data-key="team" aria-label="Open Team"
-        aria-description={remote.state().team === undefined ? "Activity unreported" : teamActivityLabel(remote.state().team!)}
+        aria-description={activity()} data-tooltip={activity()}
         aria-controls="session-companion-panel" aria-expanded={props.teamExpanded === true} onClick={() => open()()}>
         <Icon name="team" size={16} class="status-footer__icon" />
-        <span class="status-footer__team-label">Team</span><Show when={running().length > 0}><For each={running()}>{(item) => <span data-key={item.key}>{item.text}</span>}</For></Show>
+        <span class="status-footer__team-label">Activity</span><Show when={running().length > 0}><For each={running()}>{(item) => <span data-key={item.key}>{item.text}</span>}</For></Show>
       </button>}</Show>
     <span class="status-footer__spacer" aria-hidden="true" />
     <For each={status().meters.filter((item) => props.context || item.key !== "context")}>{(item) => <Item item={item} />}</For>

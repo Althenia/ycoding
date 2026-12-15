@@ -35,6 +35,27 @@ describe("Session activity and the processing glow (root DESIGN.md R23, R24)", (
 })
 
 describe("status footer items", () => {
+  const counts = (patch: Partial<TeamPanelData>) => footerStatus(session(), team(patch)).tail.map(item => item.text)
+
+  test("Atelier parity: the reported active count survives a one-row page and partial family shells", () => {
+    const page = { total: 14, activeTotal: 7, next: "more", tasks: [task("ses_child", "running")] }
+    const rows = [shell("one", "running"), shell("two", "exited")]
+    expect(counts({ ...page, shells: rows })).toEqual(["subagents 7", "shells 1+"])
+    expect(counts({ ...page, shells: rows, shellTruncated: false })).toEqual(["subagents 7", "shells 1"])
+    expect(counts({ ...page, shells: [] })).toEqual(["subagents 7"])
+    expect(counts({ ...page, shells: rows, shellTruncated: true })).toEqual(["subagents 7", "shells 1+"])
+    expect(counts({ ...page, activeTotal: undefined, shells: [] })).toEqual(["subagents 1+"])
+    expect(counts({ ...page, activeTotal: undefined, next: undefined, tasks: [], shells: [] })).toEqual([])
+  })
+
+  test("unknown and truncated shells are not zero; explicit zero and fully loaded empty results are", () => {
+    const empty = { activeTotal: 0, total: 0, tasks: [], shells: [] }
+    for (const shellStatus of ["loading", "error", "unsupported"] as const) expect(counts({ ...empty, shellStatus })).toEqual(["subagents 0"])
+    expect(counts({ ...empty, shellTruncated: true })).toEqual(["subagents 0"])
+    expect(counts({ ...empty, shellTruncated: false })).toEqual(["subagents 0", "shells 0"])
+    expect(counts({ ...empty, activeTotal: undefined, tasks: [task("a", "waiting"), task("b", "starting"), task("c", "completed")], total: 3 })).toEqual(["subagents 2", "shells 0"])
+  })
+
   test("streaming and draft updates keep footer items mounted while actual meter and team changes publish", () => {
     const view = session({ autonomy, status: "running" })
     const family = team()

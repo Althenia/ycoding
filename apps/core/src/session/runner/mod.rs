@@ -2712,6 +2712,9 @@ impl Local {
                 )
                 .map_err(|failure| error("prompt.unavailable", &failure.to_string()))?
             };
+            if agent::is_selectable(agent) {
+                prepared.system.push(include_str!("composition.md").into());
+            }
             let metadata_key = prepared
                 .model
                 .route

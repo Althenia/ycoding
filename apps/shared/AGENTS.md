@@ -13,7 +13,8 @@
 
 | Path | Responsibility |
 | --- | --- |
-| `package.json` | Exports `.`, `./transport`, `./wire` and `./endpoint`; no scripts and no tsconfig, so consumers typecheck it |
+| `package.json` | Exports `.`, `./transport`, `./wire`, `./atelier` and `./endpoint`; no scripts and no tsconfig, so consumers typecheck it |
+| `src/remote/atelier.ts` | Display-only composition decoder, tool-result mapping, arithmetic and evidence serialization matching the [Session contract](../../specs/session.md#connected-context); no rendering or dispatch |
 | `src/remote/index.ts` | Public surface and `remoteOperations`, the closed set of operations the relay proxies |
 | `src/remote/client.ts`, `wire.ts`, `transport.ts`, `endpoint.ts` | Connection creation, request and result codecs, transport adapters, relay endpoint paths |
 | `src/remote/http.ts`, `binary.ts`, `asset.ts`, `moq-attachment.ts` | Bulk and asset transfer, binary payloads, MoQ attachment records |
@@ -24,7 +25,7 @@
 | `src/protocol/v5/generate.ts` | The generator for both generated trees |
 | `src/protocol/public-durable-versions.json` | Public durable event versions read by `apps/web/src/remote/store.ts` and `apps/runtime/tests/session_log_events/expectations.ts` |
 | `src/client/lifecycle.ts`, `src/protocol/provider-choices.ts` | Hand-written types and the built-in provider list |
-| `test/` | Package tests |
+| `test/` | Package tests. `atelier.test.ts` also compares the Web and Desktop design contracts for [R31](../../DESIGN.md#rules). Keep this check test-only; neither client imports the other's presentation code. |
 
 ## Rules
 
@@ -49,7 +50,7 @@
 Run from the repository root:
 
 ```sh
-bun test --cwd apps/shared ./test/session-prompt.test.ts
+bun test --cwd apps/shared ./test/session-prompt.test.ts ./test/atelier.test.ts
 bun test --cwd apps/shared ./test/connection-pacing.test.ts
 bun test --cwd apps/web src/remote/wire.test.ts src/remote/endpoint.test.ts
 bun test --cwd infra/cloudflare test/relay-moq.test.ts test/moq-attachment-wire.test.ts

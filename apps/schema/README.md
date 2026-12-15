@@ -13,6 +13,18 @@ public Schema. The v5 browser result follows the same field set.
 
 This codec does not define Protobuf presence, finite-number field constraints, or stricter identifier/path rules. Apply those contracts at their owning boundary. Do not decode unrestricted domain JSON through `serde_json::Value` or convert strings or keys lossily. Optional field absence is represented by an absent object entry, distinct from `JsonValue::Null`.
 
+## Assistant UI composition
+
+`atelier::composition` reads assistant Markdown. A line of three backticks followed immediately by `ycoding-ui` opens a block. A line of just three backticks closes it. LF and CRLF work; examples inside other backtick or tilde fences do not count. Each nonblank line is a complete JSON object. This is a display projection, not a new message or event payload. The assistant text remains intact. Component IDs identify only items within that text; never use them to resolve evidence or run a tool.
+
+`Component::decode` accepts only `v: 1`, `id`, `kind`, `title` and `text` plus the fields required by the kind. IDs are unique, case-sensitive and match `[A-Za-z0-9._-]{1,64}`. Titles must be nonblank and at most 160 UTF-8 bytes. Text is 1–8192 bytes. Strings reject lone surrogates, C0, DEL, C1 and bidi controls, except that text may contain CR, LF and tab. No fields are interpreted as actions.
+
+- `code`, `diff`, `tool`, `test` and `terminal` take no extra fields.
+- `table`, `chart`, `diagram` and `artifact` require `columns` (1–8 nonempty strings, each at most 80 bytes) and `rows` (1–64 arrays of matching width, string cells at most 256 bytes). Charts and diagrams require two columns and nonempty cells. A chart's second cell in every row must be a finite decimal.
+- Only `artifact` requires `operation` (`add`, `subtract`, `multiply` or `divide`). The last cell of its first row must be a finite decimal. Decimal syntax is `-?[0-9]+(\.[0-9]+)?`.
+
+Across blocks, at most 16 nonblank records and 64 KiB of content lines (excluding line endings) are considered. The per-line limit is 16 KiB. A depth check before JSON parsing permits the record object and two levels of arrays. Assistant text over 256 KiB is not parsed. An unfinished block reports a partial composition while keeping complete valid records. Invalid records, duplicate IDs after the first accepted occurrence and unsupported versions or kinds are omitted with an issue; a closed empty block also reports an issue.
+
 ## Parity fixtures and checks
 
 Regenerate the deterministic input corpus and independently Bun-produced expected serializations from the repository root:

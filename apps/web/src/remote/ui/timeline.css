@@ -1,5 +1,18 @@
 .timeline-view { display:flex; flex-direction:column; min-inline-size:0; }
 .timeline-view .canvas__older { min-block-size:var(--yc-timeline-h); }
+.timeline-history { min-inline-size:0; padding-block-start:var(--yc-space-2); }
+.timeline-history__actions, .timeline-history__filters { display:flex; flex-wrap:wrap; align-items:center; gap:var(--yc-space-1); }
+.timeline-history__actions { justify-content:space-between; }
+.timeline-history .button { min-block-size:var(--yc-hit-min); max-inline-size:100%; white-space:normal; overflow-wrap:anywhere; line-height:var(--yc-leading-sm); }
+.timeline-history .button[aria-expanded="true"], .timeline-history .button[aria-pressed="true"] { color:var(--yc-accent-ink); text-decoration:underline; text-underline-offset:var(--yc-space-1); }
+.timeline-history button:focus-visible { outline:none; box-shadow:var(--yc-focus-glow); }
+.timeline-history__sheet { display:grid; grid-template-columns:minmax(0,1fr); gap:var(--yc-space-3); margin-block-start:var(--yc-space-2); padding:var(--yc-space-4); background:var(--yc-plane-sheet); border-radius:var(--yc-radius-sheet); box-shadow:var(--yc-elevation-raised); }
+.timeline-history__range { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr)); gap:var(--yc-space-3); }
+.timeline-history__range > div { min-inline-size:0; }
+.timeline-history__label { display:block; margin-block-end:var(--yc-space-1); color:var(--yc-ink-secondary); font:var(--yc-weight-semibold) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); letter-spacing:var(--yc-tracking-wide); text-transform:uppercase; }
+.timeline-history__sheet p { margin:0; color:var(--yc-ink-secondary); font:var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); font-variant-numeric:tabular-nums; }
+.timeline-options .custom-select__option-body { overflow-wrap:anywhere; white-space:normal; }
+@media (forced-colors:active) { .timeline-history button:focus-visible { outline:2px solid Highlight; } }
 @keyframes timeline-breathe { 50% { opacity:.62; box-shadow:0 0 4px color-mix(in srgb, var(--yc-danger-graphic) 30%, transparent); } }
 .swimlanes { --swim-time:4.5rem; position:relative; display:grid; grid-template-columns:var(--swim-time) var(--graph-width) minmax(0, 1fr); inline-size:min(100%, 62rem); margin-inline:auto; padding:var(--yc-space-6) var(--yc-gutter) var(--yc-space-10); }
 .swimlanes__graph { position:absolute; grid-column:2; grid-row:1; inset-block-start:0; inset-inline-start:0; overflow:visible; pointer-events:none; }

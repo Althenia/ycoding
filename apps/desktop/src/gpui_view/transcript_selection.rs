@@ -493,6 +493,9 @@ impl Model {
 
 #[derive(Clone)]
 pub struct TranscriptUi {
+    pub(super) studio: super::composition::Studio,
+    pub(super) open_tools: Rc<RefCell<std::collections::HashSet<String>>>,
+    pub(crate) inspect: Option<Rc<dyn Fn(String)>>,
     pub(crate) previews: Rc<RefCell<ManagedImages>>,
     scroll: ScrollHandle,
     model: Rc<RefCell<Model>>,
@@ -515,6 +518,9 @@ impl Default for TranscriptUi {
 impl TranscriptUi {
     pub fn new(scroll: ScrollHandle) -> Self {
         Self {
+            inspect: None,
+            studio: Default::default(),
+            open_tools: Rc::default(),
             previews: Rc::default(),
             scroll,
             model: Rc::default(),
@@ -525,6 +531,15 @@ impl TranscriptUi {
 
     pub(crate) fn revealed(&self) -> Rc<RefCell<std::collections::HashSet<SharedString>>> {
         self.revealed.clone()
+    }
+
+    pub(crate) fn reset_reading(&self) {
+        self.studio.clear();
+        self.open_tools.borrow_mut().clear();
+    }
+
+    pub(crate) fn dismiss_workspace(&self) {
+        self.studio.dismiss();
     }
 
     pub(crate) fn begin(&self, directory: Option<&str>, selection: u32) {
@@ -547,6 +562,22 @@ impl TranscriptUi {
 
     pub fn selected_markdown(&self) -> Option<String> {
         self.model.borrow().selected_markdown()
+    }
+
+    #[cfg(feature = "visual-fixture")]
+    pub(crate) fn rendered_prompt(&self, id: &str) -> Vec<String> {
+        let model = self.model.borrow();
+        let prefix = format!("{id}/");
+        let mut segments: Vec<_> = model
+            .segments
+            .values()
+            .filter(|segment| segment.group.starts_with(&prefix))
+            .collect();
+        segments.sort_by_key(|segment| segment.ordinal);
+        segments
+            .into_iter()
+            .map(|segment| segment.text.to_string())
+            .collect()
     }
 
     pub fn select_all(&self) {

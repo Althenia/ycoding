@@ -1449,6 +1449,11 @@ pub struct ToolError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MessagePart {
     Text(String),
+    Reply {
+        text: String,
+        completed: Option<u64>,
+        failed: bool,
+    },
     Reasoning(ReasoningPart),
     Tool {
         id: String,

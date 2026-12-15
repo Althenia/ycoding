@@ -39,6 +39,8 @@ verified: []
 
 The YCoding AI component owns provider request lowering, response normalization, cache controls, and usage.[^arch-doc]
 
+For selectable agents, provider-independent composition guidance belongs to the stable system instructions. A `ycoding-ui` block remains ordinary assistant text; changing a local calculation does not call a model or issue a tool request.[^runtime-doc]
+
 Every model call leaves the YCoding runner through one `services.executor.stream(request)` call per physical attempt.[^arch-doc]
 
 A YCoding Step is one logical LLM request; safe retries without dispatched tools reuse its logical request ID, a tool-result continuation starts a new logical request, `x-should-retry: false` stops automatic retry immediately, and downstream agent routes (`claude-agent`, `antigravity-acp`) are never automatically replayed after streaming begins.[^runtime-doc]

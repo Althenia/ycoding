@@ -7,7 +7,7 @@
 **A terminal-first coding agent that runs on your own machine.** One local runtime owns your Sessions, your repository access, your tools and every model request. The terminal, the macOS app and the browser are clients of that runtime.
 
 <p align="center">
-  <img src="./assets/showcase/ycoding-showcase.png" alt="YCoding Atelier on four screens: terminal Board, native macOS Board, web Focus with the processing glow, and Focus on a phone" width="900">
+  <img src="./assets/showcase/ycoding-showcase.png" alt="YCoding: one local runtime, four ways in. Overlapping captures show the Terminal and macOS Boards, plus web and phone Focus with glowing composers." width="900">
 </p>
 
 ## Principles
@@ -62,6 +62,10 @@ Desktop starts its own private runtime or attaches to the shared one. Use **Sett
 
 > [!WARNING]
 > While a machine's remote connection is on, the signed-in owner can reach every existing and future Session on that machine. Connect only machines and accounts you trust.
+
+### Compare two test runs
+
+In Web or Desktop, choose a failed check on the Board. Inspect its output and linked changes in Focus, then locate the same attempt in Timeline. Compare it with a prior success and attach both to your draft. You can remove either reference and edit your question before pressing **Send**. Inspecting the results never reruns the test.
 
 ### Give a Project ongoing work
 

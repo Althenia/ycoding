@@ -9,6 +9,7 @@ import { noResend } from "./transport-fence"
 import { pacedFlowTimeoutMs, startRelayDouble, waitFor, type RelayHandlerOutcome, type RelayHandlerResult } from "./relay-double"
 import { createRemoteStoreClock } from "./remote-store-clock"
 import { createRemoteQueries } from "../src/remote/queries"
+import { footerStatus } from "../src/remote/ui/status-footer-model"
 import type { RelayRequestView } from "../src/remote/wire-views"
 
 const task = (sessionID: string, parentID = "ses_a", state = "running") => ({
@@ -37,6 +38,23 @@ async function setup(handler: (operation: string, sessionID?: string, cursor?: u
 }
 
 describe("remote team facts", () => {
+  test("Atelier parity: the selected family's footer shows seven active, not one loaded", async () => {
+    const h = await setup(() => ({ ok: true, value: { data: [task("ses_child")], summary: { total: 14, active: 7, running: 7, waiting: 0 }, cursor: { next: "more" } } }), undefined,
+      request => request.operation === "session.team.shell.list" ? { ok: true, value: { data: [
+        { id: "sh_one", ownerID: "ses_a", command: "bun test", status: "running", startedAt: 1 },
+        { id: "sh_two", ownerID: "ses_a", command: "bun check", status: "exited", startedAt: 2 },
+      ], truncated: true } } : "default")
+    try {
+      h.store.watchTeam(true)
+      await h.store.selectSession("ses_a")
+      await waitFor(() => h.store.state().team?.status === "ready" && h.store.state().team?.shellStatus === "ready")
+      const state = h.store.state()
+      expect(state.team).toMatchObject({ total: 14, activeTotal: 7, next: "more", shellTruncated: true })
+      expect(state.team?.tasks).toHaveLength(1)
+      expect(footerStatus(state.view, state.team).tail.filter(item => item.key !== "defer").map(item => item.text)).toEqual(["subagents 7", "shells 1+"])
+    } finally { await h.stop() }
+  })
+
   test("discovering a grandchild never installs it in the root's controlled Team or sends a root-owned mutation", async () => {
     const h = await setup((_operation, ownerID) => ({ ok: true, value: { data: ownerID === "ses_child" ? [{ ...task("ses_grandchild", "ses_child", "waiting"), question: { id: "qst_nested", text: "Proceed?", time: 2 } }] : [task("ses_child")], summary: { total: 1, active: 1, running: ownerID === "ses_child" ? 0 : 1, waiting: ownerID === "ses_child" ? 1 : 0 }, cursor: {} } }))
     try {

@@ -154,11 +154,16 @@ test("a completed background shell tool polls its running and exited shell state
   const page = await browser.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&presentation=conversation&backgroundShellLifecycle`)
-    for (let attempt = 0; attempt < 100 && !await page.evaluate(`[...document.querySelectorAll('.transcript-tool__toggle')].some((button) => button.textContent.includes('bun test --watch'))`); attempt += 1) await Bun.sleep(25)
-    await page.evaluate(`[...document.querySelectorAll('.transcript-tool__toggle')].find((button) => button.textContent.includes('bun test --watch')).click()`)
-    for (let attempt = 0; attempt < 200 && !await page.evaluate(`document.querySelector('.transcript-tool__body .transcript-shell-output')?.textContent.includes('final-output') ?? false`); attempt += 1) await Bun.sleep(25)
-    expect(await page.evaluate(`document.querySelector('.transcript-tool__body .transcript-shell-output')?.textContent ?? ''`)).toContain("running-output")
-    expect(await page.evaluate(`document.querySelector('.transcript-tool__body .transcript-shell-output')?.textContent ?? ''`)).toContain("final-output")
+    const watch = `document.querySelector('.transcript-tool[data-call-id="call_watch"]')`
+    const toggle = `${watch}.querySelector('.transcript-tool__toggle')`
+    const output = `${watch}.querySelector('.transcript-tool__body .transcript-shell-output')?.textContent ?? ''`
+    for (let attempt = 0; attempt < 100 && !await page.evaluate(`!!${watch}?.querySelector('.transcript-tool__toggle')`); attempt += 1) await Bun.sleep(25)
+    expect(await page.evaluate(`${toggle}.querySelector('.transcript-tool__name').textContent`)).toBe("bun test")
+    expect(await page.evaluate(`${toggle}.outerHTML`)).not.toContain("--watch")
+    await page.evaluate(`${toggle}.click()`)
+    for (let attempt = 0; attempt < 200 && !await page.evaluate(`(${output}).includes('final-output')`); attempt += 1) await Bun.sleep(25)
+    expect(await page.evaluate(output)).toContain("running-output")
+    expect(await page.evaluate(output)).toContain("final-output")
   } finally { await page.close() }
 }, 15_000)
 

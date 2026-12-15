@@ -106,15 +106,27 @@ export function pinAction(task: TeamSubagent) {
   return { pinned, action: pinned ? "unpin" : "pin", label: `${pinned ? "Unpin" : "Pin"} ${task.description}`, title: pinned ? "Unpin" : "Pin" }
 }
 
-export function teamActiveCount(data: Pick<TeamPanelData, "status" | "activeTotal" | "tasks" | "shells" | "shellStatus">): number | undefined {
-  if (data.status !== "ready" || data.shellStatus !== "ready") return undefined
-  return (data.activeTotal ?? data.tasks.filter((entry) => isActiveSubagent(entry.state)).length) + data.shells.filter((shell) => shell.status === "running").length
+type ActivityData = Pick<TeamPanelData, "status" | "total" | "activeTotal" | "tasks" | "shells" | "shellStatus" | "next" | "shellTruncated">
+
+export function activityCounts(data: ActivityData) {
+  const more = data.next !== undefined || data.total !== undefined && data.tasks.length < data.total
+  const partialTasks = data.activeTotal === undefined && more
+  const partialShells = data.shellTruncated ?? more
+  const subagents = data.status === "ready" ? data.activeTotal ?? data.tasks.filter(task => isActiveSubagent(task.state)).length : undefined
+  const shells = data.shellStatus === "ready" ? data.shells.filter(shell => shell.status === "running").length : undefined
+  const partial = partialTasks || partialShells
+  const total = subagents === undefined || shells === undefined ? undefined : subagents + shells
+  return { subagents, shells, partialTasks, partialShells, partial, total: partial && total === 0 ? undefined : total }
 }
 
-export function teamActivityLabel(data: Pick<TeamPanelData, "status" | "activeTotal" | "tasks" | "shells" | "shellStatus" | "next" | "shellTruncated">): string {
-  const count = teamActiveCount(data)
-  if (count === undefined) return "Activity unreported"
-  return `${data.shellTruncated || data.activeTotal === undefined && data.next !== undefined ? "At least " : ""}${count} active`
+export function teamActiveCount(data: ActivityData): number | undefined {
+  return activityCounts(data).total
+}
+
+export function teamActivityLabel(data: ActivityData): string {
+  const counts = activityCounts(data)
+  if (counts.total === undefined) return "Activity unreported"
+  return `${counts.partial ? "At least " : ""}${counts.total} active`
 }
 
 export function runningExecution(data: Pick<TeamPanelData, "status" | "tasks" | "shellStatus" | "shells" | "next" | "shellTruncated">) {

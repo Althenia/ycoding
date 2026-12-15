@@ -1,5 +1,7 @@
 import { For, Show, createContext, createMemo, createSignal, onCleanup, useContext, type JSX } from "solid-js"
 import { marked, type Token, type Tokens } from "marked"
+import { composition, type Composition } from "@ycoding-ai/remote/atelier"
+import { NativeComposition, type AnswerOrigin } from "./native-composition"
 import { Icon } from "../../ui/icon"
 import { copyText } from "./clipboard"
 import { copySources } from "./transcript-copy"
@@ -212,7 +214,7 @@ function MarkdownTable(props: { readonly table: () => Tokens.Table | undefined }
   )
 }
 
-function Blocks(props: { readonly tokens: readonly Token[] }): JSX.Element {
+function Blocks(props: { readonly tokens: readonly Token[]; readonly assistant?: AnswerOrigin; readonly components?: ReadonlyMap<Token, Composition> }): JSX.Element {
   return <For each={props.tokens.map(tokenKey)}>{(key) => {
     const current = () => props.tokens[Number(key.slice(0, key.indexOf(":")))]!
     const token = current()
@@ -242,7 +244,10 @@ function Blocks(props: { readonly tokens: readonly Token[] }): JSX.Element {
     }
     if (token.type === "code") {
       const language = () => { const value = current(); return value.type === "code" ? value.lang : undefined }
-      return <FencedCode text={text()} language={language()} />
+      const record = () => props.components?.get(current())
+      return <Show when={record()} fallback={<FencedCode text={text()} language={language()} />}>{value =>
+        <NativeComposition value={value()} origin={props.assistant!}><FencedCode text={text()} language={language()} /></NativeComposition>}
+      </Show>
     }
     return <p>{current().raw}</p>
   }}</For>
@@ -291,7 +296,21 @@ function FencedCode(props: { readonly text: string; readonly language?: string }
   </div>
 }
 
-export function Markdown(props: { readonly text: string }): JSX.Element {
+export function Markdown(props: { readonly text: string; readonly assistant?: AnswerOrigin }): JSX.Element {
   const tokens = createMemo<readonly Token[]>((previous = []) => marked.lexer(props.text).map((token, index) => previous[index]?.raw === token.raw ? previous[index] : token))
-  return <div class="transcript-md"><Blocks tokens={tokens()} /></div>
+  const components = createMemo(() => {
+    if (!props.assistant || !props.text.includes("```ycoding-ui")) return undefined
+    const result = composition(props.text)
+    const remaining = new Map(result.components.map(item => [item.id, item]))
+    const blocks = new Map<Token, Composition>()
+    for (const token of tokens()) {
+      if (token.type !== "code" || token.lang !== "ycoding-ui" || !token.raw.startsWith("```ycoding-ui")) continue
+      const block = composition(token.raw)
+      const accepted = block.components.filter(item => remaining.delete(item.id))
+      const issue = block.issue ?? (accepted.length !== block.components.length ? result.issue : undefined)
+      if (accepted.length || issue) blocks.set(token, { components: accepted, issue })
+    }
+    return blocks
+  })
+  return <div class="transcript-md"><Blocks tokens={tokens()} assistant={props.assistant} components={components()} /></div>
 }

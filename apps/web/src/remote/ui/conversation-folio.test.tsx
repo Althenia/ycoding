@@ -1,11 +1,15 @@
 import { expect, test } from "bun:test"
+import { evidencePrompt } from "@ycoding-ai/remote/atelier"
 import type { JSX } from "solid-js"
 import { renderToString } from "solid-js/web"
 import { RemoteProvider } from "../context"
 import { createRemoteHttp } from "../http"
-import { applySessionEvent, createSessionView, type PendingRequestView, type RemoteMessageView } from "../projection"
+import { applySessionEvent, createSessionView, readMessageList, type PendingRequestView, type RemoteMessageView } from "../projection"
 import { createRemoteStore, type MutationToast, type PendingMutation } from "../store"
 import { declarationsWhere, readStylesheet } from "../../styles/css-rules"
+import { messageCopyText, pendingTrayItems, userMessageDisplay } from "../view-model"
+import { transcriptContextMessages } from "./shell-model"
+import { promptPreview } from "./transcript-rail"
 import { MiniComposer } from "./composer"
 import { MessageRow, RequestCard, TranscriptActivityRow } from "./conversation"
 import { ToastLayer } from "./notifications"
@@ -118,6 +122,52 @@ test("a user prompt is a capsule followed by a static status receipt and carries
   expect(html).toContain('role="status" aria-label="Read by YCoding"')
   expect(html.indexOf("transcript-message__bubble")).toBeLessThan(html.indexOf("transcript-message__receipt"))
   expect(labels(html)).toContain("Read by YCoding")
+})
+
+const read = { sessionID: "ses_a", messageID: "msg_read", eventID: "tool:read", label: "Read file", source: "private source", excerpt: "src/selection.ts\nreturn rows[index]" }
+
+test("the sent file reference and comparison are readable literal evidence, not prompt markup or wire JSON", async () => {
+  const draft = "Explain **this change**."
+  const refs = [read, { ...read, eventID: "tool:check", label: "Run tests · exit 1", excerpt: "@row $value `key` [open](https://example.invalid) <script>ignored</script>" }]
+  const text = (await evidencePrompt("ses_a", draft, refs, refs))!
+  const message = readMessageList({ data: [{ type: "user", id: user.id, text, time: { created: 1, consumed: 2 } }] })[0]!
+  const html = render(() => <MessageRow message={() => message} />)
+  expect(html).not.toMatch(/sessionID|messageID|eventID|revision|private source|msg_read|tool:read/)
+  expect(html).toContain("<strong>this change</strong>")
+  expect(html).toMatch(/Read file[\s\S]*src\/selection\.ts\nreturn rows\[index\][\s\S]*Run tests · exit 1/)
+  expect(html).toContain("@row $value `key` [open](https://example.invalid) &lt;script")
+  expect(html).not.toMatch(/<script|<iframe|<a\b|href=|data-component=/)
+  expect(html).toContain('aria-label="Read by YCoding"')
+  expect(messageCopyText(message)).toBe(text)
+  expect(text).toContain('"eventID":"tool:read"')
+})
+
+test("queue, context, rail and held send previews show the question, not serialized evidence", async () => {
+  const text = (await evidencePrompt("ses_a", "Why?", [read], [read]))!
+  const message = { ...user, kind: "user", text, state: "pending", delivery: "queue" } as const
+  expect(pendingTrayItems([message])).toEqual([{ id: user.id, text: "Why?" }])
+  expect(transcriptContextMessages([message])[0]?.summary).toBe("Why?")
+  expect(promptPreview(text)).toBe("Why?")
+  const held: PendingMutation = { id: user.id, sessionID: "ses_a", operation: "session.prompt", kind: "prompt", label: "Prompt", state: "failed", phase: "preparing", input: { text } }
+  const html = render(() => <MiniComposer target={{ sessionID: "ses_a" }} text="Newer draft" onText={() => {}} onSubmit={() => {}} />, false, [held])
+  expect(html).toContain("Why?")
+  expect(html).toContain("Newer draft")
+  expect(html).not.toContain("sessionID")
+  expect(held.input.text).toBe(text)
+})
+
+test("only complete bounded recorded context is presented separately from ordinary text and image markers", async () => {
+  const file = { ...read, excerpt: "[Image 1]" }
+  const text = (await evidencePrompt("ses_a", "Look [Image 1] here", [file], [file]))!
+  const image = { name: "sample.png", mime: "image/png", bytes: 100, digest: "a".repeat(64) }
+  expect(userMessageDisplay({ text, attachments: [image] }).text).toBe("Look here")
+  const data = text.slice(text.lastIndexOf("\n") + 1)
+  const entry = data.slice(1, -1)
+  for (const input of [data, text + "\nAnother note", text.slice(0, -1), text.replace(data, "[]"), text.replace(data, `[${entry},${entry}]`),
+    text.replace(data, `[${entry},${entry.replace("ses_a", "ses_b").replace("tool:read", "other")}]`), text.replace(/"revision":"\w+"/, '"revision":"short"'),
+    text.replace('"excerpt":', '"extra":1,"excerpt":'), text.replace('"[Image 1]"', JSON.stringify("界".repeat(683))), text.replace('"label":"Read file"', '"label":null')]) {
+    expect(userMessageDisplay({ text: input }).text).toBe(input)
+  }
 })
 
 test("a continued assistant segment carries no second head, and the turn keeps one metadata line", () => {

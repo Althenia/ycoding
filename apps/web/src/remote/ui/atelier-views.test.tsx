@@ -44,6 +44,25 @@ const board = (mode: "board" | "timeline") => withRemote(() => {
     decisions={[]} renderDecision={() => null} onOpenUnit={() => {}} onOpenSession={() => {}} onOpenTeam={() => {}} onReturned={() => {}} />
 })
 
+test("a failed check beside a successful retry has its own inspection target on the Board", () => {
+  const html = withRemote(() => {
+    const atelier = createAtelierView(() => false, null)
+    const reader = createReadingRoom(atelier, () => true, () => false)
+    return <SessionBoard reader={reader} mode="board" sessionID="ses_a" zoom={1} onZoom={() => {}} scrollTop={() => undefined}
+      decisions={[]} renderDecision={() => null} onOpenUnit={() => {}} onOpenSession={() => {}} onOpenTeam={() => {}} onReturned={() => {}} />
+  }, { activeDeviceID: "machine", view: { ...createSessionView("ses_a"), messages: [
+    { kind: "user", id: "p", text: "Check selection", state: "consumed", created: 1 },
+    { kind: "assistant", id: "a", created: 2, completed: 8, parts: [
+      { kind: "tool", name: "shell", callID: "first", status: "completed", input: { command: "bun test selection.test.ts" }, structured: { exit: 1 }, content: [], started: 3, completed: 4 },
+      { kind: "tool", name: "shell", callID: "retry", status: "completed", input: { command: "bun test selection.test.ts" }, structured: { exit: 0 }, content: [], started: 5, completed: 6 },
+    ] },
+  ] } })
+  expect(html).toContain("exit 1")
+  expect(html).toContain("exit 0")
+  expect(html.match(/data-attempt="[^"]+"/g)).toEqual(['data-attempt="tool:first"', 'data-attempt="tool:retry"'])
+  expect(html).not.toContain("selection.test.ts")
+})
+
 test("Reading Room exposes only closed view-specific panels and one phone disclosure without mounting either pane", () => {
   const render = (mode: "focus" | "timeline", phone: boolean) => withRemote(() => {
     const atelier = createAtelierView(() => phone, null)

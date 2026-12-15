@@ -1,3 +1,4 @@
+import { commandPreview } from "@ycoding-ai/remote/atelier"
 import { formatPartDuration, toolElapsed, toolTone, type AssistantPart, type RemoteMessageView } from "../projection"
 import { toolDisplayName } from "../presentation/tool-display"
 import { attachedUnitTasks, type BoardChanges, type BoardGate, type BoardTask } from "./board-model"
@@ -37,6 +38,31 @@ export type TimelineLane = {
 
 export type Swimlanes = { readonly nodes: readonly TimelineNode[]; readonly lanes: readonly TimelineLane[]; readonly running: boolean }
 
+export type TimelineRange = {
+  readonly from: string
+  readonly through: string
+  readonly filter: "all" | "checks" | "failed" | "changes"
+}
+
+export const historyKey = (node: TimelineNode) => JSON.stringify([node.id, node.messageID, node.sessionID])
+
+export function historyMatches(nodes: readonly TimelineNode[], range: TimelineRange): { readonly events: readonly TimelineNode[]; readonly error?: string } {
+  const keys = nodes.map(historyKey)
+  const from = keys.indexOf(range.from)
+  const through = keys.indexOf(range.through)
+  if (from < 0 || through < 0) return { events: [], error: "Range unavailable. Choose another endpoint or return to live." }
+  if (from > through) return { events: [], error: "Choose a start at or before the end." }
+  if (new Set(nodes.map(node => node.id)).size !== nodes.length) return { events: [], error: "Duplicate event IDs. History cannot identify a single record." }
+  const events = nodes.slice(from, through + 1).filter(node => {
+    if (node.kind === "gate") return false
+    if (range.filter === "failed") return node.state === "failed"
+    if (range.filter === "checks") return node.check
+    if (range.filter === "changes") return node.kind === "artifact"
+    return true
+  })
+  return { events }
+}
+
 export type SwimlaneInput = {
   readonly units: readonly PromptUnit[]
   readonly messages: readonly RemoteMessageView[]
@@ -61,21 +87,22 @@ const firstLine = (text: string) => {
   return line.length > 110 ? `${line.slice(0, 107)}…` : line
 }
 
-function shellAction(command: string) {
-  const start = command.trimStart()
-  if (/^(?:(?:cargo|go|bun|npm|yarn|pnpm)\s+(?:run\s+)?test|pytest|vitest|jest)(?:\s|$)/.test(start)) return "Run tests"
-  if (/^(?:cargo|go|bun|npm|yarn|pnpm)\s+(?:run\s+)?build(?:\s|$)/.test(start)) return "Build project"
-  if (/^git\s+status(?:\s|$)/.test(start)) return "Check working tree"
-  if (/^git\s+diff(?:\s|$)/.test(start)) return "Compare changes"
-  if (/^(?:cat|head|tail|sed|less)(?:\s|$)/.test(start)) return "Inspect files"
-  if (/^(?:rg|grep|find|ls)(?:\s|$)/.test(start)) return "Search files"
+function shellAction(command?: string) {
+  const preview = commandPreview(command)
+  if (!preview) return "Run command"
+  if (preview.endsWith(" test") || ["pytest", "vitest", "jest"].includes(preview)) return "Run tests"
+  if (preview.endsWith(" build")) return "Build project"
+  if (preview === "git status") return "Check working tree"
+  if (preview === "git diff") return "Compare changes"
+  if (["cat", "head", "tail", "sed", "less"].includes(preview)) return "Inspect files"
+  if (["rg", "grep", "find", "ls"].includes(preview)) return "Search files"
   return "Run command"
 }
 
 function toolAction(part: ToolPart) {
   switch (part.name.toLowerCase()) {
     case "bash":
-    case "shell": return shellAction(field(part, "command") ?? "")
+    case "shell": return shellAction(field(part, "command") ?? field(part, "commandPreview"))
     case "edit": return "Edit file"
     case "write": return "Write file"
     case "patch":
@@ -90,7 +117,7 @@ function shellOutcome(duration: string | undefined, exit: unknown, timeout = fal
   return { summary, failed: timeout || memoryLimit || code !== undefined && code !== 0 }
 }
 
-function rawEvents(input: SwimlaneInput, messages: readonly RemoteMessageView[]): readonly Raw[] {
+function rawEvents(input: SwimlaneInput, messages: readonly RemoteMessageView[], running: boolean): readonly Raw[] {
   return messages.flatMap((message): readonly Raw[] => {
     const artifacts = input.changes.filter((change) => change.placementMessageID === message.id).map((change, index): Raw => {
       const additions = change.files.reduce((sum, file) => sum + file.additions, 0)
@@ -105,8 +132,9 @@ function rawEvents(input: SwimlaneInput, messages: readonly RemoteMessageView[])
       return [{ id: `shell:${message.id}`, kind: "tool", label, check: label === "Run tests", summary: outcome.summary, state: failed ? "failed" : message.status === "running" ? "running" : "done", messageID: message.id, time: message.created }, ...artifacts]
     }
     if (message.kind !== "assistant") return artifacts
+    const replyState = message.error !== undefined ? "failed" : running && message.completed === undefined ? "running" : "done"
     const parts = message.parts.flatMap((part): readonly Raw[] => {
-      if (part.kind === "text") return part.text.trim() === "" ? [] : [{ id: `reply:${message.id}:${part.ordinal}`, kind: "reply", label: message.agent ?? "Reply", summary: firstLine(part.text), state: "done", messageID: message.id, ...(message.completed === undefined ? {} : { time: message.completed }) }]
+      if (part.kind === "text") return part.text.trim() === "" ? [] : [{ id: `reply:${message.id}:${part.ordinal}`, kind: "reply", label: message.agent ?? "Reply", summary: firstLine(part.text), state: replyState, messageID: message.id, ...(message.completed === undefined ? {} : { time: message.completed }) }]
       if (part.kind !== "tool" || isProcessPart(part)) return []
       const child = childOf(part)
       if (child === undefined) {
@@ -126,6 +154,9 @@ function rawEvents(input: SwimlaneInput, messages: readonly RemoteMessageView[])
       const settled = state === "done" || state === "failed"
       return settled ? [fork, { id: `merge:${part.callID}`, kind: "merge", label: state === "failed" ? `${agent} failed` : `${agent} returned`, ...(description === undefined ? {} : { summary: description }), state, messageID: message.id, sessionID: child, child, ...(part.completed === undefined ? {} : { time: part.completed }) }] : [fork]
     })
+    if (message.error !== undefined && !parts.some(part => part.kind === "reply")) {
+      parts.push({ id: `reply:${message.id}:error`, kind: "reply", label: message.agent ?? "Reply", summary: "Response failed", state: "failed", messageID: message.id, time: message.completed })
+    }
     return [...parts, ...artifacts]
   })
 }
@@ -166,7 +197,7 @@ export function swimlanes(input: SwimlaneInput): Swimlanes {
         : [fork]
     })
     let time = 0
-    const ordered = [...attached, ...rawEvents(input, messages)].map((event) => {
+    const ordered = [...attached, ...rawEvents(input, messages, unit.status === "running")].map((event) => {
       time = event.time ?? time
       return { event, time }
     }).toSorted((left, right) => left.time - right.time)

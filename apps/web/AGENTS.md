@@ -16,6 +16,20 @@ Keep keyboard focus and the visible action anchored during Home refreshes. A nat
 
 ## Browser integration verification
 
+### Connected evidence and native composition
+
+`src/remote/ui/reading-room.tsx` owns the selected Session's Board exploration, Timeline history and evidence context. `evidence-model.ts` joins a Timeline event to its exact message and tool call, with captured files attributed to the message only. The Board's terminal rows open that attempt in Focus. Locate in Timeline keeps the same event. Use shared `commandPreview` for display only. Compare prior success requires an earlier matching full command and working directory with a confirmed zero exit. Attach both adds removable references, not text or a pending prompt. Explicit Send checks the resident revisions again with `evidencePrompt` before sending through the existing composer. The client does not replay the command. Stale items remain visible for removal.
+
+`src/remote/view-model.ts` separates only the complete terminal [recorded context](../../specs/session.md#connected-context) from a user prompt for display. Render labels and excerpts as untrusted text, not Markdown. Keep the original for delivery, copy, edit, retry and revision checks. Check the sent bubble and previews with `bun test --cwd apps/web ./src/remote/ui/conversation-folio.test.tsx ./src/remote/ui/evidence-model.test.ts`.
+
+`src/remote/ui/native-composition.tsx` renders assistant components from the shared `@ycoding-ai/remote/atelier` decoder. Keep the renderer separate from recorded tool results and the existing sandboxed artifact viewer. Only the shared `calculate` function evaluates local parameters. Keep malformed or partial component source readable and never turn text into an action.
+
+Run `bun test --cwd apps/web ./src/remote/ui/evidence-model.test.ts ./src/remote/ui/evidence-source.test.tsx ./src/remote/ui/atelier-data.test.tsx ./src/remote/ui/native-composition.test.tsx ./src/remote/ui/atelier-views.test.tsx ./src/remote/ui/board-model.test.ts ./src/remote/ui/board-sheet.test.tsx ./src/remote/ui/prompt-units.test.ts ./src/remote/ui/timeline-model.test.ts`. With the supported headless browser below, run `bun test --cwd apps/web verify/connected-evidence.integration.test.ts`. Set `YCODING_EVIDENCE_CAPTURE_DIR` to a fresh private absolute directory to retain the synthetic renders.
+
+For Activity counts and compact footer continuity, run `bun test --cwd apps/web ./src/remote/ui/status-footer-model.test.ts ./src/remote/ui/team-model.test.ts ./test/remote-team.test.ts` and, with the same headless browser, `bun test --cwd apps/web verify/guardrail-family.integration.test.ts verify/remote-shell-layout.integration.test.ts -t 'Session activity order|replaces the phone Team bar'`.
+
+### Local browser setup
+
 `src/remote/decision-dock.ts` selects automatic cards for Board, Focus and Timeline, not the Review inventory. Check `bun test --cwd apps/web ./src/remote/decision-dock.test.ts` and the local `Defer preserves` cases in `verify/reading-room.integration.test.ts` for explicit Review, composer focus and reconnect.
 
 `bun test` loads `test/solid-preload.ts` through `bunfig.toml` to compile JSX with the installed `vite-plugin-solid` compiler in SSR mode. Keep DOM rendering checks in the real-browser integration suites; the Bun source suites have no browser DOM.

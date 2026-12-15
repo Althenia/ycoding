@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod atelier;
 pub mod catalog;
 pub mod command;
 pub mod config;

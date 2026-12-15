@@ -45,6 +45,7 @@ pub enum ApplicationError {
 #[derive(Clone, Default)]
 struct Snapshot {
     state: Arc<Mutex<Arc<ui::State>>>,
+    windows: Arc<Mutex<workspace::transcript_paging::Windows>>,
     wake: Arc<std::sync::OnceLock<async_channel::Sender<()>>>,
 }
 
@@ -1178,6 +1179,9 @@ async fn run(
                             continue;
                         };
                         drop(state);
+                        if view.active_reads.transcript || view.active_reads.chat {
+                            view.cancel_refresh(&mut pending_reads);
+                        }
                         let workspace = workspace.clone();
                         jobs.spawn(async move {
                             let outcome =
@@ -2679,6 +2683,11 @@ async fn run(
                             ready.version,
                             ready.pid,
                             ui_mode(ready.mode),
+                            workspace
+                                .lease(Some(ready.revision), false)
+                                .ok()
+                                .as_ref()
+                                .and_then(|lease| lease.client.snapshot_source()),
                         );
                         sync_chat_outbox(&view, &snapshot);
                         sync_dot_outbox(&view, &snapshot);
@@ -3579,6 +3588,9 @@ async fn run(
                             &cursor,
                             outcome,
                         );
+                        if let Some(history) = resident_head(state, &session_id) {
+                            lock(&snapshot.windows).remember(&history.page);
+                        }
                         if state.chat.selected_session.as_deref() == Some(session_id.as_str())
                             && let ui::Read::Ready(messages) = &mut state.chat.transcript
                             && messages.revision == revision
@@ -4057,6 +4069,16 @@ async fn run(
             continue;
         };
         let mut reads = pending_reads;
+        if (reads.chat || reads.transcript)
+            && lock(&snapshot)
+                .chat
+                .transcript_pages
+                .as_ref()
+                .is_some_and(|history| history.loading && history.revision == revision)
+        {
+            reads.transcript = false;
+            reads.chat = false;
+        }
         if view.selected.as_deref().is_some_and(|id| {
             workspace
                 .lease(Some(revision), false)
@@ -4437,6 +4459,7 @@ fn connection_ready(
     version: String,
     pid: u32,
     mode: ui::Mode,
+    source: Option<(&url::Url, &str)>,
 ) {
     if let Some(job) = view.attachment_job.take() {
         job.abort();
@@ -4447,7 +4470,17 @@ fn connection_ready(
     view.dot_thread_request = view.dot_thread_request.wrapping_add(1);
     update(snapshot, |state| {
         let reconnecting = matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting);
-        let same_session = view.selected.is_some() && state.chat.selected_session == view.selected;
+        let same_session = view.selected.as_deref().is_some_and(|id| {
+            state.chat.selected_session.as_deref() == Some(id)
+                && state
+                    .chat
+                    .transcript_pages
+                    .as_ref()
+                    .is_none_or(|history| history.page.matches_source(id, source))
+        });
+        if !same_session {
+            state.companion = None;
+        }
         state.connection.mode = Some(mode);
         state.connection.phase = ui::ConnectionPhase::Ready {
             revision,
@@ -5892,6 +5925,23 @@ async fn refresh_with_overlay(
             if state.chat.selected_session.as_deref() != Some(id) {
                 return;
             }
+            let source = session_coverage
+                .as_ref()
+                .and_then(|(_, client)| client.snapshot_source());
+            if state
+                .chat
+                .transcript_pages
+                .as_ref()
+                .is_some_and(|history| !history.page.matches_source(id, source))
+            {
+                state.chat.transcript_pages = None;
+                state.chat.transcript = ui::Read::Unavailable;
+                state.chat.transcript_history = None;
+                state.chat.captured_origins = ui::Read::Unavailable;
+                state.chat.context = ui::Read::Unavailable;
+                state.chat.context_transcript = ui::Read::Unavailable;
+                state.chat.transcript_refresh_error = None;
+            }
             if !matches!(state.chat.transcript, ui::Read::Ready(_)) {
                 state.chat.transcript = ui::Read::Loading;
             }
@@ -5920,29 +5970,34 @@ async fn refresh_with_overlay(
             let lease = workspace.lease(Some(request.revision), false)?;
             let (head, coverage) = lease
                 .client
-                .snapshot_head_source()
+                .snapshot_source()
                 .map(|(origin, epoch)| {
                     let state = lock(&snapshot);
                     let resident = resident_head(&state, id);
                     (
-                        Some(
+                        lease.client.snapshot_head_source().map(|_| {
                             resident
                                 .and_then(|history| history.page.known_head(id, origin, epoch))
                                 .unwrap_or_default()
-                                .to_owned(),
-                        ),
-                        resident.and_then(|history| history.page.coverage(epoch)),
+                                .to_owned()
+                        }),
+                        resident
+                            .and_then(|history| history.page.coverage())
+                            .filter(|window| window.matches(origin, id, epoch))
+                            .or_else(|| lock(&snapshot.windows).get(origin, id, epoch)),
                     )
                 })
                 .unwrap_or_default();
             let result = workspace
-                .transcript_head(&lease, id, head.as_deref(), coverage)
+                .transcript_head(&lease, id, head.as_deref(), coverage.as_ref())
                 .await?;
             if result.1.is_unchanged()
                 && !resident_head(&lock(&snapshot), id)
                     .is_some_and(|history| history.page.accepts_head(&result.1))
             {
-                return workspace.transcript_head(&lease, id, None, None).await;
+                return workspace
+                    .transcript_head(&lease, id, None, coverage.as_ref())
+                    .await;
             }
             Ok(result)
         }
@@ -5998,6 +6053,9 @@ async fn refresh_with_overlay(
             if matched {
                 if let Ok((header, _)) = transcript {
                     apply_header(state, header);
+                }
+                if let Some(history) = resident_head(state, id) {
+                    lock(&snapshot.windows).remember(&history.page);
                 }
                 state.chat.transcript_refresh_error = None;
                 if let ui::Read::Ready(context) = &mut state.chat.context
@@ -6090,6 +6148,7 @@ async fn refresh_with_overlay(
                     transcript.page.head = None;
                 }
                 overlay.apply_to_messages(id, &mut messages);
+                lock(&snapshot.windows).remember(&transcript.page);
                 state.chat.transcript_pages = Some(ui::TranscriptPages {
                     revision: request.revision,
                     generation,
@@ -6708,7 +6767,7 @@ fn publish(
     }
 }
 
-fn ui_transcript_message(message: workspace::Message) -> ui::Message {
+pub(crate) fn ui_transcript_message(message: workspace::Message) -> ui::Message {
     let delivery = if message.from_user && message.consumed.is_some() {
         ui::DeliveryStatus::Read
     } else {
@@ -9155,6 +9214,7 @@ mod workspace_page_tests {
             "test".into(),
             1,
             ui::Mode::Shared,
+            None,
         );
         for n in 0..32 {
             let event = json!({"type":"session.text.delta","data":{"sessionID":format!("ses_other_{n}"),"assistantMessageID":"msg_stream","ordinal":0,"delta":"a"}});
@@ -9215,6 +9275,7 @@ mod workspace_page_tests {
             "test".into(),
             1,
             ui::Mode::Shared,
+            None,
         );
         let rail = || Refresh {
             revision: 2,
@@ -9435,8 +9496,8 @@ mod workspace_page_tests {
                 watermark: Some(1),
                 messages: Arc::default(),
                 head: None,
-                recovered: false,
-                older_rows: 0,
+                origin: None,
+                revert: None,
                 before: Some("cur_1".into()),
             },
             loading: false,
@@ -9517,7 +9578,15 @@ mod workspace_page_tests {
             selected: Some("ses_selected".into()),
             ..View::default()
         };
-        connection_ready(&mut view, &snapshot, 2, "test".into(), 1, ui::Mode::Shared);
+        connection_ready(
+            &mut view,
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
         {
             let state = lock(&snapshot).clone();
             assert_eq!(state.connection.revision(), Some(2));
@@ -9542,6 +9611,25 @@ mod workspace_page_tests {
             assert!(state.attachment.is_none());
             assert!(state.chat.child_answer_result.is_none());
         }
+        update(&snapshot, |state| {
+            state.chat.transcript_pages.as_mut().unwrap().page.origin =
+                Some(url::Url::parse("https://old.invalid/").unwrap());
+        });
+        connection_ready(
+            &mut view,
+            &snapshot,
+            3,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
+        let state = lock(&snapshot);
+        assert_eq!(state.chat.selected_session, view.selected);
+        assert!(state.chat.transcript_pages.is_none());
+        assert!(matches!(state.chat.transcript, ui::Read::Unavailable));
+        assert!(matches!(state.chat.captured_origins, ui::Read::Unavailable));
+        assert!(state.companion.is_none());
     }
 
     #[compio::test]
@@ -11477,7 +11565,15 @@ mod workspace_page_tests {
             selected: Some("ses_example".into()),
             ..View::default()
         };
-        connection_ready(&mut view, &snapshot, 2, "test".into(), 1, ui::Mode::Shared);
+        connection_ready(
+            &mut view,
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
         for (open, expected) in [(false, 0), (true, 2), (false, 2)] {
             update(&snapshot, |state| {
                 state.page = ui::Page::Chat;
@@ -11694,6 +11790,7 @@ mod workspace_page_tests {
             "test".into(),
             1,
             ui::Mode::Shared,
+            None,
         );
         update(&snapshot, |state| state.page = ui::Page::Usage);
 
@@ -11775,6 +11872,7 @@ mod workspace_page_tests {
             "test".into(),
             1,
             ui::Mode::Shared,
+            None,
         );
         update(&snapshot, |state| {
             state.page = ui::Page::Usage;
@@ -11859,6 +11957,7 @@ mod workspace_page_tests {
             "test".into(),
             1,
             ui::Mode::Shared,
+            None,
         );
         update(&snapshot, |state| state.page = ui::Page::Usage);
         for force in [false, true] {
@@ -12103,6 +12202,7 @@ mod workspace_page_tests {
             "test".into(),
             1,
             ui::Mode::Shared,
+            None,
         );
         let refresh = || {
             refresh_with_usage(
@@ -12894,7 +12994,15 @@ mod workspace_page_tests {
             ..View::default()
         };
         let snapshot = Snapshot::default();
-        connection_ready(&mut view, &snapshot, 2, "test".into(), 1, ui::Mode::Shared);
+        connection_ready(
+            &mut view,
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
         update(&snapshot, |state| {
             state.chat.session = Some(ui::SessionRow {
                 id: "ses_companion".into(),
@@ -12988,7 +13096,15 @@ mod workspace_page_tests {
             ..View::default()
         };
         let snapshot = Snapshot::default();
-        connection_ready(&mut view, &snapshot, 2, "test".into(), 1, ui::Mode::Shared);
+        connection_ready(
+            &mut view,
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
         assert_eq!(view.selected.as_deref(), Some("ses_example"));
         assert_eq!(lock(&snapshot).connection.revision(), Some(2));
     }
@@ -13014,7 +13130,15 @@ mod workspace_page_tests {
             selected: Some("ses_example".into()),
             ..View::default()
         };
-        connection_ready(&mut view, &snapshot, 2, "test".into(), 1, ui::Mode::Shared);
+        connection_ready(
+            &mut view,
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
         refresh(
             workspace,
             snapshot.clone(),
@@ -13053,7 +13177,15 @@ mod workspace_page_tests {
             selected: Some("ses_example".into()),
             ..View::default()
         };
-        connection_ready(&mut view, &snapshot, 2, "test".into(), 1, ui::Mode::Shared);
+        connection_ready(
+            &mut view,
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
         refresh(
             workspace,
             snapshot.clone(),
@@ -13167,6 +13299,224 @@ mod workspace_page_tests {
         json!({"data":data})
     }
 
+    fn conditional_snapshot(
+        request: ycoding_protocol::v5::Request,
+        ids: &[&str],
+        before: Option<&str>,
+        watermark: u64,
+    ) -> ycoding_protocol::v5::Result {
+        use prost::Message as _;
+        use ycoding_protocol::{domain_json, transcript::segment_revision, v5};
+        let query = v5::SessionSnapshotRequest::decode(request.payload.as_slice())
+            .unwrap()
+            .query;
+        let known = query.transcript.unwrap();
+        let mut envelope = transcript_snapshot(json!([]), before);
+        envelope["data"]["watermark"]["seq"] = json!(watermark);
+        let mut result = workspace_support::success(request, envelope);
+        let Some(v5::result::Outcome::Success(payload)) = &mut result.outcome else {
+            unreachable!()
+        };
+        let mut response = v5::SessionSnapshotResult::decode(payload.payload.as_slice()).unwrap();
+        let mut page = v5::SnapshotTranscriptPage::default();
+        for id in ids {
+            let data = domain_json::encode(
+                "ycoding.v5.Session_Message_Info",
+                &workspace_support::json_domain(json!({
+                    "id":id,"type":"user","text":id,"time":{"created":1}
+                })),
+                1024,
+            )
+            .unwrap();
+            let revision = segment_revision(&data);
+            let row = v5::SnapshotMessageRevision {
+                message_id: v5::LosslessString {
+                    encoding: Some(v5::lossless_string::Encoding::Utf8((*id).to_owned())),
+                },
+                revision: revision.clone(),
+                encoded_bytes: Some(data.len() as u64),
+            };
+            let references = (!known.rows.contains(&row)).then(|| {
+                page.segments.push(v5::SnapshotTranscriptSegment {
+                    revision: revision.clone(),
+                    data,
+                });
+                v5::SnapshotTranscriptReferences {
+                    items: vec![revision],
+                }
+            });
+            page.rows
+                .push(v5::SnapshotTranscriptRow { row, references });
+        }
+        response.data.transcript = Some(page);
+        payload.payload = response.encode_to_vec();
+        result
+    }
+
+    #[compio::test]
+    async fn rolling_conditional_head_recovers_the_original_prompt_without_manual_paging() {
+        use workspace_support::{operation, request_data};
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut client = workspace_support::Script::new(move |request| {
+            let index = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                assert_eq!(operation(&request).diagnostic_name, "session.snapshot");
+                let value = ycoding_client::to_json(request_data(&request)).unwrap();
+                let value: Value =
+                    serde_json::from_str(&ycoding_schema::stringify_json(&value)).unwrap();
+                assert_eq!(value["params"]["sessionID"], "ses_example");
+                if index == 4 {
+                    assert_eq!(value["query"], json!({"limit":12}));
+                    let mut response = transcript_snapshot(
+                        json!([
+                            {"id":"msg_tail","type":"user","text":"tail","time":{"created":3}},
+                            {"id":"msg_retry","type":"user","text":"retry","time":{"created":4}}
+                        ]),
+                        Some("cursor-tail"),
+                    );
+                    response["data"]["watermark"]["seq"] = json!(3);
+                    return Ok(workspace_support::success(request, response));
+                }
+                assert_eq!(value["query"]["limit"], 100);
+                assert_eq!(value["query"]["transcript"]["sourceEpoch"], "epoch");
+                let cursor = match index {
+                    2 | 5 => Some("cursor-tail"),
+                    7 => Some("cursor-retry"),
+                    _ => None,
+                };
+                assert_eq!(value["query"]["before"].as_str(), cursor);
+                Ok(match index {
+                    0 => conditional_snapshot(
+                        request,
+                        &["msg_prompt", "msg_previous"],
+                        Some("cursor-original"),
+                        1,
+                    ),
+                    1 => conditional_snapshot(request, &["msg_tail"], Some("cursor-tail"), 2),
+                    2 => conditional_snapshot(
+                        request,
+                        &["msg_prompt", "msg_previous"],
+                        Some("cursor-original"),
+                        2,
+                    ),
+                    3 => unavailable_snapshot(request),
+                    5 => conditional_snapshot(
+                        request,
+                        &["msg_prompt", "msg_previous"],
+                        Some("cursor-original"),
+                        3,
+                    ),
+                    6 => conditional_snapshot(
+                        request,
+                        &["msg_retry", "msg_after"],
+                        Some("cursor-retry"),
+                        4,
+                    ),
+                    7 => conditional_snapshot(
+                        request,
+                        &["msg_prompt", "msg_tail"],
+                        Some("cursor-original"),
+                        4,
+                    ),
+                    _ => panic!("read past the original window"),
+                })
+            })
+        });
+        Arc::get_mut(&mut client).unwrap().snapshot_source = Some((
+            url::Url::parse("https://example.test").unwrap(),
+            "epoch".into(),
+        ));
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let snapshot = Snapshot::default();
+        let mut view = View {
+            selected: Some("ses_example".into()),
+            ..View::default()
+        };
+        connection_ready(
+            &mut view,
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            crate::client::Client::snapshot_source(client.as_ref()),
+        );
+        for (calls, expected) in [
+            (1, vec!["msg_prompt", "msg_previous"]),
+            (3, vec!["msg_prompt", "msg_previous", "msg_tail"]),
+            (
+                6,
+                vec!["msg_prompt", "msg_previous", "msg_tail", "msg_retry"],
+            ),
+            (8, vec!["msg_prompt", "msg_tail", "msg_retry", "msg_after"]),
+        ] {
+            if calls == 6 {
+                mark_connection(
+                    &snapshot,
+                    connection::State::Reconnecting {
+                        mode: Mode::Shared,
+                        cause: connection::LifecycleError::Stream,
+                    },
+                );
+                workspace.connect(3, client.clone()).unwrap();
+                connection_ready(
+                    &mut view,
+                    &snapshot,
+                    3,
+                    "test".into(),
+                    1,
+                    ui::Mode::Shared,
+                    crate::client::Client::snapshot_source(client.as_ref()),
+                );
+            }
+            if calls == 8 {
+                let mut pending = Reads::default();
+                open_session(&mut view, &snapshot, &mut pending, "ses_other".into());
+                open_session(&mut view, &snapshot, &mut pending, "ses_example".into());
+                assert!(lock(&snapshot).chat.transcript_pages.is_none());
+            }
+            let revision = workspace.revision().unwrap();
+            refresh(
+                workspace.clone(),
+                snapshot.clone(),
+                Refresh {
+                    revision,
+                    reads: Reads {
+                        transcript: true,
+                        ..Reads::default()
+                    },
+                    selected: view.selected.clone(),
+                    search: String::new(),
+                    cursor: None,
+                    page: ui::Page::Chat,
+                },
+            )
+            .await;
+            let state = lock(&snapshot);
+            let rows = crate::view::visible(&state.chat.transcript, Some(revision)).unwrap();
+            assert_eq!(
+                rows.iter()
+                    .map(|message| message.id.as_str())
+                    .collect::<Vec<_>>(),
+                expected,
+                "rolling a conditional head must keep the original prompt and its resident history"
+            );
+            assert_eq!(
+                state
+                    .chat
+                    .transcript_pages
+                    .as_ref()
+                    .unwrap()
+                    .page
+                    .before
+                    .as_deref(),
+                Some("cursor-original")
+            );
+            assert_eq!(client.calls().len(), calls);
+        }
+    }
+
     #[test]
     fn unchanged_transcript_rebinds_the_resident_window_without_replacing_rows_or_cursor() {
         use workspace::transcript_paging::Page;
@@ -13177,7 +13527,7 @@ mod workspace_page_tests {
             envelope["data"]["watermark"]["seq"] = json!(watermark);
             envelope["data"]["headUnchanged"] = json!(unchanged);
             let mut page = Page::parse(&envelope["data"], "ses_example").unwrap();
-            page.head.as_mut().unwrap().origin = Some(origin.clone());
+            page.origin = Some(origin.clone());
             page
         };
         let current = projection(
@@ -13545,7 +13895,15 @@ mod workspace_page_tests {
                 selected: Some("ses_example".into()),
                 ..View::default()
             };
-            connection_ready(&mut view, &snapshot, 2, "test".into(), 1, ui::Mode::Shared);
+            connection_ready(
+                &mut view,
+                &snapshot,
+                2,
+                "test".into(),
+                1,
+                ui::Mode::Shared,
+                None,
+            );
             update(&snapshot, |state| {
                 state.models = ui::Read::Ready(ui::AtRevision {
                     revision,
@@ -13622,7 +13980,15 @@ mod workspace_page_tests {
             selected: Some("ses_example".into()),
             ..View::default()
         };
-        connection_ready(&mut view, &snapshot, 2, "test".into(), 1, ui::Mode::Shared);
+        connection_ready(
+            &mut view,
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
         let mut loading = std::pin::pin!(refresh(
             workspace,
             snapshot.clone(),
@@ -13676,7 +14042,15 @@ mod workspace_page_tests {
             selected: Some("ses_example".into()),
             ..View::default()
         };
-        connection_ready(&mut view, &snapshot, 2, "test".into(), 1, ui::Mode::Shared);
+        connection_ready(
+            &mut view,
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
         let mut loading = std::pin::pin!(refresh(
             workspace,
             snapshot.clone(),
@@ -13766,7 +14140,15 @@ mod workspace_page_tests {
             selected: Some("ses_example".into()),
             ..View::default()
         };
-        connection_ready(&mut view, &snapshot, 2, "test".into(), 1, ui::Mode::Shared);
+        connection_ready(
+            &mut view,
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
         for expected in [2, 4, 5] {
             refresh(
                 workspace.clone(),
@@ -13810,7 +14192,7 @@ mod workspace_page_tests {
 
     #[compio::test]
     async fn transcript_reads_a_bounded_session_snapshot() {
-        let client = workspace_support::Script::new(|request| {
+        let mut client = workspace_support::Script::new(|request| {
             Box::pin(async move {
                 assert_eq!(
                     workspace_support::operation(&request).diagnostic_name,
@@ -13826,6 +14208,10 @@ mod workspace_page_tests {
                 ))
             })
         });
+        let origin = url::Url::parse("https://snapshot.invalid").unwrap();
+        let peer = Arc::get_mut(&mut client).unwrap();
+        peer.snapshot_source = Some((origin.clone(), "epoch".into()));
+        peer.conditional = false;
         let workspace = Workspace::default();
         workspace.connect(1, client).unwrap();
         let lease = workspace.lease(Some(1), false).unwrap();
@@ -13835,6 +14221,8 @@ mod workspace_page_tests {
             .await
             .unwrap();
         assert_eq!(session.item.id, "ses_example");
+        assert_eq!(page.origin.as_ref(), Some(&origin));
+        assert!(!page.matches_source("ses_example", Some((&origin, "another-epoch"))));
         assert!(page.messages.is_empty());
         assert_eq!(page.before.as_deref(), Some("older"));
     }
@@ -14268,6 +14656,130 @@ mod workspace_page_tests {
         assert_eq!(units.len(), 1);
         assert_eq!(units[0].id, "msg_step");
         assert_eq!(units[0].steps, 1);
+    }
+
+    fn recorded_timeline(
+        replies: serde_json::Value,
+    ) -> (crate::atelier::Unit, crate::timeline::Timeline) {
+        use crate::{atelier, captured_origin, timeline};
+        let mut messages = vec![
+            json!({"id":"prompt","type":"user","time":{"created":5000},"text":"Keep the selection"}),
+        ];
+        messages.extend_from_slice(replies.as_array().unwrap());
+        let envelope = transcript_snapshot(json!(messages), None);
+        let page =
+            workspace::transcript_paging::Page::parse(&envelope["data"], "ses_example").unwrap();
+        let messages = Workspace::project_transcript(page)
+            .unwrap()
+            .messages
+            .into_iter()
+            .map(ui_transcript_message)
+            .collect::<Vec<_>>();
+        let units = atelier::units(&messages, false);
+        let origins = captured_origin::CapturedOrigins {
+            owner: crate::companion::Owner {
+                session: "ses_example".into(),
+                revision: 1,
+                generation: 1,
+            },
+            groups: vec![captured_origin::Group {
+                message: "msg_candidate".into(),
+                path: "src/selection.ts".into(),
+                status: "modified".into(),
+                additions: 1,
+                deletions: 1,
+                files: vec![],
+            }],
+            partial: false,
+        };
+        let canvas = atelier::canvas(&atelier::Input {
+            session: Some("ses_example"),
+            units: &units,
+            children: &[],
+            origins: Some(&origins),
+            gates: vec![],
+            older_history: false,
+            picked: None,
+        });
+        let line = timeline::timeline(&canvas);
+        (canvas.unit.unwrap(), line)
+    }
+
+    #[test]
+    fn timeline_keeps_recorded_parts_then_their_own_change_before_the_next_step() {
+        use crate::timeline::{Event, State};
+        let (unit, line) = recorded_timeline(json!([
+            {"id":"msg_candidate","type":"assistant","agent":"YCoding","time":{"created":6000,"completed":8000},"content":[
+                {"id":"call_edit","type":"tool","name":"edit","state":{"status":"completed","input":{"path":"src/selection.ts"}}},
+                {"id":"call_after","type":"tool","name":"shell","time":{"created":6500,"completed":7500},"state":{"status":"completed","input":{"command":"bun test selection.test.ts"},"structured":{"exit":1}}},
+                {"type":"text","text":"The selection moved after sorting."}]},
+            {"id":"followup","type":"assistant","agent":"YCoding","time":{"created":8100,"completed":9000},"content":[
+                {"type":"text","text":"Checking again."},
+                {"id":"call_read","type":"tool","name":"read","time":{"created":8500},"state":{"status":"completed","input":{}}}]}
+        ]));
+        assert_eq!(
+            line.rows
+                .iter()
+                .map(|r| (r.event, r.state))
+                .collect::<Vec<_>>(),
+            [
+                (Event::Prompt, None),
+                (Event::Tool, Some(State::Done)),
+                (Event::Tool, Some(State::Failed)),
+                (Event::Reply, Some(State::Done)),
+                (Event::Artifact, Some(State::Done)),
+                (Event::Reply, Some(State::Done)),
+                (Event::Tool, Some(State::Done))
+            ]
+        );
+        assert_eq!(line.rows[1].title, "Edit file");
+        assert!(line.rows[1].key.contains("call_edit") && line.rows[1].shell_part.is_none());
+        assert_eq!(line.rows[1].offset, None);
+        assert_eq!(line.rows[2].shell_part.as_deref(), Some("call_after"));
+        assert_eq!(line.rows[2].summary.as_deref(), Some("exit 1 · 1.0s"));
+        assert_eq!(line.rows[3].title, "The selection moved after sorting.");
+        assert_eq!(line.rows[3].offset, Some(3000));
+        assert_eq!(line.rows[4].title, "src/selection.ts");
+        assert_eq!(line.rows[4].offset, Some(3000));
+        assert_ne!(line.rows[3].key, line.rows[5].key);
+        assert_eq!(line.rows[5].title, "Checking again.");
+        assert_eq!(unit.tools, 3);
+    }
+
+    #[test]
+    fn assistant_status_is_independent_of_tool_failure_and_of_error_like_prose() {
+        use crate::{
+            atelier::Status,
+            timeline::{Event, State},
+        };
+        let (unit, line) = recorded_timeline(json!([
+            {"id":"answer","type":"assistant","agent":"YCoding","time":{"created":6000,"completed":8000},"content":[
+                {"id":"call_after","type":"tool","name":"shell","state":{"status":"completed","input":{"command":"bun test selection.test.ts"},"structured":{"exit":1}}},
+                {"type":"text","text":"Error: one test failed."}]}
+        ]));
+        assert_eq!(unit.shells[0].status, "failed");
+        assert_eq!(line.rows[1].state, Some(State::Failed));
+        assert_eq!(line.rows[2].event, Event::Reply);
+        assert_eq!(line.rows[2].state, Some(State::Done));
+        assert_eq!(unit.status, Status::Done);
+    }
+
+    #[test]
+    fn assistant_error_fails_even_without_a_failed_tool() {
+        use crate::{
+            atelier::Status,
+            timeline::{Event, State},
+        };
+        for content in [json!([]), json!([{"type":"text","text":"Partial answer"}])] {
+            let (unit, line) = recorded_timeline(json!([
+                {"id":"answer","type":"assistant","agent":"YCoding","time":{"created":6000,"completed":8000},"error":{"message":"Interrupted response"},"content":content}
+            ]));
+            let reply = line.rows.last().unwrap();
+            assert_eq!(reply.event, Event::Reply);
+            assert_eq!(reply.state, Some(State::Failed));
+            assert_eq!(unit.status, Status::Failed);
+            assert_eq!(unit.tools, 0);
+        }
     }
 
     #[test]
@@ -15915,6 +16427,7 @@ mod workspace_page_tests {
             "test".into(),
             1,
             ui::Mode::Shared,
+            None,
         );
         refresh(
             workspace.clone(),

@@ -27,6 +27,7 @@ mod atelier_image;
 mod command_sheet;
 mod companion;
 mod companion_window;
+mod evidence;
 mod footer;
 mod glow;
 pub(crate) mod icons;
@@ -136,6 +137,8 @@ enum Pane {
 
 #[derive(Clone)]
 enum Action {
+    Board(atelier::board::Action),
+    Evidence(evidence::Action),
     AtelierView(crate::atelier::View),
     AtelierSheet(String, String),
     AtelierBack,
@@ -318,6 +321,9 @@ struct Desktop {
     suspended_answer_field: Option<Input>,
     find: bool,
     atelier_view: crate::atelier::View,
+    board: atelier::board::State,
+    evidence: evidence::Workbench,
+    evidence_focus: FocusHandle,
     focus_jump: Option<String>,
     atelier_return: Option<(crate::atelier::View, String)>,
     atelier_sheets: HashMap<String, FocusHandle>,
@@ -390,6 +396,7 @@ impl DraftSlots {
         self.parked.retain(|_, draft| {
             draft.sync(state);
             !draft.text().is_empty()
+                || !draft.evidence.is_empty()
                 || draft.locked()
                 || draft.directory.is_some()
                 || draft.model.is_some()
@@ -402,6 +409,7 @@ impl DraftSlots {
         let next = self.parked.remove(owner).unwrap_or_default();
         let prior = std::mem::replace(draft, next);
         if !prior.text().is_empty()
+            || !prior.evidence.is_empty()
             || prior.locked()
             || prior.directory.is_some()
             || prior.model.is_some()
@@ -659,6 +667,9 @@ impl Desktop {
                 crate::atelier::View::Focus
             },
             focus_jump: None,
+            board: Default::default(),
+            evidence: Default::default(),
+            evidence_focus: cx.focus_handle().tab_stop(true),
             atelier_return: None,
             atelier_sheets: HashMap::new(),
             atelier_tabs: [
@@ -713,6 +724,10 @@ impl Desktop {
             tool_sequence: 0,
             new_assistance: None,
         };
+        let inspect = root.sender.clone();
+        root.transcript_ui.inspect = Some(Rc::new(move |key| {
+            let _ = inspect.try_send(Action::Evidence(evidence::Action::Inspect(key)));
+        }));
         root.apply_theme(cx);
         root.sync_decision_dock(window, cx);
         root.update_inputs();
@@ -914,7 +929,10 @@ impl Desktop {
             self.focus_jump = None;
             self.atelier_return = None;
             self.atelier_sheets.clear();
-            self.reading.selection = None;
+            self.transcript_ui.reset_reading();
+            self.board = Default::default();
+            self.evidence = Default::default();
+            self.reading.follow_latest();
             self.reading.menu = false;
             self.atelier_scroll.set_offset(gpui::point(px(0.), px(0.)));
             self.atelier_board_newest = true;
@@ -956,6 +974,20 @@ impl Desktop {
             {
                 self.scroll.scroll_to_bottom();
             }
+        }
+        if let Some(id) = &self.evidence.following
+            && view::visible(&snapshot.chat.transcript, revision).is_some_and(|messages| {
+                messages
+                    .iter()
+                    .any(|message| message.from_user && &message.id == id)
+            })
+        {
+            if self.atelier_view == crate::atelier::View::Focus
+                && self.scroll.max_offset().y + self.scroll.offset().y <= px(24.)
+            {
+                self.scroll.scroll_to_bottom();
+            }
+            self.evidence.following = None;
         }
         let child_result = (self.state.chat.child_answer_result
             != snapshot.chat.child_answer_result)
@@ -1700,14 +1732,16 @@ impl Desktop {
             self.notice = None;
         }
         match action {
+            Action::Board(action) => self.board_action(action),
+            Action::Evidence(action) => self.evidence_action(action, window, cx),
             Action::AtelierView(view) => {
                 self.set_atelier_view(view);
-                self.atelier_return = None;
+                self.sync_evidence_tab();
                 self.pane = Pane::Transcript;
             }
             Action::AtelierTab(index) => {
                 self.set_atelier_view(crate::atelier::View::ALL[index]);
-                self.atelier_return = None;
+                self.sync_evidence_tab();
                 self.pane = Pane::Transcript;
                 window.focus(&self.atelier_tabs[index], cx);
             }
@@ -1727,6 +1761,7 @@ impl Desktop {
                 }
             }
             Action::AtelierSheet(unit, sheet) => {
+                self.evidence.close();
                 self.focus_jump = Some(unit);
                 self.atelier_return = Some((self.atelier_view, sheet));
                 self.set_atelier_view(crate::atelier::View::Focus);
@@ -1734,11 +1769,15 @@ impl Desktop {
                 window.focus(self.atelier_tab(), cx);
             }
             Action::AtelierBack => {
+                self.evidence.close();
                 let (view, sheet) = self
                     .atelier_return
                     .take()
                     .unwrap_or((crate::atelier::View::Canvas, String::new()));
                 self.set_atelier_view(view);
+                if view == crate::atelier::View::Timeline && sheet.starts_with("shell:") {
+                    self.reading.return_to_attempt(&sheet);
+                }
                 let focus = self
                     .atelier_sheets
                     .get(&sheet)
@@ -1747,6 +1786,7 @@ impl Desktop {
                 window.focus(&focus, cx);
             }
             Action::AtelierGate(key) => {
+                self.evidence.close();
                 self.atelier_board_anchor.borrow_mut().take();
                 self.focus_jump = None;
                 self.atelier_return = None;
@@ -1764,7 +1804,12 @@ impl Desktop {
             Action::ToggleMonitoring => self.monitoring_open = !self.monitoring_open,
             Action::ToggleLatencyLog => self.latency_log_open = !self.latency_log_open,
             Action::Reading(action) => self.reading_action(action, window, cx),
-            Action::TimelineLatest => self.atelier_timeline_scroll.scroll_to_bottom(),
+            Action::TimelineLatest => {
+                self.evidence.close();
+                self.atelier_return = None;
+                self.reading.follow_latest();
+                self.atelier_timeline_scroll.scroll_to_bottom();
+            }
             Action::AtelierCycle(forward) => {
                 let views = crate::atelier::View::ALL;
                 let index = views
@@ -2624,6 +2669,10 @@ impl Desktop {
         if self.draft.text().trim().is_empty() {
             return;
         }
+        if let Some(problem) = self.draft.evidence_problem(&self.state) {
+            self.notice = Some(problem.into());
+            return;
+        }
         if let Some(error) = self.draft.image_prompt_error() {
             self.notice = Some(error.into());
             return;
@@ -2773,7 +2822,7 @@ impl Desktop {
         if self.state.chat.session.as_ref().map(|row| row.id.as_str()) != Some(session) {
             return Err("The main window now shows another Session.");
         }
-        if !self.draft.text().trim().is_empty() {
+        if !self.draft.text().trim().is_empty() || !self.draft.evidence.is_empty() {
             return Err("Send or clear the draft in the main window first.");
         }
         self.draft.edit(text.to_owned());
@@ -2798,6 +2847,7 @@ impl Desktop {
     }
 
     fn send_draft(&mut self, revert: Option<String>) {
+        let prior = (!self.draft.evidence.is_empty()).then(|| self.draft.clone());
         if let Some(intent) = self.draft.send(&self.state, revert, || ui::DraftIds {
             session_id: appkit::uuid("ses_"),
             message_id: appkit::uuid("msg_"),
@@ -2806,8 +2856,20 @@ impl Desktop {
             self.caret = 0;
             self.selection = 0;
             self.scroll.scroll_to_bottom();
+            let follow = match &intent {
+                Intent::Send(draft) if prior.is_some() => Some(draft.ids.message_id.clone()),
+                _ => None,
+            };
             let new_chat = matches!(&intent, Intent::Send(draft) if matches!(draft.target, ui::DraftTarget::New { .. }));
-            if self.write(intent) && new_chat {
+            if !self.write(intent) {
+                if let Some(prior) = prior {
+                    self.draft = prior;
+                    self.caret = self.draft.text().encode_utf16().count();
+                }
+            } else if new_chat || follow.is_some() {
+                self.evidence = evidence::Workbench::default();
+                self.evidence.following = follow;
+                self.reading.follow_latest();
                 self.atelier_return = None;
                 self.focus_jump = None;
                 self.set_atelier_view(crate::atelier::View::Focus);
@@ -3227,6 +3289,11 @@ impl Desktop {
             return;
         }
         self.read_composer();
+        if !self.draft.evidence.is_empty() {
+            self.notice =
+                Some("Send or remove the attached evidence before stashing this draft.".into());
+            return;
+        }
         if self.draft.has_images() {
             self.notice = Some(
                 "Send the pasted images or remove their markers before stashing this draft.".into(),
@@ -3744,6 +3811,10 @@ impl Desktop {
             Some(Action::Reading(reading::Action::Right))
         } else if atelier && self.reading.left && self.sessions_focus.contains_focused(window, cx) {
             Some(Action::Reading(reading::Action::Left))
+        } else if atelier && self.evidence.expanded {
+            Some(Action::Evidence(evidence::Action::Expand))
+        } else if atelier && self.evidence.selected.is_some() && self.atelier_return.is_none() {
+            Some(Action::Evidence(evidence::Action::Close))
         } else if atelier
             && self.atelier_return.is_some()
             && !self.composer.focus_handle(cx).contains_focused(window, cx)
@@ -4401,6 +4472,9 @@ impl Desktop {
                 )));
             });
         let mut dock = column().relative().flex_none().w_full().gap_2();
+        if !self.draft.evidence.is_empty() {
+            dock = dock.child(self.evidence_tray(palette));
+        }
         if !self.thumbnails.is_empty() {
             dock = dock.child(self.image_tray(palette));
         }
@@ -4892,6 +4966,11 @@ fn session_scope_changed(previous: &State, next: &State) -> bool {
     previous.chat.selected_session != next.chat.selected_session
         || previous.chat.session.as_ref().map(|row| &row.id)
             != next.chat.session.as_ref().map(|row| &row.id)
+        || previous.chat.transcript_pages.as_ref().is_some_and(|old| {
+            next.chat.transcript_pages.as_ref().is_none_or(|new| {
+                old.page.epoch != new.page.epoch || old.page.origin != new.page.origin
+            })
+        })
 }
 
 fn composer_on_page(state: &State) -> bool {
@@ -5022,6 +5101,21 @@ mod tests {
             waiting: false,
         });
 
+        previous.chat.transcript_pages = Some(ui::TranscriptPages {
+            revision: 1,
+            generation: 0,
+            loading: false,
+            error: None,
+            prepend: 0,
+            page: crate::workspace::transcript_paging::Page::parse(
+                &serde_json::json!({
+                    "session":{"id":"ses_same"}, "sourceEpoch":"primary",
+                    "watermark":{"aggregateID":"ses_same", "seq":1}, "messages":[]
+                }),
+                "ses_same",
+            )
+            .unwrap(),
+        });
         let mut reconnecting = previous.clone();
         reconnecting.connection.phase = ui::ConnectionPhase::Reconnecting;
         reconnecting.connection.generation += 1;
@@ -5036,6 +5130,13 @@ mod tests {
             pid: 1,
         };
         assert!(!session_scope_changed(&reconnecting, &ready_next));
+
+        let mut changed = ready_next.clone();
+        changed.chat.transcript_pages.as_mut().unwrap().page.epoch = "other".into();
+        assert!(session_scope_changed(&reconnecting, &changed));
+        changed.chat.transcript_pages = None;
+        changed.chat.transcript = Read::Loading;
+        assert!(session_scope_changed(&reconnecting, &changed));
 
         let mut switched = ready_next.clone();
         switched.chat.selected_session = Some("ses_other".into());

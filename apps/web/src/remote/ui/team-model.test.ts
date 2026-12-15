@@ -86,6 +86,8 @@ test("Team activity includes only live shells, distinguishes unreported and trun
   expect(teamActiveCount(data)).toBe(1)
   expect(teamActivityLabel(data)).toBe("1 active")
   expect(teamActivityLabel({ ...data, shellTruncated: true })).toBe("At least 1 active")
+  expect(teamActivityLabel({ ...data, activeTotal: 7, next: "more" })).toBe("At least 8 active")
+  expect(teamActivityLabel({ ...data, shells: [], shellTruncated: true })).toBe("Activity unreported")
   expect(teamActivityLabel({ ...data, shellStatus: "loading", shells: [] })).toBe("Activity unreported")
   expect(teamActivityLabel({ ...data, activeTotal: undefined, next: "next" })).toBe("At least 1 active")
   expect(teamActiveCount({ ...data, shellStatus: "loading", shells: [] })).toBeUndefined()

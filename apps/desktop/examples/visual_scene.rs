@@ -26,6 +26,46 @@ fn main() -> Result<(), String> {
         }
         return ycoding_desktop::gpui_host::visual_fixture::goal_journey(port);
     }
+    if matches!(
+        scene.as_str(),
+        "--evidence-journey"
+            | "--sent-context-journey"
+            | "--history-journey"
+            | "--activity-journey"
+    ) {
+        let viewport = args.next().and_then(|value| value.into_string().ok());
+        let output = if matches!(
+            scene.as_str(),
+            "--evidence-journey" | "--sent-context-journey"
+        ) {
+            args.next().map(Into::into)
+        } else {
+            None
+        };
+        if args.next().is_some() {
+            return Err("unexpected argument".into());
+        }
+        if scene == "--activity-journey" {
+            return ycoding_desktop::gpui_host::visual_fixture::activity_journey(
+                viewport.as_deref(),
+            );
+        }
+        if scene == "--history-journey" {
+            return ycoding_desktop::gpui_host::visual_fixture::history_journey(
+                viewport.as_deref(),
+            );
+        }
+        if scene == "--sent-context-journey" {
+            return ycoding_desktop::gpui_host::visual_fixture::sent_context_journey(
+                viewport.as_deref(),
+                output,
+            );
+        }
+        return ycoding_desktop::gpui_host::visual_fixture::evidence_journey(
+            viewport.as_deref(),
+            output,
+        );
+    }
     if scene == "--review-journey" {
         if args.next().is_some() {
             return Err("unexpected argument".into());

@@ -754,7 +754,7 @@ describe("remote shell layout", () => {
         expect(initial).toMatchObject({ bar: true, office: false, team: true, single: true, inFooter: true, overflow: false })
         expect(initial.width).toBeGreaterThanOrEqual(44)
         expect(initial.height).toBeGreaterThanOrEqual(44)
-        expect(initial.description).toMatch(/^\d+ active$/)
+        expect(initial.description).toBe("Activity · Active direct subagents: 2 · Running shells: 1")
         expect(await page.evaluate(`(() => { const bar = document.querySelector('.top-bar').getBoundingClientRect(); return bar.bottom <= ${initial.scrollBoxTop} + 1 && document.querySelector('.top-bar .top-bar__switcher .top-bar__title') !== null && bar.height > 0 && document.querySelector('.top-bar [aria-label="Open Team"]') === null })()`)).toBe(true)
         await page.evaluate(`(() => { const scroll = document.querySelector('.workspace__scroll'); document.querySelector('.conversation-pane').style.minHeight = '1900px'; scroll.scrollTop = scroll.scrollHeight })()`)
         const scrolled = await state()

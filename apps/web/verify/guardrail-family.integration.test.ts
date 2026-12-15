@@ -203,11 +203,13 @@ for (const width of [390, 1280]) test(`Session activity order and background-she
   let holdShells = true
   const shellPage = Promise.withResolvers<{ readonly ok: true; readonly value: { readonly data: readonly { readonly id: string; readonly ownerID: string; readonly command: string; readonly status: "running"; readonly startedAt: number }[] } }>()
   const relay = await startRelayDouble({ advertisedSessions: rows.map((row) => row.id), handler: (request) => {
+    if (request.operation === "session.interaction.status") return { ok: true, value: { data: { state: "unavailable" } } }
+    if (request.operation === "coordination.list") return { ok: true, value: { data: [] } }
+    if (request.operation === "coordination.settings") return { ok: true, value: { data: { enabled: false, categories: [] } } }
     if (request.operation === "workspace.list") return { ok: true, value: { data: [workspace] } }
     if (request.operation === "session.status") return { ok: true, value: { running: ["ses_running"], attention: [] } }
     if (request.operation === "session.list") return { ok: true, value: { data: request.input?.status === "running" ? rows.filter((row) => row.id === "ses_running") : request.input?.status === "idle" ? rows.filter((row) => row.id !== "ses_running") : rows } }
     if (request.operation === "session.get") return { ok: true, value: { data: rows.find((row) => row.id === request.sessionID) } }
-    if (request.operation === "session.subagent.list") return { ok: true, value: { data: [], summary: { total: 0, active: 0 }, cursor: {} } }
     if (request.operation === "session.team.shell.list") return holdShells ? shellPage.promise : { ok: true, value: { truncated, data: [{ id: "sh_fixture", ownerID: "ses_running", command: "fixture", status: exited ? "exited" : "running", startedAt: 1 }] } }
     return "default"
   } })
@@ -221,25 +223,44 @@ for (const width of [390, 1280]) test(`Session activity order and background-she
     expect(await page.evaluate(`[...document.querySelectorAll('.running-sessions__title')].map((row)=>row.textContent)`)).toEqual(["Background shell", "Recently active", "Activity unreported", "Metadata edit", "Pinned old"])
     expect(await page.evaluate(`[...document.querySelectorAll('.running-sessions__item')].find((row)=>row.textContent.includes('Activity unreported')).textContent.includes('Last active not reported')`)).toBe(true)
     await page.evaluate(`window.activityOpen('ses_running')`)
-    await wait(page, `document.querySelector('[aria-label="Open Team"]')?.getAttribute('aria-description') === 'Activity unreported'`)
-    expect(await page.evaluate(`document.querySelector('.app-header__team-count').textContent`)).toBe("—")
+    const team = `document.querySelector('[aria-label="Open Team"]')`
+    const activity = async (shells: string, count: string | null) => {
+      await wait(page, `${team}?.getAttribute('aria-description') === 'Activity · Active direct subagents: 0 · Running shells: ${shells}'`)
+      expect(await page.evaluate(`${team}.querySelector('[data-key="subagents"]').textContent`)).toBe("subagents 0")
+      expect(await page.evaluate(`${team}.querySelector('[data-key="shells"]')?.textContent ?? null`)).toBe(count)
+    }
+    const geometry = () => page.evaluate(`['[aria-label="Open Team"]', '.composer-toolbar__more', '[data-key="commands"]', '.composer__input'].map(selector => {
+      const rect = document.querySelector(selector).getBoundingClientRect()
+      return [rect.x, rect.y, rect.width, rect.height].map(Math.round)
+    })`)
+    await activity("unreported", null)
+    await page.evaluate(`document.fonts.ready.then(() => { window.activityTrigger = ${team}; window.activityTrigger.focus({preventScroll:true}) })`)
+    const loading = await geometry()
     holdShells = false; shellPage.resolve({ ok: true, value: { data: [{ id: "sh_fixture", ownerID: "ses_running", command: "fixture", status: "running", startedAt: 1 }] } })
-    await wait(page, `document.querySelector('[aria-label="Open Team"]')?.getAttribute('aria-description') === '1 active'`)
+    await activity("1", "shells 1")
+    expect(await geometry()).toEqual(loading)
+    expect(await page.evaluate(`document.activeElement === window.activityTrigger && window.activityTrigger === ${team}`)).toBe(true)
     expect(await page.evaluate(`({status:window.activityStore.state().view.status,started:window.activityStore.state().view.executionStarted ?? null})`)).toEqual({ status: "running", started: null })
-    await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
-    await wait(page, `document.querySelector('.team-view__heading')?.textContent.includes('1 active')`)
+    await page.evaluate(`${team}.click()`)
+    await wait(page, `document.activeElement?.id === 'companion-tab-activity' && !!document.querySelector('#companion-activity:not([hidden]) [data-tab="shell"]')`)
     expect(await page.evaluate(`document.querySelector('[data-tab="subagents"] .team-view__count').textContent`)).toBe("0")
     expect(await page.evaluate(`document.querySelector('[data-tab="shell"] .team-view__count').textContent`)).toBe("1")
+    const opened = await geometry()
     truncated = true
     relay.pushEvent("ses_running", { type: "session.execution.succeeded", created: 700, data: {} })
-    await wait(page, `document.querySelector('[aria-label="Open Team"]')?.getAttribute('aria-description') === 'At least 1 active'`)
-    expect(await page.evaluate(`document.querySelector('.app-header__team-count').textContent`)).toBe("≥1")
-    expect(await page.evaluate(`document.querySelector('.team-view__heading').textContent.includes('At least 1 active')`)).toBe(true)
-    if (width === 390) await Bun.write(new URL("../../../.cache/tmp/web-background-shell-team-390.png", import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+    await activity("at least 1", "shells 1+")
+    expect(await page.evaluate(`document.querySelector('[data-tab="shell"] .team-view__count').textContent`)).toBe("1+")
+    expect(await geometry()).toEqual(opened)
+    const dir = process.env.YCODING_EVIDENCE_CAPTURE_DIR
+    if (dir) await Bun.write(`${dir}/web-background-shell-team-${width}.png`, Buffer.from(await page.screenshot(), "base64"))
     truncated = false
     exited = true; relay.pushStatus([], [])
-    await wait(page, `document.querySelector('[aria-label="Open Team"]')?.getAttribute('aria-description') === '0 active'`)
+    await activity("0", "shells 0")
+    expect(await page.evaluate(`document.querySelector('[data-tab="shell"] .team-view__count').textContent`)).toBe("1")
+    expect(await geometry()).toEqual(opened)
+    expect(await page.evaluate(`document.activeElement?.id`)).toBe("companion-tab-activity")
     expect(await page.evaluate(`window.activityStore.state().view.status`)).toBe("idle")
+    expect(await page.evaluate(`window.fixtureErrors`)).toEqual([])
     expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
   } finally { shellPage.resolve({ ok: true, value: { data: [] } }); await page.close(); await relay.stop() }
 })

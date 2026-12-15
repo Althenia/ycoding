@@ -35,7 +35,7 @@ sources:
   resource: repo:///docs/runtime.md#transcript-history
 generated:
   by: agent:ycoding
-  at: '2026-12-15T02:23:22Z'
+  at: '2026-12-15T02:49:17Z'
 verified: []
 ---
 
@@ -48,6 +48,12 @@ A YCoding client sends `session.prompt` with text, attachments and a delivery of
 The connector’s status control and `session.status` use the same bounded root sets from one published Session index revision. Live request kinds and open reviews determine attention without loading Locations or enumerating idle Sessions.[^arch-doc]
 
 `session.artifact.read` reads bounded byte ranges under a YCoding Session’s recorded directory without following symlinks. Static companion reads stay inside the non-root parent of a regular HTML entry; the runtime reads bytes without executing them.[^artifact-ranges]
+
+`session.subagent.list` reports the active count for all direct children of the requested parent, not just the current page. Web and Desktop report running shells separately, qualifying incomplete owner coverage or a truncated list without treating missing data as zero.[^spec-session]
+
+## Connected Context
+
+Web and Desktop derive native components from versioned records in assistant text and map recorded tool results separately. Component IDs cannot identify real events. Explicit Send checks each selected Session, message, event and frozen source against resident evidence before including its revision and a bounded excerpt as untrusted prompt text. No new operation or authority is involved.[^spec-session][^runtime-doc]
 
 ## Admission, Promotion and Consumption
 
@@ -82,6 +88,8 @@ The TUI and Desktop wait for selected-Session coverage before recovery reads. We
 
 The terminal reports a failed Session picker directory reload or background shell inventory read in the status bar. A refresh clears only its own warning, even if both reads failed. The Shell tab distinguishes a failed read from an empty list and offers `r retry`. A successful older-page retry clears the Side chats error.[^runtime-picker]
 
+Desktop revalidates the loaded reading range from the newest cursor when a smaller head displaces previously visible rows. A completed job can follow messages newer than the boundary it covers. A replay, pending job or failure is not a new checkpoint.[^desktop-chat][^spec-session]
+
 The terminal Session picker coalesces pending ancestor reads in one refresh and retains the last confirmed rows for any activity group that cannot be confirmed.[^runtime-picker]
 
 The Web client keeps confirmed workspace and Session rows when an inventory read fails; an inventory service failure does not mark the connected machine offline.[^runtime-remote]
@@ -115,8 +123,8 @@ YCoding stores each instruction hash body once in the machine-local `instruction
 [^arch-doc]: repo:///docs/architecture.md
 [^spec-session]: repo:///specs/session.md
 [^artifact-ranges]: repo:///docs/runtime.md#transcript-history
-[^harness-doc]: repo:///docs/harness.md
 [^runtime-doc]: repo:///docs/runtime.md#rendering-guarantees
+[^harness-doc]: repo:///docs/harness.md
 [^desktop-chat]: repo:///specs/desktop.md#chat-workspace
 [^runtime-picker]: repo:///docs/runtime.md#pin-and-unpin
 [^runtime-remote]: repo:///docs/runtime.md#remote-relay-agent

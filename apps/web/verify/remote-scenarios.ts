@@ -1,6 +1,6 @@
 import type { RemoteDeviceInfo } from "@ycoding-ai/remote"
 
-type RemoteScenarioName = "reading-room" | "atelier-board" | "atelier-board-long" | "atelier-showcase" | "atelier-three-gates" | "conversation-workspace" | "conversation-landing" | "session-list" | "workspace-directory" | "session-list-waiting" | "conversation-tool-terminal-output" | "permission-guardrail-form-requests" | "empty-backend" | "selected-machine-offline" | "signed-out" | "devices-enrollment" | "autonomy-goal-notification-settings" | "usage-quotas" | "coordination-projects"
+type RemoteScenarioName = "connected-evidence" | "reading-room" | "atelier-board" | "atelier-board-long" | "atelier-showcase" | "atelier-three-gates" | "conversation-workspace" | "conversation-landing" | "session-list" | "workspace-directory" | "session-list-waiting" | "conversation-tool-terminal-output" | "permission-guardrail-form-requests" | "empty-backend" | "selected-machine-offline" | "signed-out" | "devices-enrollment" | "autonomy-goal-notification-settings" | "usage-quotas" | "coordination-projects"
 type RemoteScenarioViewport = 1440 | 768 | 390
 type RemoteScenarioView = "chat" | "sessions" | "projects" | "workspaces" | "usage" | "settings"
 
@@ -351,6 +351,30 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
     expectedText: [] as readonly string[],
   }
 
+  if (name === "connected-evidence") {
+    const path = "src/selection.ts"
+    const check = (id: string, exit: number, output: string, at: number) => ({
+      type: "tool", id, name: "shell", time: { created: at, ran: at, completed: at + 1000 },
+      state: { status: "completed", input: { command: "bun test selection.test.ts" }, content: [text(output)], structured: { exit } },
+    })
+    const title = "Keep selection on sort"
+    return {
+      ...common, view: "chat", tasks: [], sessions: [baseSession({ title, location: { directory: "/synthetic/repo" } })],
+      messages: [
+        { id: "msg_baseline", type: "user", time: { created: 1000 }, text: "Check the current selection behavior." },
+        { id: "msg_control", type: "assistant", agent: "YCoding", time: { created: 2000, completed: 4000 }, content: [check("call_before", 0, "18 passed, 0 failed", 2400), text("All selection checks passed.")] },
+        { id: "msg_reverse", type: "user", time: { created: 5000 }, text: "Reverse the list and keep the selected row in view." },
+        { id: "msg_candidate", type: "assistant", agent: "YCoding", time: { created: 6000, completed: 8000 }, content: [
+          { id: "call_edit", type: "tool", name: "edit", state: { status: "completed", input: { path }, content: [text("Updated selection")] } },
+          check("call_after", 1, "17 passed, 1 failed\nselection.test.ts:24 · expected row B, received row A", 6500), text("The selection moved after sorting."),
+        ] },
+      ],
+      capturedChanges: [{ placementMessageID: "msg_candidate", path, status: "modified", additions: 1, deletions: 1, files: [
+        { path, status: "modified", additions: 1, deletions: 1, diff: "@@ -1 +1 @@\n-return byId.get(id)\n+return rows[index]" },
+      ] }],
+      expectedText: [title],
+    }
+  }
   if (name === "reading-room") {
     const path = "src/page.ts"
     const checks = tool("call_sort_tests", "shell", { command: "bun test sort.test.ts selection.test.ts" }, "18 pass, 0 fail", 4)
@@ -544,6 +568,8 @@ const scenarioNames: readonly RemoteScenarioName[] = ["conversation-workspace", 
 const viewports: readonly RemoteScenarioViewport[] = [1440, 768, 390]
 
 export const REMOTE_SCENARIOS = [
+  scenario("connected-evidence", 1440),
+  scenario("connected-evidence", 390),
   ...scenarioNames.flatMap((name) => viewports.map((viewport) => scenario(name, viewport))),
   scenario("reading-room", 1440),
   scenario("reading-room", 390),

@@ -1,11 +1,7 @@
 use gpui::{FontWeight, Stateful};
 
 use super::*;
-use crate::{
-    companion::SessionPolicy,
-    presentation::ShellPalette,
-    ui::{SpeedTier, TeamChild},
-};
+use crate::{companion::SessionPolicy, presentation::ShellPalette, ui::SpeedTier};
 
 const GAP: f32 = 18.;
 const CHAR: f32 = 7.3;
@@ -74,8 +70,10 @@ pub(crate) struct Facts<'a> {
     pub speed: Option<SpeedTier>,
     pub policy: Option<&'a SessionPolicy>,
     pub draft_approval: Option<&'static str>,
-    pub children: Option<&'a [TeamChild]>,
+    pub activity_entry: bool,
+    pub subagents: Option<u64>,
     pub shells: Option<usize>,
+    pub partial_shells: bool,
     pub context: Option<u64>,
     pub cache_tenths: Option<Option<u16>>,
     pub update: Option<ui::UpdateNotice>,
@@ -169,11 +167,10 @@ pub(crate) fn items(facts: &Facts<'_>) -> (Vec<Item>, Vec<Item>) {
             }
         }
     }
-    if let Some(children) = facts.children {
-        let active = children
-            .iter()
-            .filter(|child| matches!(child.status.as_str(), "running" | "busy" | "pending"))
-            .count();
+    if facts.activity_entry && facts.subagents.is_none() && facts.shells.is_none() {
+        right.push(Item::new("footer-activity", None, "Activity", Tone::Strong));
+    }
+    if let Some(active) = facts.subagents {
         right.push(Item::new(
             "footer-subagents",
             Some("subagents"),
@@ -185,7 +182,11 @@ pub(crate) fn items(facts: &Facts<'_>) -> (Vec<Item>, Vec<Item>) {
         right.push(Item::new(
             "footer-shells",
             Some("shells"),
-            shells.to_string(),
+            if facts.partial_shells {
+                format!("{shells}+")
+            } else {
+                shells.to_string()
+            },
             Tone::Strong,
         ));
     }
@@ -232,7 +233,91 @@ pub(crate) fn fit(mut left: Vec<Item>, right: &[Item], width: f32) -> Vec<Item> 
     left
 }
 
+fn activity_facts(state: &State) -> Facts<'_> {
+    let Some(session) = state
+        .chat
+        .session
+        .as_ref()
+        .filter(|row| state.chat.selected_session.as_ref() == Some(&row.id))
+    else {
+        return Facts::default();
+    };
+    let (active, running, partial_shells) = if state.page == Page::Chat
+        && let Some(snapshot) = &state.companion
+        && snapshot.owner.session == session.id
+        && (matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting)
+            || crate::companion::Owner::current(state).as_ref() == Some(&snapshot.owner))
+        && let Read::Ready(activity) = &snapshot.activity
+    {
+        (
+            activity.active_total,
+            activity
+                .shells
+                .iter()
+                .filter(|shell| shell.status == "running")
+                .count(),
+            activity.subagent_next.is_some()
+                || activity.total > activity.children.len() as u64
+                || activity.unattributed_shell_count > 0,
+        )
+    } else if state.page != Page::Chat
+        && let Some(team) = view::visible(&state.team, state.connection.revision())
+        && team.session_id == session.id
+    {
+        (
+            team.active,
+            team.shells
+                .iter()
+                .filter(|shell| shell.status == "running")
+                .count(),
+            team.next.is_some()
+                || team.total > team.children.len() as u64
+                || team.unattributed_shells > 0,
+        )
+    } else {
+        return Facts::default();
+    };
+    let repository = session
+        .directory
+        .as_ref()
+        .is_some_and(|path| !path.is_empty())
+        && !state
+            .chat
+            .tool_session
+            .as_ref()
+            .is_some_and(|owner| owner.id == session.id && owner.standalone);
+    Facts {
+        subagents: Some(active),
+        shells: (repository && (running > 0 || !partial_shells)).then_some(running),
+        partial_shells,
+        ..Facts::default()
+    }
+}
+
+fn activity_action(id: &str, page: Page, available: bool) -> Option<Action> {
+    match (id, page) {
+        ("footer-activity" | "footer-subagents" | "footer-shells", Page::Chat) => available
+            .then_some(Action::Companion(companion::Action::Show(
+                crate::companion::Tab::Activity,
+            ))),
+        ("footer-subagents" | "footer-shells", _) => Some(Action::Intent(Intent::Show(Page::Team))),
+        _ => None,
+    }
+}
+
 impl Desktop {
+    fn activity_entry_available(&self) -> bool {
+        self.state.page == Page::Chat
+            && self.tools.is_none()
+            && self.system.is_none()
+            && self.chrome_proposal.is_none()
+            && self.appearance_dialog.is_none()
+            && self.state.dot_thread.is_none()
+            && self.state.chat.session.as_ref().is_some_and(|session| {
+                self.state.chat.selected_session.as_ref() == Some(&session.id)
+            })
+    }
+
     pub(super) fn footer_facts(&self) -> Facts<'_> {
         let state = &self.state;
         let selected = state.chat.session.as_ref().map(|row| row.id.as_str());
@@ -296,8 +381,6 @@ impl Desktop {
                     .find(|message| !message.from_user && !message.author.is_empty())
                     .map(|message| view::safe_text(&message.author))
             });
-        let team = view::displayable(&state.team, &state.connection)
-            .filter(|team| selected == Some(team.session_id.as_str()));
         let draft_approval = (selected.is_none() && state.connection.revision().is_some())
             .then_some(match self.draft.autonomy {
                 None => "Default",
@@ -314,13 +397,7 @@ impl Desktop {
             speed,
             policy: selected.and(self.current_companion_policy()),
             draft_approval,
-            children: team.map(|team| team.children.as_slice()),
-            shells: team.map(|team| {
-                team.shells
-                    .iter()
-                    .filter(|shell| shell.status == "running")
-                    .count()
-            }),
+            activity_entry: self.activity_entry_available(),
             context: context.and_then(|report| {
                 crate::companion::context_meter(report.used, report.limit)
                     .map(|(_, percent, _)| percent)
@@ -331,6 +408,7 @@ impl Desktop {
                     .and_then(|cache| cache.hit_tenths)
             }),
             update: state.desktop_update.notice(),
+            ..activity_facts(state)
         }
     }
 
@@ -351,13 +429,12 @@ impl Desktop {
             }),
             "composer-goal" => Action::Companion(companion::Action::InspectGoal),
             "composer-approval" | "composer-execution" | "footer-defer" => context,
-            "footer-subagents" | "footer-shells" => Action::Intent(Intent::Show(Page::Team)),
             "companion-context" if session => Action::Companion(companion::Action::Context),
             "footer-cache" if session => context,
             "footer-usage" => Action::Intent(Intent::Show(Page::Usage)),
             "footer-update" => Action::ShowUpdates,
             "commands" => Action::Palette,
-            _ => return None,
+            _ => return activity_action(id, self.state.page, self.activity_entry_available()),
         })
     }
 
@@ -394,12 +471,26 @@ impl Desktop {
                     .when(item.id == "companion-context", |value| {
                         value.scene_probe("companion-context-values")
                     })
+                    .when(
+                        matches!(item.id, "footer-subagents" | "footer-shells"),
+                        |value| value.scene_probe(&format!("{}-{}", item.id, item.value)),
+                    )
                     .text_color(rgb(value_ink))
                     .when(strong, |value| value.font_weight(FontWeight::SEMIBOLD))
                     .child(item.value.clone()),
             );
         let label = match item.bolt {
             Some(_) => format!("Model: {}", item.value),
+            None if item.id == "footer-subagents" => {
+                format!("Active direct subagents: {}", item.value)
+            }
+            None if item.id == "footer-shells" => match item.value.strip_suffix('+') {
+                Some(count) => format!("Running shells: at least {count} in loaded activity"),
+                None => format!(
+                    "Running shells in this Session and its direct subagents: {}",
+                    item.value
+                ),
+            },
             None => item.text(),
         };
         let Some(action) = self.footer_action(item.id) else {
@@ -410,6 +501,17 @@ impl Desktop {
                 .aria_label(label)
                 .child(body)
                 .into_any_element();
+        };
+        let activity = matches!(
+            action,
+            Action::Companion(companion::Action::Show(crate::companion::Tab::Activity))
+        );
+        let label = if activity && item.id != "footer-activity" {
+            format!("Open Activity · {label}")
+        } else if activity {
+            "Open Activity".into()
+        } else {
+            label
         };
         let sender = self.sender.clone();
         let button: Stateful<Div> = gpui_view::action_button_with_body(
@@ -427,6 +529,12 @@ impl Desktop {
         .px_1()
         .py_0()
         .rounded(px(4.))
+        .when(activity, |button| {
+            button.aria_expanded(
+                self.inspector_open()
+                    && self.companion.state.tab == crate::companion::Tab::Activity,
+            )
+        })
         .hover(move |style| style.bg(rgb(palette.hover)))
         .focus_visible(move |style| style.shadow(shell::glow(palette)));
         if item.id == "companion-context" {
@@ -510,6 +618,167 @@ mod tests {
     }
 
     #[test]
+    fn chat_activity_entries_open_the_session_companion_without_leaving_chat() {
+        for id in ["footer-subagents", "footer-shells", "footer-activity"] {
+            assert!(matches!(
+                activity_action(id, Page::Chat, true),
+                Some(Action::Companion(companion::Action::Show(
+                    crate::companion::Tab::Activity
+                )))
+            ));
+            assert!(activity_action(id, Page::Chat, false).is_none());
+        }
+        assert!(matches!(
+            activity_action("footer-shells", Page::Usage, false),
+            Some(Action::Intent(Intent::Show(Page::Team)))
+        ));
+        assert!(activity_action("footer-cache", Page::Chat, true).is_none());
+        let (_, right) = items(&Facts {
+            activity_entry: true,
+            ..Facts::default()
+        });
+        assert_eq!(texts(&right), ["Activity", "Usage", "Commands"]);
+    }
+
+    #[test]
+    fn first_open_chat_uses_its_activity_without_visiting_team() {
+        let mut state = State {
+            page: Page::Chat,
+            ..State::default()
+        };
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 7,
+            version: "fixture".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_first".into());
+        state.chat.session = Some(ui::SessionRow {
+            id: "ses_first".into(),
+            title: "Check the ledger".into(),
+            directory: Some("/workspace/ledger".into()),
+            parent_id: None,
+            origin: None,
+            activity: 1,
+            archived: false,
+            pinned: false,
+            ordinary: true,
+            status_known: true,
+            running: true,
+            waiting: false,
+        });
+        let owner = crate::companion::Owner::current(&state).unwrap();
+        let mut snapshot = crate::companion::Snapshot::new(owner.clone());
+        let shell = |id: &str, status: &str| crate::workspace::Shell {
+            id: id.into(),
+            owner_session_id: owner.session.clone(),
+            status: status.into(),
+            directory: "/workspace/ledger".into(),
+            pid: None,
+        };
+        let mut activity = crate::workspace::Activity {
+            children: vec![],
+            shells: vec![shell("one", "running"), shell("two", "exited")],
+            total: 0,
+            active_total: 0,
+            subagent_next: None,
+            unattributed_shell_count: 0,
+        };
+        let right = |state: &State| texts(&items(&activity_facts(state)).1);
+        assert_eq!(right(&state), ["Usage", "Commands"]);
+        snapshot.activity = Read::Loading;
+        state.companion = Some(snapshot.clone());
+        assert_eq!(right(&state), ["Usage", "Commands"]);
+        snapshot.activity = Read::Ready(activity.clone());
+        state.companion = Some(snapshot.clone());
+        assert_eq!(
+            right(&state),
+            ["subagents 0", "shells 1", "Usage", "Commands"]
+        );
+        activity.children.push(crate::workspace::Child {
+            session_id: "ses_child".into(),
+            title: "Inspect ledger".into(),
+            status: "running".into(),
+            agent: None,
+            model: None,
+            provider: None,
+            variant: None,
+            profile: None,
+            created: None,
+            updated: None,
+            progress: None,
+            question: None,
+            background: false,
+        });
+        activity.total = 14;
+        activity.active_total = 7;
+        activity.subagent_next = Some("more".into());
+        snapshot.activity = Read::Ready(activity.clone());
+        state.companion = Some(snapshot.clone());
+        assert_eq!(
+            right(&state),
+            ["subagents 7", "shells 1+", "Usage", "Commands"]
+        );
+        activity.subagent_next = None;
+        snapshot.activity = Read::Ready(activity.clone());
+        state.companion = Some(snapshot.clone());
+        assert_eq!(
+            right(&state),
+            ["subagents 7", "shells 1+", "Usage", "Commands"]
+        );
+        activity.subagent_next = Some("more".into());
+        activity.shells.clear();
+        snapshot.activity = Read::Ready(activity.clone());
+        state.companion = Some(snapshot.clone());
+        assert_eq!(right(&state), ["subagents 7", "Usage", "Commands"]);
+        activity.children.clear();
+        activity.total = 0;
+        activity.active_total = 0;
+        activity.subagent_next = None;
+        activity.unattributed_shell_count = 1;
+        snapshot.activity = Read::Ready(activity.clone());
+        state.companion = Some(snapshot.clone());
+        assert_eq!(right(&state), ["subagents 0", "Usage", "Commands"]);
+        activity.unattributed_shell_count = 0;
+        snapshot.activity = Read::Ready(activity);
+        state.companion = Some(snapshot.clone());
+        assert_eq!(
+            right(&state),
+            ["subagents 0", "shells 0", "Usage", "Commands"]
+        );
+        snapshot.owner.generation += 1;
+        state.companion = Some(snapshot);
+        assert_eq!(right(&state), ["Usage", "Commands"]);
+        state.page = Page::Team;
+        state.team = Read::Ready(ui::AtRevision {
+            revision: 7,
+            value: ui::Team {
+                session_id: owner.session,
+                total: 3,
+                active: 3,
+                children: (0..3)
+                    .map(|i| ui::TeamChild {
+                        session_id: format!("ses_child_{i}"),
+                        status: "running".into(),
+                        ..ui::TeamChild::default()
+                    })
+                    .collect(),
+                ..ui::Team::default()
+            },
+        });
+        assert_eq!(
+            right(&state),
+            ["subagents 3", "shells 0", "Usage", "Commands"]
+        );
+        state.page = Page::Chat;
+        assert_eq!(right(&state), ["Usage", "Commands"]);
+        state.page = Page::Team;
+        state.chat.session.as_mut().unwrap().directory = None;
+        assert_eq!(right(&state), ["subagents 3", "Usage", "Commands"]);
+        state.chat.selected_session = Some("ses_second".into());
+        assert_eq!(right(&state), ["Usage", "Commands"]);
+    }
+
+    #[test]
     fn an_update_notice_leads_the_right_side_only_while_reported() {
         let (_, right) = items(&Facts::default());
         assert!(right.iter().all(|item| item.id != "footer-update"));
@@ -524,23 +793,13 @@ mod tests {
     #[test]
     fn the_footer_reports_policy_resources_and_leaves_missing_telemetry_unreported() {
         let policy = policy(ui::ExecutionMode::Sandboxed, false);
-        let children = vec![
-            TeamChild {
-                status: "running".into(),
-                ..TeamChild::default()
-            },
-            TeamChild {
-                status: "completed".into(),
-                ..TeamChild::default()
-            },
-        ];
         let (left, right) = items(&Facts {
             agent: Some("build".into()),
             model: Some("claude-opus".into()),
             effort: Some("high".into()),
             speed: Some(SpeedTier::Fast),
             policy: Some(&policy),
-            children: Some(&children),
+            subagents: Some(1),
             shells: Some(1),
             context: Some(33),
             cache_tenths: Some(None),

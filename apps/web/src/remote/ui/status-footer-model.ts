@@ -1,7 +1,7 @@
 import { approvalModeWord, executionModeWord } from "../autonomy"
 import { contextWindowDisplay, type ModelRefView, type SessionView } from "../projection"
 import type { SessionUsageTotal } from "../usage-read"
-import { runningExecution, type TeamPanelData } from "./team-model"
+import { activityCounts, type TeamPanelData } from "./team-model"
 import { money } from "./usage-model"
 
 /** A plain-text status item: a role tone, never a filled chip (root DESIGN.md R16, R23). */
@@ -59,13 +59,15 @@ export function footerIdentity(view: SessionView | undefined, labels: { readonly
 export function footerStatus(view: SessionView | undefined, team: TeamPanelData | undefined, sessionModel?: ModelRefView, previous?: FooterStatus): FooterStatus {
   const autonomy = view?.autonomy
   const deferred = autonomy === undefined ? undefined : autonomy.effective?.deferred ?? autonomy.defer !== undefined
-  const running = team === undefined ? undefined : runningExecution(team)
+  const counts = team && activityCounts(team)
+  const work = (key: string, count?: number, partial?: boolean): FooterItem[] => count === undefined || partial && count === 0 ? [] :
+    [{ key, text: `${key} ${count}${partial ? "+" : ""}`, tone: "label" }]
   const context = contextWindowDisplay(view, view?.model ?? sessionModel)
   const hit = view?.contextWindow?.stepDiagnostics?.hitRatio
   const tail = footerItems([
     ...(deferred === undefined ? [] : [{ key: "defer", text: deferred ? "defer on" : "defer off", tone: deferred ? "accent" as const : "label" as const }]),
-    ...(team?.status === "ready" && running ? [{ key: "subagents", text: `subagents ${running.tasks.length}`, tone: "label" as const }] : []),
-    ...(team?.shellStatus === "ready" && running ? [{ key: "shells", text: `shells ${running.shells.length}`, tone: "label" as const }] : []),
+    ...work("subagents", counts?.subagents, counts?.partialTasks),
+    ...work("shells", counts?.shells, counts?.partialShells),
   ], previous?.tail)
   const meters = footerItems(view === undefined ? [] : [
     ...(context ? [{ key: "context", text: `ctx ${context.usedPercent}%`, tone: "success" as const }] : []),

@@ -6,6 +6,7 @@ use gpui::{
 };
 
 use crate::ui::{self, Intent, PendingDelivery, PendingInputAction, Read};
+mod composition;
 mod desk;
 mod project_page;
 mod team_page;
@@ -135,8 +136,10 @@ fn action_button_with_context(
                 cx.stop_propagation();
             }
         })
-        .on_click(move |_, _, cx| {
-            activate(cx);
+        .on_click(move |event, _, cx| {
+            if !event.is_keyboard() {
+                activate(cx);
+            }
             cx.stop_propagation();
         })
 }
@@ -1112,7 +1115,13 @@ pub fn pending_inputs(
                             .flex_1()
                             .truncate()
                             .text_color(rgb(palette.ink))
-                            .child(crate::view::safe_text(&item.text).replace(['\n', '\r'], " ")),
+                            .child(
+                                crate::view::safe_text(
+                                    crate::view::recorded_context(&item.text)
+                                        .map_or(item.text.as_str(), |(question, _)| question),
+                                )
+                                .replace(['\n', '\r'], " "),
+                            ),
                     )
                     .child(
                         div()

@@ -49,8 +49,11 @@ test("fences render a card with the </> icon, the language label, a Wrap lines t
     expect(card).toContain("<svg")
     expect(card).toMatch(/data-action="wrap"[^>]*aria-pressed="false"|aria-pressed="false"[^>]*data-action="wrap"/)
     expect(card).toContain("Wrap lines")
-    expect(card).toMatch(/aria-label="Copy code"/)
-    expect(card).toContain("<span>Copy code</span>")
+    const copy = card.match(/<button[^>]*data-action="copy"[^>]*>[\s\S]*?<\/button>/)?.[0]
+    expect(copy).toContain('aria-label="Copy code"')
+    expect(copy).toContain('data-tooltip="Copy code"')
+    expect(copy).toContain("<svg")
+    expect(copy?.replace(/<[^>]+>/g, "").trim()).toBe("")
   }
   expect(cards[0]).toContain("code-token code-token--keyword")
   expect(cards[0]).toContain("code-token--number")

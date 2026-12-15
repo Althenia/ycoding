@@ -157,9 +157,12 @@ test("Focus displays recorded steps without either Details switch", async () => 
     expect(await page.evaluate(`document.querySelectorAll('.unit-details__toggle, .session-details-toggle').length`)).toBe(0)
     expect(await page.evaluate(`document.querySelectorAll('.transcript .transcript-tool, .transcript .transcript-reasoning').length`)).toBeGreaterThan(0)
     await page.evaluate(`document.querySelector('#atelier-tab-board').click()`)
-    const commands = `document.querySelectorAll('.board-sheet__terminal code')`
-    await until(page, `${commands}.length > 0`, "reported terminal command previews")
-    expect(await page.evaluate(`[...${commands}].some(code => code.textContent === 'bun test sort.test.ts selection.test.ts' && code.title === code.textContent && getComputedStyle(code).whiteSpace === 'pre-wrap')`)).toBe(true)
+    const attempt = `document.querySelector('.board-sheet__terminal [data-attempt="tool:call_sort_tests"]')`
+    await until(page, `!!${attempt}?.querySelector('code')`, "recorded sort test preview")
+    expect(await page.evaluate(`${attempt}.querySelector('code').textContent`)).toBe("bun test")
+    expect(await page.evaluate(`${attempt}.getAttribute('aria-label')`)).toContain("bun test · Done · exit 0")
+    expect(await page.evaluate(`${attempt}.outerHTML`)).not.toMatch(/sort\.test\.ts|selection\.test\.ts/)
+    expect(await page.evaluate(`getComputedStyle(${attempt}.querySelector('code')).whiteSpace`)).toBe("pre-wrap")
   } finally { await page.close() }
 }, 60_000)
 

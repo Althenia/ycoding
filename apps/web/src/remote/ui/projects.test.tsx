@@ -3,6 +3,7 @@ import { QueryClient, QueryObserver } from "@tanstack/solid-query"
 import { renderToString } from "solid-js/web"
 import { ProjectPanel, ProjectsPage, projectDirectoryTarget, type ProjectsData } from "./projects"
 import { ProjectHomeView } from "./project-home"
+import { voiceScope } from "../voice-session"
 import type { ProjectDetail } from "../coordination"
 import { ProjectReadError, readProjectContinuity } from "../project-continuity"
 
@@ -14,7 +15,21 @@ const project: ProjectDetail = {
     pending: [{ kind: "permission", requestID: "req_sample", summary: "Approve workspace access" }] }],
 }
 
-function projectData(groups: NonNullable<ReturnType<ProjectsData["query"]>["data"]>["groups"] = [], connected = true): ProjectsData {
+test("voice follows the root Session and only the active Project Master", () => {
+  const session = { id: project.master.sessionID, archived: false }
+  const master = { role: "master", detail: project } as const
+  expect(voiceScope(session, undefined)).toBe("root")
+  expect(voiceScope(session, master)).toBe(project.id)
+  expect(voiceScope(session, { ...master, detail: { ...project, active: false } })).toBeUndefined()
+  const member = { ...session, id: project.members[0]!.sessionID }
+  expect(voiceScope(member, { role: "member", detail: project })).toBeUndefined()
+  expect(voiceScope(member, master)).toBeUndefined()
+  expect(voiceScope({ ...member, parentID: session.id }, undefined)).toBeUndefined()
+  expect(voiceScope({ ...session, scope: "standalone" }, undefined)).toBeUndefined()
+  expect(voiceScope({ ...session, archived: true }, master)).toBeUndefined()
+})
+
+function projectData(groups: NonNullable<ReturnType<ProjectsData["query"]>["data"]>["groups"] = [], connected = true, currentSessionID?: string): ProjectsData {
   const query = new QueryObserver<NonNullable<ReturnType<ProjectsData["query"]>["data"]>>(new QueryClient(), {
     queryKey: ["project-panel"], enabled: false,
     initialData: { groups, central: undefined },
@@ -40,6 +55,7 @@ function projectData(groups: NonNullable<ReturnType<ProjectsData["query"]>["data
     report: (result): result is { readonly reached: true } => result.reached,
     refresh: () => { throw new Error("Unexpected refresh") },
     membership: () => undefined,
+    currentSessionID: () => currentSessionID,
     open: () => { throw new Error("Unexpected navigation") },
   }
 }
@@ -56,6 +72,38 @@ test("Project rows keep waiting requests and navigation visible while details mo
   expect(html).toContain('aria-label="Project sessions" aria-expanded="true"')
   expect(html).toContain('aria-label="Project settings" aria-expanded="false"')
   expect(html).not.toContain("Save name")
+})
+
+test("a Project roster distinguishes membership, the selected Session and live work even with long titles", () => {
+  const title = "Keep the original cursor while the transport reconnects and newer replies arrive"
+  const notes = "Document the release checks and summarize the remaining compatibility notes"
+  const group: ProjectDetail = { ...project, members: [
+    project.members[0]!,
+    { ...project.master, sessionID: "ses_carrier", title },
+    { ...project.master, sessionID: "ses_notes", title: notes, state: "idle" },
+    { ...project.master, sessionID: "ses_bundle", title: "Verify the signed bundle", state: "failed" },
+  ] }
+  const html = renderToString(() => <ProjectPanel data={projectData([], true, "ses_notes")} project={group} />)
+  const rows = html.match(/<li class="project-member"[\s\S]*?<\/li>/g) ?? []
+  expect(rows).toHaveLength(5)
+  expect(rows.map(row => row.match(/class="project-badge[^"]*">(Master|Member)</)?.[1])).toEqual(["Master", "Member", "Member", "Member", "Member"])
+  expect(rows.filter(row => row.includes('aria-current="true"'))).toEqual([rows[3]!])
+  expect(rows[3]).toContain("Idle")
+  expect(rows[1]).toContain("Waiting · permission")
+  expect(rows[4]).toContain("Failed")
+  for (const name of [title, notes]) {
+    expect(html).toContain(`<strong class="project-member__title">${name}</strong>`)
+    expect(html).toContain(`aria-label="Open session ${name}"`)
+  }
+  expect(html).toContain('aria-valuetext="1 of 2 running"')
+})
+
+test("roster titles have their own wrapping track, independent of roles, status and controls", async () => {
+  const css = await Bun.file(new URL("projects.css", import.meta.url)).text()
+  expect(css).toMatch(/\.project-member__head \{[^}]*grid-template-columns:minmax\(0,\s*1fr\)/)
+  expect(css).toMatch(/\.project-member__meta \{[^}]*flex-wrap:wrap/)
+  expect(css).toMatch(/\.project-member__title \{[^}]*overflow-wrap:anywhere/)
+  expect(css).toMatch(/\.project-member__meta \.project-live[^}]*white-space:normal/)
 })
 
 test("Atelier gap: an empty Projects page has one New project action", () => {

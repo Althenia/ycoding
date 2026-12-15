@@ -94,6 +94,12 @@ fresh configuration snapshot at each call: a resolved `websearch_provider` pin
 overrides environment/settings selection for every Session, including after a
 reload. Snapshot reads do not publish configuration-update events.
 
+For selectable agents, Step assembly appends [native view guidance](./src/session/runner/composition.md)
+after the agent or model-family prompt and initial instructions. It is the same
+on every provider route. A `ycoding-ui` fence stays in ordinary assistant text;
+recorded excerpts in a follow-up stay in the user's prompt as untrusted data.
+Neither changes tool availability, permissions or approvals.
+
 Production composition supplies `Catalog::compose_current` with current discovery,
 resolved configuration and shared account discovery; account discovery diagnostics
 reject a replacement instead of publishing an incomplete catalog. A failed configured

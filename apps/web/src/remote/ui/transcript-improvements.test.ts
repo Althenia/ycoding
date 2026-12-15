@@ -16,6 +16,16 @@ const baseTool = (overrides: Partial<ToolPart> = {}): ToolPart => ({
 })
 
 describe("tool-call display and projection", () => {
+  test("a completed shell invocation is not a successful check when its recorded exit failed", () => {
+    const failed = baseTool({ name: "shell", status: "completed", structured: { exit: 1 } })
+    expect(toolTone(failed)).toBe("error")
+    expect(toolStatusLabel(failed)).toBe("Failed · exit 1")
+    expect(toolTone({ ...failed, name: "bash", structured: { exit: 0, timeout: true } })).toBe("error")
+    expect(toolTone({ ...failed, structured: { exit: 0 } })).toBe("success")
+    expect(toolTone({ ...failed, name: "read" })).toBe("success")
+    expect(toolStatusLabel({ ...failed, structured: {} })).toBe("Completed")
+  })
+
   test("labels MCP and provider-executed tools from the durable fields", () => {
     const mcp = baseTool({ name: "mcp__github__list_issues" })
     expect(toolSummary(mcp)).toBe("Github · List Issues")

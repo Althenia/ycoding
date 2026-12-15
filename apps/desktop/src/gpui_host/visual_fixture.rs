@@ -9,6 +9,13 @@ pub use usage_journey::usage_journey;
 mod plugins;
 pub use plugins::plugins_recovery;
 
+mod evidence;
+pub use evidence::{evidence_journey, sent_context_journey};
+mod history;
+pub use history::history_journey;
+mod activity;
+pub use activity::activity_journey;
+
 mod focus;
 mod foreground;
 use foreground::Foreground;
@@ -121,6 +128,13 @@ enum Scene {
     ContextBreakdown,
     AtelierDefault,
     AtelierCanvas,
+    EvidenceBoard,
+    FirstProject,
+    Composition,
+    EvidenceFocus,
+    EvidenceCompare,
+    EvidenceCode,
+    EvidenceTimeline,
     AtelierSending,
     AtelierModel,
     AtelierDaylight,
@@ -209,6 +223,8 @@ impl Scene {
         match self {
             Self::AtelierDefault | Self::AtelierTeam => Some(None),
             Self::AtelierCanvas
+            | Self::EvidenceBoard
+            | Self::FirstProject
             | Self::AtelierSlashBoard
             | Self::AtelierSending
             | Self::AtelierModel
@@ -218,6 +234,10 @@ impl Scene {
             | Self::AtelierFloating
             | Self::AtelierGates => Some(Some(crate::atelier::View::Canvas)),
             Self::ReadingFocus
+            | Self::EvidenceFocus
+            | Self::Composition
+            | Self::EvidenceCode
+            | Self::EvidenceCompare
             | Self::ReadingProject
             | Self::ReadingBoth
             | Self::ReadingSessions
@@ -234,6 +254,7 @@ impl Scene {
             | Self::AtelierPaletteEmpty
             | Self::AtelierSlash => Some(Some(crate::atelier::View::Focus)),
             Self::ReadingTimeline
+            | Self::EvidenceTimeline
             | Self::ReadingInspector
             | Self::AtelierTimeline
             | Self::TimelineContext
@@ -259,6 +280,13 @@ impl Scene {
             "atelier-sending" => Ok(Self::AtelierSending),
             "atelier-model" => Ok(Self::AtelierModel),
             "atelier-canvas" => Ok(Self::AtelierCanvas),
+            "atelier-evidence-board" => Ok(Self::EvidenceBoard),
+            "atelier-first-project" => Ok(Self::FirstProject),
+            "atelier-composition" => Ok(Self::Composition),
+            "atelier-evidence-focus" => Ok(Self::EvidenceFocus),
+            "atelier-evidence-compare" => Ok(Self::EvidenceCompare),
+            "atelier-evidence-code" => Ok(Self::EvidenceCode),
+            "atelier-evidence-timeline" => Ok(Self::EvidenceTimeline),
             "atelier-daylight" => Ok(Self::AtelierDaylight),
             "reading-focus" => Ok(Self::ReadingFocus),
             "reading-project" => Ok(Self::ReadingProject),
@@ -323,6 +351,13 @@ impl Scene {
 
     fn state(self) -> State {
         match self {
+            Self::FirstProject => return evidence::project(),
+            Self::Composition => return evidence::composition(),
+            Self::EvidenceBoard
+            | Self::EvidenceFocus
+            | Self::EvidenceCode
+            | Self::EvidenceCompare
+            | Self::EvidenceTimeline => return evidence::recorded(),
             Self::TimelineContext | Self::TimelineLag | Self::TimelineGoal | Self::GoalPalette => {
                 let mut state = timeline_state();
                 focus::timeline_context(&mut state, self == Self::TimelineLag);
@@ -1230,14 +1265,14 @@ fn tool(id: &str, name: &str, input: &str) -> ui::MessagePart {
 }
 
 struct Fixture {
-    state: Arc<State>,
+    state: RefCell<Arc<State>>,
     admissions: RefCell<Vec<Intent>>,
 }
 
 impl Fixture {
     fn new(state: State) -> Self {
         Self {
-            state: Arc::new(state),
+            state: RefCell::new(Arc::new(state)),
             admissions: RefCell::default(),
         }
     }
@@ -1247,17 +1282,21 @@ impl Application for Fixture {
     fn submit(&self, intent: Intent) -> Result<(), &'static str> {
         if matches!(
             intent,
-            Intent::Send(_) | Intent::ManageSession { .. } | Intent::Stop { .. }
+            Intent::Send(_)
+                | Intent::ManageSession { .. }
+                | Intent::Stop { .. }
+                | Intent::Answer(_)
+                | Intent::RecoverGuardrail { .. }
         ) {
             self.admissions.borrow_mut().push(intent);
         }
         Ok(())
     }
     fn snapshot(&self) -> Arc<State> {
-        self.state.clone()
+        self.state.borrow().clone()
     }
     fn drain_attention(&self) -> (ui::Connection, Vec<serde_json::Value>) {
-        (self.state.connection.clone(), Vec::new())
+        (self.state.borrow().connection.clone(), Vec::new())
     }
     fn shutdown(&self) {}
 }
@@ -1323,6 +1362,9 @@ pub fn capture_frames(
     let (base, animated) = scene_name
         .strip_suffix("-motion")
         .map_or((scene_name, false), |base| (base, true));
+    let (base, large) = base
+        .strip_suffix("-large")
+        .map_or((base, false), |name| (name, true));
     let reduced = base == "atelier-processing-board-reduced";
     let (scene, light) = Scene::themed(if reduced {
         "atelier-processing-board"
@@ -1369,6 +1411,9 @@ pub fn capture_frames(
             move |window, cx| {
                 cx.new(|cx| {
                     window.resize(window_size);
+                    if large {
+                        window.set_rem_size(px(20.));
+                    }
                     match Desktop::new(app.clone(), layout, window, cx) {
                         Ok(mut desktop) => {
                             desktop.appearance = presentation::Presentation {
@@ -1382,6 +1427,7 @@ pub fn capture_frames(
                             if let Some(Some(view)) = scene.atelier() {
                                 desktop.atelier_view = view;
                             }
+                            evidence::prepare(scene, &mut desktop);
                             if scene == Scene::ContextBreakdown {
                                 desktop.companion.expanded.push("Estimated input");
                             }
@@ -3093,7 +3139,7 @@ pub fn reading_journey(viewport: Option<&str>) -> Result<(), String> {
                     "reading-close-sessions"
                 }
                 3 if !desktop.reading.left && desktop.reading.right => {
-                    let id = "atelier-event-shell:msg_atelier_prompt_2:0";
+                    let id = "atelier-event-shell:msg_atelier_reply_2:part_suite";
                     let [_, y, _, height] = probe(id)?;
                     let [_, top, _, _] = probe("atelier-timeline-stack")?;
                     let [_, bottom, _, _] = probe("composer-dock")?;
@@ -3112,7 +3158,8 @@ pub fn reading_journey(viewport: Option<&str>) -> Result<(), String> {
                     && desktop.atelier_view == View::Timeline =>
                 {
                     let [_, selected, _, _] = probe("reading-selected")?;
-                    let [_, event, _, _] = probe("atelier-event-shell:msg_atelier_prompt_2:0")?;
+                    let [_, event, _, _] =
+                        probe("atelier-event-shell:msg_atelier_reply_2:part_suite")?;
                     if (selected - event).abs() > 3. {
                         return Some(Err(
                             "selection does not identify the activated shell event".into()
@@ -3122,7 +3169,7 @@ pub fn reading_journey(viewport: Option<&str>) -> Result<(), String> {
                 }
                 5 if desktop.atelier_view == View::Focus
                     && desktop.atelier_return.as_ref().is_some_and(|(view, key)| {
-                        *view == View::Timeline && key == "shell:msg_atelier_prompt_2:0"
+                        *view == View::Timeline && key == "shell:msg_atelier_reply_2:part_suite"
                     }) =>
                 {
                     "atelier-back"
@@ -3202,7 +3249,8 @@ pub fn timeline_click_journey(viewport: Option<&str>) -> Result<(), String> {
                 ));
             }
             if !clicked {
-                let [x, y, width, height] = probe("atelier-event-shell:msg_atelier_prompt_2:0")?;
+                let [x, y, width, height] =
+                    probe("atelier-event-shell:msg_atelier_reply_2:part_suite")?;
                 let [_, top, _, _] = probe("atelier-timeline-stack")?;
                 let [_, bottom, _, _] = probe("composer-dock")?;
                 let center = y + height / 2.;
@@ -3228,7 +3276,9 @@ pub fn timeline_click_journey(viewport: Option<&str>) -> Result<(), String> {
                 return None;
             }
             Some(match &desktop.atelier_return {
-                Some((View::Timeline, key)) if key == "shell:msg_atelier_prompt_2:0" => Ok(()),
+                Some((View::Timeline, key)) if key == "shell:msg_atelier_reply_2:part_suite" => {
+                    Ok(())
+                }
                 other => Err(format!("unexpected Focus target: {other:?}")),
             })
         },

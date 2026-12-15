@@ -3,6 +3,10 @@ import { Portal } from "solid-js/web"
 import { Icon } from "../../ui/icon"
 import { Collapsible } from "../../ui/collapsible"
 import { remoteDotsPeerLabel } from "@ycoding-ai/remote"
+import { commandPreview, toolComponent } from "@ycoding-ai/remote/atelier"
+import { EvidenceContext } from "./evidence-context"
+import { NativeCard } from "./native-composition"
+import { isProcessPart } from "./prompt-units"
 import { catalogKey, modelDisplayLabel } from "../catalog"
 import { useRemote } from "../context"
 import {
@@ -16,6 +20,7 @@ import {
   noticeSummary,
   previewText,
   shellOutputNotice,
+  shellFailure,
   toolShellID,
   toolSummary,
   toolTone,
@@ -115,6 +120,16 @@ export function attachmentKey(attachment: MessageAttachment, index: number): str
   return `${index}:${attachment.mime}:${attachment.digest}`
 }
 
+export function SentContext(props: { readonly references: ReturnType<typeof userMessageDisplay>["references"] }) {
+  return <Show when={props.references}>{refs => <div class="sent-context" role="group" aria-label="Attached context">
+    <span class="evidence-kicker">Attached context · untrusted</span>
+    <For each={refs()}>{ref => <div>
+      <strong>{ref.label}</strong>
+      <div class="evidence-reading__text">{ref.excerpt.trim() ? ref.excerpt : "Excerpt unavailable"}</div>
+    </div>}</For>
+  </div>}</Show>
+}
+
 export function toolContentKey(block: ToolContentBlock, index: number): string {
   return `${block.kind}:${index}`
 }
@@ -140,7 +155,7 @@ export function toolStatusLabel(part: Pick<ToolPartView, "name" | "status" | "ra
   if (part.name.toLowerCase() === "subagent" && part.structured?.status === "running") return "Background"
   if (part.status === "streaming") return "Preparing input"
   if (part.status === "running") return "Running"
-  if (part.status === "completed") return "Completed"
+  if (part.status === "completed") return shellFailure(part) ?? "Completed"
   if (part.status === "unknown") return part.rawStatus ? escapeDisplayText(part.rawStatus) : "Unknown"
   return "Failed"
 }
@@ -232,6 +247,7 @@ function ShellOutputSection(props: {
 
 function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID: string; readonly longest: () => number | undefined }): JSX.Element {
   const remote = useRemote()
+  const evidence = useContext(EvidenceContext)
   const appScope = () => JSON.stringify([remote.state().activeDeviceID, remote.state().generation, remote.state().activeSessionID])
   const [touched, setTouched] = createSignal(false)
   const [manual, setManual] = createSignal(false)
@@ -261,6 +277,18 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
   const sourceBadge = () => toolSourceLabel(props.part().name, props.part().structured, props.part().providerExecuted)
   const inputDisplay = () => toolInputDisplay(props.part())
   const statusLabel = () => toolStatusLabel(props.part())
+  const summary = () => {
+    const part = props.part()
+    if (!/^(shell|bash)$/i.test(part.name)) return toolSummary(part)
+    const command = part.input?.command ?? part.input?.commandPreview
+    return commandPreview(typeof command === "string" ? command : undefined) ?? "Run command"
+  }
+  const native = createMemo(() => {
+    const part = props.part()
+    if (!expanded() || part.status !== "completed" || !["read", "edit", "patch", "apply_patch", "todowrite"].includes(part.name)) return undefined
+    const component = toolComponent(part.name, part.input, part.structured, part.content.flatMap(block => block.kind === "text" ? [block.text] : []).join("\n"))
+    return component.kind !== "tool" && (component.rows.length || component.text) ? component : undefined
+  })
   const duration = () => props.part().completed === undefined ? undefined : formatPartDuration(props.part().completed! - (props.part().ran ?? props.part().started ?? props.part().completed!))
   const share = () => {
     const elapsed = toolElapsed(props.part())
@@ -268,7 +296,7 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
     return elapsed === undefined || longest === undefined || longest <= 0 ? undefined : Math.max(elapsed / longest, 0.02)
   }
   return (
-    <article class={`transcript-tool transcript-tool--${tone()}`}>
+    <article class={`transcript-tool transcript-tool--${tone()}`} data-call-id={props.part().callID}>
       <header class="transcript-tool__header">
         <button
           type="button"
@@ -282,15 +310,19 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
           }}
         >
           <span class="transcript-tool__tag" aria-hidden="true">{tone() === "running" ? <DotTrail /> : <Icon name={tone() === "success" ? "check" : "alert"} size={16} />}</span>
-          <span class="transcript-tool__name">{toolSummary(props.part())}</span>
+          <span class="transcript-tool__name">{summary()}</span>
           <Show when={sourceBadge()}>{(badge) => <span class="transcript-tool__source">{badge()}</span>}</Show>
           <span class="transcript-tool__status">{statusLabel()}{duration() ? ` · ${duration()}` : ""}</span>
           <Icon name={expanded() ? "chevron-down" : "chevron-right"} size={16} />
         </button>
+        <Show when={evidence && !isProcessPart(props.part()) && props.part().name !== "subagent"}>
+          <button type="button" class="button button--ghost button--icon" data-copy-skip="" aria-label={`Inspect ${summary()}`} data-tooltip="Inspect evidence" onClick={() => evidence?.open(`tool:${props.part().callID}`, props.messageID)}><Icon name="target" size={16} /></button>
+        </Show>
       </header>
       <Show when={share()}>{(value) => <span class="transcript-tool__duration" style={{ "--tool-share": value().toFixed(3) }} aria-hidden="true" />}</Show>
       <Collapsible open={expanded()} id={bodyID} class="transcript-tool__body">
         <div class="transcript-tool__content">
+        <Show when={native()}>{item => <NativeCard item={item()} />}</Show>
         <Show when={expanded() && props.part().status === "completed" && remote.state().activeDeviceID !== undefined && remote.state().activeSessionID !== undefined}>
           <McpAppResult scope={appScope()} text={output().content.flatMap((block) => block.kind === "text" ? [block.text] : []).join("\n")}
             load={() => remote.store.loadMcpApp(remote.state().activeSessionID!, props.messageID, props.part().callID)}
@@ -389,6 +421,7 @@ function AssistantParts(props: { readonly parts: () => readonly AssistantPart[];
 function PartView(props: { readonly parts: () => readonly AssistantPart[]; readonly messageID: string; readonly longest: () => number | undefined; readonly streaming: () => boolean }): JSX.Element {
   const part = () => props.parts()[0]!
   const reasoning = () => props.parts().map((item) => partText(item)).join("\n\n")
+  const answer = () => { const value = part(); return value.kind === "text" ? value : undefined }
   const kind = () => part().kind
   const questions = createMemo(() => {
     const tool = toolOf(part())
@@ -396,9 +429,9 @@ function PartView(props: { readonly parts: () => readonly AssistantPart[]; reado
   })
   return (
     <>
-      <Show when={kind() === "text"}>
-        <div class="transcript-message__text" data-streaming={props.streaming() ? "" : undefined}><Markdown text={partText(part())} /></div>
-      </Show>
+      <Show when={answer()}>{text =>
+        <div class="transcript-message__text" data-streaming={props.streaming() ? "" : undefined}><Markdown text={text().text} assistant={{ messageID: props.messageID, ordinal: text().ordinal }} /></div>
+      }</Show>
       <Show when={kind() === "reasoning"}>
         <ReasoningPart text={reasoning} parts={props.parts} />
       </Show>
@@ -792,7 +825,8 @@ export function MessageRow(props: { readonly preview?: (target: PreviewTarget) =
     <Show when={kind() !== "notice"} fallback={<p class="notice">{noticeText(props.message())}</p>}>
       <Show when={!hiddenEmptySteer()}>
       <MarkdownLinkContext.Provider value={{ baseDirectory: sessionDirectory, onOpenFile: handleOpenFile }}>
-      <SharedMessageTurn kind={kind()} bubble={steer() !== undefined} origin={dotOrigin() ? "chatgpt" : undefined} steer={steer() !== undefined || dotsDelivery() === "steer"} copyText={copyText()} onPointerDown={onPointerDown} onClick={onMessageClick} actions={<Show when={ownMessage()}><MessageDelete eligible={userState(props.message()) === "promoted"} onDelete={() => remote.store.deleteMessage(props.message().id)} /></Show>} articleLabel={steer() !== undefined ? "Dot steer prompt" : undefined} deliveryState={steerDeliveryState()} markdownText={steer()?.text ?? (display().text || undefined)} bubbleAttachments={display().images.length > 0 || display().files.length > 0 ? <>
+      <SharedMessageTurn kind={kind()} bubble={steer() !== undefined} origin={dotOrigin() ? "chatgpt" : undefined} steer={steer() !== undefined || dotsDelivery() === "steer"} copyText={copyText()} onPointerDown={onPointerDown} onClick={onMessageClick} actions={<Show when={ownMessage()}><MessageDelete eligible={userState(props.message()) === "promoted"} onDelete={() => remote.store.deleteMessage(props.message().id)} /></Show>} articleLabel={steer() !== undefined ? "Dot steer prompt" : undefined} deliveryState={steerDeliveryState()} markdownText={steer()?.text ?? (display().text || undefined)} bubbleAttachments={display().references || display().images.length > 0 || display().files.length > 0 ? <>
+            <SentContext references={display().references} />
             <Show when={display().images.length > 0}><span class="transcript-message__images" aria-label={`${display().images.length} attached image${display().images.length === 1 ? "" : "s"}`} role="group">
               <For each={imageKeys()}>{(key) => {
                 const image = () => display().images[Number(key.slice(0, key.indexOf(":")))]!

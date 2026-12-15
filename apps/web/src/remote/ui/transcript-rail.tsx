@@ -1,5 +1,6 @@
 import { For, Show, createMemo, createSelector, createSignal, type JSX } from "solid-js"
 import { Icon } from "../../ui/icon"
+import { recordedPrompt } from "../view-model"
 import "./transcript-nav.css"
 
 export function followState(following: boolean, event: { readonly kind: "scroll" | "content" | "jump" | "top" | "session"; readonly distance: number }): boolean {
@@ -18,7 +19,7 @@ export function jumpBehavior(): ScrollBehavior {
 }
 
 export function promptPreview(text: string): string {
-  const normalized = text.replace(/\s+/g, " ").trim()
+  const normalized = recordedPrompt(text).text.replace(/\s+/g, " ").trim()
   return normalized.length > 90 ? `${normalized.slice(0, 89)}…` : normalized
 }
 

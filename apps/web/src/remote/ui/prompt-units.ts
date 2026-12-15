@@ -1,3 +1,5 @@
+import { commandPreview } from "@ycoding-ai/remote/atelier"
+import { recordedPrompt } from "../view-model"
 import { dotSteerDisplay, modelLabel, toolShellID, toolSummary, toolTone, visibleTranscriptMessages, type AssistantPart, type MessageAttachment, type RemoteMessageView, type SessionView } from "../projection"
 
 type Assistant = Extract<RemoteMessageView, { kind: "assistant" }>
@@ -13,7 +15,16 @@ export type UnitStatus = "running" | "done" | "failed" | "interrupted"
 
 export type UnitChild = { readonly sessionID: string; readonly agent?: string; readonly description?: string }
 export type UnitTool = { readonly callID: string; readonly summary: string; readonly tone: ReturnType<typeof toolTone>; readonly duration?: number }
-export type UnitShell = { readonly id: string; readonly command?: string; readonly status: string; readonly exit?: number }
+export type UnitShell = {
+  readonly id: string
+  readonly eventID: string
+  readonly messageID: string
+  readonly command?: string
+  readonly status: string
+  readonly exit?: number
+  readonly timeout?: true
+  readonly memoryLimit?: true
+}
 
 export type PromptUnit = {
   /** First resident message of the unit; stable across live updates. */
@@ -65,7 +76,7 @@ export function activityLabel(part: ToolPart): string {
   if (name === "read") return path ? `Reading ${path}` : "Reading a file"
   if (name === "edit" || name === "write" || name === "patch" || name === "apply_patch") return path ? `Editing ${path}` : "Editing files"
   if (name === "grep" || name === "glob" || name === "search" || name === "codesearch") return field(part, "pattern") ? `Searching for ${field(part, "pattern")}` : "Searching the workspace"
-  if (name === "shell" || name === "bash") return field(part, "command") ? `Running ${field(part, "command")}` : "Running a command"
+  if (name === "shell" || name === "bash") return `Running ${commandPreview(field(part, "command") ?? field(part, "commandPreview")) ?? "a command"}`
   if (name === "subagent") return `Delegating to ${field(part, "agent") ?? field(part, "subagent_type") ?? "a subagent"}`
   if (name === "webfetch") return field(part, "url") ? `Fetching ${field(part, "url")}` : "Fetching a page"
   if (name === "websearch" || name === "web_search") return "Searching the web"
@@ -122,7 +133,7 @@ export function promptUnits(messages: readonly RemoteMessageView[], session: Ses
     const compaction = group.findLast((message) => message.kind === "compaction")
     return {
       id: head.id,
-      ...(prompt ? { promptID: prompt.id, prompt: prompt.kind === "user" ? prompt.text : dotSteerDisplay(prompt)?.text ?? "" } : {}),
+      ...(prompt ? { promptID: prompt.id, prompt: prompt.kind === "user" ? recordedPrompt(prompt.text).text : dotSteerDisplay(prompt)?.text ?? "" } : {}),
       attachments: prompt?.kind === "user" ? prompt.attachments ?? [] : [],
       messageIDs: group.map((message) => message.id),
       status,
@@ -158,15 +169,22 @@ const isShellTool = (part: ToolPart) => ["shell", "bash"].includes(part.name.toL
 function unitShells(group: readonly RemoteMessageView[]): readonly UnitShell[] {
   const standalone = new Set(group.flatMap((message) => message.kind === "shell" && message.shellID ? [message.shellID] : []))
   return group.flatMap((message): readonly UnitShell[] => {
-    if (message.kind === "shell") return [{ id: message.id, command: message.command, status: message.status, exit: message.exit }]
+    if (message.kind === "shell") return [{ id: message.id, eventID: `shell:${message.id}`, messageID: message.id, command: message.command, status: message.status, exit: Number.isSafeInteger(message.exit) ? message.exit : undefined }]
     if (message.kind !== "assistant") return []
-    return message.parts.flatMap((part) => {
+    return message.parts.flatMap((part): readonly UnitShell[] => {
       if (part.kind !== "tool" || !isShellTool(part)) return []
       const shellID = toolShellID(part)
       if (shellID && standalone.has(shellID)) return []
       const command = field(part, "command")
       const exit = part.structured?.exit
-      return [{ id: part.callID, status: part.status, ...(command ? { command } : {}), ...(typeof exit === "number" ? { exit } : {}) }]
+      return [{
+        id: part.callID, eventID: `tool:${part.callID}`, messageID: message.id,
+        status: part.status === "completed" && part.structured?.status === "running" ? "running" : part.status,
+        ...(command ? { command } : {}),
+        ...(typeof exit === "number" && Number.isSafeInteger(exit) ? { exit } : {}),
+        ...(part.structured?.timeout === true ? { timeout: true } : {}),
+        ...(part.structured?.memoryLimit === true ? { memoryLimit: true } : {}),
+      }]
     })
   })
 }

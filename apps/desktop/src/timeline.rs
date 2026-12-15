@@ -1,5 +1,5 @@
 use crate::{
-    atelier::{Canvas, Sheet, Status, Unit},
+    atelier::{Canvas, Recorded, Sheet, Status, Unit},
     team,
     ui::TeamChild,
 };
@@ -30,6 +30,7 @@ pub struct Row {
     pub unit: String,
     pub gate_owner: Option<String>,
     pub artifact: Option<usize>,
+    pub shell_part: Option<String>,
     pub key: String,
     pub lane: usize,
     pub event: Event,
@@ -55,6 +56,33 @@ pub struct Timeline {
     pub rows: Vec<Row>,
 }
 
+impl Timeline {
+    pub fn filtered(mut self, include: impl Fn(usize, &Row) -> bool) -> Self {
+        let mut positions = Vec::with_capacity(self.rows.len());
+        let mut next = 0;
+        let mut latest_visible = false;
+        self.rows.retain(|row| {
+            let keep = row.event == Event::Gate || include(positions.len(), row);
+            positions.push(keep.then_some(next));
+            next += usize::from(keep);
+            if row.lane == 0 && row.event != Event::Gate {
+                latest_visible = keep;
+            }
+            keep
+        });
+        self.running &= latest_visible;
+        self.lanes.retain_mut(|lane| {
+            let Some(fork) = positions[lane.fork] else {
+                return false;
+            };
+            lane.fork = fork;
+            lane.end = lane.end.and_then(|end| positions[end]);
+            true
+        });
+        self
+    }
+}
+
 fn state_of(status: Status) -> State {
     match status {
         Status::Running => State::Running,
@@ -73,7 +101,7 @@ fn child_state(status: &str) -> State {
     }
 }
 
-fn first_line(text: &str, limit: usize) -> String {
+pub(crate) fn first_line(text: &str, limit: usize) -> String {
     let line = text.lines().find(|line| !line.trim().is_empty());
     let line = line.unwrap_or_default().trim();
     let mut shown: String = line.chars().take(limit).collect();
@@ -170,8 +198,12 @@ pub fn timeline(canvas: &Canvas) -> Timeline {
     let mut rows: Vec<Pending> = Vec::new();
     let mut previous = 0;
     let mut push = |rows: &mut Vec<Pending>, offset: Option<u64>, row: Row| {
-        let sort = offset.unwrap_or(previous);
-        previous = sort;
+        let sort = if row.lane == 0 {
+            previous = previous.max(offset.unwrap_or_default());
+            previous
+        } else {
+            offset.unwrap_or(previous)
+        };
         rows.push(Pending {
             sort,
             row: Row { offset, ..row },
@@ -181,6 +213,7 @@ pub fn timeline(canvas: &Canvas) -> Timeline {
         unit: unit.id.clone(),
         gate_owner: None,
         artifact: None,
+        shell_part: None,
         key,
         lane,
         event,
@@ -234,22 +267,111 @@ pub fn timeline(canvas: &Canvas) -> Timeline {
             },
         );
     }
-    for (index, shell) in unit.shells.iter().enumerate() {
-        push(
-            &mut rows,
-            relative(shell.started),
-            Row {
-                state: Some(child_state(&shell.status)),
-                summary: shell.summary.clone(),
-                ..base(
-                    format!("shell:{}:{index}", unit.id),
-                    0,
-                    Event::Tool,
-                    &format!("Shell {:02}", index + 1),
-                    shell.title.clone(),
-                )
-            },
-        );
+    let diff = placed.clone().find_map(|placed| match &placed.sheet {
+        Sheet::Diff { files, .. } => Some((&placed.id, files)),
+        _ => None,
+    });
+    let mut steps = unit.recorded.iter().peekable();
+    for (message_index, message) in unit.message_ids.iter().enumerate() {
+        let step = steps.next_if(|step| step.message == message_index);
+        let end = relative(step.and_then(|step| step.completed));
+        if let Some(step) = step {
+            for (index, part) in step.parts.iter().enumerate() {
+                let (at, row) = match part {
+                    Recorded::Shell(index) => {
+                        let shell = &unit.shells[*index];
+                        (
+                            relative(shell.started),
+                            Row {
+                                shell_part: Some(shell.part.clone()),
+                                state: Some(child_state(&shell.status)),
+                                summary: shell.summary.clone(),
+                                ..base(
+                                    shell.key(),
+                                    0,
+                                    Event::Tool,
+                                    &format!("Shell {:02}", index + 1),
+                                    shell.title.clone(),
+                                )
+                            },
+                        )
+                    }
+                    Recorded::Tool {
+                        key,
+                        title,
+                        status,
+                        started,
+                        duration,
+                    } => (
+                        relative(*started),
+                        Row {
+                            state: Some(child_state(status)),
+                            summary: duration.clone(),
+                            ..base(key.clone(), 0, Event::Tool, "Tool", title.clone())
+                        },
+                    ),
+                    Recorded::Reply {
+                        ordinal,
+                        title,
+                        status,
+                    } => {
+                        let kicker = step
+                            .agent
+                            .as_ref()
+                            .map_or_else(|| "Reply".into(), |agent| format!("Reply · {agent}"));
+                        (
+                            if index + 1 == step.parts.len() {
+                                end
+                            } else {
+                                None
+                            },
+                            Row {
+                                summary: Some(format!(
+                                    "{} step{} · {} tool{}",
+                                    unit.steps,
+                                    if unit.steps == 1 { "" } else { "s" },
+                                    unit.tools,
+                                    if unit.tools == 1 { "" } else { "s" }
+                                )),
+                                state: Some(state_of(*status)),
+                                ..base(
+                                    format!("reply:{message}:{ordinal}"),
+                                    0,
+                                    Event::Reply,
+                                    &kicker,
+                                    title.clone(),
+                                )
+                            },
+                        )
+                    }
+                };
+                push(&mut rows, at, row);
+            }
+        }
+        if let Some((id, files)) = diff {
+            for (index, file) in files
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| &f.message == message)
+            {
+                push(
+                    &mut rows,
+                    end,
+                    Row {
+                        artifact: Some(index),
+                        state: Some(State::Done),
+                        summary: Some(format!("+{} −{}", file.additions, file.deletions)),
+                        ..base(
+                            id.clone(),
+                            0,
+                            Event::Artifact,
+                            "Changed file",
+                            file.path.clone(),
+                        )
+                    },
+                );
+            }
+        }
     }
     let mut merges = forks
         .iter()
@@ -296,24 +418,7 @@ pub fn timeline(canvas: &Canvas) -> Timeline {
         |rows: &mut Vec<Row>, offset: Option<u64>, row: Row| rows.push(Row { offset, ..row });
     for placed in placed.clone() {
         match &placed.sheet {
-            Sheet::Diff { files, hidden, .. } => {
-                for (index, file) in files.iter().enumerate() {
-                    push(
-                        &mut rows,
-                        None,
-                        Row {
-                            artifact: Some(index),
-                            summary: Some(format!("+{} −{}", file.additions, file.deletions)),
-                            ..base(
-                                placed.id.clone(),
-                                0,
-                                Event::Artifact,
-                                "Changed file",
-                                file.path.clone(),
-                            )
-                        },
-                    );
-                }
+            Sheet::Diff { hidden, .. } => {
                 if *hidden > 0 {
                     push(
                         &mut rows,
@@ -341,35 +446,6 @@ pub fn timeline(canvas: &Canvas) -> Timeline {
             ),
             _ => {}
         }
-    }
-    if let Some(answer) = &unit.answer {
-        push(
-            &mut rows,
-            relative(unit.ended),
-            Row {
-                summary: Some(format!(
-                    "{} step{} · {} tool{}",
-                    unit.steps,
-                    if unit.steps == 1 { "" } else { "s" },
-                    unit.tools,
-                    if unit.tools == 1 { "" } else { "s" }
-                )),
-                state: Some(state_of(unit.status)),
-                ..base(
-                    format!("agent:{}", unit.id),
-                    0,
-                    Event::Reply,
-                    &format!(
-                        "Reply{}",
-                        unit.agent
-                            .as_deref()
-                            .map(|agent| format!(" · {agent}"))
-                            .unwrap_or_default()
-                    ),
-                    first_line(answer, 72),
-                )
-            },
-        );
     }
     for placed in placed {
         if let Sheet::Gate(gate) = &placed.sheet {
@@ -547,11 +623,104 @@ mod tests {
         (timeline(&canvas), units)
     }
 
+    #[test]
+    fn failed_board_attempt_survives_history_expansion_beside_its_prior_success() {
+        let attempt = |id: &str, at, exit| {
+            let mut part = shell("cargo test ledger", Some(at));
+            if let MessagePart::Tool {
+                id: key,
+                structured,
+                content,
+                ..
+            } = &mut part
+            {
+                *key = id.into();
+                *structured = Some(serde_json::json!({"exit":exit}).to_string());
+                content.push(
+                    if exit == 0 {
+                        "ledger passed"
+                    } else {
+                        "ledger failed: expected 3, got 2"
+                    }
+                    .into(),
+                );
+            }
+            part
+        };
+        let projection = |parts| {
+            let units = atelier::units(
+                &[
+                    message("prompt", true, "Check the ledger", 10, vec![]),
+                    message("reply", false, "", 80, parts),
+                ],
+                false,
+            );
+            let board = atelier::board(&Input {
+                session: Some("review"),
+                units: &units,
+                children: &[],
+                origins: None,
+                gates: vec![],
+                older_history: false,
+                picked: None,
+            });
+            history(&board.groups)
+        };
+        let initial = projection(vec![attempt("passed", 30, 0), attempt("failed", 60, 1)]);
+        let failed = initial
+            .rows
+            .iter()
+            .find(|row| row.state == Some(State::Failed))
+            .unwrap();
+        assert_eq!(failed.summary.as_deref(), Some("exit 1"));
+        let refreshed = projection(vec![
+            attempt("setup", 20, 0),
+            attempt("passed", 30, 0),
+            attempt("failed", 60, 1),
+        ]);
+        let reselected = refreshed
+            .rows
+            .iter()
+            .find(|row| row.key == failed.key)
+            .unwrap();
+        assert_eq!(
+            reselected.state,
+            Some(State::Failed),
+            "selection moved from the failed check to a prior success"
+        );
+        assert_eq!(reselected.offset, Some(50));
+    }
+
     fn children() -> Vec<TeamChild> {
         vec![
             child("done", "completed", 110_000, 140_000),
             child("live", "running", 120_000, 150_000),
         ]
+    }
+
+    #[test]
+    fn filtering_remaps_lane_endpoints_and_retains_the_reported_gate_owner() {
+        let (line, _) = compose(
+            vec![Gate {
+                key: "request".into(),
+                kind: "Permission",
+                title: "Read the manifest".into(),
+                owner: "live".into(),
+            }],
+            None,
+            &children(),
+        );
+        let filtered = line.filtered(|_, row| row.key == "child:done");
+        assert_eq!(filtered.lanes.len(), 1);
+        assert_eq!(filtered.lanes[0].fork, 0);
+        assert_eq!(filtered.lanes[0].end, Some(1));
+        assert_eq!(filtered.rows.len(), 3);
+        assert_eq!(filtered.rows[0].event, Event::Fork);
+        assert_eq!(filtered.rows[1].event, Event::Merge);
+        assert_eq!(filtered.rows[2].event, Event::Gate);
+        assert_eq!(filtered.rows[2].gate_owner.as_deref(), Some("live"));
+        assert_eq!(filtered.rows[2].state, Some(State::Waiting));
+        assert!(!filtered.running);
     }
 
     #[test]

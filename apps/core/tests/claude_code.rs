@@ -2036,8 +2036,15 @@ async fn runner_recovers_direct_route_binding_error_after_top_level_system_and_t
             .collect::<Vec<_>>()
             .join("\n")
     };
-    assert_eq!(system_text(&requests[0]), "original system");
-    assert_eq!(system_text(&requests[2]), changed_system);
+    let composition = include_str!("../src/session/runner/composition.md");
+    assert_eq!(
+        system_text(&requests[0]),
+        format!("original system\n{composition}")
+    );
+    assert_eq!(
+        system_text(&requests[2]),
+        format!("{changed_system}\n{composition}")
+    );
     assert_unchanged_retry(&requests[2], &requests[3]);
     assert_eq!(request_body(&requests[3])["thinking"]["type"], "adaptive");
 }

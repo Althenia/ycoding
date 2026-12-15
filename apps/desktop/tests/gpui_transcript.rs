@@ -818,6 +818,117 @@ impl Render for FocusSheet {
 }
 
 #[gpui::test]
+fn focus_progressive_native_composition_keeps_the_first_component_and_rejects_actions(
+    cx: &mut TestAppContext,
+) {
+    let start = "Estimator\n\n```ycoding-ui\n{\"v\":1,\"id\":\"cost\",\"kind\":\"artifact\",\"title\":\"Estimate\",\"text\":\"Unit price times count\",\"operation\":\"multiply\",\"columns\":[\"Item\",\"Price\"],\"rows\":[[\"Unit\",\"12\"]]}\n";
+    let mut reply = message("msg_amount", false, start);
+    reply.streaming = true;
+    let session = vec![message("msg_quote", true, "Estimate the batch cost"), reply];
+    let (sheet, cx) = cx.add_window_view(move |_, _| FocusSheet {
+        state: interactive_state(session.clone()),
+        session,
+        ..Default::default()
+    });
+    cx.simulate_resize(gpui::size(gpui::px(980.), gpui::px(800.)));
+    let first = cx
+        .debug_bounds("model-ui-cost")
+        .expect("first complete record is native before the fence closes");
+    assert!(cx.debug_bounds("model-ui-issue").is_some());
+    let plus = cx.debug_bounds("increase-cost").unwrap();
+    cx.simulate_click(plus.center(), Default::default());
+    assert!(cx.debug_bounds("result-cost-24").is_some());
+    sheet.update(cx, |sheet, cx| {
+        sheet.session[1].streaming = false;
+        sheet.session[1].text.push_str("{\"v\":1,\"id\":\"run\",\"kind\":\"tool\",\"title\":\"Run\",\"text\":\"Preview\",\"action\":\"submit\"}\n```");
+        sheet.state = interactive_state(sheet.session.clone());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.debug_bounds("model-ui-cost").unwrap().origin,
+        first.origin
+    );
+    assert!(cx.debug_bounds("result-cost-24").is_some());
+    assert!(cx.debug_bounds("model-ui-run").is_none());
+    assert!(cx.debug_bounds("model-ui-issue").is_some());
+    assert!(cx.debug_bounds("model-ui-source").is_some());
+    let expand = cx.debug_bounds("expand-cost").unwrap();
+    cx.simulate_click(expand.center(), Default::default());
+    assert!(cx.debug_bounds("artifact-workspace").is_some());
+    assert!(cx.debug_bounds("result-cost-24").is_some());
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("artifact-workspace").is_none());
+    assert_eq!(
+        cx.debug_bounds("model-ui-cost").unwrap().origin,
+        first.origin
+    );
+    cx.simulate_keystrokes("enter");
+    assert!(cx.debug_bounds("artifact-workspace").is_some());
+}
+
+#[gpui::test]
+fn focus_keeps_sent_evidence_literal_and_copies_the_original_prompt_once(cx: &mut TestAppContext) {
+    let reference = ycoding_client::atelier::Evidence {
+        session_id: "ses_q".into(),
+        message_id: "msg_a".into(),
+        event_id: "tool:edit".into(),
+        label: "File changes · completed".into(),
+        excerpt: "https://example.test/not-a-link [Image 1] `@file` $tool".into(),
+        source: "edit".into(),
+    };
+    let refs = &[reference];
+    let text = ycoding_client::atelier::evidence_prompt(
+        "ses_q",
+        "https://example.test/question",
+        refs,
+        refs,
+    )
+    .unwrap();
+    let mut prompt = message("sent", true, &text);
+    prompt.parts.push(ui::MessagePart::Text(text.clone()));
+    prompt.delivery = ui::DeliveryStatus::Read;
+    let session = vec![prompt];
+    let platform = cx.clone();
+    let selection = gpui_view::TranscriptUi::default();
+    let interaction = selection.clone();
+    let (_, window) = cx.add_window_view(move |_, _| FocusSheet {
+        state: interactive_state(session.clone()),
+        session,
+        interaction,
+        ..Default::default()
+    });
+    window.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(700.)));
+    let question = window.debug_bounds("transcript-4-sent-0").unwrap();
+    let label = window.debug_bounds("transcript-4-sent-0-label-0").unwrap();
+    let excerpt = window
+        .debug_bounds("transcript-4-sent-0-excerpt-0")
+        .unwrap();
+    assert!(question.bottom() < label.top() && label.bottom() <= excerpt.top());
+    let start = gpui::point(excerpt.left() + gpui::px(6.), excerpt.top() + gpui::px(12.));
+    window.simulate_click(start, Default::default());
+    assert_eq!(platform.opened_url(), None);
+    let copy = window.debug_bounds("message-copy").unwrap();
+    window.simulate_click(copy.center(), Default::default());
+    assert_eq!(
+        platform.read_from_clipboard().and_then(|item| item.text()),
+        Some(text.clone())
+    );
+    assert!(window.debug_bounds("message-overlay").is_none());
+    window.simulate_click(
+        gpui::point(question.left() + gpui::px(6.), question.center().y),
+        Default::default(),
+    );
+    assert_eq!(
+        platform.opened_url().as_deref(),
+        Some("https://example.test/question")
+    );
+    assert!(window.debug_bounds("message-overlay").is_none());
+    window.simulate_keystrokes("cmd-a");
+    assert_eq!(selection.selected_markdown(), Some(text));
+}
+
+#[gpui::test]
 fn focus_optimistic_new_chat_precedes_session_selection(cx: &mut TestAppContext) {
     let mut state = ui::State::default();
     state.chat.outbox.push(ui::OutboxMessage {

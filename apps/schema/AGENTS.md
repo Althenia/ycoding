@@ -16,6 +16,7 @@ It does not own wire messages or operation descriptors (`protocol/ycoding/v5`, b
 | --- | --- |
 | `src/lossless_string.rs`, `src/domain_json.rs` | UTF-16-exact strings and the JSON parser and serializer |
 | `src/domain.rs` | `DomainDecode` and `DomainEncode`, `JsonPath`, path-aware decode errors, constrained scalar helpers |
+| `src/atelier.rs` | Bounded, display-only `ycoding-ui` composition from assistant Markdown; never tool evidence or executable actions |
 | `src/schema.rs`, `src/money.rs` | Numeric, path and money brands |
 | `src/identifier.rs`, `src/*_id.rs` | The shared ID generator and the branded Session, message, Project, Workspace and integration IDs |
 | `src/event.rs` | Event envelope, definitions, `latest` and `durable_map` helpers |
@@ -60,6 +61,7 @@ The generator uses the ordered `eventManifests.durable` snapshot from the origin
 
 ```sh
 cargo test --locked -p ycoding-schema --test domain_json --test domain_types --test native_contracts
+cargo test --locked -p ycoding-schema --test atelier
 cargo test --locked -p ycoding-schema --test session_scope --test recall_events
 cargo test --locked -p ycoding-runtime --test session_log_events
 cargo fmt --all -- --check

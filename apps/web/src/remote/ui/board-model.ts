@@ -1,4 +1,5 @@
-import type { PromptUnit } from "./prompt-units"
+import { commandPreview } from "@ycoding-ai/remote/atelier"
+import type { PromptUnit, UnitShell } from "./prompt-units"
 
 /** How much of the displayed unit's reported state the Canvas mounts; the rest stays one control away. */
 export const CANVAS = { subagents: 4, files: 3, shells: 2 } as const
@@ -128,7 +129,9 @@ function unitLayout(input: CanvasInput, index: number, placed: ReadonlySet<strin
   for (const task of shown) {
     const sheet: CanvasSheet = { id: placed.has(task.sessionID) ? `subagent:${unit.id}:${task.sessionID}` : `subagent:${task.sessionID}`, lane: "agents", kind: "subagent", unitID: unit.id, task, working: task.state === "running" && !waiting.has(task.sessionID) }
     agents.push(sheet)
-    links.push({ id: `link:${(agent ?? prompt).id}->${sheet.id}`, from: (agent ?? prompt).id, to: sheet.id, tone: sheet.working ? "working" : settledTask(task.state) ? "settled" : "structure" })
+    if (unit.children.some(child => child.sessionID === task.sessionID)) {
+      links.push({ id: `link:${(agent ?? prompt).id}->${sheet.id}`, from: (agent ?? prompt).id, to: sheet.id, tone: sheet.working ? "working" : settledTask(task.state) ? "settled" : "structure" })
+    }
   }
   if (children.length > shown.length) agents.push({ id: `more:${unit.id}`, lane: "agents", kind: "more", unitID: unit.id, count: children.length - shown.length })
   const artifacts: CanvasSheet[] = []
@@ -139,7 +142,9 @@ function unitLayout(input: CanvasInput, index: number, placed: ReadonlySet<strin
   const gates: CanvasSheet[] = latest ? input.gates.map((gate) => ({ id: `gate:${gate.key}`, lane: "gate", kind: "gate", unitID: unit.id, gate })) : []
   for (const sheet of gates) {
     if (sheet.kind !== "gate") continue
-    const raiser = agents.find((candidate) => candidate.kind === "subagent" && candidate.task.sessionID === sheet.gate.sessionID) ?? agent ?? prompt
+    const raiser = agents.find((candidate) => candidate.kind === "subagent" && candidate.task.sessionID === sheet.gate.sessionID)
+      ?? (sheet.gate.sessionID === undefined || input.rootSessionID === undefined || sheet.gate.sessionID === input.rootSessionID ? agent ?? prompt : undefined)
+    if (!raiser) continue
     links.push({ id: `link:${sheet.id}->${raiser.id}`, from: sheet.id, to: raiser.id, tone: "pending" })
   }
   const lanes = ([["prompt", [prompt]], ["agents", agents], ["artifacts", artifacts], ["gate", gates]] as const)
@@ -156,6 +161,49 @@ export type Board = {
   /** Dependency links inside each group, the pending wires of the newest group, then the chronological links between adjacent prompts. */
   readonly links: readonly CanvasLink[]
   readonly olderHistory: boolean
+}
+
+export const boardDetail = (zoom: number) => zoom <= 0.85 ? "overview" : zoom >= 1.15 ? "detail" : "standard"
+
+export const boardSheetKey = (sheet: CanvasSheet) => sheet.kind === "subagent" ? JSON.stringify([sheet.unitID, sheet.task.sessionID]) : sheet.id
+
+export const shellFailed = (shell: UnitShell) => shell.status === "failed" || shell.timeout === true || shell.memoryLimit === true || shell.exit !== undefined && shell.exit !== 0
+
+export const shellOutcome = (shell: UnitShell) => [
+  shellFailed(shell) ? "Failed" : shell.exit === 0 && (shell.status === "completed" || shell.status === "exited") ? "Done" : undefined,
+  shell.timeout && "timed out", shell.memoryLimit && "memory limit", shell.exit === undefined ? shellFailed(shell) ? undefined : shell.status : `exit ${shell.exit}`,
+].filter(Boolean).join(" · ")
+
+function matches(sheet: CanvasSheet, query: string): boolean {
+  const has = (text?: string) => text?.toLowerCase().includes(query) === true
+  if (sheet.kind === "gate") return true
+  if (has(sheet.kind)) return true
+  if (sheet.kind === "prompt") return has(sheet.unit.prompt) || has(sheet.unit.status) || sheet.unit.attachments.some(file => has(file.name))
+  if (sheet.kind === "agent") return has(sheet.unit.agent) || has(sheet.unit.status) || has(sheet.unit.final?.text) || has(sheet.unit.error) || sheet.unit.recent.some(tool => has(tool.summary))
+  if (sheet.kind === "subagent") return has(sheet.task.agent) || has(sheet.task.state) || has(sheet.task.description)
+  if (sheet.kind === "diff") return sheet.files.some(file => has(file.path))
+  if (sheet.kind === "shell") return has("terminal") || sheet.shells.some(shell => has(commandPreview(shell.command)) || has(shellOutcome(shell)) || shellFailed(shell) && has("failed"))
+  return false
+}
+
+export function filterBoard(board: Board, search: string): Board {
+  const query = search.trim().toLowerCase()
+  if (!query) return board
+  const groups = board.groups.filter(group => group.lanes.some(lane => lane.sheets.some(sheet => matches(sheet, query))))
+  const visible = new Set(groups.flatMap(group => group.lanes.flatMap(lane => lane.sheets.map(sheet => sheet.id))))
+  return { ...board, groups, links: board.links.filter(link => visible.has(link.from) && visible.has(link.to)) }
+}
+
+export function boardRelations(board: Board, active: ReadonlySet<string>) {
+  const sheets = new Set<string>()
+  const links = new Set<string>()
+  for (const link of board.links) {
+    if (link.tone === "chronology" || !active.has(link.from) && !active.has(link.to)) continue
+    links.add(link.id)
+    if (!active.has(link.from)) sheets.add(link.from)
+    if (!active.has(link.to)) sheets.add(link.to)
+  }
+  return { sheets, links }
 }
 
 /**
