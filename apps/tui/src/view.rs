@@ -3280,6 +3280,7 @@ struct SessionGeometry {
     ghost: bool,
     caret: (usize, usize),
     picker: Vec<Line>,
+    live_rows: usize,
     picker_caret: Option<(u16, u16)>,
     economics: Vec<Line>,
     find: Option<(Vec<Line>, usize)>,
@@ -3385,9 +3386,15 @@ impl SessionGeometry {
         } else {
             crate::composer::panel(app, main, height, app.presentation_time())
         };
-        if dock.is_none() && app.sheets.view == crate::sheet::View::Focus {
-            picker.extend(crate::live::rows(app, main));
-        }
+        let panel_rows = picker.len();
+        let live_rows = if dock.is_none() && app.sheets.view == crate::sheet::View::Focus {
+            let rows = crate::live::rows(app, main);
+            let count = if panel_rows == 0 { rows.len() } else { 0 };
+            picker.extend(rows);
+            count
+        } else {
+            0
+        };
         let economics = if dock.is_some()
             || answering
             || crate::composer::blocked(app)
@@ -3463,6 +3470,7 @@ impl SessionGeometry {
             ghost: prediction.is_some(),
             caret,
             picker,
+            live_rows,
             picker_caret,
             economics,
             find,
@@ -4297,6 +4305,7 @@ fn session_body(
         ghost,
         caret,
         picker,
+        live_rows,
         picker_caret,
         economics,
         find,
@@ -4356,7 +4365,7 @@ fn session_body(
     let all = transcript(app, content_width);
     let start = transcript_start(app, &all, chat);
     let total = all.len;
-    let mut shown = all
+    let shown = all
         .visible(start, chat)
         .map(|mut line| {
             if line.spans.is_empty() {
@@ -4368,25 +4377,13 @@ fn session_body(
             line
         })
         .collect::<Vec<_>>();
-    if width >= crate::spine::MIN_WIDTH {
-        crate::spine::paint(
-            &mut shown,
-            main,
-            &crate::spine::Spine {
-                more_above: start > 0,
-                running: app.transcript.running,
-                gate: deciding || answer.is_some() || app.collapsed_request().is_some(),
-                at_end: start + chat >= total,
-                pulse: crate::sheet_view::Pulse::of(app),
-                hues: std::array::from_fn(|index| crate::ink::hue(app, index)),
-            },
-        );
-    }
+    let spine_start = lines.len();
     lines.extend(shown);
     let content_end = rule.saturating_sub(dock_rows);
     while lines.len() + picker.len() + question_lines.len() < content_end {
         lines.push(chrome::empty(main));
     }
+    let transcript_end = lines.len();
     if app.settings.scrollbar() && app.id.is_some() {
         let start_row = header_rows + sibling_rows;
         let end = (start_row + chat).min(lines.len());
@@ -4399,12 +4396,28 @@ fn session_body(
         );
     }
     let room = content_end.saturating_sub(lines.len());
+    let has_question = !question_lines.is_empty();
     let picker_start = lines.len() + question_lines.len();
     let project_caret = picker_caret.and_then(|(column, row)| {
         let row = picker_start + usize::from(row);
         (row < rule).then_some((column, row as u16))
     });
     lines.extend(question_lines.into_iter().chain(picker).take(room));
+    if width >= crate::spine::MIN_WIDTH {
+        let spine_end = transcript_end + if has_question { 0 } else { live_rows.min(room) };
+        crate::spine::paint(
+            &mut lines[spine_start..spine_end],
+            main,
+            &crate::spine::Spine {
+                more_above: start > 0,
+                running: app.transcript.running,
+                gate: deciding || answer.is_some() || app.collapsed_request().is_some(),
+                at_end: start + chat >= total,
+                pulse: crate::sheet_view::Pulse::of(app),
+                hues: std::array::from_fn(|index| crate::ink::hue(app, index)),
+            },
+        );
+    }
     let decision_cursor = decision.as_ref().and_then(|panel| panel.cursor);
     if let Some(panel) = decision {
         lines.extend(panel.lines);

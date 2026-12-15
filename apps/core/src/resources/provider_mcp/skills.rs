@@ -375,27 +375,11 @@ fn render_workflows(tools: &[&ToolEntry], style: ProviderStyle) -> String {
         ));
     }
 
-    match (by_logical.get("browser"), by_logical.get("computer")) {
-        (Some(browser), Some(computer)) => {
-            lines.push(format!(
-                "- **Browser vs desktop**: Use `{}` for web page content, DOM inspection, forms, and iframes; use `{}` for macOS desktop UI, native apps, and browser chrome outside page content.",
-                call_name(browser, style),
-                call_name(computer, style),
-            ));
-        }
-        (Some(browser), None) => {
-            lines.push(format!(
-                "- **Browser automation (`{}`)**: Observe before acting and pass returned tab and document fences unchanged.",
-                call_name(browser, style),
-            ));
-        }
-        (None, Some(computer)) => {
-            lines.push(format!(
-                "- **Desktop control (`{}`)**: Inspect targets before input and confirm destructive or sensitive actions.",
-                call_name(computer, style),
-            ));
-        }
-        (None, None) => {}
+    if let Some(interaction) = by_logical.get("interaction") {
+        let name = call_name(interaction, style);
+        lines.push(format!(
+            "- **Browser and desktop interaction (`{name}`)**: Request native approval for a Chrome tab (`platform: \"chrome\"`) or macOS window (`platform: \"macos\"`), poll `status`, observe at the active `generation`, pass fresh `revision` and `elementID` values for `perform`/`confirm` or Chrome `run` (`script`/`code`), and stop on `paused` states, sensitive fields, or CAPTCHAs."
+        ));
     }
 
     let state_tools: Vec<String> = ["question", "decision", "todowrite", "task_complete"]

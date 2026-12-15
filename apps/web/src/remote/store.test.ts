@@ -3,12 +3,180 @@ import {
   MOQ_PUBLISH_DONE_INTERNAL_ERROR,
   MOQ_PUBLISH_DONE_TOO_FAR_BEHIND,
 } from "../../../shared/src/protocol/v5/moq"
-import type { Decision } from "@ycoding-ai/remote"
+import { Connector_ErrorSchema, create, encodeStrict, ResultSchema, Settlement, TypedPayloadSchema, type Decision } from "@ycoding-ai/remote"
+import { writeWireMessage } from "./wire"
 import { fixtureSnapshot, fixtureSourceEpoch, type BinarySocket } from "../../test/wire-peer"
 import { storeTracksFixture } from "../../test/tracks-store"
+import { evidencePrompt } from "@ycoding-ai/remote/atelier"
+import { promptReceipt } from "./view-model"
 
 type Held = { readonly dispatch: Extract<Decision, { type: "dispatch" }>; readonly peer: BinarySocket }
 const permission = (id: string) => ({ data: [{ id, sessionID: "ses_a", action: "bash", resources: [`echo ${id}`] }] })
+
+test("reviewed evidence holds an uncertain admission across recovery and refuses stale manual retry", async () => {
+  const ref = { sessionID: "ses_a", messageID: "msg_test", eventID: "tool:check", label: "Tests", excerpt: "exit 1", source: "failed" }
+  const text = (await evidencePrompt("ses_a", "Why?", [ref], [ref]))!
+  const submitted: string[] = []
+  const f = storeTracksFixture({ respond: (request, dispatch, peer) => {
+    if (request.operation !== "session.prompt") return false
+    expect(request.sessionID).toBe("ses_a")
+    expect(request.input?.text).toBe(text)
+    expect(typeof request.input?.id).toBe("string")
+    submitted.push(String(request.input?.id))
+    peer.body({ case: "result", value: create(ResultSchema, {
+      requestId: dispatch.requestID, operationId: dispatch.operation.operationId, settlement: Settlement.COMPLETED,
+      outcome: { case: "error", value: create(TypedPayloadSchema, {
+        typeName: Connector_ErrorSchema.typeName,
+        payload: encodeStrict(Connector_ErrorSchema, writeWireMessage(Connector_ErrorSchema, { code: "outcome_unknown", message: "Receipt unavailable" })),
+      }) },
+    }) })
+    return true
+  } })
+  try {
+    await f.flushMicrotasks()
+    const selecting = f.store.selectSession("ses_a")
+    await f.advance(0)
+    await selecting
+    let current = true
+    expect(await f.store.sendPrompt({ text, delivery: "steer", evidenceCurrent: () => current })).toBe(true)
+    await f.advance(0)
+    await f.advance(5000)
+    expect(submitted).toHaveLength(1)
+    const id = submitted[0]!
+    const pending = () => f.store.state().mutations.find(entry => entry.id === id)
+    expect(promptReceipt("pending", "steer", pending())).toMatchObject({ state: "unknown", detail: expect.stringContaining("Receipt unavailable") })
+    f.sockets[0]!.drop()
+    await f.advance(50)
+    f.sockets[1]!.open()
+    await f.advance(5000)
+    expect(f.sockets.length).toBeGreaterThan(1)
+    expect(f.store.state().live?.verified).toBe(true)
+    expect(submitted).toEqual([id])
+    current = false
+    await f.store.retryMutation(id)
+    await f.advance(0)
+    expect(submitted).toEqual([id])
+    expect(pending()?.detail).toContain("changed")
+    f.store.dismissMutation(id)
+    expect(pending()).toBeUndefined()
+  } finally { f.cleanup() }
+})
+
+test("manual retry of a held evidence prompt settles prerequisite failures and admission drops out of sending without auto-replay", async () => {
+  const ref = { sessionID: "ses_a", messageID: "msg_test", eventID: "tool:check", label: "Tests", excerpt: "exit 1", source: "failed" }
+  const text = (await evidencePrompt("ses_a", "Why?", [ref], [ref]))!
+  let promptCalls = 0
+  let agentCalls = 0
+  let agentMode: "ok" | "fail" = "ok"
+  let promptMode: "unknown" | "drop" = "unknown"
+  const submitted: string[] = []
+  const f = storeTracksFixture({ respond: (request, dispatch, peer) => {
+    if (request.operation === "session.switchAgent") {
+      agentCalls += 1
+      if (agentMode === "fail") {
+        peer.body({ case: "result", value: create(ResultSchema, {
+          requestId: dispatch.requestID, operationId: dispatch.operation.operationId, settlement: Settlement.COMPLETED,
+          outcome: { case: "error", value: create(TypedPayloadSchema, {
+            typeName: Connector_ErrorSchema.typeName,
+            payload: encodeStrict(Connector_ErrorSchema, writeWireMessage(Connector_ErrorSchema, { code: "agent_unavailable", message: "Agent busy" })),
+          }) },
+        }) })
+      } else {
+        peer.result(dispatch, { data: { ok: true } })
+      }
+      return true
+    }
+    if (request.operation !== "session.prompt") return false
+    promptCalls += 1
+    submitted.push(String(request.input?.id))
+    if (promptMode === "drop") {
+      peer.drop()
+      return true
+    }
+    peer.body({ case: "result", value: create(ResultSchema, {
+      requestId: dispatch.requestID, operationId: dispatch.operation.operationId, settlement: Settlement.COMPLETED,
+      outcome: { case: "error", value: create(TypedPayloadSchema, {
+        typeName: Connector_ErrorSchema.typeName,
+        payload: encodeStrict(Connector_ErrorSchema, writeWireMessage(Connector_ErrorSchema, { code: "outcome_unknown", message: "Receipt unavailable" })),
+      }) },
+    }) })
+    return true
+  } })
+  try {
+    await f.flushMicrotasks()
+    const selecting = f.store.selectSession("ses_a")
+    await f.advance(0)
+    await selecting
+    agentMode = "fail"
+    expect(await f.store.sendPrompt({ text, delivery: "steer", agent: "build", evidenceCurrent: () => true })).toBe(true)
+    await f.advance(0)
+    await f.advance(2000)
+    expect(agentCalls).toBe(1)
+    expect(promptCalls).toBe(0)
+    const id = f.store.state().mutations.find(entry => entry.kind === "prompt")?.id!
+    const pending = () => f.store.state().mutations.find(entry => entry.id === id)
+    expect(pending()?.state).toBe("failed")
+    expect(pending()?.phase).toBe("evidence")
+    await f.store.retryMutation(id)
+    await f.advance(0)
+    await f.advance(2000)
+    expect(agentCalls).toBe(2)
+    expect(pending()?.state).toBe("failed")
+    expect(pending()?.phase).toBe("evidence")
+    agentMode = "ok"
+    promptMode = "drop"
+    const retried = f.store.retryMutation(id)
+    await f.advance(0)
+    await retried
+    await f.advance(50)
+    f.sockets[1]!.open()
+    await f.advance(5000)
+    expect(promptCalls).toBe(1)
+    expect(submitted).toEqual([id])
+    expect(pending()?.state).toBe("unknown")
+    expect(pending()?.phase).toBe("evidence")
+  } finally { f.cleanup() }
+})
+
+test("open-connection unknown prompt admission holds in admitting without auto-replay until explicit retry", async () => {
+  let unknown = true
+  const submitted: string[] = []
+  const f = storeTracksFixture({ respond: (request, dispatch, peer) => {
+    if (request.operation !== "session.prompt") return false
+    submitted.push(String(request.input?.id))
+    if (unknown) {
+      peer.body({ case: "result", value: create(ResultSchema, {
+        requestId: dispatch.requestID, operationId: dispatch.operation.operationId, settlement: Settlement.COMPLETED,
+        outcome: { case: "error", value: create(TypedPayloadSchema, {
+          typeName: Connector_ErrorSchema.typeName,
+          payload: encodeStrict(Connector_ErrorSchema, writeWireMessage(Connector_ErrorSchema, { code: "outcome_unknown", message: "Receipt unavailable" })),
+        }) },
+      }) })
+      return true
+    }
+    peer.result(dispatch, { data: { id: request.input?.id, sessionID: "ses_a", type: "user", delivery: "steer", admittedSeq: 2, timeCreated: 2 } })
+    return true
+  } })
+  try {
+    await f.flushMicrotasks()
+    const selecting = f.store.selectSession("ses_a")
+    await f.advance(0)
+    await selecting
+    expect(await f.store.sendPrompt({ text: "Uncertain once", delivery: "steer" })).toBe(true)
+    await f.advance(0)
+    await f.advance(5000)
+    expect(submitted).toHaveLength(1)
+    const id = submitted[0]!
+    const pending = () => f.store.state().mutations.find(entry => entry.id === id)
+    expect(pending()).toMatchObject({ id, state: "unknown", phase: "admitting" })
+    expect(promptReceipt("pending", "steer", pending())).toMatchObject({ state: "unknown", label: "Outcome unknown", detail: expect.stringContaining("Receipt unavailable") })
+    unknown = false
+    await f.store.retryMutation(id)
+    await f.advance(0)
+    expect(submitted).toEqual([id, id])
+    expect(pending()).toBeUndefined()
+  } finally { f.cleanup() }
+})
 
 test("Session reads that settle before the first snapshot keep their requests and autonomy after it applies", async () => {
   const held: Held[] = []

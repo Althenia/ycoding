@@ -100,3 +100,25 @@ test("the local parameter starts empty and recovers from undefined arithmetic wi
 test("non-data evidence stays with its owning renderer", () => {
   expect(render({ ...record(), kind: "code" })).not.toContain("Recorded checks")
 })
+
+test("interactive Focus explains an unsupported calculation without losing the data", () => {
+  const item = record({ kind: "artifact", operation: "multiply" })
+  const html = render({ ...item, operation: "unsupported" })
+  expect(html).toContain("Calculation unavailable")
+  expect(html).toContain("Passed")
+  expect(render(item)).not.toContain("Calculation unavailable")
+})
+
+test("row changes report source indexes only to the active component, including clear", () => {
+  const item = record({ kind: "table" })
+  const changes: (readonly number[])[] = []
+  const view = createDataView(item, { initialRows: [0], onRows: rows => changes.push(rows) })
+  const sibling = createDataView(item)
+  view.sort(1)
+  view.filter("failed")
+  view.select(view.rows()[0]!)
+  view.select(0)
+  view.clear()
+  expect(changes).toEqual([[0, 1], [1], []])
+  expect(sibling.selected()).toEqual([])
+})

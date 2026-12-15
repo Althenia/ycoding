@@ -75,7 +75,11 @@ test("timed-out browser requests release the binary relay pending budget and nev
       expect(dispatched?.operation.diagnosticName).toBe(operation)
       dispatches.push(dispatched!.operation.diagnosticName)
       advance(25)
-      expect(await outcome).toMatchObject({ status: "unknown", error: { code: "outcome_unknown" } })
+      expect(await outcome).toMatchObject(
+        index === 0
+          ? { status: "unknown", error: { code: "outcome_unknown" } }
+          : { status: "failed", error: { code: "timeout" } },
+      )
       await flush()
       expect(await receiveAgent()).toContainEqual(expect.objectContaining({ type: "cancelled", requestID: dispatched!.requestID }))
       advance(100)

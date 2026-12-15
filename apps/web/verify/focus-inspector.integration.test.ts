@@ -153,6 +153,7 @@ const reconnect = async (page: Page, name: Tab, target: string, capture: (name: 
 test("Focus preserves a paused first row on every reconnect frame", async () => {
   const page = await browser.openPage()
   try {
+    await page.setViewport(1600, 1360)
     await page.setReducedMotion(true)
     await page.setCoarsePointer(true)
     await page.navigate(`${origin}/verify/focus-inspector-fixture.html?width=320&scenario=ready`)

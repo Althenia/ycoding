@@ -66,7 +66,7 @@ export function RemoteProvider(props: { readonly children: JSX.Element; readonly
     const current = store.container.state
     return current.upload !== undefined || Object.values(current.drafts).some(text => text.trim() !== "")
       || current.mutations.some(item => item.state === "sending" && (item.kind === "prompt" || item.kind === "command" || item.kind === "form")
-        || heldSend(item))
+        || heldSend(item) || item.phase === "evidence")
   }))
   onCleanup(() => store.dispose())
 

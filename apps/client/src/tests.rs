@@ -881,6 +881,140 @@ async fn request_outcomes_distinguish_unsent_rejected_admitted_and_unknown() {
 }
 
 #[compio::test]
+async fn critical_writes_rejected_selection_keeps_dependent_prompt_unsent() {
+    let (client, mut peer) = boot(SOURCE, SOURCE).await;
+    let client = client.unwrap();
+    let mut select = Box::pin(client.call("session.switchModel", Scope::Session(SESSION.into()),value(r#"{"params":{"sessionID":"ses_fixture"},"payload":{"model":{"providerID":"fixture","id":"other","variant":"high"}}}"#)));
+    let mut send = Box::pin(client.call(
+        "session.prompt",
+        Scope::Session(SESSION.into()),
+        value(r#"{"params":{"sessionID":"ses_fixture"},"payload":{"text":"hello"}}"#),
+    ));
+    assert!(futures_util::poll!(&mut select).is_pending());
+    assert!(futures_util::poll!(&mut send).is_pending());
+    let request = peer.request("session.switchModel").await;
+    peer.reply(
+        request,
+        "session.switchModel",
+        v5::result::Outcome::Error(payload(
+            "ycoding.v5.InvalidRequestError",
+            &value(r#"{"_tag":"InvalidRequestError","message":"fixture rejection"}"#),
+        )),
+    )
+    .await;
+    assert!(matches!(
+        timeout(GUARD, select).await.unwrap(),
+        Err(Error::Server { .. })
+    ));
+    assert!(matches!(
+        futures_util::poll!(&mut send),
+        std::task::Poll::Ready(Err(Error::Unsent))
+    ));
+}
+
+#[compio::test]
+async fn critical_writes_accepted_selection_allows_dependent_prompt_in_order() {
+    let (client, mut peer) = boot(SOURCE, SOURCE).await;
+    let client = client.unwrap();
+    let mut select = Box::pin(client.call(
+        "session.switchModel",
+        Scope::Session(SESSION.into()),
+        value(
+            r#"{"params":{"sessionID":"ses_fixture"},"payload":{"model":{"providerID":"fixture","id":"other","variant":"high"}}}"#,
+        ),
+    ));
+    let mut send = Box::pin(client.call(
+        "session.prompt",
+        Scope::Session(SESSION.into()),
+        value(r#"{"params":{"sessionID":"ses_fixture"},"payload":{"text":"hello"}}"#),
+    ));
+    assert!(futures_util::poll!(&mut select).is_pending());
+    assert!(futures_util::poll!(&mut send).is_pending());
+    let switch_req = peer.request("session.switchModel").await;
+    let switch_ok = value(r#"{"data":{}}"#);
+    peer.reply(
+        switch_req,
+        "session.switchModel",
+        v5::result::Outcome::Success(payload(
+            &operation("session.switchModel").result_type,
+            &switch_ok,
+        )),
+    )
+    .await;
+    assert_eq!(timeout(GUARD, select).await.unwrap().unwrap(), switch_ok);
+    assert!(futures_util::poll!(&mut send).is_pending());
+    let prompt_req = peer.request("session.prompt").await;
+    let prompt_ok = value(
+        r#"{"data":{"admittedSeq":1,"id":"in_1","sessionID":"ses_fixture","timeCreated":1,"type":"user","delivery":"queue"}}"#,
+    );
+    peer.reply(
+        prompt_req,
+        "session.prompt",
+        v5::result::Outcome::Success(payload(
+            &operation("session.prompt").result_type,
+            &prompt_ok,
+        )),
+    )
+    .await;
+    assert_eq!(timeout(GUARD, send).await.unwrap().unwrap(), prompt_ok);
+}
+
+#[compio::test]
+async fn critical_writes_delivery_and_lost_ack_do_not_replay() {
+    let input = || value(r#"{"params":{"sessionID":"ses_fixture"}}"#);
+    let mut delivery = Vec::new();
+    let mut ack = Vec::new();
+    for _ in 0..2 {
+        let (client, mut peer) = boot(SOURCE, SOURCE).await;
+        let client = client.unwrap();
+        for index in 1..=51 {
+            let mut call =
+                Box::pin(client.call("session.interrupt", Scope::Session(SESSION.into()), input()));
+            let start = std::time::Instant::now();
+            assert!(futures_util::poll!(&mut call).is_pending());
+            let request = peer.request("session.interrupt").await;
+            assert_eq!(request.request_id, index.to_string());
+            if index == 51 {
+                drop(peer);
+                assert!(matches!(
+                    timeout(GUARD, call).await.unwrap(),
+                    Err(Error::Unknown)
+                ));
+                break;
+            }
+            delivery.push(start.elapsed());
+            peer.reply(
+                request,
+                "session.interrupt",
+                v5::result::Outcome::Success(payload(
+                    &operation("session.interrupt").result_type,
+                    &value(r#"{"data":{}}"#),
+                )),
+            )
+            .await;
+            timeout(GUARD, call).await.unwrap().unwrap();
+            ack.push(start.elapsed());
+        }
+    }
+    delivery.sort_unstable();
+    ack.sort_unstable();
+    assert_eq!(delivery.len(), 100);
+    assert_eq!(ack.len(), 100);
+    eprintln!("interrupt delivery n=100 p95={:?}", delivery[94]);
+    eprintln!("interrupt ack n=100 p95={:?}", ack[94]);
+    assert!(
+        delivery[94] < std::time::Duration::from_millis(100),
+        "interrupt delivery p95 exceeded 100ms: {:?}",
+        delivery[94]
+    );
+    assert!(
+        ack[94] < std::time::Duration::from_millis(100),
+        "interrupt ack p95 exceeded 100ms: {:?}",
+        ack[94]
+    );
+}
+
+#[compio::test]
 async fn dropped_sent_call_emits_one_cancel_and_discards_late_result() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();

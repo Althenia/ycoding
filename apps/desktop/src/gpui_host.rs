@@ -2097,6 +2097,9 @@ impl Desktop {
                 {
                     self.reading = reading::Panels::default();
                 }
+                if new_chat {
+                    self.evidence = evidence::Workbench::default();
+                }
                 self.dispatch(intent);
                 if new_chat {
                     window.focus(&self.composer.focus_handle(cx), cx);
@@ -3028,6 +3031,7 @@ impl Desktop {
             return;
         }
         let mut next = self.draft.clone();
+        let saved = self.evidence.snapshot(self.atelier_return.clone());
         if let Some(intent) = next.send(&self.state, revert, || ui::DraftIds {
             session_id: appkit::uuid("ses_"),
             message_id: appkit::uuid("msg_"),
@@ -3048,8 +3052,10 @@ impl Desktop {
             self.selection = 0;
             self.scroll.scroll_to_bottom();
             if new_chat || follow.is_some() {
+                let followed = (!new_chat && follow.is_some()).then_some(saved).flatten();
                 self.evidence = evidence::Workbench::default();
                 self.evidence.following = follow;
+                self.evidence.followed = followed;
                 self.reading.follow_latest();
                 self.atelier_return = None;
                 self.focus_jump = None;
@@ -4009,9 +4015,11 @@ impl Desktop {
             Some(Action::Reading(reading::Action::Right))
         } else if atelier && self.reading.left && self.sessions_focus.contains_focused(window, cx) {
             Some(Action::Reading(reading::Action::Left))
+        } else if atelier && self.evidence.choosing {
+            Some(Action::Evidence(evidence::Action::CancelChoose))
         } else if atelier && self.evidence.expanded {
             Some(Action::Evidence(evidence::Action::Expand))
-        } else if atelier && self.evidence.selected.is_some() && self.atelier_return.is_none() {
+        } else if atelier && self.evidence.selected.is_some() {
             Some(Action::Evidence(evidence::Action::Close))
         } else if atelier
             && self.atelier_return.is_some()

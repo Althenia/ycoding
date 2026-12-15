@@ -31,7 +31,12 @@ export function createTimelineHistory(scope: () => string) {
     const last = nodes.findLast(node => node.kind !== "gate")
     if (first && last) setSaved({ scope: scope(), expanded: true, from: historyKey(first), through: historyKey(last), filter: "all" })
   }
-  return { current, reset, toggle, update }
+  const inspect = (nodes: readonly TimelineNode[], key: string) => {
+    const range = current()
+    if (!range?.expanded) return undefined
+    return historyMatches(nodes, range).events.find(node => historyKey(node) === key)
+  }
+  return { current, reset, toggle, update, inspect }
 }
 
 export type TimelineHistoryState = ReturnType<typeof createTimelineHistory>
@@ -44,7 +49,8 @@ const historyOption = (node: TimelineNode) => ({
 
 export function TimelineHistory(props: {
   readonly lanes: Swimlanes
-  readonly selectedID?: string
+  readonly selectedKey?: string
+  readonly inspection?: boolean
   readonly onSelect: (node: TimelineNode) => void
   readonly onLive: () => void
   readonly history: TimelineHistoryState
@@ -56,9 +62,9 @@ export function TimelineHistory(props: {
     return range?.expanded ? range : undefined
   }
   const live = () => {
-    props.history.reset()
     trigger?.focus({ preventScroll: true })
     props.onLive()
+    if (props.history.current()) props.history.reset()
   }
   return <section class="timeline-history" aria-label="Timeline history" onKeyDown={event => {
     if (event.key !== "Escape" || event.defaultPrevented || !open() || event.target instanceof Element && event.target.closest("dialog")) return
@@ -72,7 +78,7 @@ export function TimelineHistory(props: {
         disabled={!props.history.current() && !props.lanes.nodes.some(node => node.kind !== "gate")} onClick={() => props.history.toggle(props.lanes.nodes)}>
         <Icon name={open() ? "chevron-up" : "chevron-down"} size={16} />Inspect history
       </button>
-      <Show when={props.history.current() || props.selectedID}>
+      <Show when={props.history.current() || props.selectedKey || props.inspection}>
         <button class="button button--ghost button--small" type="button" onClick={live}>Return to live<Icon name="arrow-down" size={16} /></button>
       </Show>
     </div>
@@ -80,12 +86,9 @@ export function TimelineHistory(props: {
       <Show when={open()}>{range => {
         const bounds = createMemo(() => props.lanes.nodes.filter(node => node.kind !== "gate").map(historyOption))
         const matches = createMemo(() => historyMatches(props.lanes.nodes, range()))
-        const selected = () => {
-          const node = matches().events.find(event => event.id === props.selectedID)
-          return node && historyKey(node)
-        }
+        const selected = () => matches().events.some(event => historyKey(event) === props.selectedKey) ? props.selectedKey : undefined
         const inspect = (key: string) => {
-          const node = matches().events.find(event => historyKey(event) === key)
+          const node = props.history.inspect(props.lanes.nodes, key)
           if (node) props.onSelect(node)
         }
         return <div class="timeline-history__sheet">
@@ -137,16 +140,31 @@ function NodeMark(props: { readonly node: TimelineNode; readonly cy: number }): 
  * subagent lanes that fork off and merge back, and one compact card per event hung off its node.
  * A pending gate's row opens into its decision card, so the graph measures each row's top.
  */
-export function SwimlaneGraph(props: { readonly selectedID?: string; readonly lanes: Swimlanes; readonly onOpen: (node: TimelineNode) => void; readonly renderGate: (key: string) => JSX.Element; readonly renderAttachments: (attachments: PromptUnit["attachments"]) => JSX.Element }): JSX.Element {
+export function SwimlaneGraph(props: { readonly selectedKey?: string; readonly lanes: Swimlanes; readonly onOpen: (node: TimelineNode) => void; readonly renderGate: (key: string) => JSX.Element; readonly renderAttachments: (attachments: PromptUnit["attachments"]) => JSX.Element }): JSX.Element {
   let list: HTMLOListElement | undefined
   const [tops, setTops] = createSignal<readonly number[]>([])
+  const [centers, setCenters] = createSignal<readonly number[]>([])
   onMount(() => {
     const measure = () => {
       if (!list) return
       const origin = list.offsetTop
-      const next = [...list.children].map(row => (row as HTMLElement).offsetTop - origin)
+      const listRect = list.getBoundingClientRect()
+      const children = [...list.children] as HTMLElement[]
+      const next = children.map(row => row.offsetTop - origin)
+      const nextCenters = children.map((row, index) => {
+        const base = next[index]!
+        if (row.classList.contains("swimlanes__row--gate")) {
+          const header = row.querySelector<HTMLElement>(".request__header")
+          if (header) {
+            const box = header.getBoundingClientRect()
+            if (box.height > 0) return box.top + box.height / 2 - listRect.top
+          }
+        }
+        return base + ROW / 2
+      })
       const all = [...next, list.offsetHeight]
       setTops((previous) => previous.length === all.length && previous.every((value, index) => Math.abs(value - all[index]!) < 0.5) ? previous : all)
+      setCenters((previous) => previous.length === nextCenters.length && previous.every((value, index) => Math.abs(value - nextCenters[index]!) < 0.5) ? previous : nextCenters)
     }
     const resize = new ResizeObserver(measure)
     const observe = () => { resize.disconnect(); if (!list) return; resize.observe(list); for (const row of list.children) resize.observe(row); measure() }
@@ -155,7 +173,7 @@ export function SwimlaneGraph(props: { readonly selectedID?: string; readonly la
     observe()
     onCleanup(() => { resize.disconnect(); rows.disconnect() })
   })
-  const y = (row: number) => (tops()[row] ?? row * ROW) + ROW / 2
+  const y = (row: number) => centers()[row] ?? (tops()[row] ?? row * ROW) + ROW / 2
   const gate = (node: TimelineNode) => node.kind === "gate" ? node.gateKey : undefined
   const last = () => Math.max(props.lanes.nodes.length - 1, 0)
   const columns = () => Math.max(...props.lanes.lanes.map((lane) => lane.column)) + 1
@@ -187,7 +205,7 @@ export function SwimlaneGraph(props: { readonly selectedID?: string; readonly la
       <For each={props.lanes.nodes}>{(node) => <li class="swimlanes__row" classList={{ "swimlanes__row--gate": gate(node) !== undefined }} data-kind={node.kind}>
         <span class="swimlanes__time">{node.at === undefined ? "" : relativeStamp(node.at)}</span>
         <Show when={gate(node)} fallback={
-          <button type="button" class="swimlanes__card" data-kind={node.kind} data-state={node.state} data-sheet-id={`event:${node.id}`} aria-pressed={props.selectedID === undefined ? undefined : props.selectedID === node.id} onClick={() => props.onOpen(node)}>
+          <button type="button" class="swimlanes__card" data-kind={node.kind} data-state={node.state} data-sheet-id={`event:${node.id}`} data-event-key={historyKey(node)} aria-pressed={props.selectedKey === undefined ? undefined : props.selectedKey === historyKey(node)} onClick={() => props.onOpen(node)}>
             <span class="swimlanes__kind">{kindLabel[node.kind]}<Show when={node.column > 0}> · Lane {node.column}</Show></span>
             <span class="swimlanes__title">{node.label}</span>
             <Show when={node.summary}>{(summary) => <span class="swimlanes__summary">{summary()}</span>}</Show>

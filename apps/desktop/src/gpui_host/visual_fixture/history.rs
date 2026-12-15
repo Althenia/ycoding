@@ -405,7 +405,7 @@ impl Reading {
     }
 }
 
-fn resident(desktop: &Desktop) -> Result<(), String> {
+fn resident(desktop: &Desktop, expected_zoom: u8) -> Result<(), String> {
     let messages = view::displayable(&desktop.state.chat.transcript, &desktop.state.connection)
         .ok_or("Missing retained transcript")?;
     let units = crate::atelier::units(
@@ -472,7 +472,7 @@ fn resident(desktop: &Desktop) -> Result<(), String> {
         };
         rect(&key)?;
     }
-    if desktop.atelier_zoom != 85 || desktop.evidence.picks.as_slice() != [EVENT] {
+    if desktop.atelier_zoom != expected_zoom || desktop.evidence.picks.as_slice() != [EVENT] {
         return Err("Board zoom or explicit comparison pick was lost".into());
     }
     match desktop.atelier_view {
@@ -494,17 +494,21 @@ fn resident(desktop: &Desktop) -> Result<(), String> {
     Ok(())
 }
 
-pub fn history_journey(viewport: Option<&str>) -> Result<(), String> {
+pub fn history_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Result<(), String> {
     let state = initial()?;
     let stream = Rc::new(Stream {
         state: RefCell::new(Arc::new(state.clone())),
         reads: RefCell::default(),
         mutated: std::cell::Cell::new(false),
     });
+    if let Some(dir) = &output {
+        fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    }
     let mut phase = 0;
     let mut before = None;
     let mut prior_y = 0.;
     let mut settling_timeline = false;
+    let mut opening_panels = false;
     run_click_journey(
         viewport,
         state,
@@ -518,7 +522,21 @@ pub fn history_journey(viewport: Option<&str>) -> Result<(), String> {
                 window.refresh();
                 return None;
             }
+            let size = window.viewport_size();
+            let has_zoom = crate::atelier::columns(f32::from(size.width)).wired()
+                && f32::from(size.height) >= 640.;
+            let expected_zoom = if has_zoom { 85 } else { 100 };
             let mut tick = || -> Result<bool, String> {
+                let capture = |window: &mut Window, name: &str| -> Result<(), String> {
+                    if let Some(dir) = &output {
+                        window
+                            .render_to_image()
+                            .map_err(|e| e.to_string())?
+                            .save(dir.join(format!("{name}.png")))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                };
                 if stream.mutated.get() {
                     return Err("Reading history sent an unexpected intent".into());
                 }
@@ -539,18 +557,27 @@ pub fn history_journey(viewport: Option<&str>) -> Result<(), String> {
                             return Err("Cannot edit draft".into());
                         }
                         desktop.read_composer();
-                        click("atelier-zoom-out", window, cx)?;
+                        if has_zoom {
+                            click("atelier-zoom-out", window, cx)?;
+                        } else if probe("atelier-zoom").is_some()
+                            || probe("atelier-minimap").is_some()
+                        {
+                            return Err(
+                                "Wide-only minimap or zoom rendered below the wide Board threshold"
+                                    .into(),
+                            );
+                        }
                     }
                     1 => click("board-shells", window, cx)?,
                     2 | 9 | 23 => detach(desktop, window)?,
                     3 => click("pick-part-3", window, cx)?,
                     4 | 13 | 25 => {
-                        resident(desktop)?;
+                        resident(desktop, expected_zoom)?;
                         before = Some(Reading::measure(desktop, window, cx)?);
                         stream.publish(Update::Roll, desktop, window, cx)?;
                     }
                     5 | 14 | 26 => {
-                        resident(desktop)?;
+                        resident(desktop, expected_zoom)?;
                         before
                             .as_ref()
                             .ok_or("Missing baseline")?
@@ -558,7 +585,7 @@ pub fn history_journey(viewport: Option<&str>) -> Result<(), String> {
                         stream.publish(Update::Disconnect, desktop, window, cx)?;
                     }
                     6 | 15 | 27 => {
-                        resident(desktop)?;
+                        resident(desktop, expected_zoom)?;
                         before.as_ref().ok_or("Missing baseline")?.check(
                             desktop,
                             window,
@@ -568,7 +595,7 @@ pub fn history_journey(viewport: Option<&str>) -> Result<(), String> {
                         stream.publish(Update::Recover, desktop, window, cx)?;
                     }
                     7 | 16 | 28 => {
-                        resident(desktop)?;
+                        resident(desktop, expected_zoom)?;
                         before.take().ok_or("Missing baseline")?.check(
                             desktop,
                             window,
@@ -576,12 +603,52 @@ pub fn history_journey(viewport: Option<&str>) -> Result<(), String> {
                             "recovered",
                         )?;
                         match phase {
-                            7 => click("atelier-view-Focus", window, cx)?,
+                            7 => {
+                                capture(window, "board-recovered")?;
+                                click("atelier-view-Focus", window, cx)?;
+                            }
                             16 => {
+                                capture(window, "focus-recovered")?;
                                 desktop.scroll.set_offset(gpui::point(px(0.), px(0.)));
                                 window.refresh();
                             }
-                            _ => click("reading-close-right", window, cx)?,
+                            _ => {
+                                let inspector = rect("reading-inspector")?;
+                                let expected = if f32::from(size.width) < 1200. {
+                                    320.
+                                } else {
+                                    506.
+                                };
+                                if (inspector[2] - expected).abs() > 1. {
+                                    return Err(format!(
+                                        "Unexpected reading-inspector width: {inspector:?} vs {expected}"
+                                    ));
+                                }
+                                for id in [
+                                    "evidence-panel",
+                                    "evidence-close",
+                                    "evidence-expand",
+                                    "attach-attempt",
+                                    "timeline-latest",
+                                    "atelier-timeline-stack",
+                                    "composer-dock",
+                                ] {
+                                    let r = rect(id)?;
+                                    if r[0] + r[2] > inspector[0] + 1. {
+                                        return Err(format!(
+                                            "{id} clipped by reading-inspector: {r:?} vs {inspector:?}"
+                                        ));
+                                    }
+                                }
+                                println!(
+                                    "timeline-recovered: inspector={inspector:?} panel={:?} latest={:?} stack={:?}",
+                                    probe("evidence-panel"),
+                                    probe("timeline-latest"),
+                                    probe("atelier-timeline-stack")
+                                );
+                                capture(window, "timeline-recovered")?;
+                                click("reading-close-right", window, cx)?;
+                            }
                         }
                     }
                     8 => {
@@ -631,13 +698,29 @@ pub fn history_journey(viewport: Option<&str>) -> Result<(), String> {
                         if (after - prior_y).abs() > 1. {
                             return Err("Loading older messages moved the reading anchor".into());
                         }
+                        capture(window, "focus-prepended")?;
                         click("atelier-view-Timeline", window, cx)?;
                     }
                     21 => {
-                        if desktop.atelier_view != View::Timeline
-                            || !desktop.atelier_tab().is_focused(window)
-                        {
-                            return Err("Timeline tab did not take focus".into());
+                        if !opening_panels {
+                            if desktop.atelier_view != View::Timeline
+                                || !desktop.atelier_tab().is_focused(window)
+                            {
+                                return Err("Timeline tab did not take focus".into());
+                            }
+                            if f32::from(size.width) < 1200. {
+                                if probe("reading-toggle-changes").is_some() {
+                                    return Err(
+                                        "Inline panel toggle rendered below 1200pt width".into()
+                                    );
+                                }
+                                click("reading-panels", window, cx)?;
+                                opening_panels = true;
+                                return Ok(false);
+                            }
+                        } else {
+                            rect("reading-panel-menu")?;
+                            opening_panels = false;
                         }
                         click("reading-toggle-changes", window, cx)?;
                     }
@@ -645,7 +728,15 @@ pub fn history_journey(viewport: Option<&str>) -> Result<(), String> {
                         rect("reading-inspector")?;
                     }
                     24 => {
-                        click(anchor(desktop).1, window, cx)?;
+                        let [x, y, w, h] = rect(anchor(desktop).1)?;
+                        let right = probe("reading-inspector")
+                            .map_or(x + w, |[rx, _, _, _]| (x + w).min(rx));
+                        if right - x < 24. {
+                            return Err(format!(
+                                "Timeline anchor occluded by reading-inspector: [{x},{y},{w},{h}] vs right={right}"
+                            ));
+                        }
+                        click_at(window, cx, (x + right) / 2., y + h / 2.);
                         settling_timeline = true;
                     }
                     29 => click("atelier-view-Focus", window, cx)?,
@@ -653,6 +744,7 @@ pub fn history_journey(viewport: Option<&str>) -> Result<(), String> {
                     31 => {
                         rect("focus-compaction")?;
                         rect("focus-prompt-retained")?;
+                        capture(window, "compacted")?;
                         for key in [
                             "focus-prompt-previous",
                             "focus-prompt-current",
@@ -705,7 +797,9 @@ pub fn history_journey(viewport: Option<&str>) -> Result<(), String> {
             match tick() {
                 Ok(true) => Some(Ok(())),
                 Ok(false) => {
-                    phase += 1;
+                    if !opening_panels {
+                        phase += 1;
+                    }
                     None
                 }
                 Err(error) => Some(Err(format!("History phase {phase}: {error}"))),

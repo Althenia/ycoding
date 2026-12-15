@@ -450,6 +450,7 @@ struct Reads {
     transcript: bool,
     rail: bool,
     chat: bool,
+    cost: bool,
     page: bool,
     project_home: bool,
     directories: bool,
@@ -461,6 +462,7 @@ impl Reads {
         transcript: true,
         rail: true,
         chat: true,
+        cost: true,
         page: true,
         project_home: true,
         directories: true,
@@ -471,6 +473,7 @@ impl Reads {
         self.transcript |= other.transcript;
         self.rail |= other.rail;
         self.chat |= other.chat;
+        self.cost |= other.cost;
         self.page |= other.page;
         self.project_home |= other.project_home;
         self.directories |= other.directories;
@@ -1287,6 +1290,7 @@ async fn window_loop(
                             state.usage_clear_confirm = None;
                         });
                         pending_reads.page = true;
+                        pending_reads.cost |= page == ui::Page::Chat;
                         pending_reads.transcript_history |= page == ui::Page::Chat;
                         pending_reads.rail |=
                             matches!(page, ui::Page::Sessions | ui::Page::DotThreads);
@@ -4453,6 +4457,7 @@ async fn window_loop(
                 .is_ok_and(|lease| lease.client.session_coverage(id).is_none())
         }) {
             reads.chat = false;
+            reads.cost = false;
             reads.transcript = false;
             reads.transcript_history = false;
         }
@@ -4460,6 +4465,7 @@ async fn window_loop(
             && (reads.transcript
                 || reads.rail
                 || reads.chat
+                || reads.cost
                 || reads.page
                 || reads.project_home
                 || reads.directories
@@ -4467,6 +4473,7 @@ async fn window_loop(
         {
             pending_reads.transcript &= !reads.transcript;
             pending_reads.chat &= !reads.chat;
+            pending_reads.cost &= !reads.cost;
             pending_reads.transcript_history &= !reads.transcript_history;
             pending_reads.rail = false;
             pending_reads.page = false;
@@ -6021,6 +6028,7 @@ fn invalidation(value: Option<&Value>, selected: Option<&str>) -> Reads {
         transcript: false,
         rail,
         chat,
+        cost: false,
         page: chat || directories,
         project_home: false,
         directories,
@@ -6052,6 +6060,7 @@ fn index_invalidation(event: &Value, index_kind: &str, selected: Option<&str>) -
                 transcript: false,
                 rail: true,
                 chat,
+                cost: false,
                 page: chat,
                 project_home: false,
                 directories: false,
@@ -6068,6 +6077,7 @@ fn index_invalidation(event: &Value, index_kind: &str, selected: Option<&str>) -
                 transcript: false,
                 rail: true,
                 chat,
+                cost: false,
                 page: chat,
                 project_home: false,
                 directories: false,
@@ -6087,6 +6097,7 @@ fn index_invalidation(event: &Value, index_kind: &str, selected: Option<&str>) -
                 transcript: false,
                 rail: true,
                 chat: related && task_changed,
+                cost: false,
                 page: related,
                 project_home: false,
                 directories: false,
@@ -6099,6 +6110,7 @@ fn index_invalidation(event: &Value, index_kind: &str, selected: Option<&str>) -
                 transcript: false,
                 rail: true,
                 chat,
+                cost: false,
                 page: true,
                 project_home: false,
                 directories: false,
@@ -6109,6 +6121,7 @@ fn index_invalidation(event: &Value, index_kind: &str, selected: Option<&str>) -
             transcript: false,
             rail: false,
             chat: false,
+            cost: false,
             page: true,
             project_home: false,
             directories: true,
@@ -6120,6 +6133,7 @@ fn index_invalidation(event: &Value, index_kind: &str, selected: Option<&str>) -
                 transcript: false,
                 rail: true,
                 chat,
+                cost: false,
                 page: true,
                 project_home: false,
                 directories: false,
@@ -6132,14 +6146,18 @@ fn index_invalidation(event: &Value, index_kind: &str, selected: Option<&str>) -
                 transcript: false,
                 rail: false,
                 chat,
+                cost: false,
                 page: chat || selected.is_some() && unscoped_shell(event, index_kind),
                 project_home: false,
                 directories: false,
                 transcript_history: false,
             }
         }
-        "INDEX_NOTICE_USAGE_UPDATED"
-        | "INDEX_NOTICE_QUOTA_PACE"
+        "INDEX_NOTICE_USAGE_UPDATED" => Reads {
+            cost: selected.is_some() && (session.is_none() || selected == session),
+            ..Reads::default()
+        },
+        "INDEX_NOTICE_QUOTA_PACE"
         | "INDEX_NOTICE_CHROME_INVALIDATED"
         | "INDEX_NOTICE_MCP_INVALIDATED" => Reads::default(),
         _ => Reads {
@@ -6704,11 +6722,11 @@ async fn refresh_with_overlay(
         });
     };
     let cost = async {
-        let Some(id) = request
-            .selected
-            .as_deref()
-            .filter(|id| covered(id) && request.page == ui::Page::Chat && request.reads.chat)
-        else {
+        let Some(id) = request.selected.as_deref().filter(|id| {
+            covered(id)
+                && request.page == ui::Page::Chat
+                && (request.reads.chat || request.reads.cost)
+        }) else {
             return;
         };
         let managed = |state: &ui::State| {
@@ -6726,13 +6744,22 @@ async fn refresh_with_overlay(
             if state.chat.selected_session.as_deref() != Some(id) || managed(state) {
                 return;
             }
-            state.chat.cost = match result {
-                Ok(value) => ui::Read::Ready(ui::AtRevision {
-                    revision: request.revision,
-                    value,
-                }),
-                Err(error) => ui::Read::Failed(error.to_string()),
-            };
+            match result {
+                Ok(value) => {
+                    state.chat.cost = ui::Read::Ready(ui::AtRevision {
+                        revision: request.revision,
+                        value,
+                    });
+                }
+                Err(error) => {
+                    if !matches!(
+                        &state.chat.cost,
+                        ui::Read::Ready(existing) if existing.revision == request.revision
+                    ) {
+                        state.chat.cost = ui::Read::Failed(error.to_string());
+                    }
+                }
+            }
         });
     };
     let transcript_history = async {
@@ -9775,6 +9802,7 @@ mod workspace_page_tests {
         let mut view = View {
             selected: Some(session.into()),
             outbox: vec![OutboxEntry {
+                held: false,
                 draft,
                 progress: Default::default(),
                 in_flight: None,
@@ -11290,6 +11318,114 @@ mod workspace_page_tests {
         assert!(outcome.is_ok());
         assert!(view.finish_stop(workspace.revision(), revision, session_id));
         assert_eq!(client.calls().len(), 1);
+    }
+
+    #[compio::test]
+    async fn usage_publication_notice_refreshes_only_selected_session_cost_and_preserves_confirmed_value()
+     {
+        use crate::client::ClientError;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use workspace_support::{operation, success};
+
+        let global = invalidation(
+            Some(&json!({"kind": "INDEX_NOTICE_USAGE_UPDATED"})),
+            Some("ses_cost"),
+        );
+        assert!(global.cost && !global.chat && !global.rail && !global.transcript && !global.page);
+        let matching = invalidation(
+            Some(&json!({"kind": "INDEX_NOTICE_USAGE_UPDATED", "session_id": "ses_cost"})),
+            Some("ses_cost"),
+        );
+        assert!(matching.cost && !matching.chat);
+        assert!(
+            !invalidation(
+                Some(&json!({"kind": "INDEX_NOTICE_USAGE_UPDATED", "session_id": "ses_other"})),
+                Some("ses_cost"),
+            )
+            .cost
+        );
+        assert!(!invalidation(Some(&json!({"kind": "INDEX_NOTICE_USAGE_UPDATED"})), None).cost);
+
+        let phase = Arc::new(AtomicUsize::new(0));
+        let seen = phase.clone();
+        let client = workspace_support::Script::new(move |request| {
+            let seen = seen.clone();
+            Box::pin(async move {
+                assert_eq!(operation(&request).diagnostic_name, "session.usage");
+                let tokens =
+                    json!({"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}});
+                match seen.fetch_add(1, Ordering::SeqCst) {
+                    0 => Ok(success(
+                        request,
+                        json!({"data":{
+                            "logical":2,"physical":2,"helpers":0,"continued":0,"fallback":0,
+                            "tokens":tokens,"cost":438.37,"scope":"session",
+                            "costCoverage":{"pricedRequests":1,"unpricedRequests":1},
+                            "models":[{"model":{"providerID":"antigravity","id":"gemini-4-neon"},"requests":2,"tokens":tokens,"cost":438.37}]
+                        }}),
+                    )),
+                    1 => Err(ClientError::ReadUnavailable("Usage preparing")),
+                    _ => Ok(success(
+                        request,
+                        json!({"data":{
+                            "logical":2,"physical":2,"helpers":0,"continued":0,"fallback":0,
+                            "tokens":tokens,"cost":438.41,"scope":"session",
+                            "costCoverage":{"pricedRequests":2,"unpricedRequests":0},
+                            "models":[{"model":{"providerID":"antigravity","id":"gemini-4-neon"},"requests":2,"tokens":tokens,"cost":438.41}]
+                        }}),
+                    )),
+                }
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let snapshot = Snapshot::default();
+        connection_ready(
+            &mut View::default(),
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
+        update(&snapshot, |state| {
+            state.page = ui::Page::Chat;
+            state.chat.selected_session = Some("ses_cost".into());
+        });
+        let run = || {
+            refresh(
+                workspace.clone(),
+                snapshot.clone(),
+                Refresh {
+                    revision: 2,
+                    reads: Reads {
+                        cost: true,
+                        ..Reads::default()
+                    },
+                    selected: Some("ses_cost".into()),
+                    search: String::new(),
+                    cursor: None,
+                    page: ui::Page::Chat,
+                },
+            )
+        };
+        run().await;
+        assert!(matches!(
+            &lock(&snapshot).chat.cost,
+            ui::Read::Ready(cost) if cost.value == crate::usage::Spend::Incomplete(438.37)
+        ));
+        run().await;
+        assert!(matches!(
+            &lock(&snapshot).chat.cost,
+            ui::Read::Ready(cost) if cost.value == crate::usage::Spend::Incomplete(438.37)
+        ));
+        run().await;
+        assert!(matches!(
+            &lock(&snapshot).chat.cost,
+            ui::Read::Ready(cost) if cost.value == crate::usage::Spend::Priced(438.41)
+        ));
+        assert_eq!(client.calls().len(), 3);
     }
 
     #[compio::test]

@@ -3,8 +3,9 @@ pub(crate) mod event_streams;
 use crate::{
     convert,
     dispatch::{
-        Bulk, CompletionReceivers, Failure, ReadFailure, Settled, availability_read_deadline,
-        run_read, spawn_read_stream,
+        Bulk, CompletionSenders, Failure, ReadFailure, Settled, SlotPermit, WriteSlots,
+        availability_read_deadline, completion_channels, normal_response_headroom,
+        operation_priority, run_mutation, run_read, spawn_read_stream,
     },
     log,
     server::Shared,
@@ -137,7 +138,7 @@ impl Lanes {
             loop {
                 let (job, unsettled) = current;
                 if !unsettled.cancelled.load(Ordering::Acquire) {
-                    run_write(key.session.as_deref().unwrap_or_default(), job, unsettled).await;
+                    run_write(key.session.as_deref(), job, unsettled).await;
                 }
                 let mut lanes = lanes
                     .lock()
@@ -208,26 +209,19 @@ impl Unsettled {
 // Request handlers run on the CorePool, pinned by Session, so the runtime thread that accepts
 // connections, drives QUIC and WebSocket I/O and answers /api/health never runs handler work.
 // The local shim owns the remote handle: aborting or dropping it cancels the handler.
-fn offload<F>(key: &str, job: F, unsettled: Unsettled) -> TaskHandle<()>
+fn offload<F>(key: Option<&str>, job: F, unsettled: Unsettled) -> TaskHandle<()>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    let key = key.to_owned();
-    ycoding_core::exec::spawn_local(async move { run_write(&key, job, unsettled).await })
+    let key = key.map(str::to_owned);
+    ycoding_core::exec::spawn_local(async move { run_write(key.as_deref(), job, unsettled).await })
 }
 
-async fn run_write<F>(key: &str, job: F, unsettled: Unsettled)
+async fn run_write<F>(key: Option<&str>, job: F, unsettled: Unsettled)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    let outcome = match ycoding_core::exec::CorePool::global() {
-        Some(pool) => {
-            pool.spawn_on_core_bounded(pool.core_for_session(key), job)
-                .await
-                .await
-        }
-        None => ycoding_core::exec::spawn(job).await,
-    };
+    let outcome = run_mutation(key, &unsettled.descriptor.diagnostic_name, job).await;
     if let Err(error) = outcome {
         unsettled.settle(ReadFailure::Worker(error)).await;
     }
@@ -261,12 +255,12 @@ struct Driver {
     started: Instant,
     inflight: HashMap<String, Inflight>,
     read_slots: Arc<Semaphore>,
-    write_slots: Arc<Semaphore>,
+    write_slots: WriteSlots,
     lanes: Lanes,
-    read_completions: async_channel::Sender<(String, Option<Settled>)>,
-    write_completions: async_channel::Sender<(String, Option<Settled>)>,
+    completions: CompletionSenders<(String, Option<Settled>)>,
     close: Option<Close>,
     pending_completions: VecDeque<(String, Settled, bool)>,
+    response_turns: ycoding_protocol::connection::RequestTurns,
     transfers: VecDeque<Transfer>,
     active_transfers: HashMap<String, (String, usize)>,
     next_transfer: u64,
@@ -325,9 +319,7 @@ pub(crate) async fn run(
         return;
     };
     connection.set_pong_timeout_ms(2_000);
-    let (read_completions, reads) = async_channel::bounded(limits::PENDING_REQUESTS as usize * 2);
-    let (write_completions, writes) = async_channel::bounded(limits::PENDING_REQUESTS as usize * 2);
-    let mut results = CompletionReceivers::new(reads, writes);
+    let (completions, mut results) = completion_channels(limits::PENDING_REQUESTS as usize * 2);
     let (track_stop, _) = watch::channel(false);
     let wake = Arc::new(WaitQueue::new());
     let dynamic_tracks = crate::tracks::DynamicTracks::new(wake.clone());
@@ -342,12 +334,12 @@ pub(crate) async fn run(
         started: Instant::now(),
         inflight: HashMap::new(),
         read_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
-        write_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
+        write_slots: WriteSlots::new(),
         lanes: Lanes::default(),
-        read_completions,
-        write_completions,
+        completions,
         close: None,
         pending_completions: VecDeque::new(),
+        response_turns: ycoding_protocol::connection::RequestTurns::default(),
         transfers: VecDeque::new(),
         active_transfers: HashMap::new(),
         next_transfer: 1,
@@ -950,13 +942,29 @@ impl Driver {
         let mutation = descriptor.mutation == v5::MutationClass::Mutation as i32;
         let serialized = mutation && descriptor.diagnostic_name != "native.mcp.call";
         let trace = Trace::start(descriptor);
-        let lane = ycoding_protocol::connection::mutation_lane(&request.scope).map(str::to_owned);
+        let lane = match &request.scope.target {
+            Some(v5::scope::Target::Form(id)) if mutation => Some(format!("form:{id}")),
+            Some(v5::scope::Target::GlobalForm(_)) if mutation => Some("global-form".into()),
+            _ => ycoding_protocol::connection::mutation_lane(&request.scope).map(str::to_owned),
+        };
         let request_id = request.request_id.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let (slots, completions) = if mutation {
-            (&self.write_slots, &self.write_completions)
+        let (permit, completions) = if mutation {
+            (
+                self.write_slots
+                    .acquire(&descriptor.diagnostic_name)
+                    .map(SlotPermit::Write),
+                self.completions
+                    .for_operation(true, &descriptor.diagnostic_name),
+            )
         } else {
-            (&self.read_slots, &self.read_completions)
+            (
+                self.read_slots
+                    .try_acquire_owned(1)
+                    .ok()
+                    .map(SlotPermit::Read),
+                self.completions.read(),
+            )
         };
         let unsettled = Unsettled {
             completions: completions.clone(),
@@ -964,7 +972,7 @@ impl Driver {
             request_id: request_id.clone(),
             descriptor: descriptor.clone(),
         };
-        let Ok(permit) = slots.try_acquire_owned(1) else {
+        let Some(permit) = permit else {
             let settled = unsettled.failure(ReadFailure::Worker(TaskError::Overloaded));
             if let Some(trace) = trace {
                 trace.settled("local", &self.epoch, &request_id, Some(&settled));
@@ -1005,11 +1013,7 @@ impl Driver {
             self.lanes.submit(lane, job, unsettled);
             None
         } else if mutation {
-            Some(offload(
-                lane.as_deref().unwrap_or(&request_id),
-                job,
-                unsettled,
-            ))
+            Some(offload(lane.as_deref(), job, unsettled))
         } else {
             Some(offload_read(lane.as_deref(), job, unsettled))
         };
@@ -1133,10 +1137,39 @@ impl Driver {
         });
     }
 
+    fn settled_priority(&self, settled: &Settled) -> ycoding_protocol::connection::RequestPriority {
+        let operation_id = match settled {
+            Settled::Result(result)
+            | Settled::Asset {
+                metadata: result, ..
+            } => result.operation_id,
+            Settled::Bulk(bulk) => bulk.operation_id,
+        };
+        self.shared
+            .dispatcher
+            .descriptor(operation_id)
+            .map(|descriptor| {
+                ycoding_protocol::connection::request_priority(&descriptor.diagnostic_name)
+            })
+            .unwrap_or(ycoding_protocol::connection::RequestPriority::Ordinary)
+    }
+
     fn feed_completions(&mut self) {
-        let mut index = 0;
-        while index < self.pending_completions.len() && self.close.is_none() {
+        let mut skipped = 0usize;
+        while skipped < self.pending_completions.len() && self.close.is_none() {
+            let mut best = None;
+            for index in 0..(self.pending_completions.len() - skipped) {
+                let priority = self.settled_priority(&self.pending_completions[index].1);
+                let rank = self.response_turns.rank(priority);
+                if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+                    best = Some((rank, index));
+                }
+            }
+            let Some((_, index)) = best else {
+                break;
+            };
             let (request_id, settled, mutation) = self.pending_completions.remove(index).unwrap();
+            let priority = self.settled_priority(&settled);
             let (result, bulk) = match settled {
                 Settled::Bulk(bulk) => {
                     self.push_transfer(bulk);
@@ -1149,9 +1182,26 @@ impl Driver {
                 v5::LedgerClass::Normal,
                 v5::frame::Body::Result(result.clone()),
             );
+            let headroom = normal_response_headroom(priority);
+            if self.connection.can_fit_normal_result(&result, reserved)
+                && !self.connection.has_normal_headroom(reserved, headroom)
+            {
+                let settled = match bulk {
+                    Some(bulk) => Settled::Asset {
+                        metadata: result,
+                        bulk,
+                    },
+                    None => Settled::Result(result),
+                };
+                self.pending_completions
+                    .push_back((request_id, settled, mutation));
+                skipped += 1;
+                continue;
+            }
             let now = self.now();
             match self.connection.respond(result.clone(), reserved, now) {
                 Ok(()) => {
+                    self.response_turns.record(priority);
                     if let Some(bulk) = bulk {
                         self.push_transfer(bulk);
                     } else {
@@ -1169,8 +1219,8 @@ impl Driver {
                             None => Settled::Result(result),
                         };
                         self.pending_completions
-                            .insert(index, (request_id, settled, mutation));
-                        index += 1;
+                            .push_back((request_id, settled, mutation));
+                        skipped += 1;
                         continue;
                     }
                     let Some(descriptor) = self.shared.dispatcher.descriptor(result.operation_id)
@@ -1275,6 +1325,15 @@ impl Driver {
         };
         let ending = matches!(body, v5::frame::Body::BulkEnd(_));
         let reserved = self.reserve(ledger, body.clone());
+        if ledger == v5::LedgerClass::Normal {
+            let priority = operation_priority(self.transfers[0].bulk.operation_id);
+            if !self
+                .connection
+                .has_normal_headroom(reserved, normal_response_headroom(priority))
+            {
+                return Progress::Blocked;
+            }
+        }
         match self.connection.enqueue(body, reserved, now) {
             Ok(()) if ending => Progress::Done,
             Ok(()) => {
@@ -1792,8 +1851,8 @@ fn stash_events(shared: &Arc<Shared>, request: &v5::Request) -> Option<v5::Scope
 mod tests {
     use super::*;
     use crate::{
-        Configuration, Core, Identity, LocalAuth, Services, SnapshotSettings, handlers,
-        server::test_shared,
+        Configuration, Core, Identity, LocalAuth, Services, SnapshotSettings,
+        dispatch::CompletionReceivers, handlers, server::test_shared,
     };
     use std::path::PathBuf;
     use ycoding_core::{
@@ -1870,6 +1929,18 @@ mod tests {
 
     impl Harness {
         fn new(server_budgets: Budgets, client_budgets: Budgets) -> Self {
+            Self::new_with_dispatcher(
+                server_budgets,
+                client_budgets,
+                handlers::standard().unwrap(),
+            )
+        }
+
+        fn new_with_dispatcher(
+            server_budgets: Budgets,
+            client_budgets: Budgets,
+            dispatcher: crate::dispatch::Dispatcher,
+        ) -> Self {
             let store = Store::disposable(
                 Options::core(),
                 native::catalog(native::DatabaseKind::Core),
@@ -1886,8 +1957,14 @@ mod tests {
                 )
                 .unwrap_or_else(|_| execution::Execution::global().unwrap())
             });
+            let mut build = agent::empty("build".into());
+            build.permissions = vec![ycoding_core::ycoding_schema::permission::Rule {
+                action: "*".into(),
+                resource: "*".into(),
+                effect: ycoding_core::ycoding_schema::permission::Effect("ask".into()),
+            }];
             let configuration = Configuration {
-                agents: Arc::new(agent::Service::new(vec![])),
+                agents: Arc::new(agent::Service::new(vec![build])),
                 publisher: Arc::new(|_| Ok(())),
                 helpers: None,
                 guardrails: Settings {
@@ -1920,7 +1997,6 @@ mod tests {
                 budgets: server_budgets.clone(),
                 core: Some(core),
             };
-            let dispatcher = handlers::standard().unwrap();
             let shared = test_shared(services, dispatcher);
             let epoch = "epoch-test".to_owned();
             let event_types = BTreeSet::from([
@@ -1967,10 +2043,7 @@ mod tests {
                 transfer_all(&mut client_conn, &mut server_conn);
                 transfer_all(&mut server_conn, &mut client_conn);
             }
-            let (read_completions, reads) =
-                async_channel::bounded(limits::PENDING_REQUESTS as usize * 2);
-            let (write_completions, writes) =
-                async_channel::bounded(limits::PENDING_REQUESTS as usize * 2);
+            let (completions, results) = completion_channels(limits::PENDING_REQUESTS as usize * 2);
             let (track_stop, _) = watch::channel(false);
             let driver = Driver {
                 connection: server_conn,
@@ -1982,12 +2055,12 @@ mod tests {
                 started: Instant::now(),
                 inflight: HashMap::new(),
                 read_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
-                write_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
+                write_slots: WriteSlots::new(),
                 lanes: Lanes::default(),
-                read_completions,
-                write_completions,
+                completions,
                 close: None,
                 pending_completions: VecDeque::new(),
+                response_turns: ycoding_protocol::connection::RequestTurns::default(),
                 transfers: VecDeque::new(),
                 active_transfers: HashMap::new(),
                 next_transfer: 1,
@@ -2004,7 +2077,7 @@ mod tests {
             Self {
                 driver,
                 client: client_conn,
-                results: CompletionReceivers::new(reads, writes),
+                results,
                 _store: store,
             }
         }
@@ -2020,7 +2093,8 @@ mod tests {
         }
 
         async fn seed_session(&self, id: &str) -> session::Id {
-            self._store
+            let _ = self
+                ._store
                 .submit(|tx| {
                     store_project::ProjectTable::insert(
                         tx,
@@ -2041,8 +2115,7 @@ mod tests {
                     )
                 })
                 .unwrap()
-                .await
-                .unwrap();
+                .await;
             let id = session::Id::new(id).unwrap();
             let project = project::Id::new("prj_test").unwrap();
             let location = location::Ref {
@@ -2050,7 +2123,7 @@ mod tests {
                 workspace_id: None,
             };
             let event = NewEvent {
-                id: "evt_seed_1".into(),
+                id: format!("evt_seed_{}", convert::readable(id.as_lossless())).into(),
                 aggregate_id: id.as_lossless().clone(),
                 created: 1_000,
                 type_: "session.created.2".into(),
@@ -2088,7 +2161,7 @@ mod tests {
             let request_id = self
                 .client
                 .request(op_id, scope, payload, reserve, now)
-                .unwrap();
+                .unwrap_or_else(|error| panic!("send_request({operation}) failed: {error:?}"));
             self.flush_client_to_driver();
             request_id
         }
@@ -2217,6 +2290,1092 @@ mod tests {
         }
     }
 
+    #[test]
+    fn critical_writes_reservations_restore_after_each_class_releases() {
+        let slots = WriteSlots::new();
+        let mut ordinary: Vec<_> = (0..24)
+            .map(|_| slots.acquire("session.rename").unwrap())
+            .collect();
+        assert!(slots.acquire("session.form.create").is_none());
+        let intent: Vec<_> = (0..4)
+            .map(|_| slots.acquire("session.autonomy.set").unwrap())
+            .collect();
+        assert!(slots.acquire("session.switchModel").is_none());
+        for operation in [
+            "session.guardrail.request.reply",
+            "session.guardrail.request.cancel",
+            "session.guardrail.request.retry",
+            "session.permission.reject",
+            "session.form.reply",
+            "session.form.cancel",
+            "session.question.reject",
+            "session.review.decide",
+            "session.turn.interrupt",
+        ] {
+            let decisions: Vec<_> = (0..4).map(|_| slots.acquire(operation).unwrap()).collect();
+            assert_eq!(slots.available_permits(), 0, "{operation}");
+            assert!(slots.acquire(operation).is_none());
+            drop(ordinary.pop().unwrap());
+            ordinary.push(slots.acquire("session.rename").unwrap());
+            drop(decisions);
+        }
+        drop(intent);
+        drop(ordinary);
+        assert_eq!(slots.available_permits(), limits::PENDING_REQUESTS as usize);
+    }
+
+    #[test]
+    fn critical_writes_slots_do_not_fragment_across_priority_classes() {
+        let slots = WriteSlots::new();
+        let mut decisions: Vec<_> = (0..5)
+            .map(|_| slots.acquire("session.permission.reply").unwrap())
+            .collect();
+        let _intents: Vec<_> = (0..4)
+            .map(|_| slots.acquire("session.switchModel").unwrap())
+            .collect();
+        drop(decisions.remove(0));
+        let _ordinary: Vec<_> = (0..23)
+            .map(|_| slots.acquire("session.rename").unwrap())
+            .collect();
+        assert!(
+            slots.acquire("session.prompt").is_some(),
+            "releasing a decision slot must not trap intent capacity behind ordinary writes"
+        );
+    }
+
+    #[compio::test]
+    async fn critical_writes_interaction_decisions_bypass_held_session_lane_while_request_does_not()
+    {
+        let mut harness = Harness::new(Budgets::default(), Budgets::default());
+        let driver = &mut harness.driver;
+        let mut submit = |name: &'static str| {
+            let dispatcher = &driver.shared.dispatcher;
+            let operation = dispatcher.operation_id(name).unwrap();
+            let (started, ran) = futures_channel::oneshot::channel();
+            let (release, gate) = futures_channel::oneshot::channel();
+            driver.lanes.submit(
+                Some("ses_busy".into()),
+                async move {
+                    started.send(()).unwrap();
+                    gate.await.unwrap();
+                },
+                Unsettled {
+                    completions: driver.completions.for_operation(true, name).clone(),
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    request_id: name.into(),
+                    descriptor: dispatcher.descriptor(operation).unwrap().clone(),
+                },
+            );
+            (ran, release)
+        };
+        let (model, selected) = submit("session.switchModel");
+        let (mut request, requested) = submit("session.interaction.request");
+        let (resume, resumed) = submit("session.interaction.resume");
+        let (stop, stopped) = submit("session.interaction.stop");
+        ycoding_core::exec::timeout(Duration::from_secs(1), async {
+            model.await.unwrap();
+            resume.await.unwrap();
+            assert_eq!(request.try_recv(), Ok(None));
+            resumed.send(()).unwrap();
+            stop.await.unwrap();
+            assert_eq!(request.try_recv(), Ok(None));
+            stopped.send(()).unwrap();
+            selected.send(()).unwrap();
+            request.await.unwrap();
+            requested.send(()).unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[compio::test]
+    async fn critical_writes_response_headroom_protects_decisions_without_starving_ordinary() {
+        let budgets = Budgets {
+            normal_window_bytes: 66 * 1024,
+            normal_queue_bytes: 128 * 1024,
+            ..Budgets::default()
+        };
+        let mut harness = Harness::new(budgets.clone(), budgets);
+        let server_get = harness
+            .driver
+            .shared
+            .dispatcher
+            .operation_id("server.get")
+            .unwrap();
+        let perm_reply = harness
+            .driver
+            .shared
+            .dispatcher
+            .operation_id("session.permission.reply")
+            .unwrap();
+        let r0 = harness.send_request("server.get", machine_scope(), Vec::new());
+        let r1 = harness.send_request("server.get", machine_scope(), Vec::new());
+        let r2 = harness.send_request("server.get", machine_scope(), Vec::new());
+        let r3 = harness.send_request("server.get", machine_scope(), Vec::new());
+        let decision_request = v5::SessionPermissionReplyRequest {
+            params: v5::SessionPermissionReplyRequestParams {
+                session_id: convert::text("ses_busy"),
+                request_id: convert::text("per_1"),
+            },
+            payload: v5::SessionPermissionReplyRequestPayload {
+                reply: v5::PermissionReply::Once as i32,
+                message: None,
+            },
+        }
+        .encode_to_vec();
+        let decision = harness.send_request(
+            "session.permission.reply",
+            session_scope("ses_busy"),
+            decision_request,
+        );
+        for _ in 0..5 {
+            let _ = harness.results.recv().await.unwrap();
+        }
+        harness.driver.complete(
+            r0.clone(),
+            Some(inline_server_get_result(&r0, server_get, 65_000)),
+        );
+        let frames0 = harness.driver.pump();
+        assert_eq!(
+            harness.deliver_server_get_results(&frames0, 65_000, false),
+            std::slice::from_ref(&r0)
+        );
+        harness.driver.complete(
+            r1.clone(),
+            Some(inline_server_get_result(&r1, server_get, 65_000)),
+        );
+        harness.driver.complete(
+            r2.clone(),
+            Some(inline_server_get_result(&r2, server_get, 55_000)),
+        );
+        harness.driver.complete(
+            r3.clone(),
+            Some(inline_server_get_result(&r3, server_get, 10_000)),
+        );
+        let perm_descriptor = harness
+            .driver
+            .shared
+            .dispatcher
+            .descriptor(perm_reply)
+            .unwrap();
+        let decision_result = Settled::Result(v5::Result {
+            request_id: decision.clone(),
+            operation_id: perm_reply,
+            settlement: v5::Settlement::Completed as i32,
+            outcome: Some(v5::result::Outcome::Error(
+                Failure::Invalid("x".repeat(2_000)).payload(perm_descriptor),
+            )),
+        });
+        harness
+            .driver
+            .complete(decision.clone(), Some(decision_result));
+        assert!(harness.driver.close.is_none());
+        assert!(
+            !harness
+                .driver
+                .pending_completions
+                .iter()
+                .any(|(id, _, _)| id == &decision),
+            "decision response must fit into reserved normal-queue headroom instead of deferring behind ordinary backpressure"
+        );
+        assert!(
+            harness
+                .driver
+                .pending_completions
+                .iter()
+                .any(|(id, _, _)| id == &r3),
+            "ordinary response must defer without error when remaining normal queue space is reserved"
+        );
+    }
+
+    #[compio::test]
+    async fn critical_writes_keep_reserved_capacity_under_ordinary_pressure() {
+        let mut harness = Harness::new(Budgets::default(), Budgets::default());
+        let driver = &mut harness.driver;
+        let mut submit = |operation: &str, number: usize| {
+            let request_id = number.to_string();
+            driver.dispatch(v5::Request {
+                request_id: request_id.clone(),
+                operation_id: driver.shared.dispatcher.operation_id(operation).unwrap(),
+                scope: session_scope("ses_busy"),
+                payload: vec![],
+            });
+            driver.inflight.contains_key(&request_id)
+        };
+        for i in 0..24 {
+            assert!(submit("session.rename", i));
+        }
+        assert!(
+            !submit("session.rename", 24),
+            "ordinary writes consumed reserved capacity"
+        );
+        for (i, operation) in [
+            "session.switchModel",
+            "session.switchAgent",
+            "session.prompt",
+            "session.command",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(submit(operation, 25 + i), "{operation}");
+        }
+        assert!(!submit("session.autonomy.set", 29));
+        for (i, operation) in [
+            "session.permission.reply",
+            "session.review.decide",
+            "session.interrupt",
+            "session.question.reply",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(submit(operation, 30 + i), "{operation}");
+        }
+        assert!(!submit("session.guardrail.request.reply", 34));
+        assert_eq!(driver.inflight.len(), limits::PENDING_REQUESTS as usize);
+    }
+
+    #[compio::test]
+    async fn critical_writes_settle_authorized_interactive_mutations_before_ordinary_pressure_releases()
+     {
+        use ycoding_core::tools::policy::questions;
+        use ycoding_core::ycoding_schema::{parse_json, permission, question};
+
+        let ordinary_entered = Arc::new(WaitQueue::new());
+        let (ordinary_release, ordinary_released) = watch::channel(false);
+        let intent_entered = Arc::new(WaitQueue::new());
+        let (intent_release, intent_released) = watch::channel(false);
+
+        let mut dispatcher = handlers::standard().unwrap();
+        let ord_started = ordinary_entered.clone();
+        dispatcher
+            .replace("keepAwake.set", move |_, _: v5::KeepAwakeSetRequest| {
+                let started = ord_started.clone();
+                let mut released = ordinary_released.clone();
+                async move {
+                    started.wake();
+                    let _ = released.wait_for(|value| *value).await;
+                    Ok(v5::KeepAwakeSetResult {
+                        data: v5::KeepAwakeStatus {
+                            state: 3,
+                            message: None,
+                            ..Default::default()
+                        },
+                    })
+                }
+            })
+            .unwrap();
+        let int_started = intent_entered.clone();
+        dispatcher
+            .replace(
+                "session.switchAgent",
+                move |_, _: v5::SessionSwitchAgentRequest| {
+                    let started = int_started.clone();
+                    let mut released = intent_released.clone();
+                    async move {
+                        started.wake();
+                        let _ = released.wait_for(|value| *value).await;
+                        Ok(v5::SessionSwitchAgentResult { data: v5::Empty {} })
+                    }
+                },
+            )
+            .unwrap();
+
+        let mut harness =
+            Harness::new_with_dispatcher(Budgets::default(), Budgets::default(), dispatcher);
+        let session_id = harness.seed_session("ses_local_cap").await;
+        let _other_id = harness.seed_session("ses_local_other").await;
+
+        type PermissionWait = ycoding_core::tools::policy::Wait<
+            Result<(), ycoding_core::tools::policy::permissions::Error>,
+        >;
+        type QuestionWait = ycoding_core::tools::policy::Wait<
+            Result<Vec<Vec<LosslessString>>, ycoding_core::tools::policy::questions::Error>,
+        >;
+        fn ask_pending_policies(
+            core: &Core,
+            session_id: &session::Id,
+        ) -> (PermissionWait, PermissionWait, QuestionWait, QuestionWait) {
+            let (_, location_services) = core.locations.session(session_id).unwrap();
+            let permission_wait_1 = location_services
+                .permissions
+                .ask(
+                    permission::Request::decode(
+                        &parse_json(
+                            r#"{"id":"per_local_cap_1","sessionID":"ses_local_cap","action":"read","resources":["a"]}"#,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                    Some("build".into()),
+                )
+                .unwrap()
+                .wait
+                .unwrap();
+            let permission_wait_2 = location_services
+                .permissions
+                .ask(
+                    permission::Request::decode(
+                        &parse_json(
+                            r#"{"id":"per_local_cap_2","sessionID":"ses_local_cap","action":"read","resources":["b"]}"#,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                    Some("build".into()),
+                )
+                .unwrap()
+                .wait
+                .unwrap();
+            let questions::Admission::Pending(question_wait_1) = location_services
+                .questions
+                .ask(
+                    question::Request::decode(
+                        &parse_json(
+                            r#"{"id":"que_local_cap_1","sessionID":"ses_local_cap","questions":[{"question":"Continue?","header":"Choose","options":[{"label":"One","description":"Continue"}]}]}"#,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+            else {
+                panic!("expected pending question 1");
+            };
+            let questions::Admission::Pending(question_wait_2) = location_services
+                .questions
+                .ask(
+                    question::Request::decode(
+                        &parse_json(
+                            r#"{"id":"que_local_cap_2","sessionID":"ses_local_cap","questions":[{"question":"Proceed?","header":"Choose","options":[{"label":"Yes","description":"Proceed"}]}]}"#,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+            else {
+                panic!("expected pending question 2");
+            };
+            (
+                permission_wait_1,
+                permission_wait_2,
+                question_wait_1,
+                question_wait_2,
+            )
+        }
+        let (permission_wait_1, permission_wait_2, question_wait_1, question_wait_2) =
+            ask_pending_policies(harness.core(), &session_id);
+
+        let keep_awake_payload = v5::KeepAwakeSetRequest {
+            payload: v5::KeepAwakeSetRequestPayload { enabled: true },
+        }
+        .encode_to_vec();
+        let ordinary = limits::PENDING_REQUESTS as usize - 8;
+        let mut held_ordinary = Vec::with_capacity(ordinary);
+        for _ in 0..ordinary {
+            held_ordinary.push(harness.send_request(
+                "keepAwake.set",
+                machine_scope(),
+                keep_awake_payload.clone(),
+            ));
+        }
+        ycoding_core::exec::timeout(Duration::from_secs(2), ordinary_entered.wait())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let settle_one = |harness: &mut Harness, expected_id: &str| {
+            let frames = harness.driver.pump();
+            for (ordinal, decisions) in harness.deliver_to_client(&frames) {
+                for decision in decisions {
+                    if let Decision::Settled {
+                        request_id,
+                        outcome,
+                    } = decision
+                    {
+                        if let Some(ordinal) = ordinal {
+                            let now = harness.driver.now();
+                            harness
+                                .client
+                                .consume(v5::LedgerClass::Normal, ordinal, now)
+                                .unwrap();
+                        }
+                        harness.flush_client_to_driver();
+                        if request_id == expected_id {
+                            return Some(outcome);
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        let refused_keep_awake =
+            harness.send_request("keepAwake.set", machine_scope(), keep_awake_payload.clone());
+        assert!(matches!(
+            settle_one(&mut harness, &refused_keep_awake),
+            Some(Outcome::Rejected(error)) if error.type_name == v5::InvalidRequestError::full_name()
+        ));
+
+        let rename_payload = v5::SessionRenameRequest {
+            params: v5::SessionRenameRequestParams {
+                session_id: convert::text("ses_local_cap"),
+            },
+            payload: v5::SessionRenameRequestPayload {
+                title: convert::text("Renamed After"),
+            },
+        }
+        .encode_to_vec();
+        let refused_rename = harness.send_request(
+            "session.rename",
+            session_scope("ses_local_cap"),
+            rename_payload.clone(),
+        );
+        assert!(matches!(
+            settle_one(&mut harness, &refused_rename),
+            Some(Outcome::Rejected(error)) if error.type_name == v5::InvalidRequestError::full_name()
+        ));
+
+        let count_durable_events =
+            |harness: &Harness, session_id: &str, event_type: &str| -> usize {
+                use std::ops::Bound;
+                use ycoding_core::ycoding_store::{
+                    IndexOrder, IndexQuery, KeyPart, session::EventTable, tuple_key,
+                };
+                let session_key = LosslessString::from(session_id);
+                let type_key = LosslessString::from(event_type);
+                let prefix =
+                    tuple_key(&[KeyPart::String(&session_key), KeyPart::String(&type_key)]);
+                harness
+                    ._store
+                    .snapshot()
+                    .unwrap()
+                    .index_range::<EventTable>(
+                        "event_aggregate_type_seq_idx",
+                        IndexQuery {
+                            lower: Bound::Unbounded,
+                            upper: Bound::Unbounded,
+                            prefix: Some(&prefix),
+                            order: IndexOrder::Ascending,
+                            after: None,
+                            limit: 64,
+                        },
+                    )
+                    .unwrap()
+                    .len()
+            };
+        assert_eq!(
+            count_durable_events(&harness, "ses_local_cap", "session.autonomy.updated.1"),
+            0
+        );
+
+        let autonomy_payload = v5::SessionAutonomySetRequest {
+            params: v5::SessionAutonomySetRequestParams {
+                session_id: convert::text("ses_local_cap"),
+            },
+            payload: v5::SessionAutonomySet {
+                kind: Some(v5::session_autonomy_set::Kind::Value2(
+                    v5::SessionAutonomySetValue2 {
+                        permissions: 3,
+                        guardrails: None,
+                        answers: None,
+                    },
+                )),
+            },
+        }
+        .encode_to_vec();
+        let autonomy_id = harness.send_request(
+            "session.autonomy.set",
+            session_scope("ses_local_cap"),
+            autonomy_payload,
+        );
+        let (done, settled) =
+            ycoding_core::exec::timeout(Duration::from_secs(2), harness.results.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(done, autonomy_id);
+        harness.driver.complete(done, settled);
+        match settle_one(&mut harness, &autonomy_id) {
+            Some(Outcome::Success { payload, .. }) => {
+                assert_eq!(payload.type_name, v5::SessionAutonomySetResult::full_name());
+                let decoded: v5::SessionAutonomySetResult =
+                    decode_strict(&payload.payload).unwrap();
+                assert_eq!(decoded.data.revision, Some(1));
+                assert_eq!(
+                    (
+                        decoded.data.permissions,
+                        decoded.data.guardrails,
+                        decoded.data.answers
+                    ),
+                    (3, 1, 1)
+                );
+            }
+            other => panic!(
+                "expected session.autonomy.set success under ordinary saturation, got {other:?}"
+            ),
+        }
+        let autonomy_get_payload = v5::SessionAutonomyGetRequest {
+            params: v5::SessionAutonomyGetRequestParams {
+                session_id: convert::text("ses_local_cap"),
+            },
+        }
+        .encode_to_vec();
+        let autonomy_get_1 = harness.send_request(
+            "session.autonomy.get",
+            session_scope("ses_local_cap"),
+            autonomy_get_payload.clone(),
+        );
+        let (done, settled) =
+            ycoding_core::exec::timeout(Duration::from_secs(2), harness.results.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(done, autonomy_get_1);
+        harness.driver.complete(done, settled);
+        match settle_one(&mut harness, &autonomy_get_1) {
+            Some(Outcome::Success { payload, .. }) => {
+                assert_eq!(payload.type_name, v5::SessionAutonomyGetResult::full_name());
+                let decoded: v5::SessionAutonomyGetResult =
+                    decode_strict(&payload.payload).unwrap();
+                assert_eq!(decoded.data.revision, Some(1));
+                assert_eq!(
+                    (
+                        decoded.data.permissions,
+                        decoded.data.guardrails,
+                        decoded.data.answers
+                    ),
+                    (3, 1, 1)
+                );
+            }
+            other => panic!(
+                "expected session.autonomy.get readback under ordinary saturation, got {other:?}"
+            ),
+        }
+        assert_eq!(
+            count_durable_events(&harness, "ses_local_cap", "session.autonomy.updated.1"),
+            1
+        );
+
+        let autonomy_successor_id = harness.send_request(
+            "session.autonomy.set",
+            session_scope("ses_local_cap"),
+            v5::SessionAutonomySetRequest {
+                params: v5::SessionAutonomySetRequestParams {
+                    session_id: convert::text("ses_local_cap"),
+                },
+                payload: v5::SessionAutonomySet {
+                    kind: Some(v5::session_autonomy_set::Kind::Value7(
+                        v5::SessionAutonomySetValue7 {
+                            permissions: None,
+                            guardrails: 3,
+                            answers: None,
+                        },
+                    )),
+                },
+            }
+            .encode_to_vec(),
+        );
+        let (done, settled) =
+            ycoding_core::exec::timeout(Duration::from_secs(2), harness.results.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(done, autonomy_successor_id);
+        harness.driver.complete(done, settled);
+        match settle_one(&mut harness, &autonomy_successor_id) {
+            Some(Outcome::Success { payload, .. }) => {
+                assert_eq!(payload.type_name, v5::SessionAutonomySetResult::full_name());
+                let decoded: v5::SessionAutonomySetResult =
+                    decode_strict(&payload.payload).unwrap();
+                assert_eq!(decoded.data.revision, Some(2));
+                assert_eq!(
+                    (
+                        decoded.data.permissions,
+                        decoded.data.guardrails,
+                        decoded.data.answers
+                    ),
+                    (3, 3, 1)
+                );
+            }
+            other => panic!(
+                "expected causal successor session.autonomy.set under ordinary saturation, got {other:?}"
+            ),
+        }
+        let autonomy_get_2 = harness.send_request(
+            "session.autonomy.get",
+            session_scope("ses_local_cap"),
+            autonomy_get_payload,
+        );
+        let (done, settled) =
+            ycoding_core::exec::timeout(Duration::from_secs(2), harness.results.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(done, autonomy_get_2);
+        harness.driver.complete(done, settled);
+        match settle_one(&mut harness, &autonomy_get_2) {
+            Some(Outcome::Success { payload, .. }) => {
+                assert_eq!(payload.type_name, v5::SessionAutonomyGetResult::full_name());
+                let decoded: v5::SessionAutonomyGetResult =
+                    decode_strict(&payload.payload).unwrap();
+                assert_eq!(decoded.data.revision, Some(2));
+                assert_eq!(
+                    (
+                        decoded.data.permissions,
+                        decoded.data.guardrails,
+                        decoded.data.answers
+                    ),
+                    (3, 3, 1)
+                );
+            }
+            other => panic!(
+                "expected successor session.autonomy.get readback under ordinary saturation, got {other:?}"
+            ),
+        }
+        assert_eq!(
+            count_durable_events(&harness, "ses_local_cap", "session.autonomy.updated.1"),
+            2
+        );
+
+        let perm_reply_1_payload = v5::SessionPermissionReplyRequest {
+            params: v5::SessionPermissionReplyRequestParams {
+                session_id: convert::text("ses_local_cap"),
+                request_id: convert::text("per_local_cap_1"),
+            },
+            payload: v5::SessionPermissionReplyRequestPayload {
+                reply: v5::PermissionReply::Once as i32,
+                message: None,
+            },
+        }
+        .encode_to_vec();
+        let perm_reply_1 = harness.send_request(
+            "session.permission.reply",
+            session_scope("ses_local_cap"),
+            perm_reply_1_payload.clone(),
+        );
+        let (done, settled) =
+            ycoding_core::exec::timeout(Duration::from_secs(2), harness.results.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(done, perm_reply_1);
+        harness.driver.complete(done, settled);
+        assert!(matches!(
+            settle_one(&mut harness, &perm_reply_1),
+            Some(Outcome::Success { payload, .. })
+                if payload.type_name == v5::SessionPermissionReplyResult::full_name()
+        ));
+        assert!(
+            ycoding_core::exec::timeout(Duration::from_secs(2), permission_wait_1)
+                .await
+                .unwrap()
+                .is_ok()
+        );
+        let duplicate_perm_reply_1 = harness.send_request(
+            "session.permission.reply",
+            session_scope("ses_local_cap"),
+            perm_reply_1_payload,
+        );
+        let (done, settled) =
+            ycoding_core::exec::timeout(Duration::from_secs(2), harness.results.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(done, duplicate_perm_reply_1);
+        harness.driver.complete(done, settled);
+        assert!(matches!(
+            settle_one(&mut harness, &duplicate_perm_reply_1),
+            Some(Outcome::Rejected(error))
+                if error.type_name == v5::PermissionNotFoundError::full_name()
+        ));
+
+        let question_reply = harness.send_request(
+            "session.question.reply",
+            session_scope("ses_local_cap"),
+            v5::SessionQuestionReplyRequest {
+                params: v5::SessionQuestionReplyRequestParams {
+                    session_id: convert::text("ses_local_cap"),
+                    request_id: convert::text("que_local_cap_1"),
+                },
+                payload: v5::QuestionReply {
+                    answers: v5::QuestionReplyAnswers {
+                        items: vec![v5::QuestionAnswer {
+                            items: vec![convert::text("One")],
+                        }],
+                    },
+                },
+            }
+            .encode_to_vec(),
+        );
+        let (done, settled) =
+            ycoding_core::exec::timeout(Duration::from_secs(2), harness.results.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(done, question_reply);
+        harness.driver.complete(done, settled);
+        assert!(matches!(
+            settle_one(&mut harness, &question_reply),
+            Some(Outcome::Success { payload, .. })
+                if payload.type_name == v5::SessionQuestionReplyResult::full_name()
+        ));
+        let answers = ycoding_core::exec::timeout(Duration::from_secs(2), question_wait_1)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(answers, vec![vec![LosslessString::from("One")]]);
+
+        let missing_interrupt = harness.send_request(
+            "session.interrupt",
+            session_scope("ses_missing"),
+            v5::SessionInterruptRequest {
+                params: v5::SessionInterruptRequestParams {
+                    session_id: convert::text("ses_missing"),
+                },
+            }
+            .encode_to_vec(),
+        );
+        let (done, settled) =
+            ycoding_core::exec::timeout(Duration::from_secs(2), harness.results.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(done, missing_interrupt);
+        harness.driver.complete(done, settled);
+        assert!(matches!(
+            settle_one(&mut harness, &missing_interrupt),
+            Some(Outcome::Rejected(error)) if error.type_name == v5::SessionNotFoundError::full_name()
+        ));
+
+        let switch_agent_payload = v5::SessionSwitchAgentRequest {
+            params: v5::SessionSwitchAgentRequestParams {
+                session_id: convert::text("ses_local_other"),
+            },
+            payload: v5::SessionSwitchAgentRequestPayload {
+                agent: convert::text("build"),
+            },
+        }
+        .encode_to_vec();
+        let mut held_intent = Vec::with_capacity(4);
+        for _ in 0..4 {
+            held_intent.push(harness.send_request(
+                "session.switchAgent",
+                session_scope("ses_local_other"),
+                switch_agent_payload.clone(),
+            ));
+        }
+        ycoding_core::exec::timeout(Duration::from_secs(2), intent_entered.wait())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let refused_intent = harness.send_request(
+            "session.autonomy.set",
+            session_scope("ses_local_cap"),
+            v5::SessionAutonomySetRequest {
+                params: v5::SessionAutonomySetRequestParams {
+                    session_id: convert::text("ses_local_cap"),
+                },
+                payload: v5::SessionAutonomySet {
+                    kind: Some(v5::session_autonomy_set::Kind::Value8(
+                        v5::SessionAutonomySetValue8 {
+                            permissions: None,
+                            guardrails: None,
+                            answers: 3,
+                        },
+                    )),
+                },
+            }
+            .encode_to_vec(),
+        );
+        assert!(matches!(
+            settle_one(&mut harness, &refused_intent),
+            Some(Outcome::Rejected(error)) if error.type_name == v5::UnknownError::full_name()
+        ));
+        assert_eq!(
+            count_durable_events(&harness, "ses_local_cap", "session.autonomy.updated.1"),
+            2
+        );
+
+        let perm_reply_2_payload = v5::SessionPermissionReplyRequest {
+            params: v5::SessionPermissionReplyRequestParams {
+                session_id: convert::text("ses_local_cap"),
+                request_id: convert::text("per_local_cap_2"),
+            },
+            payload: v5::SessionPermissionReplyRequestPayload {
+                reply: v5::PermissionReply::Once as i32,
+                message: None,
+            },
+        }
+        .encode_to_vec();
+        let perm_reply_2 = harness.send_request(
+            "session.permission.reply",
+            session_scope("ses_local_cap"),
+            perm_reply_2_payload.clone(),
+        );
+        let (done, settled) =
+            ycoding_core::exec::timeout(Duration::from_secs(2), harness.results.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(done, perm_reply_2);
+        harness.driver.complete(done, settled);
+        assert!(matches!(
+            settle_one(&mut harness, &perm_reply_2),
+            Some(Outcome::Success { payload, .. })
+                if payload.type_name == v5::SessionPermissionReplyResult::full_name()
+        ));
+        assert!(
+            ycoding_core::exec::timeout(Duration::from_secs(2), permission_wait_2)
+                .await
+                .unwrap()
+                .is_ok()
+        );
+        let duplicate_perm_reply_2 = harness.send_request(
+            "session.permission.reply",
+            session_scope("ses_local_cap"),
+            perm_reply_2_payload,
+        );
+        let (done, settled) =
+            ycoding_core::exec::timeout(Duration::from_secs(2), harness.results.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(done, duplicate_perm_reply_2);
+        harness.driver.complete(done, settled);
+        assert!(matches!(
+            settle_one(&mut harness, &duplicate_perm_reply_2),
+            Some(Outcome::Rejected(error))
+                if error.type_name == v5::PermissionNotFoundError::full_name()
+        ));
+
+        let question_reject = harness.send_request(
+            "session.question.reject",
+            session_scope("ses_local_cap"),
+            v5::SessionQuestionRejectRequest {
+                params: v5::SessionQuestionRejectRequestParams {
+                    session_id: convert::text("ses_local_cap"),
+                    request_id: convert::text("que_local_cap_2"),
+                },
+            }
+            .encode_to_vec(),
+        );
+        let (done, settled) =
+            ycoding_core::exec::timeout(Duration::from_secs(2), harness.results.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(done, question_reject);
+        harness.driver.complete(done, settled);
+        assert!(matches!(
+            settle_one(&mut harness, &question_reject),
+            Some(Outcome::Success { payload, .. })
+                if payload.type_name == v5::SessionQuestionRejectResult::full_name()
+        ));
+        assert!(
+            ycoding_core::exec::timeout(Duration::from_secs(2), question_wait_2)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+
+        let _ = intent_release.send_replace(true);
+        let _ = ordinary_release.send_replace(true);
+        let mut remaining: BTreeSet<String> =
+            held_intent.into_iter().chain(held_ordinary).collect();
+        while !remaining.is_empty() {
+            let (done, settled) =
+                ycoding_core::exec::timeout(Duration::from_secs(2), harness.results.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(remaining.remove(&done));
+            harness.driver.complete(done.clone(), settled);
+            assert!(matches!(
+                settle_one(&mut harness, &done),
+                Some(Outcome::Success { .. })
+            ));
+        }
+
+        let rename_after = harness.send_request(
+            "session.rename",
+            session_scope("ses_local_cap"),
+            rename_payload,
+        );
+        let mut client_now = harness.driver.now();
+        while !harness.driver.inflight.contains_key(&rename_after)
+            && harness.driver.pending_completions.is_empty()
+        {
+            client_now = harness
+                .client
+                .next_deadline()
+                .expect("client deadline for queued rename")
+                .max(client_now);
+            while let Some(prepared) = harness.client.prepare_handoff(client_now) {
+                let bytes = prepared.frame().encode_to_vec();
+                harness
+                    .client
+                    .handoff(prepared, bytes.len() as u64, client_now)
+                    .unwrap();
+                harness.driver.receive(&bytes);
+            }
+        }
+        let (done, settled) =
+            ycoding_core::exec::timeout(Duration::from_secs(2), harness.results.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(done, rename_after);
+        harness.driver.complete(done, settled);
+        let frames = harness.driver.pump();
+        let mut renamed = None;
+        for bytes in &frames {
+            let token = harness.client.admit_incoming(bytes.len() as u64).unwrap();
+            let frame = decode_strict::<v5::Frame>(bytes).unwrap();
+            let decisions = harness
+                .client
+                .accept_incoming(&token, frame, client_now)
+                .unwrap();
+            for decision in decisions {
+                if let Decision::Settled {
+                    request_id,
+                    outcome,
+                } = decision
+                    && request_id == rename_after
+                {
+                    renamed = Some(outcome);
+                }
+            }
+        }
+        assert!(matches!(
+            renamed,
+            Some(Outcome::Success { payload, .. })
+                if payload.type_name == v5::SessionRenameResult::full_name()
+        ));
+        assert_eq!(
+            count_durable_events(&harness, "ses_local_cap", "session.autonomy.updated.1"),
+            2
+        );
+        let autonomy_after = harness.core().autonomy.get(&session_id).unwrap();
+        assert_eq!(
+            (
+                autonomy_after.permissions,
+                autonomy_after.guardrails,
+                autonomy_after.answers
+            ),
+            (
+                ycoding_core::session::autonomy::DecisionMode::Auto,
+                ycoding_core::session::autonomy::DecisionMode::Auto,
+                ycoding_core::session::autonomy::DecisionMode::Manual,
+            )
+        );
+        let session_after = harness
+            .core()
+            .sessions
+            .get(&session_id)
+            .unwrap()
+            .expect("session must exist after pressure releases");
+        assert_eq!(convert::readable(&session_after.title), "Renamed After");
+    }
+
+    #[compio::test]
+    async fn critical_writes_form_replies_do_not_queue_behind_unrelated_machine_work() {
+        let mut harness = Harness::new(Budgets::default(), Budgets::default());
+        let driver = &mut harness.driver;
+        for (id, operation, target) in [
+            (
+                "machine",
+                "keepAwake.set",
+                v5::scope::Target::Machine(v5::Empty {}),
+            ),
+            (
+                "form",
+                "session.form.reply",
+                v5::scope::Target::Form("ses_busy".into()),
+            ),
+            (
+                "cancel",
+                "session.form.cancel",
+                v5::scope::Target::Form("ses_busy".into()),
+            ),
+        ] {
+            driver.dispatch(v5::Request {
+                request_id: id.into(),
+                operation_id: driver.shared.dispatcher.operation_id(operation).unwrap(),
+                scope: v5::Scope {
+                    target: Some(target),
+                },
+                payload: Vec::new(),
+            });
+        }
+        let lanes = driver.lanes.0.lock().unwrap();
+        assert_eq!(lanes.len(), 2);
+        let queued = lanes
+            .values()
+            .flatten()
+            .map(|(_, pending)| pending.request_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(queued, ["cancel"]);
+    }
+
+    #[compio::test]
+    async fn critical_writes_decisions_bypass_a_held_model_but_send_and_interrupt_do_not() {
+        let mut harness = Harness::new(Budgets::default(), Budgets::default());
+        let driver = &mut harness.driver;
+        let mut submit = |name: &'static str| {
+            let dispatcher = &driver.shared.dispatcher;
+            let operation = dispatcher.operation_id(name).unwrap();
+            let (started, ran) = futures_channel::oneshot::channel();
+            let (release, gate) = futures_channel::oneshot::channel();
+            driver.lanes.submit(
+                Some("ses_busy".into()),
+                async move {
+                    started.send(()).unwrap();
+                    gate.await.unwrap();
+                },
+                Unsettled {
+                    completions: driver.completions.for_operation(true, name).clone(),
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    request_id: name.into(),
+                    descriptor: dispatcher.descriptor(operation).unwrap().clone(),
+                },
+            );
+            (ran, release)
+        };
+        let (model, selected) = submit("session.switchModel");
+        let (mut prompt, sent) = submit("session.prompt");
+        let (mut interrupt, interrupted) = submit("session.interrupt");
+        let (permission, replied) = submit("session.permission.reply");
+        let (form_reply, form_replied) = submit("session.form.reply");
+        let (form_cancel, form_cancelled) = submit("session.form.cancel");
+        ycoding_core::exec::timeout(Duration::from_secs(2), async {
+            model.await.unwrap();
+            permission.await.unwrap();
+            assert_eq!(prompt.try_recv(), Ok(None));
+            assert_eq!(interrupt.try_recv(), Ok(None));
+            replied.send(()).unwrap();
+            form_reply.await.unwrap();
+            assert_eq!(prompt.try_recv(), Ok(None));
+            form_replied.send(()).unwrap();
+            form_cancel.await.unwrap();
+            assert_eq!(prompt.try_recv(), Ok(None));
+            form_cancelled.send(()).unwrap();
+            selected.send(()).unwrap();
+            prompt.await.unwrap();
+            assert_eq!(interrupt.try_recv(), Ok(None));
+            sent.send(()).unwrap();
+            interrupt.await.unwrap();
+            interrupted.send(()).unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
     #[compio::test]
     async fn queued_write_cancel_returns_permits_without_releasing_the_lane() {
         let mut harness = Harness::new(Budgets::default(), Budgets::default());
@@ -2227,7 +3386,10 @@ mod tests {
             .operation_id("session.rename")
             .unwrap();
         let unsettled = |id: &str| Unsettled {
-            completions: driver.write_completions.clone(),
+            completions: driver
+                .completions
+                .for_operation(true, "session.rename")
+                .clone(),
             cancelled: Arc::new(AtomicBool::new(false)),
             request_id: id.to_owned(),
             descriptor: driver

@@ -122,7 +122,7 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
     </Match>
     <Match when={item.mime === "text/markdown" && item.text !== undefined}><Markdown text={item.text!} /></Match>
     <Match when={item.text !== undefined}><DataTable text={item.text!} separator={item.mime === "text/csv" ? "," : "\t"} /></Match>
-    <Match when={item.url && item.mime.startsWith("image/")}><button type="button" class="artifact-preview__image" aria-label="Zoom image" aria-pressed={zoom()} on:click={() => setZoom(!zoom())}><img src={item.url} alt={filename} onError={() => setError("Cannot display this image. Download the original instead.")} /></button></Match>
+    <Match when={item.url && item.mime.startsWith("image/")}><button type="button" class="artifact-preview__image" data-cursor={zoom() ? "action" : "zoom-in"} aria-label="Zoom image" aria-pressed={zoom()} on:click={() => setZoom(!zoom())}><img src={item.url} alt={filename} onError={() => setError("Cannot display this image. Download the original instead.")} /></button></Match>
     <Match when={item.url && item.mime === "application/pdf"}><iframe title={filename} src={item.url} /></Match>
     <Match when={item.url}><Player src={item.url!} type={item.mime} fail={setError} /></Match>
   </Switch>

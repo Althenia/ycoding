@@ -1,17 +1,16 @@
-import { commandPreview } from "@ycoding-ai/remote/atelier"
 import { For, Show, createMemo, type JSX } from "solid-js"
 import { Icon } from "../../ui/icon"
 import { Modal } from "../../ui/modal"
 import type { SheetHandlers } from "./board"
-import { CANVAS, boardRelations, shellFailed, shellOutcome, type Board, type CanvasSheet } from "./board-model"
+import { CANVAS, boardRelations, shellCommand, shellFailed, shellOutcome, type Board, type CanvasSheet } from "./board-model"
 
 export function TerminalAttempts(props: { readonly sheet: Extract<CanvasSheet, { kind: "shell" }>; readonly handlers: SheetHandlers }): JSX.Element {
   return <ul class="board-sheet__well board-sheet__terminal recess" data-scroll={props.sheet.shells.length > CANVAS.shells ? "" : undefined}>
     <For each={props.sheet.shells.map(shell => JSON.stringify([shell.messageID, shell.eventID]))}>{(_, index) => {
       const shell = () => props.sheet.shells[index()]!
-      const command = () => commandPreview(shell().command) ?? (shell().command ? "Run command" : "Command unreported")
+      const command = () => shellCommand(shell())
       return <li>
-        <button type="button" class="board-attempt" data-attempt={shell().eventID} disabled={!props.handlers.onAttempt}
+        <button type="button" class="board-attempt" data-attempt={shell().eventID} data-attempt-message={shell().messageID} disabled={!props.handlers.onAttempt}
           aria-label={`Inspect command ${index() + 1}: ${command()} · ${shellOutcome(shell())}`}
           onClick={event => {
             event.stopPropagation()
@@ -70,7 +69,7 @@ export function BoardInspection(props: {
         return sheet.kind === "prompt" || sheet.kind === "agent" ? sheet.unit : groups().get(sheet.unitID)
       }
       const neighbours = createMemo(() => related(entry()))
-      return <section class="board-inspection__sheet">
+      return <section class="board-inspection__sheet" tabindex="-1" autofocus={key === props.keys[0]} aria-label={unit()?.prompt ?? "Continued work"}>
         <p class="board-sheet__kicker">{entry().kind === "shell" ? "Terminal" : entry().kind}</p>
         <h3>{unit()?.prompt ?? "Continued work"}</h3>
         <Show when={entry().kind === "prompt"}><p>{unit()?.status}</p></Show>

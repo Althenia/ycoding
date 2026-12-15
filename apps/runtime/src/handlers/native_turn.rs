@@ -13,14 +13,16 @@ pub(super) async fn start(
     request: v5::SessionTurnStartRequest,
 ) -> Result<v5::SessionTurnStartResult, Failure> {
     let id = invocation.session(&request.params.session_id)?;
+    let session_key = convert::readable(id.as_lossless());
     let payload = request.payload;
     let directory = directory(&payload.directory)?;
     let request = input(id, payload.id, payload.text)?;
     let turn = convert::wire(request.id.as_lossless());
     let execution = invocation.core()?.execution;
-    ycoding_core::exec::spawn(
-        async move { execution.admit_app_turn(request, directory, None).await },
-    )
+    crate::dispatch::spawn_session_write(&session_key, async move {
+        execution.admit_app_turn(request, directory, None).await
+    })
+    .await
     .await
     .map_err(unavailable)?
     .map_err(failure)?;
@@ -37,16 +39,18 @@ pub(super) async fn steer(
     request: v5::SessionTurnSteerRequest,
 ) -> Result<v5::SessionTurnSteerResult, Failure> {
     let id = invocation.session(&request.params.session_id)?;
+    let session_key = convert::readable(id.as_lossless());
     let payload = request.payload;
     let expected = convert::identifier::<session_message::Id>(&payload.turn_id)?;
     let directory = directory(&payload.directory)?;
     let request = input(id, payload.id, payload.text)?;
     let execution = invocation.core()?.execution;
-    ycoding_core::exec::spawn(async move {
+    crate::dispatch::spawn_session_write(&session_key, async move {
         execution
             .admit_app_turn(request, directory, Some(expected))
             .await
     })
+    .await
     .await
     .map_err(unavailable)?
     .map_err(failure)?;

@@ -52,3 +52,11 @@ test("long output bounds the mounted lines and exposes navigation to the remaini
   expect(html).toMatch(/<button[^>]*aria-label="Previous lines"[^>]*aria-disabled="true"/)
   expect(html).toMatch(/<button[^>]*aria-label="Next lines"[^>]*aria-disabled="false"/)
 })
+
+test("interactive Focus explains unavailable comparison beside literal diff evidence", () => {
+  const render = (text: string) => renderToString(() => <EvidenceSource kind="diff" text={text} />)
+  const html = render("@@ -1 +1 @@\n-old")
+  expect(html).toContain("Line comparison unavailable")
+  expect(html).toContain("-old")
+  expect(render("@@ -1 +1 @@\n-old\n+new")).not.toContain("Line comparison unavailable")
+})

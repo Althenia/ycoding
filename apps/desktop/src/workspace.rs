@@ -1016,13 +1016,13 @@ impl Workspace {
                 return Err(INVALID_DATA);
             }
             page.origin = Some(origin.clone());
-            if page.is_unchanged()
-                && page.head.as_ref().map(|head| head.token.as_str()) != known_head
+        }
+        if lease.client.snapshot_head_source().is_some() {
+            if let Some(head) = &page.head
+                && head.unchanged
+                && known_head != Some(head.token.as_str())
             {
                 return Err(INVALID_DATA);
-            }
-            if known_head.is_none() {
-                page.head = None;
             }
         } else if page.is_unchanged() {
             return Err(INVALID_DATA);
@@ -1203,9 +1203,10 @@ impl Workspace {
                         let reason = error["message"]
                             .as_str()
                             .or_else(|| error.as_str())
+                            .map(crate::view::safe_text)
                             .filter(|msg| !msg.trim().is_empty())
-                            .unwrap_or("Assistant response failed");
-                        let label = format!("Error: {}", crate::view::safe_text(reason));
+                            .unwrap_or_else(|| "Assistant response failed".into());
+                        let label = format!("Error: {reason}");
                         text_parts.push(label.clone());
                         parts.push(reply(label));
                     }

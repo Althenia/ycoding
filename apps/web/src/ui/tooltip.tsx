@@ -51,9 +51,14 @@ export function Tooltips(): JSX.Element {
       if (!(event.target instanceof Element)) return
       if (bubble?.contains(event.target)) { cancel(); return }
       const owner = event.target.closest<HTMLElement>("[data-tooltip]") ?? undefined
+      const opening = event.type === "focusin" ? event.target.closest("dialog[data-modal-opening]") : null
       if (event.type === "pointerover") hovered = owner
-      else focused = owner
+      else {
+        focused = owner
+        if (opening && hovered && !opening.contains(hovered)) hovered = undefined
+      }
       if (dismissed && hovered !== dismissed && focused !== dismissed) dismissed = undefined
+      if (opening) { close(); return }
       if (event.type === "focusin" && !event.target.matches(":focus-visible")) { if (target() !== hovered) close(); return }
       if (owner?.dataset.tooltip && owner !== dismissed) open(owner)
       else if (event.type === "focusin") close()

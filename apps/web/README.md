@@ -4,6 +4,12 @@ The YCoding public site and remote workspace: a SolidJS application built with V
 
 Ownership: everything under `apps/web/**`. Root manifests, lockfile, CI workflows, the Cloudflare relay, and the shared contract package are owned elsewhere.
 
+## Review a check
+
+On Board, filter by `failed`, select sheets with Space, or open a terminal attempt in Focus. Select an output line or a line in a recorded change. **Locate in Timeline** finds that same attempt; **Inspect history** narrows the events by range and kind. **Compare prior success** uses a matching recorded command and working directory, not just the command shown on the card. **Return to live** resumes following the Session without rerunning anything.
+
+**Attach reference** or **Attach both** adds removable context to the draft. For a model table or chart, select rows or points and inspect the containing reply to use that selection. Your question stays editable. Remove a stale reference before sending. **Send** submits the question and labeled, untrusted excerpts. Use **Return to evidence** (under **Panels** on phones) to review the comparison again.
+
 ## Scripts
 
 | Script | Purpose |
@@ -115,6 +121,7 @@ Fixture limitations: the transport, account responses, devices, sessions, and tr
 - Search and drawer dialogs trap Tab, close on Escape, and return focus to the control that opened them.
 - Reduced motion removes transitions, and a 200% zoom leaves no horizontal overflow.
 - The composer stays visible and focusable while the transcript streams, and terminal output remains bounded with local scrolling.
+- `verify/connected-evidence.integration.test.ts` verifies the `W161`–`W165` Living Atelier, Intelligent UI, and Connected Context journey in Chrome: Board zoom, filtering, and multi-select without hiding pending gates; interactive Focus compositions and isolated artifact expansion; Timeline location, range selection, comparison, and return to live; revision-bound selection-aware removable draft references; explicit single ask and return to evidence; and held-send handling on uncertain delivery without automatic replay.
 - A deployment without API routes reports remote access as unavailable and lists no sessions, messages, or devices.
 
 Authenticated account, device, and relay flows are outside this package's verification and depend on a configured deployment.

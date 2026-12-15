@@ -208,7 +208,7 @@ function Breadcrumbs(props: { readonly page: DocPage; readonly label: string; re
   )
 }
 
-function Match(props: { readonly text: string; readonly query: string }): JSX.Element {
+function SearchMatch(props: { readonly text: string; readonly query: string }): JSX.Element {
   const term = () => props.query.trim()
   const start = () => props.text.toLowerCase().indexOf(term().toLowerCase())
   const end = () => start() + term().length
@@ -358,8 +358,8 @@ export function DocsSearch(props: { readonly onNavigate?: () => void }): JSX.Ele
                         class={`search__result${index() === active() ? " search__result--active" : ""}`}
                         onClick={() => navigateTo(hit)}
                       >
-                        <span class="search__result-heading"><Icon name="file" size={16} /><span class="search__result-title"><Match text={hit.page.title} query={query()} /></span><span class="search__result-group">{docGroupLabel(hit.page.group)}</span></span>
-                        <span class="search__result-text"><Match text={hit.matchedHeading ?? hit.page.description} query={query()} /></span>
+                        <span class="search__result-heading"><Icon name="file" size={16} /><span class="search__result-title"><SearchMatch text={hit.page.title} query={query()} /></span><span class="search__result-group">{docGroupLabel(hit.page.group)}</span></span>
+                        <span class="search__result-text"><SearchMatch text={hit.matchedHeading ?? hit.page.description} query={query()} /></span>
                       </button>
                     </li>
                   )}

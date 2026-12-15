@@ -1340,18 +1340,20 @@ describe("remote shell layout", () => {
       document.querySelector('button[aria-label="Send prompt"]')?.click();
     })()`)
     for (let attempt = 0; attempt < 30; attempt += 1) {
-      if (await page.evaluate(`document.querySelector('.mutation-toast--unknown') !== null`)) break
+      if (await page.evaluate(`document.querySelector('.composer__held-switch') !== null`)) break
       await Bun.sleep(50)
     }
-    expect(await page.evaluate(`document.querySelectorAll('.mutation-toast--unknown button,.transcript-message__send-error button').length`)).toBe(2)
+    expect(await page.evaluate(`document.querySelectorAll('.composer__held-switch button').length`)).toBe(2)
+    expect(await page.evaluate(`document.querySelector('.composer__held-switch .field__hint')?.textContent ?? ''`)).toContain("Outcome unknown")
+    expect(await page.evaluate(`document.querySelector('.transcript-message__receipt[aria-label="Outcome unknown"]') !== null`)).toBe(true)
     await selectDrawerSession(page, 1)
     expect(await page.evaluate(`document.querySelector('.top-bar__title')?.textContent ?? ''`)).toContain("Archived: release notes")
+    expect(await page.evaluate(`document.querySelectorAll('.composer__held-switch').length`)).toBe(0)
     expect(await page.evaluate(`document.querySelectorAll('.mutation-toast--unknown').length`)).toBe(0)
-    expect(await page.evaluate(`document.querySelector('.notice-strip--warning')?.textContent ?? ''`)).toBe("")
     await selectDrawerSession(page, 0)
-    expect(await page.evaluate(`document.querySelectorAll('.mutation-toast--unknown').length`)).toBe(1)
-    expect(await page.evaluate(`document.querySelectorAll('.mutation-toast--unknown button,.transcript-message__send-error button').length`)).toBe(2)
-    expect(await page.evaluate(`document.querySelector('.notice-strip--warning')?.textContent ?? ''`)).toContain("Nothing was resent automatically")
+    expect(await page.evaluate(`document.querySelectorAll('.composer__held-switch').length`)).toBe(1)
+    expect(await page.evaluate(`document.querySelectorAll('.composer__held-switch button').length`)).toBe(2)
+    expect(await page.evaluate(`document.querySelector('.composer__held-switch .field__hint')?.textContent ?? ''`)).toContain("Outcome unknown")
     expect(await page.evaluate(`window.remoteMutationReport().filter(request=>request.operation==='session.prompt').length`)).toBe(1)
     await page.close()
   }, 30_000)
@@ -1412,11 +1414,13 @@ describe("remote shell layout", () => {
       expect(sent.map((item) => item.text)).toEqual(["First delayed prompt", "Second delayed prompt"])
       expect(new Set(sent.map((item) => item.id)).size).toBe(2)
       await page.evaluate(`(() => { const input=document.querySelector('.composer__input'); input.focus(); input.value='Keep this newer draft'; input.dispatchEvent(new InputEvent('input',{bubbles:true})); window.remoteReleasePrompt('failed'); window.remoteReleasePrompt('ok'); })()`)
-      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.transcript-message__send-error') !== null`); attempt++) await Bun.sleep(25)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.composer__held-switch') !== null && document.querySelectorAll('.transcript-message__receipt[aria-label="Sending"]').length === 0`); attempt++) await Bun.sleep(25)
       expect(await page.evaluate(`document.querySelector('.composer__input').value`)).toBe("Keep this newer draft")
       expect(await page.evaluate(`document.activeElement === document.querySelector('.composer__input')`)).toBe(true)
-      expect(await page.evaluate(`document.querySelectorAll('.transcript-message__sending').length`)).toBe(0)
-      expect(await page.evaluate(`document.querySelectorAll('.transcript-message__send-error').length`)).toBe(1)
+      expect(await page.evaluate(`document.querySelectorAll('.transcript-message__receipt[aria-label="Sending"]').length`)).toBe(0)
+      expect(await page.evaluate(`document.querySelectorAll('.composer__held-switch').length`)).toBe(1)
+      expect(await page.evaluate(`document.querySelectorAll('.transcript-message__receipt[aria-label="Send failed"]').length`)).toBe(1)
+      expect(await page.evaluate(`window.remoteMutationReport().filter(request => request.operation === 'session.prompt').length`)).toBe(2)
     } finally { await page.close() }
   }, 30_000)
 
@@ -1443,46 +1447,38 @@ describe("remote shell layout", () => {
     try {
       await page.evaluate(cleanFixture)
       await page.evaluate(submitPrompt("Work on A"))
-      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.mutation-toast--unknown') !== null`); attempt += 1) await Bun.sleep(50)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.composer__held-switch') !== null`); attempt += 1) await Bun.sleep(50)
       const placement = await page.evaluate(`(() => {
-        const toast = document.querySelector('.mutation-toast--unknown'), box = toast.getBoundingClientRect();
+        const held = document.querySelector('.composer__held-switch'), box = held.getBoundingClientRect();
         const controls = [...document.querySelectorAll('.top-bar :is(a,button,input,select)')];
         return {
-          role: toast.getAttribute('role'),
-          layer: toast.parentElement?.classList.contains('yc-toasts') === true,
+          role: held.querySelector('.field__hint')?.getAttribute('role') ?? null,
           belowHeader: box.top >= document.querySelector('.top-bar').getBoundingClientRect().bottom,
           covered: controls.filter((control) => { const other = control.getBoundingClientRect(); return other.width > 0 && box.left < other.right && box.right > other.left && box.top < other.bottom && box.bottom > other.top }).map((control) => control.getAttribute('aria-label') ?? control.textContent.trim()),
-          text: toast.textContent
+          text: held.textContent ?? ''
         };
-      })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, role: (decodeNullable(decodeString))(record["role"]), layer: (decodeBoolean)(record["layer"]), belowHeader: (decodeBoolean)(record["belowHeader"]), covered: (decodeArray(decodeString))(record["covered"]), text: (decodeString)(record["text"]) } })
-      expect(placement).toMatchObject({ role: "alert", layer: true, belowHeader: true, covered: [] })
+      })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, role: (decodeNullable(decodeString))(record["role"]), belowHeader: (decodeBoolean)(record["belowHeader"]), covered: (decodeArray(decodeString))(record["covered"]), text: (decodeString)(record["text"]) } })
+      expect(placement).toMatchObject({ role: "status", belowHeader: true, covered: [] })
       expect(placement.text).toContain("Outcome unknown")
-      expect(await page.evaluate(`document.querySelectorAll('.mutation-toast').length`)).toBe(1)
+      expect(await page.evaluate(`document.querySelectorAll('.mutation-toast').length`)).toBe(0)
+      expect(await page.evaluate(`document.querySelector('.transcript-message__receipt[aria-label="Outcome unknown"]') !== null`)).toBe(true)
       const retryBefore = await page.evaluate(`window.remoteMutationReport().filter(request => request.operation === 'session.prompt').length`, decodeNumber)
-      expect(await page.evaluate(`[...document.querySelectorAll('.transcript-message__send-error button')].some(button => button.textContent.trim() === 'Retry send')`)).toBe(true)
+      expect(await page.evaluate(`[...document.querySelectorAll('.composer__held-switch button')].some(button => button.textContent.trim() === 'Retry prompt')`)).toBe(true)
 
-      await page.evaluate(`document.querySelector('.mutation-toast--unknown').dispatchEvent(new MouseEvent('mouseenter'))`)
-      expect(await page.evaluate(`document.querySelector('.mutation-toast--unknown').classList.contains('yc-toast--paused')`)).toBe(true)
-      await Bun.sleep(6_500)
-      expect(await page.evaluate(`document.querySelector('.mutation-toast--unknown') !== null`)).toBe(true)
-      await page.evaluate(`document.querySelector('.mutation-toast--unknown .yc-toast__close').focus()`)
-      await page.evaluate(`document.querySelector('.mutation-toast--unknown').dispatchEvent(new MouseEvent('mouseleave'))`)
-      await Bun.sleep(6_500)
-      expect(await page.evaluate(`document.querySelector('.mutation-toast--unknown') !== null`)).toBe(true)
-      await page.evaluate(`document.querySelector('.mutation-toast--unknown .yc-toast__close').blur()`)
-      await Bun.sleep(6_800)
-      expect(await page.evaluate(`document.querySelector('.mutation-toast--unknown') === null`)).toBe(true)
+      await Bun.sleep(500)
       expect(await page.evaluate(`window.remoteMutationReport().filter(request => request.operation === 'session.prompt').length`)).toBe(retryBefore)
-      expect(await page.evaluate(`[...document.querySelectorAll('.transcript-message__send-error button')].some(button => button.textContent.trim() === 'Retry send')`)).toBe(true)
 
-      await page.evaluate(`[...document.querySelectorAll('.transcript-message__send-error button')].find(button => button.textContent.trim() === 'Retry send').click()`)
-      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.mutation-toast--unknown') !== null`); attempt += 1) await Bun.sleep(50)
+      await page.evaluate(`[...document.querySelectorAll('.composer__held-switch button')].find(button => button.textContent.trim() === 'Retry prompt').click()`)
+      for (let attempt = 0; attempt < 40 && await page.evaluate(`window.remoteMutationReport().filter(request => request.operation === 'session.prompt').length`, decodeNumber) < retryBefore + 1; attempt += 1) await Bun.sleep(50)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.composer__held-switch') !== null`); attempt += 1) await Bun.sleep(50)
       const ids = await page.evaluate(`window.remoteMutationReport().filter(request => request.operation === 'session.prompt').map(request => request.input.id)`, decodeArray(decodeString))
       expect(ids.length).toBe(retryBefore + 1)
       expect(new Set(ids).size).toBe(1)
-      await page.evaluate(`document.querySelector('.mutation-toast--unknown .yc-toast__close').click()`)
-      for (let attempt = 0; attempt < 40 && await page.evaluate(`document.querySelector('.mutation-toast--unknown') !== null`, decodeBoolean); attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate(`document.querySelector('.mutation-toast--unknown') === null && document.querySelector('.transcript-message__send-error') !== null`)).toBe(true)
+
+      await page.evaluate(`[...document.querySelectorAll('.composer__held-switch button')].find(button => button.textContent.trim() === 'Discard unsent Prompt').click()`)
+      for (let attempt = 0; attempt < 40 && await page.evaluate(`document.querySelector('.composer__held-switch') !== null`, decodeBoolean); attempt += 1) await Bun.sleep(50)
+      expect(await page.evaluate(`document.querySelector('.composer__held-switch') === null`)).toBe(true)
+      expect(await page.evaluate(`window.remoteMutationReport().filter(request => request.operation === 'session.prompt').length`)).toBe(retryBefore + 1)
     } finally { await page.close() }
   }, 60_000)
 

@@ -1,0 +1,235 @@
+import { expect, test } from "bun:test"
+import { fillWindow, transportFixture } from "../../web/test/wire-peer"
+import { WireLimit } from "../src/remote/index"
+
+const model = { model: { providerID: "fixture", id: "small", variant: "high" } }
+const intent = [
+  ["session.switchModel", model],
+  ["session.switchAgent", { agent: "reviewer" }],
+  ["session.prompt", { text: "hello" }],
+  ["session.command", { command: "build", arguments: "" }],
+  ["session.autonomy.set", { goal: "finish", generation: 1 }],
+  ["session.autonomy.set", { answers: "manual" }],
+  ["session.pending.steer", { messageID: "msg_1" }],
+  ["session.pending.remove", { messageID: "msg_1" }],
+] as const
+const decisions = [
+  ["session.permission.reply", { requestID: "per_1", reply: "once" }],
+  ["session.guardrail.request.reply", { requestID: "grq_1", reply: "reject" }],
+  ["session.guardrail.request.cancel", { requestID: "grq_1" }],
+  ["session.guardrail.request.retry", { requestID: "grq_1" }],
+  ["session.form.reply", { formID: "frm_1", answer: { q0: "yes" } }],
+  ["session.form.cancel", { formID: "frm_1" }],
+  ["session.review.decide", { itemID: "rvw_1", decision: { kind: "recovery", choice: "stop" } }],
+  ["session.subagent.answer", { childID: "ses_child", questionID: "qst_1", text: "yes" }],
+  ["session.interrupt", {}],
+  ["session.interaction.resume", { generation: "gen_1" }],
+  ["session.interaction.stop", { generation: "gen_1" }],
+] as const
+const full = { status: "unavailable", reason: "in-flight-limit" }
+const sessionID = "ses_a"
+
+test("decision-first admission still leaves the shared pool available, and settlement restores a slot", async () => {
+  const f = transportFixture()
+  const socket = f.sockets[0]!
+  try {
+    for (let i = 0; i < 4; i++) void f.transport.request("session.interrupt", { sessionID })
+    for (let i = 0; i < 4; i++) void f.transport.request("session.prompt", { sessionID, input: { text: "hello" } })
+    for (let i = 0; i < 24; i++) void f.transport.request("session.list")
+    expect(socket.dispatches).toHaveLength(32)
+    expect(await f.transport.request("session.interrupt", { sessionID })).toEqual(full)
+    socket.result(socket.dispatches[0]!, { data: {} })
+    expect(await f.transport.request("session.list")).toEqual(full)
+    void f.transport.request("session.interrupt", { sessionID })
+    expect(socket.dispatches).toHaveLength(33)
+  } finally { f.transport.close() }
+})
+
+test("a form answer shares its Session mutation lane, and ordinary writes keep their turn", async () => {
+  const f = transportFixture()
+  const socket = f.sockets[0]!
+  try {
+    const offset = WireLimit.CLIENT_RATE - 4
+    await fillWindow(f, offset)
+    void f.transport.request("session.pin", { sessionID })
+    void f.transport.request("session.form.reply", { sessionID, input: { formID: "frm_1", answer: { q0: "a" } } })
+    for (let i = 0; i < 6; i++) void f.transport.request("session.list")
+    f.advance(WireLimit.RATE_WINDOW_MS * 1.25)
+    expect(socket.requests().slice(offset).map((r) => r.operation))
+      .toEqual(["session.pin", "session.form.reply", ...Array(6).fill("session.list")])
+  } finally { f.transport.close() }
+})
+
+for (const [index, [operation, input]] of decisions.entries()) {
+  test(`ordinary and intent saturation leave a slot for ${operation}`, async () => {
+    const f = transportFixture()
+    const socket = f.sockets[0]!
+    try {
+      for (let i = 0; i < 24; i++) void f.transport.request("session.list")
+      const extra = f.transport.request("session.permission.list", { sessionID })
+      expect(socket.dispatches).toHaveLength(24)
+      expect(await extra).toEqual(full)
+      for (let i = 0; i < 4; i++) {
+        const [name, payload] = intent[(index + i) % intent.length]!
+        void f.transport.request(name, { sessionID: `ses_intent_${i}`, input: payload })
+      }
+      expect(socket.dispatches).toHaveLength(28)
+      const overflow = f.transport.request("session.switchModel", { sessionID, input: model })
+      expect(socket.dispatches).toHaveLength(28)
+      expect(await overflow).toEqual(full)
+      for (let i = 0; i < 3; i++) void f.transport.request("session.interrupt", { sessionID })
+      const write = f.transport.request(operation, { sessionID, input })
+      expect(socket.dispatches).toHaveLength(32)
+      expect(socket.dispatches.at(-1)?.operation.diagnosticName).toBe(operation)
+      expect(await f.transport.request("session.interrupt", { sessionID })).toEqual(full)
+      socket.drop(1012, "restart")
+      expect((await write).status).toBe("unknown")
+      f.advance(2)
+      f.sockets[1]!.open()
+      expect(f.sockets[1]!.requests()).toEqual([])
+    } finally { f.transport.close() }
+  })
+}
+
+for (const mode of ["legacy", "tracks"] as const) {
+  test(`paced ${mode} writes serve ordinary and intent after four decisions and keep Session FIFO`, async () => {
+    const f = transportFixture({ mode })
+    const socket = f.sockets[0]!
+    try {
+      const offset = WireLimit.CLIENT_RATE - 4
+      await fillWindow(f, offset)
+      void f.transport.request("session.list")
+      void f.transport.request("session.switchModel", { sessionID, input: model })
+      void f.transport.request("session.prompt", { sessionID, input: { text: "send" } })
+      void f.transport.request("session.interrupt", { sessionID })
+      for (let i = 0; i < 6; i++) void f.transport.request("session.interrupt", { sessionID: `ses_${i}` })
+      expect(socket.dispatches).toHaveLength(offset)
+      f.advance(WireLimit.RATE_WINDOW_MS)
+      expect(socket.requests().slice(offset).map((r) => r.operation)).toEqual(Array(3).fill("session.interrupt"))
+      f.advance(WireLimit.RATE_WINDOW_MS / 4)
+      expect(socket.requests().slice(offset).filter((r) => r.sessionID === sessionID).map((r) => r.operation))
+        .toEqual(["session.switchModel"])
+      socket.result(socket.dispatches.find((d) => d.operation.diagnosticName === "session.switchModel")!, { data: {} })
+      const sent = socket.requests().slice(offset)
+      expect(sent.slice(0, 6).map((r) => r.operation)).toEqual([
+        ...Array(4).fill("session.interrupt"), "session.list", "session.switchModel",
+      ])
+      expect(sent.filter((r) => r.sessionID === sessionID).map((r) => r.operation))
+        .toEqual(["session.switchModel", "session.prompt", "session.interrupt"])
+      expect(sent).toHaveLength(10)
+    } finally { f.transport.close() }
+  })
+}
+
+for (const outcome of ["ok", "rejected", "timeout", "lost"] as const) {
+  test(`model ${outcome} fences concurrent same-Session sends but not a sibling`, async () => {
+    const f = transportFixture({ admit: () => true })
+    const socket = f.sockets[0]!
+    try {
+      const switching = f.transport.request("session.switchModel", { sessionID, input: model, timeoutMs: 20 })
+      const prompt = f.transport.request("session.prompt", { sessionID, input: { text: "send" } })
+      void f.transport.request("session.command", { sessionID: "ses_other", input: { command: "build", arguments: "" } })
+      expect(socket.requests().map((r) => r.operation)).toEqual(["session.switchModel", "session.command"])
+      if (outcome === "ok") {
+        socket.result(socket.dispatches[0]!, { data: {} })
+        expect((await switching).status).toBe("ok")
+        expect(socket.requests().map((r) => r.operation)).toEqual(["session.switchModel", "session.command", "session.prompt"])
+        return
+      }
+      if (outcome === "rejected") socket.error(socket.dispatches[0]!, "ycoding.v5.ModelSwitchBlockedError", {
+        _tag: "ModelSwitchBlockedError", status: "blocked", reason: "context-window-exceeded",
+        currentModel: { providerID: "fixture", id: "large" }, targetModel: model.model,
+        currentContextTokens: 9000, targetSafeInputTokens: 8000, requiredReductionTokens: 1000,
+      })
+      if (outcome === "timeout") f.advance(21)
+      socket.drop(1012, "restart")
+      f.advance(2)
+      f.sockets[1]!.open()
+      expect((await switching).status).toBe(outcome === "rejected" ? "failed" : "unknown")
+      expect(["unavailable", "failed"]).toContain((await prompt).status)
+      expect(f.sockets.flatMap((s) => s.requests().map((r) => r.operation))).toEqual(["session.switchModel", "session.command"])
+    } finally { f.transport.close() }
+  })
+}
+
+test("large paced prompts leave byte capacity for a decision without dropping the admitted prompt", async () => {
+  const f = transportFixture()
+  const socket = f.sockets[0]!
+  try {
+    const offset = WireLimit.CLIENT_RATE - 4
+    await fillWindow(f, offset)
+    const input = { text: "x".repeat(64_900) }
+    void f.transport.request("session.prompt", { sessionID, input })
+    expect(await f.transport.request("session.prompt", { sessionID, input })).toEqual(full)
+    void f.transport.request("session.interrupt", { sessionID: "ses_other" })
+    f.advance(WireLimit.RATE_WINDOW_MS)
+    expect(socket.requests().slice(offset).map((r) => r.operation)).toEqual(["session.interrupt", "session.prompt"])
+    expect(socket.closes).toEqual([])
+  } finally { f.transport.close() }
+})
+
+test("cancelling a held command unblocks the next same-Session decision, without replay on confirmation", async () => {
+  const f = transportFixture()
+  const socket = f.sockets[0]!
+  try {
+    const controller = new AbortController()
+    void f.transport.request("session.switchAgent", { sessionID, input: { agent: "reviewer" } })
+    const command = f.transport.request("session.command", { sessionID, input: { command: "build", arguments: "" }, signal: controller.signal })
+    void f.transport.request("session.interrupt", { sessionID })
+    expect(socket.dispatches).toHaveLength(1)
+    controller.abort()
+    expect(await command).toEqual({ status: "unavailable", reason: "cancelled" })
+    expect(socket.requests().map((r) => r.operation)).toEqual(["session.switchAgent", "session.interrupt"])
+    socket.result(socket.dispatches[0]!, { data: {} })
+    expect(socket.dispatches).toHaveLength(2)
+  } finally { f.transport.close() }
+})
+
+test("a paced write expires unsent; a lost acknowledgement stays unknown and local-only answers stay forbidden", async () => {
+  const f = transportFixture({ admit: () => true })
+  try {
+    expect(await f.transport.request("session.question.reply", { sessionID })).toMatchObject({ status: "failed", error: { code: "unknown_operation" } })
+    await fillWindow(f, WireLimit.CLIENT_RATE - 5)
+    const sent = f.transport.request("session.interrupt", { sessionID, timeoutMs: 10 })
+    const waiting = f.transport.request("session.switchModel", { sessionID, input: model, timeoutMs: 10 })
+    f.advance(11)
+    expect((await waiting).status).toBe("failed")
+    expect((await sent).status).toBe("unknown")
+    f.sockets[0]!.drop(1012, "restart")
+    f.advance(2)
+    f.sockets[1]!.open()
+    f.advance(WireLimit.RATE_WINDOW_MS)
+    expect(f.sockets.flatMap((s) => s.requests().map((r) => r.operation)).filter((op) => op !== "session.list"))
+      .toEqual(["session.interrupt"])
+  } finally { f.transport.close() }
+})
+
+test("independent same-Session decisions bypass switch-fenced prompts and saturated ordinary writes", async () => {
+  const f = transportFixture()
+  const socket = f.sockets[0]!
+  try {
+    void f.transport.request("session.switchModel", { sessionID, input: model })
+    void f.transport.request("session.prompt", { sessionID, input: { text: "waiting" } })
+    void f.transport.request("session.interrupt", { sessionID })
+    void f.transport.request("session.permission.reply", { sessionID, input: { requestID: "per_1", reply: "once" } })
+    void f.transport.request("session.review.decide", { sessionID, input: { itemID: "rvw_1", decision: { kind: "recovery", choice: "stop" } } })
+    void f.transport.request("session.interaction.stop", { sessionID, input: { generation: "gen_1" } })
+    expect(socket.requests().map((r) => r.operation)).toEqual([
+      "session.switchModel",
+      "session.permission.reply",
+      "session.review.decide",
+      "session.interaction.stop",
+    ])
+  } finally { f.transport.close() }
+
+  const saturated = transportFixture()
+  const satSocket = saturated.sockets[0]!
+  try {
+    for (let i = 0; i < 24; i++) void saturated.transport.request("session.list")
+    const pin = saturated.transport.request("session.pin", { sessionID })
+    expect(await pin).toEqual(full)
+    void saturated.transport.request("session.permission.reply", { sessionID, input: { requestID: "per_1", reply: "once" } })
+    expect(satSocket.dispatches).toHaveLength(25)
+    expect(satSocket.dispatches.at(-1)?.operation.diagnosticName).toBe("session.permission.reply")
+  } finally { saturated.transport.close() }
+})

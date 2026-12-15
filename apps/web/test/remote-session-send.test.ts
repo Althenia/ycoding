@@ -1048,9 +1048,10 @@ describe("remote Session nonblocking sends", () => {
     }, () => time)
     try {
       await context.store.sendPrompt({ text: "Expired attachments", delivery: "steer", files: [{ uri: "data:text/plain;base64,SGk=" }], skills: ["first", "second"] })
-      await waitFor(() => context.relay.requests.some((request) => request.operation === "session.prompt"))
+      await waitFor(() => context.store.state().mutations[0]?.state === "failed")
       const root = context.store.state().mutations[0]!
-      expect(root.state).toBe("sending")
+      expect(root.state).toBe("failed")
+      expect(root.phase).toBe("admitting")
       expect(context.store.state().mutationToasts ?? []).toEqual([])
       time += RemoteLimits.attachmentTtlMs
       fail = false

@@ -139,7 +139,7 @@ describe("web color schemes", () => {
         colors: [...document.querySelectorAll('meta[name="theme-color"]')].map(tag => tag.getAttribute('content') ?? ''),
         media: [...document.querySelectorAll('meta[name="theme-color"]')].map(tag => tag.getAttribute('media') ?? ''),
         background: getComputedStyle(document.documentElement).getPropertyValue('--yc-plane-canvas').trim(),
-      })`)).toEqual({ colors: ["#1a1e27", "#1a1e27"], media: ["", ""], background: "#1a1e27" })
+      })`)).toEqual({ colors: ["#1a1e27"], media: [""], background: "#1a1e27" })
     } finally {
       await page.close()
     }
@@ -180,7 +180,7 @@ describe("web color schemes", () => {
       await selectScheme(page, "Default")
       await page.evaluate(`[...document.querySelectorAll('section[aria-labelledby="appearance-settings"] [role="radio"]')].find(option => option.textContent?.trim() === 'Light')?.click()`)
       await waitFor(page, `document.documentElement.dataset.scheme === 'default' && document.documentElement.dataset.themePreference === 'light'`)
-      expect(await page.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--yc-accent-ink').trim()`)).toBe("#045e39")
+      expect(await page.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--yc-accent-ink').trim()`)).toBe("#004ac6")
     } finally {
       await page.close()
     }

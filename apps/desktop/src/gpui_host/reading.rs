@@ -92,7 +92,7 @@ impl TimelineScroll {
         self.focused = focused.map(|(i, _)| (&line.rows[i]).into());
         let next = if let Some(index) = self.jump.as_ref().and_then(|key| key.index(line)) {
             self.jump = None;
-            let target = height / 3.;
+            let target = (height / 3.).min((height - 64.).max(4.));
             if index > 0
                 && line.rows[index].shell_part.is_some()
                 && line.rows[index - 1].event == Event::Tool
@@ -220,10 +220,10 @@ impl Panels {
         let left = if self.left { 248. } else { 0. };
         let right = if !self.right && !project {
             0.
-        } else if view == View::Timeline && !project {
-            506.
         } else if width < 1200. {
             320.
+        } else if view == View::Timeline && !project {
+            506.
         } else {
             440.
         };
@@ -623,6 +623,22 @@ impl Desktop {
                 .focus_visible(move |style| {
                     style.bg(rgb(palette.chrome)).shadow(shell::glow(palette))
                 }),
+            );
+        }
+        if self.evidence.selected.is_none() && self.evidence.followed.is_some() {
+            buttons = buttons.child(
+                shell::text_action(
+                    self.button(
+                        "return-to-evidence",
+                        "Return to evidence",
+                        None,
+                        super::Action::Evidence(evidence::Action::Revisit),
+                    ),
+                    palette,
+                )
+                .scene_probe("return-to-evidence")
+                .aria_label("Return to evidence")
+                .flex_none(),
             );
         }
         buttons

@@ -22,14 +22,42 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
-    version: "0.2.4",
-    date: "2026-12-15",
-    title: "Chrome connection and Web toast fixes",
-    tags: ["Changed", "Fixed"],
+    version: "0.3.0",
+    date: "2026-12-16",
+    title: "Project Home, voice conversations, Google Meet and faster controls",
+    tags: ["Added", "Changed", "Fixed"],
     changes: [
+      {
+        tag: "Added",
+        text: "Project Home brings outcomes, decisions and member activity together. The Master can pick up unfinished work after a restart and route relevant context to each member.",
+      },
+      {
+        tag: "Added",
+        text: "From the Master Session in the terminal, you can change execution mode for current Project members and see which changes took effect.",
+      },
+      {
+        tag: "Added",
+        text: "Start a voice conversation with Gemini Live or OpenAI Realtime without changing your Session model. On the web, only Remote can request microphone access.",
+      },
+      {
+        tag: "Added",
+        text: "New Meeting lets you join Google Meet with a visible participant through a self-hosted connector across Desktop, Web and the terminal, keeping private engineering work separate from what the participant says aloud.",
+      },
+      {
+        tag: "Changed",
+        text: "Board, Focus and Timeline make it easier to follow work across prompts, inspect a step, compare runs with linked evidence and return to the same reading position.",
+      },
+      {
+        tag: "Changed",
+        text: "Slash commands complete immediately from scoped command catalogs and show pending prompt and decision feedback without waiting for a round trip across Desktop, Web and the terminal.",
+      },
       {
         tag: "Changed",
         text: "Chrome’s Connect button explains routine access to new background tabs. You can include just the current tab for the next request, or revoke routine access without forgetting the profile. Previously paired profiles must opt in.",
+      },
+      {
+        tag: "Changed",
+        text: "The terminal transcript shows steps and intermediate responses inline instead of hiding them behind Details.",
       },
       {
         tag: "Fixed",
@@ -38,6 +66,22 @@ export const RELEASES: readonly ReleaseEntry[] = [
       {
         tag: "Fixed",
         text: "Web review outcome toasts keep Retry and Close reachable on narrow screens and with enlarged text.",
+      },
+      {
+        tag: "Fixed",
+        text: "Inactive failed Project members can be detached without waking them, while active tasks, pending reviews, open goals and descendant work stay protected.",
+      },
+      {
+        tag: "Fixed",
+        text: "Project members and child Sessions can switch to available Antigravity models and use them without treating the provider launch as a shell command. Session tools keep their existing restrictions.",
+      },
+      {
+        tag: "Fixed",
+        text: "Usage keeps the known subtotal visible while requests are unpriced and refreshes it when catalog prices become available. Custom models without an applicable rate count as zero.",
+      },
+      {
+        tag: "Fixed",
+        text: "On macOS, `ycoding --server http://127.0.0.1:42889` can connect without a password prompt when the address matches your own registered local service. Remote connections still require authentication.",
       },
     ],
   },

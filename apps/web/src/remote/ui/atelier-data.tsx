@@ -5,10 +5,16 @@ import "./atelier-data.css"
 
 const kinds = new Set(["chart", "diagram", "table", "artifact"])
 
-export function createDataView(item: Component) {
+type RowSelection = {
+  readonly initialRows?: readonly number[]
+  readonly onRows?: (rows: readonly number[]) => void
+}
+
+export function createDataView(item: Component, selection: RowSelection = {}) {
   const [query, filter] = createSignal("")
   const [order, setOrder] = createSignal<{ column: number; descending: boolean }>()
-  const [selected, setSelected] = createSignal<readonly number[]>([])
+  const initial = [...new Set(selection.initialRows)].filter(index => Number.isInteger(index) && item.rows[index]).slice(0, 2)
+  const [selected, setSelected] = createSignal<readonly number[]>(initial)
   const [operand, parameter] = createSignal<number>()
   const numeric = item.columns.map((_, column) => item.rows.every(row => !row[column] || /^-?\d+(?:\.\d+)?$/.test(row[column])))
   const sort = (column: number) => setOrder(current => current?.column !== column ? { column, descending: false }
@@ -26,13 +32,17 @@ export function createDataView(item: Component) {
       return by.descending ? -result : result
     })
   }
-  const select = (index: number) => setSelected(current => current.includes(index)
-    ? current.filter(value => value !== index) : [...current.slice(0, 1), index])
+  const update = (rows: readonly number[]) => {
+    setSelected(rows)
+    selection.onRows?.(rows)
+  }
+  const select = (index: number) => update(selected().includes(index)
+    ? selected().filter(value => value !== index) : [...selected().slice(0, 1), index])
   const result = () => {
     const value = operand()
     return value === undefined ? undefined : calculate(item, value)
   }
-  return { item, numeric, rows, query, filter, order, sort, selected, select, clear: () => setSelected([]), operand, parameter, result }
+  return { item, numeric, rows, query, filter, order, sort, selected, select, clear: () => { if (selected().length) update([]) }, operand, parameter, result }
 }
 
 type View = ReturnType<typeof createDataView>
@@ -47,7 +57,7 @@ function Calculator(props: { readonly view: View }) {
   const view = props.view
   const item = view.item
   const symbol = item.operation === "add" ? "+" : item.operation === "subtract" ? "−" : item.operation === "multiply" ? "×" : item.operation === "divide" ? "÷" : undefined
-  if (!symbol) return null
+  if (!symbol) return <p role="status">Calculation unavailable. The source data is shown below.</p>
   const invalid = () => view.operand() !== undefined && view.result() === undefined
   const message = () => view.operand() === undefined ? "Enter a number" : item.operation === "divide" && view.operand() === 0
     ? "Cannot divide by zero" : "Result unavailable"
@@ -78,7 +88,7 @@ function Plot(props: { readonly view: View }) {
   const view = props.view
   const item = view.item
   const chart = item.kind === "chart"
-  const [focus, setFocus] = createSignal(0)
+  const [focus, setFocus] = createSignal(view.selected()[0] ?? 0)
   let plot!: HTMLDivElement
   const navigate: JSX.EventHandler<HTMLButtonElement, KeyboardEvent> = event => {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
@@ -186,10 +196,10 @@ function Comparison(props: { readonly view: View }) {
   </div>
 }
 
-export function AtelierData(props: { readonly item: Component }): JSX.Element {
+export function AtelierData(props: { readonly item: Component } & RowSelection): JSX.Element {
   const source = () => kinds.has(props.item.kind) && JSON.stringify([props.item.id, props.item.kind, props.item.title, props.item.operation, props.item.columns, props.item.rows])
   return <Show when={source()} keyed>{_ => {
-    const view = createDataView(props.item)
+    const view = createDataView(props.item, props)
     const kind = view.item.kind
     return <div class="atelier-data" data-kind={kind}>
       <Show when={props.item.text}><p class="atelier-data__text">{props.item.text}</p></Show>

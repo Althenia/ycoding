@@ -14,7 +14,7 @@ import { GenerationOverview, ModelSpeedComparison, UsageTrends } from "./usage-s
 import { UsageHeading, UsageSectionFeedback } from "./usage-sections"
 import { dailyScopeLabel, speedCells } from "./usage-speed-model"
 import { consumptionNeedsProfile, consumptionRow, forecastDetails, joinParts, providerProvenanceLines } from "./usage-accounting"
-import { breakdownRowNote, compactUsageTotal, dailySpend, donutGeometry, matchingQuotaForecast, reportIdentity, reportLabel, reportCost, reportCostText, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, spendMetrics, spendCostText, tokenCount, tokenFigure, tooltipPosition, usageReportInputs, usageStatsInputs, usageReportSlots, usageScopeLabel, usageZoneKey, visibleProviders, type SpendDay, usageCoverage, usageProviderKey, usageStageReportKey, type UsageReportSlot, type UsageSectionName, type UsageProvider, type UsageReportInput, type UsageBreakdown, type UsageReportRow, type UsageWindow } from "./usage-model"
+import { breakdownRowNote, compactUsageTotal, dailySpend, dayCostText, donutGeometry, matchingQuotaForecast, reportIdentity, reportLabel, reportCost, reportCostText, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, spendMetrics, spendCostText, tokenCount, tokenFigure, tooltipPosition, usageReportInputs, usageStatsInputs, usageReportSlots, usageScopeLabel, usageZoneKey, visibleProviders, type SpendDay, usageCoverage, usageProviderKey, usageStageReportKey, type UsageReportSlot, type UsageSectionName, type UsageProvider, type UsageReportInput, type UsageBreakdown, type UsageReportRow, type UsageWindow } from "./usage-model"
 import "./usage.css"
 
 const views = [
@@ -236,7 +236,7 @@ export function UsagePage(props: { readonly active?: boolean }) {
     const report = monthlyData()
     return report ? usageCoverage(report.total) : undefined
   }
-  const dayCost = (entry: SpendDay) => entry.costReported ? spendCostText(entry) : ""
+  const dayCost = (entry: SpendDay) => dayCostText(entry)
   const dayTokenNote = (entry: SpendDay | ReturnType<typeof spendMetrics>) => {
     const value = tokenFigure(entry, entry.tokens)
     return value === undefined ? usageCoverage(entry) : `${value} tokens`

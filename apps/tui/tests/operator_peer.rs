@@ -328,6 +328,320 @@ printf '{"state":"%s","serviceFilename":"service.json"}' "$UPDATE_FIXTURE_STATE"
 }
 
 #[compio::test]
+async fn explicit_loopback_discovers_channels_rejects_stale_and_mismatched_and_blocks_remote_leaks()
+{
+    use std::os::unix::fs::PermissionsExt;
+    let install = Install::new("0.3.0");
+    write_executable(
+        &install.dir().join("ycoding-runtime"),
+        r#"#!/bin/sh
+test "$*" = --paths || exit 1
+printf '{"state":"%s","serviceFilename":"service.json"}' "$UPDATE_FIXTURE_STATE"
+"#,
+    );
+    let state_dir = install.root.join("state");
+    let write_reg = |dir: &std::path::Path,
+                     name: &str,
+                     address: std::net::SocketAddr,
+                     pid: u32,
+                     password: &str| {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            json!({
+                "id": SOURCE,
+                "pid": pid,
+                "version": "fixture",
+                "url": format!("http://{address}"),
+                "password": password,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    };
+
+    for (name, password, expected_auth) in [
+        (
+            "service-local.json",
+            "local-pass",
+            Some("Basic eWNvZGluZzpsb2NhbC1wYXNz"),
+        ),
+        (
+            "service-0123456789abcdef0123456789abcdef01234567.json",
+            "channel-pass",
+            Some("Basic eWNvZGluZzpjaGFubmVsLXBhc3M="),
+        ),
+    ] {
+        let runtime = FakeRuntime::bind().await;
+        let address = runtime.address();
+        let reg = write_reg(&state_dir, name, address, 1, password);
+        let lock = std::fs::File::create(state_dir.join(format!("{name}.lock"))).unwrap();
+        lock.lock().unwrap();
+        let mut command = install.command(
+            &install.dir().join("ycoding"),
+            &[
+                "--server",
+                &format!("http://{address}"),
+                "api",
+                "session.list",
+            ],
+        );
+        let (done, finished) = oneshot::channel();
+        let run = async move {
+            let output = compio::runtime::spawn_blocking(move || command.output().unwrap())
+                .await
+                .unwrap();
+            let _ = done.send(());
+            output
+        };
+        let reply = runtime.answer(
+            "session.list",
+            json!({"query":{}}),
+            Ok(json!({"data":{"data":[],"cursor":{}}})),
+            finished,
+            expected_auth,
+        );
+        let ((), output) = timeout(
+            Duration::from_secs(20),
+            futures_util::future::join(reply, run),
+        )
+        .await
+        .unwrap();
+        lock.unlock().unwrap();
+        drop(lock);
+        std::fs::remove_file(state_dir.join(format!("{name}.lock"))).unwrap();
+        std::fs::remove_file(&reg).unwrap();
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    {
+        let runtime = FakeRuntime::bind().await;
+        let address = runtime.address();
+        let reg = write_reg(&state_dir, "service.json", address, 1, "must-not-leak");
+        let lock_path = state_dir.join("service.json.lock");
+        let _lock = std::fs::File::create(&lock_path).unwrap();
+        let mut command = install.command(
+            &install.dir().join("ycoding"),
+            &[
+                "--server",
+                &format!("http://{address}"),
+                "api",
+                "session.list",
+            ],
+        );
+        let (done, finished) = oneshot::channel();
+        let run = async move {
+            let output = compio::runtime::spawn_blocking(move || command.output().unwrap())
+                .await
+                .unwrap();
+            let _ = done.send(());
+            output
+        };
+        let reply = runtime.answer(
+            "session.list",
+            json!({"query":{}}),
+            Ok(json!({"data":{"data":[],"cursor":{}}})),
+            finished,
+            None,
+        );
+        let ((), output) = timeout(
+            Duration::from_secs(20),
+            futures_util::future::join(reply, run),
+        )
+        .await
+        .unwrap();
+        std::fs::remove_file(&lock_path).unwrap();
+        std::fs::remove_file(&reg).unwrap();
+        assert!(
+            output.status.success(),
+            "stale-lock: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let reg = write_reg(&state_dir, "service.json", address, 1, "must-not-leak");
+        let lock_path = state_dir.join("service.json.lock");
+        let lock = std::fs::File::create(&lock_path).unwrap();
+        lock.lock().unwrap();
+        let probe = compio::runtime::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let BufResult(res, buffer) = stream.read(Vec::with_capacity(4096)).await;
+            let count = res.unwrap();
+            let request = String::from_utf8_lossy(&buffer[..count]);
+            assert!(request.starts_with("GET /api/health "), "{request}");
+            assert!(
+                !request.to_ascii_lowercase().contains("\r\nauthorization:"),
+                "localhost leaked registration credential: {request}"
+            );
+            stream
+                .write_all(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .0
+                .unwrap();
+        });
+        let mut command = install.command(
+            &install.dir().join("ycoding"),
+            &[
+                "--server",
+                &format!("http://localhost:{}", address.port()),
+                "api",
+                "session.list",
+            ],
+        );
+        let output = timeout(
+            Duration::from_secs(20),
+            compio::runtime::spawn_blocking(move || command.output().unwrap()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        probe.await.unwrap();
+        lock.unlock().unwrap();
+        drop(lock);
+        std::fs::remove_file(&lock_path).unwrap();
+        std::fs::remove_file(&reg).unwrap();
+        assert!(
+            !output.status.success(),
+            "localhost without password should fail with 401"
+        );
+    }
+
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let reg = write_reg(&state_dir, "service.json", address, 999_999, "synthetic");
+        let lock_path = state_dir.join("service.json.lock");
+        let lock = std::fs::File::create(&lock_path).unwrap();
+        lock.lock().unwrap();
+        let health = compio::runtime::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let BufResult(res, buffer) = stream.read(Vec::with_capacity(4096)).await;
+            let count = res.unwrap();
+            assert!(String::from_utf8_lossy(&buffer[..count]).starts_with("GET /api/health "));
+            let body = json!({
+                "healthy": true,
+                "version": "fixture",
+                "pid": 1,
+                "sourceEpoch": SOURCE,
+                "moq": {
+                    "port": 4433,
+                    "certificateSha256": ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+                }
+            })
+            .to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply).await.0.unwrap();
+        });
+        let mut command = install.command(
+            &install.dir().join("ycoding"),
+            &[
+                "--server",
+                &format!("http://{address}"),
+                "api",
+                "session.list",
+            ],
+        );
+        let output = timeout(
+            Duration::from_secs(20),
+            compio::runtime::spawn_blocking(move || command.output().unwrap()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        health.await.unwrap();
+        lock.unlock().unwrap();
+        drop(lock);
+        std::fs::remove_file(&lock_path).unwrap();
+        std::fs::remove_file(&reg).unwrap();
+        assert!(
+            !output.status.success(),
+            "mismatched PID should fail: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("identity") || stderr.contains("match"),
+            "unexpected error for mismatched target: {stderr}"
+        );
+    }
+
+    {
+        let runtime = FakeRuntime::bind().await;
+        let address = runtime.address();
+        let xdg_state = install.root.join("xdg/state/ycoding");
+        let reg = write_reg(
+            &xdg_state,
+            "service-local.json",
+            address,
+            1,
+            "fallback-pass",
+        );
+        let lock_path = xdg_state.join("service-local.json.lock");
+        let lock = std::fs::File::create(&lock_path).unwrap();
+        lock.lock().unwrap();
+        let solo_dir = install.root.join("solo-bin");
+        std::fs::create_dir_all(&solo_dir).unwrap();
+        let solo_tui = solo_dir.join("ycoding");
+        std::fs::copy(env!("CARGO_BIN_EXE_ycoding-tui"), &solo_tui).unwrap();
+        let mut command = install.command(
+            &solo_tui,
+            &[
+                "--server",
+                &format!("http://{address}"),
+                "api",
+                "session.list",
+            ],
+        );
+        let (done, finished) = oneshot::channel();
+        let run = async move {
+            let output = compio::runtime::spawn_blocking(move || command.output().unwrap())
+                .await
+                .unwrap();
+            let _ = done.send(());
+            output
+        };
+        let reply = runtime.answer(
+            "session.list",
+            json!({"query":{}}),
+            Ok(json!({"data":{"data":[],"cursor":{}}})),
+            finished,
+            Some("Basic eWNvZGluZzpmYWxsYmFjay1wYXNz"),
+        );
+        let ((), output) = timeout(
+            Duration::from_secs(20),
+            futures_util::future::join(reply, run),
+        )
+        .await
+        .unwrap();
+        lock.unlock().unwrap();
+        drop(lock);
+        std::fs::remove_file(&lock_path).unwrap();
+        std::fs::remove_file(&reg).unwrap();
+        assert!(
+            output.status.success(),
+            "solo fallback: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[compio::test]
 async fn project_home_reads_a_paused_project_and_an_unchanged_revision_over_moq() {
     for changed in [true, false] {
         let mut args = vec!["coordination.continuity", "--param", "groupID=cgrp_demo"];

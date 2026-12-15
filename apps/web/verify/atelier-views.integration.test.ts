@@ -48,8 +48,13 @@ test("Focus prompt text fills its track on phones and wide screens with or witho
         await until(page, `!!document.querySelector('${prompt}')`, "Focus prompt")
         const gaps = await page.evaluate(`Array.from(document.querySelectorAll('${prompt}'), text => {
           const track = text.closest('.transcript-message').getBoundingClientRect()
+          const bubble = text.closest('.transcript-message__bubble')
+          const box = bubble.getBoundingClientRect()
+          const style = getComputedStyle(bubble)
           const body = text.querySelector('.transcript-md').getBoundingClientRect()
-          return Math.abs(track.right - body.right)
+          const innerLeft = box.left + parseFloat(style.borderLeftWidth) + parseFloat(style.paddingLeft)
+          const innerRight = box.right - parseFloat(style.borderRightWidth) - parseFloat(style.paddingRight)
+          return Math.max(Math.abs(track.right - box.right), Math.abs(body.left - innerLeft), Math.abs(innerRight - body.right))
         })`, decodeArray(decodeNumber))
         expect(gaps.length).toBeGreaterThan(0)
         expect(Math.max(...gaps), `${width}px, Context open: ${expanded}`).toBeLessThanOrEqual(1)
@@ -147,7 +152,7 @@ for (const sessionView of ["board", "focus", "timeline"]) {
       const card = await page.evaluate(`(() => {
         const body = document.querySelector('.composer .composer__body'), style = getComputedStyle(body), box = body.getBoundingClientRect(), footer = document.querySelector('.composer .composer__controls').getBoundingClientRect(), scroll = document.querySelector('.workspace__scroll').getBoundingClientRect()
         const opaque = !/rgba\\(.*, 0\\)|transparent/.test(style.backgroundColor) && style.backdropFilter === 'none'
-        const textOnly = !body.querySelector('.mini-picker, .model-control, .session-status, svg:not(.composer-glow svg)')
+        const textOnly = !body.querySelector('.mini-picker, .model-control, .session-status, svg:not(.composer-glow svg):not(.composer__actions svg)')
         return { opaque, textOnly, aboveFooter: box.bottom <= footer.top + 0.5, footerAtFloor: Math.abs(footer.bottom - innerHeight) <= 1, scrollsToCard: scroll.bottom >= box.top }
       })()`, decodeRecord)
       expect(card).toEqual({ opaque: true, textOnly: true, aboveFooter: true, footerAtFloor: true, scrollsToCard: true })
@@ -162,8 +167,10 @@ test("the Focus folio map ticks each prompt, dots its events, marks the waiting 
     const map = await page.evaluate(`[...document.querySelectorAll('.transcript-navigation__tick')].map((tick) => tick.querySelector('.transcript-navigation__tick-mark')?.textContent + ' ' + (tick.querySelector('.transcript-navigation__tick-title')?.textContent ?? ''))`, decodeArray(decodeString))
     expect(map.every((row) => row.startsWith(" ") && row.trim().length > 0), "each prompt is an unnumbered, titled row").toBe(true)
     expect(await page.evaluate(`(() => { const probe = document.createElement('span'); probe.style.color = 'var(--yc-danger-ink)'; document.body.append(probe); const danger = getComputedStyle(probe).color; probe.remove(); return document.querySelector('.request') !== null && document.querySelector('.transcript-navigation[data-waiting]') !== null && getComputedStyle([...document.querySelectorAll('.transcript-navigation__tick')].at(-1)).color === danger })()`), "the waiting unit's row turns terracotta while its decision is open").toBe(true)
-    const gap = await page.evaluate(`(() => { const toggle = document.querySelector('.unit-details__toggle'); const prompt = toggle.closest('li').previousElementSibling; const last = Math.max(...[...prompt.querySelectorAll('.transcript-message *')].filter((node) => node.getBoundingClientRect().height > 0).map((node) => node.getBoundingClientRect().bottom)); return toggle.getBoundingClientRect().top - last })()`, decodeNumber)
-    expect(gap, "Details sits close under its prompt").toBeLessThanOrEqual(24)
+    expect(await page.evaluate(`document.querySelector('.unit-details__toggle')`)).toBeNull()
+    const gap = await page.evaluate(`(() => { const prompt = document.querySelector('.transcript-navigation__item[data-spine="prompt"]'); const next = prompt.nextElementSibling; const last = Math.max(...[...prompt.querySelectorAll('.transcript-message *')].filter((node) => node.getBoundingClientRect().height > 0).map((node) => node.getBoundingClientRect().bottom)); const first = next.querySelector('.transcript-message, .request, .transcript-tool'); return first.getBoundingClientRect().top - last })()`, decodeNumber)
+    expect(gap, "The first response row sits cleanly under its prompt").toBeGreaterThanOrEqual(0)
+    expect(gap, "The first response row sits cleanly under its prompt").toBeLessThanOrEqual(48)
     expect(await page.evaluate(`[...document.querySelectorAll('.transcript-tool__duration')].every((bar) => bar.getBoundingClientRect().height === 1 && bar.getBoundingClientRect().width <= bar.closest('.transcript-tool').getBoundingClientRect().width)`), "duration hairlines stay inside their tool row").toBe(true)
     await page.evaluate(`document.querySelector('.transcript-navigation__tick').click()`)
     await until(page, `document.querySelector('.transcript-navigation__tick').classList.contains('transcript-navigation__tick--visible')`, "the first prompt in view")

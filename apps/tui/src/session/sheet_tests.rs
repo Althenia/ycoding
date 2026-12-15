@@ -3197,6 +3197,78 @@ fn the_focus_spine_flows_only_while_the_turn_runs_and_animations_are_on() {
 }
 
 #[test]
+fn focus_spine_reaches_the_live_edge_and_excludes_scrolled_or_narrow_views() {
+    let size = (140, 46);
+    let mut short = fixture();
+    short.sheets.view = View::Focus;
+    short.transcript.running = true;
+    short.transcript.messages = vec![
+        json!({"id": "u0", "type": "user", "text": "Run the check", "time": {"created": 1_000}}),
+        assistant(
+            "a0",
+            1_500,
+            None,
+            json!([{
+                "type": "tool",
+                "id": "s0",
+                "name": "bash",
+                "state": {"status": "running", "input": {"command": "cargo test"}, "time": {"start": 2_000}}
+            }]),
+        ),
+    ];
+    short.presentation_time = Some(0);
+    let at_zero = gutter(&short, size);
+    assert!(
+        at_zero.iter().filter(|cell| cell.as_str() == "╎").count() >= 4,
+        "short running transcript draws a dashed spine across blank rows down to the live edge: {at_zero:?}"
+    );
+    short.presentation_time = Some(250);
+    assert_ne!(
+        at_zero,
+        gutter(&short, size),
+        "short transcript dashes march"
+    );
+    short.presentation_time = Some(3 * STEP);
+    assert_eq!(
+        at_zero,
+        gutter(&short, size),
+        "short transcript loop repeats after three steps"
+    );
+    assert!(
+        !gutter(&short, (90, 46)).iter().any(|cell| cell == "╎"),
+        "no live dashed spine below 100 columns"
+    );
+
+    short.transcript.running = false;
+    assert!(
+        !gutter(&short, size).iter().any(|cell| cell == "╎"),
+        "settled short transcript drops the dashed live segment"
+    );
+
+    let mut scrolled = studio();
+    scrolled.sheets.view = View::Focus;
+    scrolled.transcript.running = true;
+    scrolled.presentation_time = Some(0);
+    for idx in 0..20 {
+        scrolled.transcript.messages.push(json!({
+            "id": format!("u_extra_{idx}"),
+            "type": "user",
+            "text": format!("Follow-up step {idx}"),
+            "time": {"created": 10_000 + idx * 1_000}
+        }));
+    }
+    view::scroll(&mut scrolled, size, true, Some(10));
+    assert!(
+        scrolled.transcript.anchor.is_some(),
+        "scrolled-up running transcript moves off the live tail"
+    );
+    assert!(
+        !gutter(&scrolled, size).iter().any(|cell| cell == "╎"),
+        "scrolled-up running transcript omits the live dashed segment"
+    );
+}
+
+#[test]
 fn a_wire_goes_behind_a_sheet_and_draws_no_glyph_inside_its_rect() {
     let mut crossings = 0;
     for size in [(160, 48), (200, 50), (200, 52), (140, 40), (120, 40)] {

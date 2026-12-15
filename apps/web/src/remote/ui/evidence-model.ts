@@ -1,4 +1,6 @@
-import { commandPreview, toolComponent, type Evidence } from "@ycoding-ai/remote/atelier"
+import { commandPreview, composition, toolComponent, type Evidence } from "@ycoding-ai/remote/atelier"
+import { parseUnifiedPatch } from "../file-change-diff"
+import type { Line } from "./evidence-source"
 import { shellOutputNotice, toolShellID, type SessionView } from "../projection"
 import type { BoardChanges } from "./board-model"
 import type { TimelineNode } from "./timeline-model"
@@ -38,21 +40,61 @@ export function evidenceHistory(view: SessionView, nodes: readonly TimelineNode[
   })
 }
 
-export type EvidenceItem = ReturnType<typeof evidenceHistory>[number]
+export type EvidencePick = {
+  readonly componentID?: string
+  readonly rows?: readonly number[]
+  readonly file?: string
+  readonly line?: Line
+}
+
+export type EvidenceItem = ReturnType<typeof evidenceHistory>[number] & { readonly pick?: EvidencePick }
 
 export function resultComponent(item: EvidenceItem) {
+  if (item.pick?.componentID && item.node.kind === "reply") return composition(item.output ?? "").components.find(component => component.id === item.pick?.componentID)
   if (item.tool) return toolComponent(item.tool.name, item.tool.input, item.tool.structured, item.output ?? "")
   if (item.shell) return toolComponent("shell", item.shell, item.shell, item.output ?? "")
   return undefined
 }
 
+function selectedText(item: EvidenceItem, result: ReturnType<typeof resultComponent>) {
+  const pick = item.pick
+  if (pick?.componentID && (!result || item.node.kind !== "reply" || pick.file !== undefined)) return undefined
+  if (pick?.line) {
+    const line = pick.line
+    const files = item.files.filter(file => file.path === pick.file && !file.unavailable)
+    const text = pick.file === undefined ? result?.text : files.length === 1 ? files[0]?.diff : undefined
+    if (!text || pick.rows?.length) return undefined
+    if (line.side) {
+      const matches = parseUnifiedPatch(text)?.unified.filter(row => row.kind !== "hunk" && (line.side === "Before" ? row.oldNumber : row.newNumber) === line.number)
+      if (matches?.length !== 1 || matches[0]?.text !== line.text) return undefined
+    } else if (text.replace(/\r?\n$/, "").split(/\r?\n/)[line.number - 1] !== line.text) return undefined
+    const location = [pick.file, line.side, `line ${line.number}`].filter(Boolean).join(" ")
+    return { location, text: `${location}: ${line.text}` }
+  }
+  if (pick?.file !== undefined) return undefined
+  const rows = pick?.rows
+  if (rows?.length) {
+    if (!result || rows.length > 2 || new Set(rows).size !== rows.length || rows.some(index => !Number.isInteger(index) || !result.rows[index])) return undefined
+    const location = `${rows.length === 1 ? "row" : "rows"} ${rows.map(index => index + 1).join(", ")}`
+    return { location, text: [location, result.columns.join(" · "), ...rows.map(index => result.rows[index]!.join(" · "))].join("\n") }
+  }
+  if (result?.rows.length) return { text: [result.text, result.columns.join(" · "), ...result.rows.map(row => row.join(" · "))].join("\n") }
+  if (item.node.kind === "artifact") return { text: [item.node.summary, ...item.files.map(file => `${file.path}\n${file.unavailable ? "Diff unavailable" : file.diff ?? "Diff unavailable"}`)].join("\n") }
+  return { text: result?.text ?? item.output ?? item.node.summary ?? item.node.label }
+}
+
 export function evidenceReference(item: EvidenceItem): Evidence | undefined {
   const messageID = item.node.messageID
-  if (!messageID || item.node.kind === "gate" || item.node.kind === "tool" && !item.tool && !item.shell || item.status === "running" || item.status === "streaming") return undefined
+  if (!messageID || item.node.state === "running" || item.node.kind === "gate" || item.node.kind === "tool" && !item.tool && !item.shell || item.status === "running" || item.status === "streaming") return undefined
   const result = resultComponent(item)
-  const label = result?.title ?? (item.node.kind === "reply" ? "Reply" : item.node.kind === "prompt" ? "Prompt" : item.node.label)
-  const excerpt = [item.node.state, item.error, result?.text ?? item.output ?? item.node.summary ?? item.node.label, item.notice].filter(Boolean).join("\n")
-  const source = JSON.stringify([item.epoch, item.started, item.completed, item.status, { command: item.command, workdir: item.workdir, preview: item.preview, promptSource: item.promptSource }, item.shellID, item.exit, item.output, item.files, result, excerpt])
+  const selected = selectedText(item, result)
+  if (!selected) return undefined
+  const title = result?.title ?? (item.node.kind === "reply" ? "Reply" : item.node.kind === "prompt" ? "Prompt" : item.node.label)
+  const subject = item.pick?.componentID ? `Model ${result?.kind} · ${title}` : title
+  const detail = selected.location ? `${subject} · ${selected.location}` : subject
+  const label = new TextEncoder().encode(detail).length <= 256 ? detail : subject
+  const excerpt = [item.node.state, item.error, selected.text, item.notice].filter(Boolean).join("\n")
+  const source = JSON.stringify([item.epoch, item.started, item.completed, item.status, { command: item.command, workdir: item.workdir, preview: item.preview, promptSource: item.promptSource }, item.shellID, item.exit, item.output, item.files, result, excerpt, item.pick, item.node.sessionID, item.tool?.name, item.tool?.input])
   if (source.length > 1048576 || new TextEncoder().encode(source).length > 1048576) return undefined
   return { sessionID: item.session, eventID: item.node.id, messageID, source, label, excerpt }
 }
@@ -64,12 +106,12 @@ export function evidenceAt(events: readonly EvidenceItem[], id: string, messageI
 
 export function evidenceIsCurrent(item: EvidenceItem, events: readonly EvidenceItem[]) {
   const current = evidenceAt(events, item.node.id, item.node.messageID)
-  return !!current && current.session === item.session && current.epoch === item.epoch && current.started === item.started &&
+  return !!current && current.session === item.session && current.epoch === item.epoch && current.started === item.started && current.node.sessionID === item.node.sessionID &&
     current.command === item.command && current.workdir === item.workdir && current.preview === item.preview && current.shellID === item.shellID && current.completed === item.completed &&
     current.exit === item.exit && current.status === item.status && current.output === item.output && current.node.state === item.node.state &&
     current.node.label === item.node.label && current.promptSource === item.promptSource && current.error === item.error && current.notice === item.notice &&
     (item.output !== undefined || current.node.summary === item.node.summary) &&
-    (current.tool === item.tool || JSON.stringify(resultComponent(current)) === JSON.stringify(resultComponent(item))) &&
+    (current.tool === item.tool || current.tool?.name === item.tool?.name && JSON.stringify(current.tool?.input) === JSON.stringify(item.tool?.input) && JSON.stringify(resultComponent(current)) === JSON.stringify(resultComponent(item))) &&
     item.files.length === current.files.length && item.files.every((file, index) => file === current.files[index] || JSON.stringify(file) === JSON.stringify(current.files[index]))
 }
 

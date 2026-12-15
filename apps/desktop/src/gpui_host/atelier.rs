@@ -289,7 +289,20 @@ impl Desktop {
         let changes = changes.map(|panel| panel.track_focus(&self.reading_focus));
         let wrap = |desk: AnyElement| layout.render(sessions, desk, changes);
         let use_canvas = self.atelier_view == View::Canvas && has_history;
-        let mut desk = column().relative().flex_1().min_h_0().min_w_0().gap_2();
+        let timeline_inset =
+            if self.atelier_view == View::Timeline && layout.right > 0. && !state.project_panel {
+                layout.right
+            } else {
+                0.
+            };
+        let evidence_width = (width - timeline_inset).max(1.);
+        let mut desk = column()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .gap_2()
+            .when(timeline_inset > 0., |desk| desk.pr(px(timeline_inset)));
         let animate = gpui_view::frame_motion();
         let transition = self.tab_slide.2;
         let reveal = |surface: Stateful<Div>| {
@@ -568,7 +581,7 @@ impl Desktop {
         }
         if let Some(panel) = self.evidence_panel(
             state,
-            width,
+            evidence_width,
             f32::from(window.viewport_size().height),
             palette,
         ) {
@@ -605,6 +618,7 @@ impl Desktop {
                         line.child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .truncate()
                                 .text_size(px(20.))
                                 .child(view::safe_text(&session.title)),
@@ -618,6 +632,7 @@ impl Desktop {
                             None,
                             Action::TimelineLatest,
                         )
+                        .flex_none()
                         .font_family("Menlo")
                         .text_size(px(11.))
                         .bg(rgb(palette.sheet))
@@ -638,7 +653,11 @@ impl Desktop {
                         .scene_probe("atelier-timeline-stack")
                         .relative()
                         .flex_1()
-                        .min_h_0()
+                        .min_h(px(if self.evidence.compare.is_some() {
+                            64.
+                        } else {
+                            108.
+                        }))
                         .w_full()
                         .child(
                             div()

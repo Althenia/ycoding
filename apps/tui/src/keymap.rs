@@ -376,6 +376,7 @@ const MOVE_PICKER_ACTIONS: [(&str, MovePickerAction); 3] = [
 pub(crate) struct Keymap {
     leader: Option<Stroke>,
     bindings: Vec<(&'static str, Vec<Sequence>)>,
+    custom: std::collections::BTreeSet<&'static str>,
 }
 
 impl Default for Keymap {
@@ -391,12 +392,17 @@ impl Keymap {
             .unwrap_or_else(|| text("ctrl+x").unwrap_or_default())
             .into_iter()
             .find_map(|item| item.single());
+        let mut custom = std::collections::BTreeSet::new();
         let bindings = DEFAULTS
             .iter()
             .map(|(name, fallback)| {
-                let items = binding(&overrides[*name])
-                    .or_else(|| binding(&Value::from(*fallback)))
-                    .unwrap_or_default();
+                let items = match binding(&overrides[*name]) {
+                    Some(items) => {
+                        custom.insert(*name);
+                        items
+                    }
+                    None => binding(&Value::from(*fallback)).unwrap_or_default(),
+                };
                 let sequences = items
                     .into_iter()
                     .filter_map(|item| item.sequence(leader.as_ref()))
@@ -404,7 +410,15 @@ impl Keymap {
                 (*name, sequences)
             })
             .collect();
-        Self { leader, bindings }
+        Self {
+            leader,
+            bindings,
+            custom,
+        }
+    }
+
+    pub(crate) fn is_custom(&self, name: &str) -> bool {
+        self.custom.contains(name)
     }
 
     pub(crate) fn leader(&self, key: &Key) -> bool {

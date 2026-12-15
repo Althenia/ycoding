@@ -3,7 +3,7 @@ import { rejects } from "node:assert/strict"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { checkLaunch, recoveryFlags } from "./recovery-chrome"
+import { checkLaunch, recoveryFlags, withRecoveryChrome } from "./recovery-chrome"
 
 test("recovery Chrome requires one new isolated profile, mock credentials and the renderer sandbox", async () => {
   const profile = await mkdtemp(join(tmpdir(), "ycoding-recovery-chrome-"))
@@ -21,5 +21,20 @@ test("recovery Chrome requires one new isolated profile, mock credentials and th
     await rejects(checkLaunch(profile, flags))
   } finally {
     await rm(profile, { recursive: true })
+  }
+})
+
+test("withRecoveryChrome detects sandbox initialization failure from streamed stderr", async () => {
+  const bin = await mkdtemp(join(tmpdir(), "ycoding-recovery-chrome-bin-"))
+  const fakeChrome = join(bin, "fake-chrome.sh")
+  try {
+    await writeFile(fakeChrome, "#!/bin/sh\nprintf 'Failed to ' >&2\nprintf 'initialize sandbox\\n' >&2\nexec sleep 30\n", { mode: 0o755 })
+    const pending = Promise.withResolvers<void>()
+    await rejects(
+      withRecoveryChrome(fakeChrome, new URL("http://127.0.0.1:1/"), pending.promise, 5_000),
+      /Chrome sandbox initialization failed/,
+    )
+  } finally {
+    await rm(bin, { recursive: true, force: true })
   }
 })

@@ -161,10 +161,12 @@ pub fn sent_context_journey(viewport: Option<&str>, output: Option<PathBuf>) -> 
     let state = recorded();
     let sink = Rc::new(Fixture::new(state.clone()));
     let mut phase = 0;
+    let mut initialized = false;
+    let mut scrolled_phase = None;
     let mut previous = None;
     let mut detached = None;
     if let Some(dir) = &output {
-        fs::create_dir(dir).map_err(|error| error.to_string())?;
+        fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     }
     run_click_journey(
         viewport,
@@ -176,10 +178,37 @@ pub fn sent_context_journey(viewport: Option<&str>, output: Option<PathBuf>) -> 
             desktop.read_composer();
         },
         move |desktop, window, cx| {
-            let mut advance = || -> Result<bool, String> {
-                if phase == 0 {
-                    desktop.application = sink.clone();
+            if !initialized {
+                initialized = true;
+                desktop.application = sink.clone();
+            }
+            let controls = [
+                "inspect-shell:msg_candidate:call_edit",
+                "attach-attempt",
+                "inspect-shell:msg_candidate:call_after",
+                "attach-attempt",
+                "compose",
+            ];
+            if let Some(control) = controls.get(phase)
+                && control.starts_with("inspect-")
+                && scrolled_phase != Some(phase)
+                && let Some([_, y, _, h]) = probe(control)
+            {
+                let bounds = desktop.scroll.bounds();
+                let top = f32::from(bounds.top());
+                let bottom = f32::from(bounds.bottom());
+                if y < top + 4. || y + h > bottom - 4. {
+                    let mut offset = desktop.scroll.offset();
+                    let target = top + ((bottom - top - h) / 2.).max(8.);
+                    offset.y =
+                        (offset.y + px(target - y)).clamp(-desktop.scroll.max_offset().y, px(0.));
+                    desktop.scroll.set_offset(offset);
+                    scrolled_phase = Some(phase);
+                    window.refresh();
+                    return None;
                 }
+            }
+            let mut advance = || -> Result<bool, String> {
                 let capture = |window: &mut Window, name: &str| -> Result<(), String> {
                     if let Some(dir) = &output {
                         window
@@ -190,14 +219,6 @@ pub fn sent_context_journey(viewport: Option<&str>, output: Option<PathBuf>) -> 
                     }
                     Ok(())
                 };
-                let controls = [
-                    "inspect-shell:msg_candidate:call_edit",
-                    "attach-attempt",
-                    "evidence-close",
-                    "inspect-shell:msg_candidate:call_after",
-                    "attach-attempt",
-                    "compose",
-                ];
                 if let Some(control) = controls.get(phase) {
                     if !sink.admissions.borrow().is_empty()
                         || desktop.draft.text() != QUESTION
@@ -205,12 +226,17 @@ pub fn sent_context_journey(viewport: Option<&str>, output: Option<PathBuf>) -> 
                     {
                         return Err(format!("Draft or submission changed before {control}"));
                     }
-                    if matches!(phase, 2 | 5)
-                        && !desktop.composer.focus_handle(cx).is_focused(window)
-                    {
-                        return Err(format!("Composer lost focus after attachment at {phase}"));
+                    if matches!(phase, 2 | 4) {
+                        if probe("evidence-panel").is_some() {
+                            return Err(format!(
+                                "Evidence panel remained open after attach at phase {phase}"
+                            ));
+                        }
+                        if !desktop.composer.focus_handle(cx).is_focused(window) {
+                            return Err(format!("Composer lost focus after attachment at {phase}"));
+                        }
                     }
-                    if phase == 5 {
+                    if phase == 4 {
                         if probe("remove-call_edit").is_none()
                             || probe("remove-call_after").is_none()
                         {
@@ -220,6 +246,14 @@ pub fn sent_context_journey(viewport: Option<&str>, output: Option<PathBuf>) -> 
                     }
                     let [x, y, w, h] =
                         probe(control).ok_or_else(|| format!("Missing {control}"))?;
+                    if control.starts_with("inspect-") {
+                        let bounds = desktop.scroll.bounds();
+                        if y < f32::from(bounds.top()) || y + h > f32::from(bounds.bottom()) {
+                            return Err(format!(
+                                "{control} outside scroll viewport: [{x},{y},{w},{h}] vs {bounds:?}"
+                            ));
+                        }
+                    }
                     click_at(window, cx, x + w / 2., y + h / 2.);
                     return Ok(false);
                 }
@@ -257,7 +291,7 @@ pub fn sent_context_journey(viewport: Option<&str>, output: Option<PathBuf>) -> 
                         "Send changed the selected attempts or retained the submitted draft".into(),
                     );
                 }
-                if phase == 10 {
+                if phase == 9 {
                     let offset = desktop.scroll.offset();
                     if desktop.scroll.max_offset().y + offset.y <= px(24.) {
                         return Err("Could not scroll away from the sent context".into());
@@ -267,7 +301,7 @@ pub fn sent_context_journey(viewport: Option<&str>, output: Option<PathBuf>) -> 
                     window.refresh();
                     return Ok(false);
                 }
-                if phase == 11 {
+                if phase == 10 {
                     let after = desktop.scroll.offset();
                     println!("Detached scroll: {detached:?} to {after:?}");
                     if detached != Some(after) || desktop.scroll.max_offset().y + after.y <= px(24.)
@@ -280,7 +314,7 @@ pub fn sent_context_journey(viewport: Option<&str>, output: Option<PathBuf>) -> 
                 }
                 let mut response = sink.snapshot();
                 let state = Arc::make_mut(&mut response);
-                if phase == 6 {
+                if phase == 5 {
                     state.chat.outbox = vec![ui::OutboxMessage {
                         id: id.clone(),
                         session_id: SESSION_ID.into(),
@@ -297,8 +331,8 @@ pub fn sent_context_journey(viewport: Option<&str>, output: Option<PathBuf>) -> 
                     });
                 } else {
                     let name = match phase {
-                        7 => "pending",
-                        8 => "consumed",
+                        6 => "pending",
+                        7 => "consumed",
                         _ => "daylight-large",
                     };
                     capture(window, name)?;
@@ -338,7 +372,7 @@ pub fn sent_context_journey(viewport: Option<&str>, output: Option<PathBuf>) -> 
                             "{name} prompt, ordered evidence or receipt missing or clipped"
                         ));
                     }
-                    if phase >= 8 {
+                    if phase >= 7 {
                         let messages = view::visible(&state.chat.transcript, Some(1))
                             .ok_or("Missing consumed transcript")?;
                         if desktop.evidence.following.is_some()
@@ -352,7 +386,7 @@ pub fn sent_context_journey(viewport: Option<&str>, output: Option<PathBuf>) -> 
                         {
                             return Err("Consumed prompt no longer matches Send".into());
                         }
-                        if phase == 8 {
+                        if phase == 7 {
                             if previous
                                 != Some((
                                     dock,
@@ -429,6 +463,11 @@ pub fn evidence_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
     let state = recorded();
     let sink = Rc::new(Fixture::new(state.clone()));
     let mut phase = 0;
+    let mut initialized = false;
+    let mut scrolled_board = false;
+    let mut sent_id: Option<String> = None;
+    let mut opening_panels = false;
+    let mut captured_reply = false;
     run_click_journey(
         viewport,
         state,
@@ -439,10 +478,11 @@ pub fn evidence_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
             desktop.read_composer();
         },
         move |desktop, window, cx| {
-            if phase == 0 {
+            if !initialized {
+                initialized = true;
                 desktop.application = sink.clone();
                 if let Some(dir) = &output
-                    && let Err(error) = fs::create_dir(dir)
+                    && let Err(error) = fs::create_dir_all(dir)
                 {
                     return Some(Err(error.to_string()));
                 }
@@ -450,21 +490,105 @@ pub fn evidence_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
             if phase < 7 && !sink.admissions.borrow().is_empty() {
                 return Some(Err(format!("Unexpected admission before Send at {phase}")));
             }
-            if let Some(dir) = &output {
-                let name = [
-                    "board", "focus", "code", "timeline", "compare", "attached", "draft", "sent",
-                    "reply",
-                ][phase];
-                let result = window
-                    .render_to_image()
-                    .map_err(|error| error.to_string())
-                    .and_then(|frame| {
-                        frame
-                            .save(dir.join(format!("{name}.png")))
-                            .map_err(|error| error.to_string())
-                    });
-                if let Err(error) = result {
+            if phase == 0
+                && !scrolled_board
+                && let (Some([_, y, _, h]), Some([_, dock_y, _, _])) =
+                    (probe("attempt-call_after"), probe("composer-dock"))
+                && y + h / 2. >= dock_y - 4.
+            {
+                desktop.atelier_board_anchor.borrow_mut().take();
+                desktop.atelier_scroll.scroll_to_bottom();
+                scrolled_board = true;
+                window.refresh();
+                return None;
+            }
+            let capture = |window: &mut Window, name: &str| -> Result<(), String> {
+                if let Some(dir) = &output {
+                    window
+                        .render_to_image()
+                        .map_err(|error| error.to_string())?
+                        .save(dir.join(format!("{name}.png")))
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(())
+            };
+            let check_compare = |desktop: &Desktop, label: &str| -> Result<(), String> {
+                let panel = probe("evidence-panel").ok_or("Missing evidence-panel")?;
+                let body = probe("evidence-body").ok_or("Missing evidence-body")?;
+                let after = probe("output-call_after").ok_or("Missing output-call_after")?;
+                let before = probe("output-call_before").ok_or("Missing output-call_before")?;
+                let after_lines = probe("evidence-output-shell:msg_candidate:call_after-lines")
+                    .ok_or("Missing call_after lines")?;
+                let before_lines = probe("evidence-output-shell:msg_control:call_before-lines")
+                    .ok_or("Missing call_before lines")?;
+                let max_scroll = f32::from(desktop.evidence.scroll.max_offset().y);
+                let inside = |child: [f32; 4], parent: [f32; 4]| {
+                    child[2] > 0.
+                        && child[3] > 0.
+                        && child[0] >= parent[0] - 1.
+                        && child[1] >= parent[1] - 1.
+                        && child[0] + child[2] <= parent[0] + parent[2] + 1.
+                        && child[1] + child[3] <= parent[1] + parent[3] + 1.
+                };
+                println!(
+                    "{label}: panel={panel:?} body={body:?} after={after:?} before={before:?} after_lines={after_lines:?} before_lines={before_lines:?} max_scroll={max_scroll:.2}"
+                );
+                if after[0] + after[2] > before[0] + 1. {
+                    return Err(format!(
+                        "{label}: compare not side-by-side: {after:?} vs {before:?}"
+                    ));
+                }
+                if max_scroll > 1. {
+                    return Err(format!(
+                        "{label}: compare requires scrolling: max_scroll={max_scroll:.2}"
+                    ));
+                }
+                for (name, rect) in [
+                    ("output-call_after", after),
+                    ("output-call_before", before),
+                    ("call_after-lines", after_lines),
+                    ("call_before-lines", before_lines),
+                ] {
+                    if !inside(rect, body) {
+                        return Err(format!(
+                            "{label}: {name} {rect:?} clipped by evidence-body {body:?}"
+                        ));
+                    }
+                }
+                for action in [
+                    "evidence-code",
+                    "end-comparison",
+                    "attach-both",
+                    "evidence-expand",
+                    "evidence-close",
+                ] {
+                    let rect = probe(action).ok_or_else(|| format!("{label}: missing {action}"))?;
+                    if !inside(rect, panel) {
+                        return Err(format!(
+                            "{label}: {action} {rect:?} clipped by evidence-panel {panel:?}"
+                        ));
+                    }
+                }
+                Ok(())
+            };
+            if let Some(name) = match phase {
+                0 => Some("board"),
+                1 => Some("focus"),
+                2 => Some("code"),
+                3 => Some("timeline"),
+                4 => Some("compare"),
+                5 => Some("attached"),
+                6 => Some("draft"),
+                8 => Some("sent"),
+                9 if !captured_reply => Some("reply"),
+                11 => Some("returned"),
+                _ => None,
+            } {
+                if let Err(error) = capture(window, name) {
                     return Some(Err(format!("Failed to capture {name}: {error}")));
+                }
+                if phase == 9 {
+                    captured_reply = true;
                 }
             }
             let target = match phase {
@@ -483,11 +607,20 @@ pub fn evidence_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
                 4 if probe("output-call_after").is_some()
                     && probe("output-call_before").is_some() =>
                 {
+                    if let Err(error) = check_compare(desktop, "compare") {
+                        return Some(Err(error));
+                    }
                     "attach-both"
                 }
                 5 if probe("remove-call_after").is_some()
                     && probe("remove-call_before").is_some() =>
                 {
+                    if probe("evidence-panel").is_some() {
+                        return Some(Err(
+                            "Attach both left evidence-panel open instead of restoring reading space"
+                                .into(),
+                        ));
+                    }
                     if !desktop.composer.focus_handle(cx).is_focused(window)
                         || desktop.draft.text() != "What changed?"
                     {
@@ -501,7 +634,12 @@ pub fn evidence_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
                     window.refresh();
                     return None;
                 }
-                6 if desktop.draft.text() == QUESTION => "compose",
+                6 if desktop.draft.text() == QUESTION => {
+                    if probe("evidence-panel").is_some() {
+                        return Some(Err("Evidence panel reopened unexpectedly in draft".into()));
+                    }
+                    "compose"
+                }
                 7 => {
                     let admissions = sink.admissions.borrow();
                     let [Intent::Send(draft)] = admissions.as_slice() else {
@@ -528,17 +666,19 @@ pub fn evidence_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
                         || desktop.atelier_view != View::Focus
                         || probe("remove-call_after").is_some()
                         || desktop.evidence.following.as_ref() != Some(&draft.ids.message_id)
+                        || desktop.evidence.followed.is_none()
                     {
                         return Some(Err("Wrong prompt, destination or follow state".into()));
                     }
+                    let id = draft.ids.message_id.clone();
+                    sent_id = Some(id.clone());
                     let mut response = sink.snapshot();
                     let state = Arc::make_mut(&mut response);
                     let mut page = state.chat.transcript_pages.as_ref().unwrap().page.clone();
-                    page.watermark = Some(6);
-                    Arc::make_mut(&mut page.messages).extend([
-                        serde_json::json!({"type":"user","id":draft.ids.message_id,"time":{"created":9000},"text":draft.text}),
-                        serde_json::json!({"type":"assistant","id":"msg_follow","time":{"created":9100},"agent":"YCoding","content":[{"type":"text","text":"The row index changed."}]})
-                    ]);
+                    page.watermark = Some(5);
+                    Arc::make_mut(&mut page.messages).push(
+                        serde_json::json!({"type":"user","id":id,"time":{"created":9000},"text":draft.text}),
+                    );
                     if let Err(error) = history::install(state, page, 1, 0) {
                         return Some(Err(error));
                     }
@@ -551,7 +691,60 @@ pub fn evidence_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
                     phase += 1;
                     return None;
                 }
-                8 if desktop.evidence.following.is_none()
+                8 if desktop.atelier_view == View::Focus
+                    && desktop.draft.text().is_empty()
+                    && sink.admissions.borrow().len() == 1 =>
+                {
+                    let Some(id) = sent_id.as_deref() else {
+                        return Some(Err("Missing sent message id".into()));
+                    };
+                    let Some(prompt) = probe(&format!("focus-prompt-{id}")) else {
+                        return Some(Err("Sent prompt not rendered in sent frame".into()));
+                    };
+                    let Some(bubble) = probe(&format!("user-bubble-{id}")) else {
+                        return Some(Err("Sent bubble not rendered in sent frame".into()));
+                    };
+                    if probe("atelier-live").is_none() {
+                        return Some(Err(
+                            "Running halo / atelier-live missing in sent frame".into()
+                        ));
+                    }
+                    let shown = desktop.transcript_ui.rendered_prompt(id);
+                    let viewport = desktop.scroll.bounds();
+                    println!(
+                        "sent: prompt={prompt:?} bubble={bubble:?} viewport={viewport:?} shown={shown:?}"
+                    );
+                    if shown.first().map(String::as_str) != Some(QUESTION) || shown.len() < 3 {
+                        return Some(Err(format!(
+                            "Sent frame missing user question or untrusted context: {shown:?}"
+                        )));
+                    }
+                    if prompt[1] < f32::from(viewport.top()) - 1.
+                        || prompt[1] + prompt[3] > f32::from(viewport.bottom()) + 1.
+                    {
+                        return Some(Err(format!(
+                            "Sent prompt clipped in sent frame: {prompt:?} vs {viewport:?}"
+                        )));
+                    }
+                    let mut response = sink.snapshot();
+                    let state = Arc::make_mut(&mut response);
+                    let mut page = state.chat.transcript_pages.as_ref().unwrap().page.clone();
+                    page.watermark = Some(6);
+                    Arc::make_mut(&mut page.messages).push(
+                        serde_json::json!({"type":"assistant","id":"msg_follow","time":{"created":9100},"agent":"YCoding","content":[{"type":"text","text":"The row index changed."}]}),
+                    );
+                    if let Err(error) = history::install(state, page, 1, 0) {
+                        return Some(Err(error));
+                    }
+                    state.chat.session.as_mut().unwrap().running = false;
+                    *sink.state.borrow_mut() = response;
+                    desktop.refresh(window, cx);
+                    desktop.update_inputs();
+                    window.refresh();
+                    phase += 1;
+                    return None;
+                }
+                9 if desktop.evidence.following.is_none()
                     && desktop.atelier_view == View::Focus
                     && desktop.draft.text().is_empty()
                     && sink.admissions.borrow().len() == 1 =>
@@ -566,6 +759,41 @@ pub fn evidence_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
                             "Follow-up is not visible: {y} + {h}, viewport {:?}",
                             desktop.scroll.bounds()
                         )));
+                    }
+                    if f32::from(window.viewport_size().width) < 1200. && !opening_panels {
+                        opening_panels = true;
+                        let Some([x, y, w, h]) = probe("reading-panels") else {
+                            return Some(Err("Missing reading-panels menu trigger".into()));
+                        };
+                        click_at(window, cx, x + w / 2., y + h / 2.);
+                        return None;
+                    }
+                    "return-to-evidence"
+                }
+                10 if probe("output-call_after").is_some()
+                    && probe("output-call_before").is_some()
+                    && desktop.draft.text().is_empty()
+                    && sink.admissions.borrow().len() == 1 =>
+                {
+                    if !desktop.evidence_focus.is_focused(window) {
+                        return Some(Err("Return to evidence did not focus evidence_focus".into()));
+                    }
+                    if let Err(error) = check_compare(desktop, "revisit") {
+                        return Some(Err(error));
+                    }
+                    "atelier-back"
+                }
+                11 if desktop.atelier_view == View::Canvas
+                    && sink.admissions.borrow().len() == 1 =>
+                {
+                    let restored = desktop
+                        .atelier_sheets
+                        .get("shell:msg_candidate:call_after")
+                        .is_some_and(|handle| handle.is_focused(window));
+                    if !restored {
+                        return Some(Err(
+                            "AtelierBack did not restore Board focus to attempt-call_after".into(),
+                        ));
                     }
                     return Some(Ok(()));
                 }

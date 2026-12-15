@@ -103,6 +103,14 @@ for (const width of [1440, 390]) test(`${width}: follow a failed check from Boar
     expect(await page.evaluate(`document.activeElement === ${panel}`)).toBe(true)
     expect(await page.evaluate(`${panel}.textContent`)).toContain("18 passed, 0 failed")
     expect(await page.evaluate(`${panel}.textContent`)).toContain("17 passed, 1 failed")
+    if (width === 1440) {
+      const desk1440 = await page.evaluate(`(() => {
+        const r = ${panel}.getBoundingClientRect()
+        return { height: Math.round(r.height), width: Math.round(r.width) }
+      })()`) as { height: number; width: number }
+      expect(desk1440.height).toBeGreaterThanOrEqual(356)
+      expect(desk1440.height).toBeLessThanOrEqual(364)
+    }
     await capture(page, `compare-${width}`)
     if (width === 390) await observeClose(page)
     await activate(page, '.evidence-desk [aria-label="Attach both"]')
@@ -128,6 +136,8 @@ for (const width of [1440, 390]) test(`${width}: follow a failed check from Boar
     const reply = el('[data-message-id="msg_follow"]')
     await until(page, `${reply}?.textContent.includes('The row index changed.')`)
     await until(page, `window.responseStatus() === 'running' && !!document.querySelector('.transcript-navigation[data-running]')`)
+    await until(page, `document.querySelectorAll('.composer-glow').length === 1 && !!document.querySelector('.composer-resident:not([inert]) .composer-glow')`)
+    if (width === 390) expect(await page.evaluate(`getComputedStyle(document.querySelector('.composer-glow')).animationName`)).toBe("none")
     await until(page, `(() => {
       const row = ${reply}, prior = row.previousElementSibling
       const text = row.querySelector('.transcript-md p')?.getBoundingClientRect()
@@ -137,9 +147,53 @@ for (const width of [1440, 390]) test(`${width}: follow a failed check from Boar
     await capture(page, `sent-${width}`)
     await page.evaluate(`window.remoteReadingTail('idle')`)
     await until(page, `window.responseStatus() === 'idle' && !document.querySelector('.transcript-navigation[data-running]')`)
+    expect(await page.evaluate(`document.querySelectorAll('.composer-glow').length`)).toBe(0)
+    if (width === 390) await activate(page, '.reader-switch__menu')
+    await activate(page, '[aria-label="Return to evidence"]')
+    await until(page, `${panel}?.dataset.event === 'tool:call_after' && ${panel}.textContent.includes('18 passed, 0 failed')`)
+    await activate(page, '.evidence-desk footer button:first-child')
+    await until(page, `document.activeElement === ${el(fail)} && document.activeElement.dataset.attemptMessage === 'msg_candidate'`)
+    await capture(page, `returned-${width}`)
     expect(await page.evaluate(`${attempts}.length`)).toBe(1)
     expect(await page.evaluate(`${replay}.length`)).toBe(0)
     expect(await page.evaluate(`[document.documentElement.scrollWidth,innerWidth]`, decodeArray(decodeNumber))).toEqual([width,width])
+  } finally { await page.close() }
+}, 60_000)
+
+test("history range, selected output and uncertain delivery stay local until one explicit ask", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.navigate(`${url}?scenario=connected-evidence-1440&sessionView=timeline&theme=dark&promptOutcome=unknown`)
+    await activate(page, '.timeline-history__actions button:first-child')
+    const chooseLast = async (label: string) => {
+      await activate(page, `.timeline-history [aria-label="${label}"]`)
+      await page.pressKey("End", "End", 35)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+    }
+    await chooseLast("From event")
+    await until(page, `document.querySelector('.timeline-history [role="status"]')?.textContent === '1 matching event'`)
+    await activate(page, '.timeline-history__actions button:last-child')
+    await until(page, `document.activeElement === document.querySelector('.timeline-history__actions button:first-child') && !document.querySelector('.timeline-history__sheet')`)
+    await activate(page, '.timeline-history__actions button:first-child')
+    await activate(page, '.timeline-history__filters button:nth-child(2)')
+    await until(page, `document.querySelector('.timeline-history [role="status"]')?.textContent === '2 matching events'`)
+    await chooseLast("Inspect event")
+    await until(page, `${panel}?.dataset.event === 'tool:call_after'`)
+    await activate(page, '.evidence-reading [aria-label="Select line 2"]')
+    await activate(page, '.evidence-desk [aria-label="Attach reference"]')
+    await until(page, `${el(refs)}?.textContent.includes('line 2')`)
+    expect(await page.evaluate(`remoteMutationReport().length`)).toBe(0)
+    await page.evaluate(`${editor}.value = 'Explain only this line'; ${editor}.dispatchEvent(new InputEvent('input',{bubbles:true}))`)
+    await activate(page, '.composer-resident:not([inert]) [aria-label="Send prompt"]')
+    await until(page, `${attempts}.length === 1 && document.querySelector('.composer__held-switch')?.textContent.includes('Synthetic unknown prompt outcome')`)
+    const excerpt = `JSON.parse(${attempts}[0].input.text.split('\\n').at(-1))[0].excerpt`
+    expect(await page.evaluate(excerpt)).toContain("expected row B, received row A")
+    expect(await page.evaluate(excerpt)).not.toContain("17 passed")
+    await capture(page, "uncertain")
+    await page.evaluate(`window.heads = remoteOperationReport().operations['session.snapshot']; remoteDisconnect()`)
+    await until(page, `remoteOperationReport().operations['session.snapshot'] > window.heads`)
+    expect(await page.evaluate(`${attempts}.length`)).toBe(1)
+    expect(await page.evaluate(`${replay}.length`)).toBe(0)
   } finally { await page.close() }
 }, 60_000)
 
@@ -159,6 +213,225 @@ test("1000×600: Tab reveals Compare and reaches Attach both without scrolling t
     await page.pressKey("Enter", "Enter", 13, "\r")
     await until(page, `document.activeElement === ${editor} && document.querySelectorAll('${refs}').length === 2`)
     expect(await page.evaluate(`${attempts}.length + ${replay}.length`)).toBe(0)
+  } finally { await page.close() }
+}, 60_000)
+
+test("1000×600: Compare outputs and actions stay visible without scrolling, post-send/reply fit, and Return restores Board focus", async () => {
+  const dir = process.env.YCODING_EVIDENCE_CAPTURE_DIR
+  const metrics: Record<string, unknown> = {}
+  const checkCompareVisible = async (page: Page, label: string) => {
+    const result = await page.evaluate(`(() => {
+      const desk = ${panel}
+      const body = desk.querySelector('.evidence-desk__body')
+      const deskRect = desk.getBoundingClientRect()
+      const bodyRect = body.getBoundingClientRect()
+      const readings = [...desk.querySelectorAll('.evidence-reading')].map(n => n.getBoundingClientRect())
+      const composerRect = document.querySelector('.composer-resident:not([inert]) .composer__body').getBoundingClientRect()
+      const scrollRect = document.querySelector('.workspace__scroll').getBoundingClientRect()
+      const expectedLines = [
+        { column: 0, text: '17 passed, 1 failed' },
+        { column: 0, text: 'selection.test.ts:24 · expected row B, received row A' },
+        { column: 1, text: '18 passed, 0 failed' },
+      ]
+      const lineChecks = expectedLines.map(({ column, text }) => {
+        const col = desk.querySelectorAll('.evidence-reading')[column]
+        const node = [...(col?.querySelectorAll('.evidence-source__line, .evidence-reading__text') ?? [])].find(n => n.textContent?.includes(text))
+        const r = node?.getBoundingClientRect()
+        return {
+          column,
+          text,
+          found: !!r,
+          top: r ? Math.round(r.top) : null,
+          bottom: r ? Math.round(r.bottom) : null,
+          inBodyClip: !!r && r.top >= bodyRect.top - 0.5 && r.bottom <= bodyRect.bottom + 0.5 && r.left >= bodyRect.left - 0.5 && r.right <= bodyRect.right + 0.5,
+        }
+      })
+      const actionSelectors = [
+        { name: 'Expand workspace', selector: '.evidence-desk__head [aria-label="Expand workspace"]', clip: deskRect },
+        { name: 'Close evidence', selector: '.evidence-desk__head [aria-label="Close evidence"]', clip: deskRect },
+        { name: 'Change comparison', selector: '.evidence-desk__body > .evidence-actions button:first-child', clip: bodyRect },
+        { name: 'Clear comparison', selector: '.evidence-desk__body > .evidence-actions button:last-child', clip: bodyRect },
+        { name: 'Back to Board', selector: '.evidence-desk footer button:first-child', clip: deskRect },
+        { name: 'Focus/Timeline', selector: '.evidence-desk footer button[aria-label="Locate in Timeline"], .evidence-desk footer button[aria-label="Inspect in Focus"]', clip: deskRect },
+        { name: 'Attach both', selector: '.evidence-desk footer [aria-label="Attach both"]', clip: deskRect },
+      ]
+      const actionChecks = actionSelectors.map(({ name, selector, clip }) => {
+        const node = desk.querySelector(selector)
+        const r = node?.getBoundingClientRect()
+        const cx = r ? r.left + r.width / 2 : 0
+        const cy = r ? r.top + r.height / 2 : 0
+        const hit = r ? document.elementFromPoint(cx, cy) : null
+        return {
+          name,
+          found: !!r,
+          top: r ? Math.round(r.top) : null,
+          bottom: r ? Math.round(r.bottom) : null,
+          inClip: !!r && r.top >= clip.top - 0.5 && r.bottom <= clip.bottom + 0.5 && r.left >= clip.left - 0.5 && r.right <= clip.right + 0.5,
+          hitTestable: !!node && !!hit && node.contains(hit),
+        }
+      })
+      return {
+        desk: { top: Math.round(deskRect.top), bottom: Math.round(deskRect.bottom), height: Math.round(deskRect.height), width: Math.round(deskRect.width) },
+        body: { top: Math.round(bodyRect.top), bottom: Math.round(bodyRect.bottom), clientHeight: Math.round(body.clientHeight), scrollHeight: Math.round(body.scrollHeight), scrollTop: Math.round(body.scrollTop) },
+        composer: { top: Math.round(composerRect.top), bottom: Math.round(composerRect.bottom), height: Math.round(composerRect.height) },
+        readingSpaceAboveComposer: Math.round(composerRect.top - scrollRect.top),
+        sideBySide: readings.length === 2 && readings[0].right <= readings[1].left + 0.5,
+        scrollY: window.scrollY,
+        overflowX: document.documentElement.scrollWidth > innerWidth,
+        lineChecks,
+        actionChecks,
+      }
+    })()`) as {
+      desk: { top: number; bottom: number; height: number; width: number }
+      body: { top: number; bottom: number; clientHeight: number; scrollHeight: number; scrollTop: number }
+      composer: { top: number; bottom: number; height: number }
+      readingSpaceAboveComposer: number
+      sideBySide: boolean
+      scrollY: number
+      overflowX: boolean
+      lineChecks: Array<{ column: number; text: string; found: boolean; top: number | null; bottom: number | null; inBodyClip: boolean }>
+      actionChecks: Array<{ name: string; found: boolean; top: number | null; bottom: number | null; inClip: boolean; hitTestable: boolean }>
+    }
+    metrics[label] = result
+    await capture(page, label)
+    expect(result.sideBySide, `${label} sideBySide`).toBe(true)
+    expect(result.body.scrollTop, `${label} scrollTop`).toBe(0)
+    expect(result.scrollY, `${label} window.scrollY`).toBe(0)
+    expect(result.overflowX, `${label} overflowX`).toBe(false)
+    expect(result.composer.bottom, `${label} composer visible`).toBeLessThanOrEqual(600)
+    expect(result.readingSpaceAboveComposer, `${label} reading space`).toBeGreaterThan(20)
+    for (const line of result.lineChecks) {
+      expect(line.inBodyClip, `${label} line "${line.text}" inBodyClip (line ${line.top}..${line.bottom} vs body ${result.body.top}..${result.body.bottom})`).toBe(true)
+    }
+    for (const action of result.actionChecks) {
+      expect(action.inClip, `${label} action "${action.name}" inClip`).toBe(true)
+      expect(action.hitTestable, `${label} action "${action.name}" hitTestable`).toBe(true)
+    }
+  }
+
+  for (const theme of ["dark", "light"] as const) {
+    const page = await browser.openPage()
+    try {
+      await page.setViewport(1000, 600)
+      await page.navigate(`${url}?scenario=connected-evidence-1440&sessionView=board&theme=${theme}`)
+      await until(page, `!!${el(fail)} && !!${editor}`)
+      await page.evaluate(`window.draftEditor = ${editor}; window.draftEditor.value = 'What changed?'; window.draftEditor.dispatchEvent(new InputEvent('input', { bubbles: true }))`)
+      await activate(page, fail)
+      await until(page, `!!${el('[data-session-view="focus"]')} && ${panel}?.dataset.event === 'tool:call_after'`)
+      await activate(page, '.evidence-desk [aria-label="Compare prior success"]')
+      await until(page, `${panel}.querySelectorAll('.evidence-reading').length === 2`)
+      await checkCompareVisible(page, `compare-1000-${theme}-focus`)
+
+      await activate(page, '.evidence-desk [aria-label="Locate in Timeline"]')
+      await until(page, `!!${el('[data-session-view="timeline"]')} && ${panel}.querySelectorAll('.evidence-reading').length === 2`)
+      await checkCompareVisible(page, `compare-1000-${theme}-timeline`)
+
+      await activate(page, '.evidence-desk [aria-label="Attach both"]')
+      await until(page, `!${panel} && document.querySelectorAll('${refs}').length === 2`)
+      expect(await page.evaluate(`document.activeElement === window.draftEditor && window.draftEditor === ${editor}`)).toBe(true)
+      expect(await page.evaluate(`${editor}.value`)).toBe("What changed?")
+      expect(await page.evaluate(`[...document.querySelectorAll('${refs} button[aria-label^="Remove "]')].map(b => b.closest('[data-evidence-ref]').dataset.evidenceRef)`)).toEqual(["tool:call_after", "tool:call_before"])
+      await page.pressKey("End", "End", 35)
+      await page.pressKey("!", "Digit1", 49, "!")
+      expect(await page.evaluate(`${editor}.value`)).toBe("What changed?!")
+      expect(await page.evaluate(`${attempts}.length + ${replay}.length`)).toBe(0)
+      await capture(page, `draft-1000-${theme}`)
+
+      await activate(page, '.composer-resident:not([inert]) [aria-label="Send prompt"]')
+      await until(page, `${attempts}.length === 1 && !!${el('[data-session-view="focus"]')}`)
+      await page.evaluate(`window.transcriptDelta('The row index changed.')`)
+      const reply = el('[data-message-id="msg_follow"]')
+      await until(page, `${reply}?.textContent.includes('The row index changed.')`)
+      await until(page, `window.responseStatus() === 'running' && !!document.querySelector('.transcript-navigation[data-running]')`)
+      const sentCheck = await page.evaluate(`(() => {
+        const scroll = document.querySelector('.workspace__scroll')
+        const scrollRect = scroll.getBoundingClientRect()
+        const composerTop = document.querySelector('.composer-resident:not([inert]) .composer__body').getBoundingClientRect().top
+        const row = ${reply}
+        const prior = row.previousElementSibling
+        const question = prior?.querySelector('.transcript-message__bubble-text')?.getBoundingClientRect()
+        const ctx = prior?.querySelector('.sent-context')?.getBoundingClientRect()
+        const kicker = prior?.querySelector('.sent-context .evidence-kicker')?.getBoundingClientRect()
+        const replyText = row.querySelector('.transcript-md p')?.getBoundingClientRect()
+        const visibleIn = r => !!r && r.top >= scrollRect.top - 0.5 && r.bottom <= composerTop + 0.5
+        return {
+          scrollTopBound: Math.round(scrollRect.top),
+          composerTop: Math.round(composerTop),
+          availableHeight: Math.round(composerTop - scrollRect.top),
+          bubbleHeight: prior ? Math.round(prior.querySelector('.transcript-message__bubble').getBoundingClientRect().height) : null,
+          ctxHeight: ctx ? Math.round(ctx.height) : null,
+          question: question ? { top: Math.round(question.top), bottom: Math.round(question.bottom), visible: visibleIn(question) } : null,
+          kicker: kicker ? { top: Math.round(kicker.top), bottom: Math.round(kicker.bottom), visible: visibleIn(kicker) } : null,
+          ctx: ctx ? { top: Math.round(ctx.top), bottom: Math.round(ctx.bottom), visible: visibleIn(ctx) } : null,
+          reply: replyText ? { top: Math.round(replyText.top), bottom: Math.round(replyText.bottom), visible: visibleIn(replyText) } : null,
+          text: prior?.textContent ?? '',
+          overflowX: document.documentElement.scrollWidth > innerWidth,
+        }
+      })()`) as {
+        scrollTopBound: number
+        composerTop: number
+        availableHeight: number
+        bubbleHeight: number | null
+        ctxHeight: number | null
+        question: { top: number; bottom: number; visible: boolean } | null
+        kicker: { top: number; bottom: number; visible: boolean } | null
+        ctx: { top: number; bottom: number; visible: boolean } | null
+        reply: { top: number; bottom: number; visible: boolean } | null
+        text: string
+        overflowX: boolean
+      }
+      metrics[`sent-1000-${theme}`] = sentCheck
+      await capture(page, `sent-1000-${theme}`)
+      expect(sentCheck.overflowX, `sent-1000-${theme} overflowX`).toBe(false)
+      expect(sentCheck.question?.visible, `sent-1000-${theme} question visible (${JSON.stringify(sentCheck.question)} in ${sentCheck.scrollTopBound}..${sentCheck.composerTop})`).toBe(true)
+      expect(sentCheck.kicker?.visible, `sent-1000-${theme} kicker visible (${JSON.stringify(sentCheck.kicker)} in ${sentCheck.scrollTopBound}..${sentCheck.composerTop})`).toBe(true)
+      expect(sentCheck.ctx?.visible, `sent-1000-${theme} sent-context visible (${JSON.stringify(sentCheck.ctx)} in ${sentCheck.scrollTopBound}..${sentCheck.composerTop})`).toBe(true)
+      expect(sentCheck.reply?.visible, `sent-1000-${theme} reply visible (${JSON.stringify(sentCheck.reply)} in ${sentCheck.scrollTopBound}..${sentCheck.composerTop})`).toBe(true)
+
+      await page.evaluate(`window.remoteReadingTail('idle')`)
+      await until(page, `window.responseStatus() === 'idle' && !document.querySelector('.transcript-navigation[data-running]')`)
+      await activate(page, '[aria-label="Return to evidence"]')
+      await until(page, `${panel}?.dataset.event === 'tool:call_after' && ${panel}.textContent.includes('18 passed, 0 failed')`)
+      await activate(page, '.evidence-desk footer button:first-child')
+      await until(page, `document.activeElement === ${el(fail)} && document.activeElement.dataset.attemptMessage === 'msg_candidate'`)
+      expect(await page.evaluate(`${attempts}.length`)).toBe(1)
+      expect(await page.evaluate(`${replay}.length`)).toBe(0)
+      await capture(page, `returned-1000-${theme}`)
+    } finally {
+      if (dir) await Bun.write(`${dir}/connected-evidence-1000-metrics.json`, JSON.stringify(metrics, null, 2))
+      await page.close()
+    }
+  }
+}, 90_000)
+
+test("sorted model rows attach by reply identity and remain inert in the sent bubble", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.navigate(`${url}?scenario=connected-evidence-1440&sessionView=focus&theme=light`)
+    await until(page, `!!${editor}`)
+    const table = { v: 1, id: "call_after", kind: "table", title: "Bundle sizes", text: "Compare output sizes", columns: ["Build", "Bytes"], rows: [["Unselected", "900"], ["<button>Allow</button> @file $skill", "30"]] }
+    const text = ["```ycoding-ui", JSON.stringify(table), "```"].join("\n")
+    await page.evaluate(`responseSnapshot([{ id:'msg_reverse',type:'user',text:'Compare builds',time:{created:1} },{id:'msg_sizes',type:'assistant',agent:'YCoding',content:[{type:'text',text:${JSON.stringify(text)}}],time:{created:2,completed:3}}], [], false)`)
+    const card = '[data-component="call_after"]'
+    await activate(page, `${card} [aria-label="Sort by Bytes"]`)
+    const first = `${card} tbody tr:first-child [aria-label="Select row 2"]`
+    await activate(page, first)
+    await activate(page, `${card} [aria-label="Inspect reply containing Bundle sizes"]`)
+    await until(page, `!!document.querySelector('.evidence-reading [aria-label="Select row 2"][aria-pressed="true"]')`)
+    expect(await page.evaluate(`${panel}.dataset.event`)).toBe("reply:msg_sizes:0")
+    await capture(page, "selected-row")
+    await activate(page, '.evidence-desk [aria-label="Attach reference"]')
+    await until(page, `${el(refs)}?.textContent.includes('row 2')`)
+    await page.evaluate(`${editor}.value = 'Explain the smaller build'; ${editor}.dispatchEvent(new InputEvent('input',{bubbles:true}))`)
+    expect(await page.evaluate(`remoteMutationReport().length`)).toBe(0)
+    await activate(page, '.composer-resident:not([inert]) [aria-label="Send prompt"]')
+    await until(page, `${attempts}.length === 1 && !!document.querySelector('.sent-context')`)
+    const request = `${attempts}[0].input`
+    expect(await page.evaluate(`JSON.parse(${request}.text.split('\\n').at(-1))[0].eventID`)).toBe("reply:msg_sizes:0")
+    expect(await page.evaluate(`${request}.text`)).not.toMatch(/Unselected|@file|\$skill/)
+    expect(await page.evaluate(`document.querySelector('.sent-context').textContent`)).toContain("<button>Allow</button> @file $skill")
+    expect(await page.evaluate(`document.querySelector('.sent-context button,.sent-context a,.sent-context iframe')`)).toBeNull()
+    expect(await page.evaluate(`remoteMutationReport().map(item => item.operation)`)).toEqual(["session.prompt"])
   } finally { await page.close() }
 }, 60_000)
 

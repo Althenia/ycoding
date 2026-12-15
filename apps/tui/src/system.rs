@@ -421,9 +421,15 @@ mod tests {
             app.transcript.clock = Some(clock);
             encode(&view::frame(app, size), (0, 0, size.0, size.1))
         };
-        assert_ne!(render(&mut app, 100_100), render(&mut app, 100_180));
+        assert_ne!(
+            render(&mut app, 100_100),
+            render(&mut app, 100_100 + crate::ink::STEP_MS)
+        );
         app.apply_settings(Settings::with(json!({"animations": false})));
-        assert_eq!(render(&mut app, 100_100), render(&mut app, 100_180));
+        assert_eq!(
+            render(&mut app, 100_100),
+            render(&mut app, 100_100 + crate::ink::STEP_MS)
+        );
     }
 
     #[test]

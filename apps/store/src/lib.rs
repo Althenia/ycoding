@@ -31,7 +31,7 @@ pub use engine::{
     AnalyticsPrivacyFence, Client, DIAGNOSTIC_MESSAGE_OWNER_KEY, IndexCursor, IndexEntry,
     IndexOrder, IndexQuery, ObserverCounts, Options, ProjectionObservation, ReadStatement,
     ReadUsage, Receipt, ShutdownObservation, Snapshot, SnapshotStatement, StorageMetrics, Store,
-    Versions, WeakClient, Write,
+    Versions, WeakClient, Write, WritePriority, with_write_priority,
 };
 pub use error::Error;
 pub use key::{KeyPart, tuple_key};

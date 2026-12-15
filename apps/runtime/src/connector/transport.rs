@@ -1,6 +1,7 @@
 use super::{ConnectionFailure, Control, Credentials, Error, Intent, Peer, State, lock, quota};
 use crate::dispatch::{
-    CompletionReceivers, ReadFailure, availability_read_deadline, run_read, spawn_read_stream,
+    ReadFailure, SlotPermit, WriteSlots, availability_read_deadline, completion_channels,
+    normal_response_headroom, operation_priority, run_mutation, run_read, spawn_read_stream,
 };
 use crate::{Bulk, Dispatcher, Environment, Settled, ids, wire_trace::Trace};
 use axum::http::header::AUTHORIZATION;
@@ -14,7 +15,7 @@ use std::{
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
-use ycoding_core::exec::{CancellationToken, DispatchError, TaskError, TaskHandle};
+use ycoding_core::exec::{CancellationToken, TaskError, TaskHandle};
 use ycoding_core::ycoding_store::analytics::operations::{self, Metric, Outcome};
 use ycoding_core::{
     event_feed::{Payload, Scope, Subscriber},
@@ -139,7 +140,7 @@ async fn supervise(
     let mut tasks = DispatchTasks {
         jobs: Vec::new(),
         read_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
-        write_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
+        write_slots: WriteSlots::new(),
         lanes: BTreeMap::new(),
         pacing: Pacing {
             quota: quota::Quota::default(),
@@ -518,7 +519,7 @@ impl Pacing {
 struct DispatchTasks {
     jobs: Vec<TaskHandle<()>>,
     read_slots: Arc<Semaphore>,
-    write_slots: Arc<Semaphore>,
+    write_slots: WriteSlots,
     lanes: BTreeMap<String, Weak<Mutex<()>>>,
     pacing: Pacing,
 }
@@ -556,6 +557,7 @@ struct Driver {
     started: Instant,
     work: BTreeMap<String, Work>,
     responses: VecDeque<Response>,
+    response_turns: ycoding_protocol::connection::RequestTurns,
     transfers: VecDeque<Transfer>,
     active_transfers: BTreeMap<String, (String, usize)>,
     next_transfer: u64,
@@ -868,6 +870,7 @@ async fn connect(
         started: Instant::now(),
         work: BTreeMap::new(),
         responses: VecDeque::new(),
+        response_turns: ycoding_protocol::connection::RequestTurns::default(),
         transfers: VecDeque::new(),
         active_transfers: BTreeMap::new(),
         next_transfer: 1,
@@ -899,11 +902,8 @@ async fn connect(
         .map_err(|_| Error::Transport)?;
     let mut usage_published = core.usage_published.as_ref().map(watch::Sender::subscribe);
     driver.machine.start(0).map_err(|_| Error::Incompatible)?;
-    let (read_completions, reads) =
-        async_channel::bounded::<(Done, Option<Settled>)>(limits::PENDING_REQUESTS as usize);
-    let (write_completions, writes) =
-        async_channel::bounded::<(Done, Option<Settled>)>(limits::PENDING_REQUESTS as usize);
-    let mut results = CompletionReceivers::new(reads, writes);
+    let (completions, mut results) =
+        completion_channels::<(Done, Option<Settled>)>(limits::PENDING_REQUESTS as usize);
     let mut next_quota_refresh: Option<Instant> = None;
     let mut invalidation_pending = false;
     let mut shell_invalidation = None;
@@ -1396,12 +1396,26 @@ async fn connect(
                                 // peer fault. Refuse only this request; it never started.
                                 let mutation =
                                     descriptor.mutation == v5::MutationClass::Mutation as i32;
-                                let (slots, completed) = if mutation {
-                                    (&tasks.write_slots, &write_completions)
+                                let (permit, completed) = if mutation {
+                                    (
+                                        tasks
+                                            .write_slots
+                                            .acquire(&descriptor.diagnostic_name)
+                                            .map(SlotPermit::Write),
+                                        completions
+                                            .for_operation(true, &descriptor.diagnostic_name),
+                                    )
                                 } else {
-                                    (&tasks.read_slots, &read_completions)
+                                    (
+                                        tasks
+                                            .read_slots
+                                            .try_acquire_owned(1)
+                                            .ok()
+                                            .map(SlotPermit::Read),
+                                        completions.read(),
+                                    )
                                 };
-                                let Ok(permit) = slots.try_acquire_owned(1) else {
+                                let Some(permit) = permit else {
                                     tracing::warn!(
                                         operation = %descriptor.diagnostic_name,
                                         "remote request refused because handler capacity is full"
@@ -1452,31 +1466,15 @@ async fn connect(
                                         .and_then(Weak::upgrade)
                                         .unwrap_or_else(|| Arc::new(Mutex::new(())));
                                     tasks.lanes.insert(key, Arc::downgrade(&lock));
-                                    Some(lock)
+                                    Some(reserve_lane(lock.lock_owned()))
                                 } else {
                                     None
                                 };
                                 let job = async move {
-                                    let _permit = permit;
-                                    let _lane = match &lane {
-                                        Some(lane) => {
-                                            let cancelled =
-                                                std::pin::pin!(cancellation.cancelled());
-                                            let locked = std::pin::pin!(lane.lock());
-                                            match futures_util::future::select(cancelled, locked)
-                                                .await
-                                            {
-                                                futures_util::future::Either::Left(_) => return,
-                                                futures_util::future::Either::Right((guard, _)) => {
-                                                    Some(guard)
-                                                }
-                                            }
-                                        }
-                                        None => None,
-                                    };
                                     if cancellation.is_cancelled()
                                         || !control.current(intent.generation)
                                     {
+                                        drop(permit);
                                         return;
                                     }
                                     let invoke = dispatcher.invoke_remote(
@@ -1492,64 +1490,54 @@ async fn connect(
                                         let invoke = std::pin::pin!(invoke);
                                         match futures_util::future::select(cancelled, invoke).await
                                         {
-                                            futures_util::future::Either::Left(_) => return,
+                                            futures_util::future::Either::Left(_) => {
+                                                drop(permit);
+                                                return;
+                                            }
                                             futures_util::future::Either::Right((settled, _)) => {
                                                 settled
                                             }
                                         }
                                     };
+                                    drop(permit);
                                     let _ = completed.send((Done::Request(id), settled)).await;
                                 };
-                                let spawned = if mutation {
-                                    try_spawn_work(job)
-                                } else {
-                                    Ok(spawn_read(
-                                        job,
-                                        settings.read_bound,
-                                        descriptor.clone(),
-                                        request_id.clone(),
-                                        refusals,
-                                    ))
-                                };
-                                let job = match spawned {
-                                    Ok(job) => job,
-                                    Err(error) => {
-                                        tracing::warn!(
-                                            operation = %descriptor.diagnostic_name,
-                                            ?error,
-                                            "remote request refused because the core pool cannot accept it"
-                                        );
-                                        if let Some(trace) = trace {
-                                            trace.abandoned(
-                                                "remote",
-                                                &driver.epoch,
-                                                &request_id,
-                                                "refused",
-                                            );
+                                let id_for_failure = request_id.clone();
+                                let queued = cancel.clone();
+                                let descriptor = descriptor.clone();
+                                let bound = settings.read_bound;
+                                let deadline =
+                                    availability_read_deadline(&descriptor.diagnostic_name);
+                                let session_key =
+                                    ycoding_protocol::connection::mutation_lane(&scope)
+                                        .map(str::to_owned);
+                                let job = ycoding_core::exec::spawn_local(async move {
+                                    let _lane = if let Some(lane) = lane {
+                                        let cancelled = std::pin::pin!(queued.cancelled());
+                                        let locked = std::pin::pin!(lane);
+                                        match futures_util::future::select(cancelled, locked).await
+                                        {
+                                            futures_util::future::Either::Left(_) => return,
+                                            futures_util::future::Either::Right((guard, _)) => {
+                                                Some(guard)
+                                            }
                                         }
-                                        driver.forget_deferred(&request_id);
-                                        driver.queue_result(v5::Result {
-                                            request_id,
-                                            operation_id: descriptor.operation_id,
-                                            settlement: descriptor.settlement,
-                                            outcome: Some(v5::result::Outcome::Error(
-                                                crate::Failure::Unavailable(
-                                                    match error {
-                                                        DispatchError::Full => {
-                                                            "remote request capacity is full"
-                                                        }
-                                                        DispatchError::Closed => {
-                                                            "remote request worker is unavailable"
-                                                        }
-                                                    }
-                                                    .into(),
-                                                )
-                                                .payload(descriptor),
-                                            )),
-                                        });
-                                        continue;
+                                    } else {
+                                        None
+                                    };
+                                    if !queued.is_cancelled() {
+                                        run_request(
+                                            session_key.as_deref(),
+                                            job,
+                                            bound,
+                                            deadline,
+                                            descriptor,
+                                            id_for_failure,
+                                            refusals,
+                                        )
+                                        .await;
                                     }
-                                };
+                                });
                                 driver.work.insert(
                                     request_id,
                                     Work {
@@ -1581,7 +1569,7 @@ async fn connect(
                                             let connection_id = driver.epoch.clone();
                                             let environment = environment.clone();
                                             let dispatcher = dispatcher.clone();
-                                            let completed = read_completions.clone();
+                                            let completed = completions.read().clone();
                                             let control = control.clone();
                                             let bound = settings.read_bound;
                                             tasks.jobs.push(ycoding_core::exec::spawn_local(
@@ -1679,6 +1667,7 @@ fn mutation_lane_key(scope: &v5::Scope, operation: u32) -> Option<String> {
     match &scope.target {
         Some(v5::scope::Target::Session(id)) => Some(format!("session:{id}")),
         Some(v5::scope::Target::Form(id)) => Some(format!("form:{id}")),
+        Some(v5::scope::Target::GlobalForm(_)) => Some("global-form".into()),
         Some(v5::scope::Target::Workspace(id)) => Some(format!("workspace:{id}")),
         Some(v5::scope::Target::Machine(_)) => Some(format!("machine:{operation}")),
         Some(v5::scope::Target::Global(_)) => Some(format!("global:{operation}")),
@@ -1784,69 +1773,77 @@ fn pump_outgoing(
     Ok(true)
 }
 
-fn try_spawn_work<F>(future: F) -> Result<TaskHandle<F::Output>, DispatchError>
-where
-    F: std::future::Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    match ycoding_core::exec::CorePool::global() {
-        Some(pool) => pool.try_spawn_round_robin(future),
-        None => Ok(ycoding_core::exec::spawn(future)),
+fn reserve_lane<F: Future>(wait: F) -> impl Future<Output = F::Output> {
+    let mut wait = Box::pin(wait);
+    let guard = wait.as_mut().now_or_never();
+    async move {
+        match guard {
+            Some(guard) => guard,
+            None => wait.await,
+        }
     }
 }
 
-/// Runs a read-only relay request on the healthiest responsive core. When no core can serve it within `bound`
-/// the request settles with a typed unavailable failure instead of waiting on a wedged or full queue; the
-/// connection and every other request are unaffected. Without an installed pool the task stays on this thread.
-fn spawn_read<F>(
+async fn run_request<F>(
+    session: Option<&str>,
     future: F,
     bound: Duration,
+    deadline: Option<Instant>,
     descriptor: v5::OperationDescriptor,
     request_id: String,
     completed: async_channel::Sender<(Done, Option<Settled>)>,
-) -> TaskHandle<()>
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
+) where
+    F: Future<Output = ()> + Send + 'static,
 {
-    let pool = ycoding_core::exec::CorePool::global();
-    let deadline = availability_read_deadline(&descriptor.diagnostic_name);
-    ycoding_core::exec::spawn_local(async move {
-        let Err(error) = run_read(pool, None, bound, deadline, future).await else {
-            return;
-        };
-        tracing::warn!(
-            operation = %descriptor.diagnostic_name,
-            ?error,
-            "remote read did not complete"
-        );
-        let message = match error {
-            ReadFailure::Worker(TaskError::Overloaded) => crate::wire_trace::REMOTE_OVERLOAD,
-            ReadFailure::Worker(TaskError::Cancelled | TaskError::Panicked) => {
-                "remote request worker is unavailable"
-            }
-            ReadFailure::Deadline => crate::wire_trace::READ_TIMEOUT,
-        };
-        let failure = if descriptor
-            .error_types
-            .contains(&v5::ConnectorError::full_name())
-        {
-            crate::Failure::Connector {
-                code: v5::ConnectorErrorCode::InternalError as i32,
-                message,
-            }
-        } else {
-            crate::Failure::Unavailable(message.into())
-        };
-        let settled = Settled::Result(v5::Result {
-            request_id: request_id.clone(),
-            operation_id: descriptor.operation_id,
-            settlement: descriptor.settlement,
-            outcome: Some(v5::result::Outcome::Error(failure.payload(&descriptor))),
-        });
-        let _ = completed
-            .send((Done::Request(request_id), Some(settled)))
-            .await;
-    })
+    let result = if descriptor.mutation == v5::MutationClass::Mutation as i32 {
+        run_mutation(session, &descriptor.diagnostic_name, future)
+            .await
+            .map_err(ReadFailure::Worker)
+    } else {
+        run_read(
+            ycoding_core::exec::CorePool::global(),
+            None,
+            bound,
+            deadline,
+            future,
+        )
+        .await
+    };
+    let Err(error) = result else {
+        return;
+    };
+    tracing::warn!(
+        operation = %descriptor.diagnostic_name,
+        ?error,
+        "remote request did not complete"
+    );
+    let message = match error {
+        ReadFailure::Worker(TaskError::Overloaded) => crate::wire_trace::REMOTE_OVERLOAD,
+        ReadFailure::Worker(TaskError::Cancelled | TaskError::Panicked) => {
+            "remote request worker is unavailable"
+        }
+        ReadFailure::Deadline => crate::wire_trace::READ_TIMEOUT,
+    };
+    let failure = if descriptor
+        .error_types
+        .contains(&v5::ConnectorError::full_name())
+    {
+        crate::Failure::Connector {
+            code: v5::ConnectorErrorCode::InternalError as i32,
+            message,
+        }
+    } else {
+        crate::Failure::Unavailable(message.into())
+    };
+    let settled = Settled::Result(v5::Result {
+        request_id: request_id.clone(),
+        operation_id: descriptor.operation_id,
+        settlement: descriptor.settlement,
+        outcome: Some(v5::result::Outcome::Error(failure.payload(&descriptor))),
+    });
+    let _ = completed
+        .send((Done::Request(request_id), Some(settled)))
+        .await;
 }
 
 fn renewal_delay(expires_at: i64, now: i64) -> Duration {
@@ -1927,19 +1924,53 @@ impl Driver {
     }
 
     fn feed_responses(&mut self, dispatcher: &Dispatcher) -> Result<(), Error> {
-        for _ in 0..self.responses.len() {
-            let mut response = self.responses.pop_front().unwrap();
+        let mut skipped = 0usize;
+        while skipped < self.responses.len() {
+            let mut best = None;
+            for index in 0..(self.responses.len() - skipped) {
+                let priority = dispatcher
+                    .descriptor(self.responses[index].result.operation_id)
+                    .map(|descriptor| {
+                        ycoding_protocol::connection::request_priority(&descriptor.diagnostic_name)
+                    })
+                    .unwrap_or(ycoding_protocol::connection::RequestPriority::Ordinary);
+                let rank = self.response_turns.rank(priority);
+                if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+                    best = Some((rank, index));
+                }
+            }
+            let Some((_, index)) = best else {
+                break;
+            };
+            let mut response = self.responses.remove(index).unwrap();
+            let priority = dispatcher
+                .descriptor(response.result.operation_id)
+                .map(|descriptor| {
+                    ycoding_protocol::connection::request_priority(&descriptor.diagnostic_name)
+                })
+                .unwrap_or(ycoding_protocol::connection::RequestPriority::Ordinary);
             let mut replaced = false;
             loop {
                 let reserved = self.reserve(
                     v5::LedgerClass::Normal,
                     v5::frame::Body::Result(response.result.clone()),
                 );
+                let headroom = normal_response_headroom(priority);
+                if self
+                    .machine
+                    .can_fit_normal_result(&response.result, reserved)
+                    && !self.machine.has_normal_headroom(reserved, headroom)
+                {
+                    self.responses.push_back(response);
+                    skipped += 1;
+                    break;
+                }
                 match self
                     .machine
                     .respond(response.result.clone(), reserved, self.now())
                 {
                     Ok(()) => {
+                        self.response_turns.record(priority);
                         if let Some(bulk) = response.bulk {
                             self.push_transfer(bulk)?;
                         }
@@ -1955,6 +1986,7 @@ impl Driver {
                             .can_fit_normal_result(&response.result, reserved) =>
                     {
                         self.responses.push_back(response);
+                        skipped += 1;
                         break;
                     }
                     Err(ProtocolError::Limit) if !replaced => {
@@ -2265,10 +2297,18 @@ impl Driver {
                 )
             };
             let ending = matches!(body, v5::frame::Body::BulkEnd(_));
-            match self
-                .machine
-                .enqueue(body.clone(), self.reserve(ledger, body), self.now())
-            {
+            let reserved = self.reserve(ledger, body.clone());
+            if ledger == v5::LedgerClass::Normal {
+                let priority = operation_priority(self.transfers[position].bulk.operation_id);
+                if !self
+                    .machine
+                    .has_normal_headroom(reserved, normal_response_headroom(priority))
+                {
+                    position += 1;
+                    continue;
+                }
+            }
+            match self.machine.enqueue(body, reserved, self.now()) {
                 Ok(()) if ending => {
                     self.transfers.remove(position);
                 }
@@ -2371,12 +2411,34 @@ mod tests {
     }
 
     #[test]
+    fn critical_writes_reserve_remote_lane_before_workers_poll_and_skip_cancelled_waiters() {
+        let lane = Arc::new(Mutex::new(()));
+        let model = reserve_lane(lane.clone().lock_owned());
+        let cancelled = reserve_lane(lane.clone().lock_owned());
+        let mut send = Box::pin(reserve_lane(lane.clone().lock_owned()));
+        let mut interrupt = Box::pin(reserve_lane(lane.clone().lock_owned()));
+        assert!(interrupt.as_mut().now_or_never().is_none());
+        assert!(send.as_mut().now_or_never().is_none());
+        drop(cancelled);
+        let selected = model.now_or_never().unwrap();
+        assert!(send.as_mut().now_or_never().is_none());
+        drop(selected);
+        assert!(interrupt.as_mut().now_or_never().is_none());
+        drop(send.now_or_never().unwrap());
+        drop(interrupt.now_or_never().unwrap());
+        assert!(lane.try_lock().is_some());
+    }
+
+    #[test]
     fn mutation_lane_key_isolates_sessions_without_collapsing_global_or_location() {
         let session = v5::Scope {
             target: Some(v5::scope::Target::Session("ses_1".into())),
         };
         let form = v5::Scope {
             target: Some(v5::scope::Target::Form("frm_1".into())),
+        };
+        let global_form = v5::Scope {
+            target: Some(v5::scope::Target::GlobalForm(v5::GlobalFormScope::default())),
         };
         let workspace = v5::Scope {
             target: Some(v5::scope::Target::Workspace("ws_1".into())),
@@ -2392,6 +2454,10 @@ mod tests {
             Some("session:ses_1")
         );
         assert_eq!(mutation_lane_key(&form, 1).as_deref(), Some("form:frm_1"));
+        assert_eq!(
+            mutation_lane_key(&global_form, 1).as_deref(),
+            Some("global-form")
+        );
         assert_eq!(
             mutation_lane_key(&workspace, 1).as_deref(),
             Some("workspace:ws_1")

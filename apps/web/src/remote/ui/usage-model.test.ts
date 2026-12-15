@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { breakdownRowNote, compactUsageTotal, reportNeedsNewerConnector, unsupportedReportMessage, dailySpend, donutGeometry, matchingQuotaForecast, modelIdentity, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, reportKey, reportCostText, reportIdentity, reportLabel, spendCostText, spendMetrics, tooltipPosition, tokenFigure, usageBounds, usageCoverage, settleUsageSection, usageReportInputs, usageStatsInputs, usageScopeLabel, visibleProviders, type UsageProvider } from "./usage-model"
+import { breakdownRowNote, compactUsageTotal, reportNeedsNewerConnector, unsupportedReportMessage, dailySpend, dayCostText, donutGeometry, matchingQuotaForecast, modelIdentity, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, reportKey, reportCostText, reportIdentity, reportLabel, spendCostText, spendMetrics, tooltipPosition, tokenFigure, usageBounds, usageCoverage, settleUsageSection, usageReportInputs, usageStatsInputs, usageScopeLabel, visibleProviders, type UsageProvider } from "./usage-model"
 
 const tokens = { input: 900, output: 100, reasoning: 20, cache: { read: 300, write: 40 } }
 const row = (label: string, cost?: number, costProvenance?: "recorded" | "current_catalog") => ({
@@ -254,8 +254,12 @@ test("report, daily and summary costs qualify unpriced requests independently of
   expect(reportCostText({})).toBe("")
   const days = dailySpend({ group: "day", rows: [{ ...row("2026-10-15"), costCoverage: { pricedRequests: 0, unpricedRequests: 3 } }], rowCount: 1, total: row("total") }, Date.UTC(2026, 9, 15))
   expect(spendCostText(days.at(-1)!)).toBe("$0.00 · incomplete")
+  expect(dayCostText(days.at(-1)!)).toBe("$0.00 · incomplete")
   expect(spendCostText(spendMetrics(days))).toBe("$0.00 · incomplete")
   expect(spendCostText(days.at(-2)!)).toBe("No retained requests")
+  expect(dayCostText(days.at(-2)!)).toBe("")
+  const freeDays = dailySpend({ group: "day", rows: [{ ...row("2026-10-15", 0, "recorded"), costCoverage: { pricedRequests: 1, unpricedRequests: 0 } }], rowCount: 1, total: row("total") }, Date.UTC(2026, 9, 15))
+  expect(dayCostText(freeDays.at(-1)!)).toBe("$0.00")
 })
 
 test("chart detail stays beside its anchor but inside both card and viewport", () => {

@@ -18,6 +18,10 @@ Keep keyboard focus and the visible action anchored during Home refreshes. A nat
 
 ### Connected evidence and native composition
 
+Keep one `EvidenceContext.Provider` around the selected workspace, including the resident composer. Board and Timeline use the owning message as well as the event ID when returning to an attempt. A command preview can identify a displayed subject but never a prior success. Timeline history uses `historyKey` for both endpoints and the inspected event, excludes gates and rechecks the selected range before opening evidence.
+
+`evidence-model.ts` validates a selected output line, file and diff side, or source rows against the same event. `NativeCard` scopes model IDs to the owning reply part; local calculations and model IDs are not tool results. Keep row indexes in source order coordinates, not filtered positions. Rebuild the selected excerpt from current evidence before sending. An existing reference must be removed before replacing its selection. Return to evidence reopens the frozen comparison without resubmitting it.
+
 `src/remote/ui/reading-room.tsx` owns the selected Session's Board exploration, Timeline history and evidence context. `evidence-model.ts` joins a Timeline event to its exact message and tool call, with captured files attributed to the message only. The Board's terminal rows open that attempt in Focus. Locate in Timeline keeps the same event. Use shared `commandPreview` for display only. Compare prior success requires an earlier matching full command and working directory with a confirmed zero exit. Attach both adds removable references, not text or a pending prompt. Explicit Send checks the resident revisions again with `evidencePrompt` before sending through the existing composer. The client does not replay the command. Stale items remain visible for removal.
 
 `src/remote/view-model.ts` separates only the complete terminal [recorded context](../../specs/session.md#connected-context) from a user prompt for display. Render labels and excerpts as untrusted text, not Markdown. Keep the original for delivery, copy, edit, retry and revision checks. Check the sent bubble and previews with `bun test --cwd apps/web ./src/remote/ui/conversation-folio.test.tsx ./src/remote/ui/evidence-model.test.ts`.
@@ -76,6 +80,8 @@ Use `productionTimers: true` with `transportFixture` to exercise the Web factory
 Prompt, command and skill submissions stay accepted while offline, reconnecting or loading placement: the composer releases its draft immediately into an optimistic user bubble with the animated `.delivery-status__dots` receipt, queues the send under its stable idempotent `messageID`, reconciles against reloaded snapshot and pending state on reconnect, and retries automatically with bounded backoff without rendering red send-error strips or error toasts.
 
 A refused or unconfirmed model switch is not an idempotent admission. Only transient switch failures retry automatically. Keep its submitted prompt or command and attachments on hold without automatic replay, including across reconnects, until the user explicitly retries or discards it. Check `test/remote-session-send.test.ts` and `src/remote/ui/conversation-folio.test.tsx`.
+
+For a prompt with reviewed evidence, the composer passes a local revision check to `sendPrompt`, never a wire field. Check it again before preparation and dispatch. Hold failed or uncertain admissions for explicit recovery, retaining their original input ID and showing the observed reason. Reconnect may reconcile an admission, not replay the ask. An explicit retry must still match the original source. Check `src/remote/store.test.ts` and `src/remote/ui/conversation-folio.test.tsx`.
 
 Reopen, close, offline hold/wake and same-device reconnect transitions batch state updates atomically and retain last-confirmed rail, carousel, catalog, team, todo, workspace, MCP App, interaction and captured-change state while revalidating in the background.
 

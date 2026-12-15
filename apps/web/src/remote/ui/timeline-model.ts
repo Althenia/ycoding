@@ -50,9 +50,10 @@ export function historyMatches(nodes: readonly TimelineNode[], range: TimelineRa
   const keys = nodes.map(historyKey)
   const from = keys.indexOf(range.from)
   const through = keys.indexOf(range.through)
-  if (from < 0 || through < 0) return { events: [], error: "Range unavailable. Choose another endpoint or return to live." }
+  if (from < 0 || through < 0 || nodes[from]?.kind === "gate" || nodes[through]?.kind === "gate") return { events: [], error: "Range unavailable. Choose another endpoint or return to live." }
   if (from > through) return { events: [], error: "Choose a start at or before the end." }
-  if (new Set(nodes.map(node => node.id)).size !== nodes.length) return { events: [], error: "Duplicate event IDs. History cannot identify a single record." }
+  const endpoints = new Set([nodes[from]!.id, nodes[through]!.id])
+  if (new Set(keys).size !== nodes.length || nodes.some((node, index) => (index < from || index > through) && endpoints.has(node.id))) return { events: [], error: "Duplicate event IDs. History cannot identify a single record." }
   const events = nodes.slice(from, through + 1).filter(node => {
     if (node.kind === "gate") return false
     if (range.filter === "failed") return node.state === "failed"
@@ -74,7 +75,12 @@ export type SwimlaneInput = {
 type ToolPart = Extract<AssistantPart, { kind: "tool" }>
 type Raw = Omit<TimelineNode, "column" | "at" | "unitID"> & { readonly time?: number; readonly child?: string }
 
-const toneState = (tone: ReturnType<typeof toolTone>): LaneState => tone === "success" ? "done" : tone === "running" ? "running" : "failed"
+function toolState(part: ToolPart): LaneState {
+  if (part.status === "unknown") return "interrupted"
+  if (part.status === "completed" && /^(shell|bash)$/i.test(part.name) && part.structured?.status === "running") return "running"
+  const tone = toolTone(part)
+  return tone === "success" ? "done" : tone === "running" ? "running" : "failed"
+}
 const taskState = (state: string | undefined, fallback: LaneState): LaneState =>
   state === "running" || state === "queued" || state === "starting" ? "running" : state === "waiting" ? "waiting" : state === "completed" ? "done" : state === "failed" || state === "lost" || state === "cancelled" ? "failed" : fallback
 const childOf = (part: ToolPart) => part.name.toLowerCase() === "subagent" && typeof part.structured?.sessionID === "string" ? part.structured.sessionID : undefined
@@ -144,10 +150,10 @@ function rawEvents(input: SwimlaneInput, messages: readonly RemoteMessageView[],
         const label = toolAction(part)
         const outcome = /^(shell|bash)$/i.test(part.name) ? shellOutcome(duration, output?.exit, output?.timeout === true, output?.memoryLimit === true) : undefined
         const time = part.started ?? part.ran
-        return [{ id: `tool:${part.callID}`, kind: "tool", label, check: outcome !== undefined && label === "Run tests", summary: outcome?.summary ?? duration ?? "", state: outcome?.failed ? "failed" : toneState(toolTone(part)), messageID: message.id, ...(time === undefined ? {} : { time }) }]
+        return [{ id: `tool:${part.callID}`, kind: "tool", label, check: outcome !== undefined && label === "Run tests", summary: outcome?.summary ?? duration ?? "", state: outcome?.failed ? "failed" : toolState(part), messageID: message.id, ...(time === undefined ? {} : { time }) }]
       }
       const task = input.tasks.find((entry) => entry.sessionID === child)
-      const state = taskState(task?.state, toneState(toolTone(part)))
+      const state = taskState(task?.state, toolState(part))
       const agent = task?.agent ?? field(part, "agent") ?? "subagent"
       const description = task?.description ?? field(part, "description")
       const fork: Raw = { id: `fork:${part.callID}`, kind: "fork", label: `Delegated to ${agent}`, ...(description === undefined ? {} : { summary: description }), state, messageID: message.id, sessionID: child, child, time: part.started ?? message.created }
@@ -196,10 +202,13 @@ export function swimlanes(input: SwimlaneInput): Swimlanes {
           ]
         : [fork]
     })
-    let time = 0
+    let time = unit.started ?? 0
     const ordered = [...attached, ...rawEvents(input, messages, unit.status === "running")].map((event) => {
-      time = event.time ?? time
-      return { event, time }
+      const message = event.messageID ? byID.get(event.messageID) : undefined
+      const start = message && "created" in message ? message.created : undefined
+      const order = event.time ?? Math.max(start ?? time, time)
+      if (event.kind !== "merge") time = order
+      return { event, time: order }
     }).toSorted((left, right) => left.time - right.time)
     const gates = unit === newest ? input.gates.map((gate): Raw => ({ id: `gate:${gate.key}`, kind: "gate", label: gate.title, state: "waiting", gateKey: gate.key, ...(gate.sessionID === undefined ? {} : { sessionID: gate.sessionID, child: gate.sessionID }) })) : []
     const prompt: Raw = {

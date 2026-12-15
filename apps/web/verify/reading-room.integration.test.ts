@@ -109,6 +109,36 @@ test("Timeline selection updates Inspector evidence, opens the exact Focus turn 
     await click(page, '.swimlanes__card[data-kind="artifact"]')
     await until(page, `document.querySelector('#reader-changes')?.innerText.includes('exit 0') && !!document.querySelector('#reader-changes .file-change-card__line--added')`, "selected diff and checks")
     await centered(page)
+    const cardClear1600 = await page.evaluate(`(() => {
+      const inspector = document.querySelector('#reader-changes').getBoundingClientRect()
+      const card = document.querySelector('.swimlanes__card[data-kind="artifact"]')
+      const cardRect = card.getBoundingClientRect()
+      const cardHit = document.elementFromPoint(cardRect.left + cardRect.width / 2, cardRect.top + cardRect.height / 2)
+      return {
+        inspectorLeft: Math.round(inspector.left),
+        cardRight: Math.round(cardRect.right),
+        cardClear: cardRect.right <= inspector.left + 0.5,
+        cardHit: !!cardHit && card.contains(cardHit),
+      }
+    })()`)
+    expect(cardClear1600).toMatchObject({ cardClear: true, cardHit: true })
+    await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop = 0`)
+    await settle(page)
+    const headClear1600 = await page.evaluate(`(() => {
+      const inspector = document.querySelector('#reader-changes').getBoundingClientRect()
+      const head = document.querySelector('.timeline-view__head h2').getBoundingClientRect()
+      const follow = document.querySelector('.timeline-view__head button')
+      const followRect = follow.getBoundingClientRect()
+      const followHit = document.elementFromPoint(followRect.left + followRect.width / 2, followRect.top + followRect.height / 2)
+      return {
+        inspectorLeft: Math.round(inspector.left),
+        headRight: Math.round(head.right),
+        followRight: Math.round(followRect.right),
+        followClear: followRect.right <= inspector.left + 0.5,
+        followHit: !!followHit && follow.contains(followHit),
+      }
+    })()`)
+    expect(headClear1600).toMatchObject({ followClear: true, followHit: true })
     await click(page, '[data-sheet-id="event:prompt:msg_twice"]')
     await until(page, `!document.querySelector('#reader-changes .file-change-card') && !document.querySelector('#reader-changes .reader-evidence__events')`, "no evidence from another unit")
     await click(page, '.swimlanes__card[data-kind="artifact"]')
@@ -116,6 +146,103 @@ test("Timeline selection updates Inspector evidence, opens the exact Focus turn 
     await until(page, `!!document.querySelector('.conversation-pane[data-session-view="focus"] [data-message-id="msg_sorted"]') && !document.querySelector('#reader-changes')`, "Focus anchor")
     await page.pressEscape()
     await until(page, `document.activeElement?.dataset.sheetId === 'event:artifact:msg_sorted:0'`, "original Timeline event")
+  } finally { await page.close() }
+}, 30_000)
+
+test("1000×600: Timeline right Inspector narrows to 320px, clears headings/controls/cards, and Escape restores focus on evidence close", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.setViewport(1000, 600)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=reading-room-1440&sessionView=timeline&details=folded&theme=dark`)
+    await until(page, `!!document.querySelector('.conversation-pane[data-session-view="timeline"] .swimlanes__card')`, "timeline cards")
+    await click(page, '[aria-controls="reader-changes"]')
+    await until(page, `!!document.querySelector('#reader-changes .reader-evidence')`, "timeline inspector")
+    await settle(page)
+    await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop = 0`)
+    await settle(page)
+    const geometry = await page.evaluate(`(() => {
+      const inspector = document.querySelector('#reader-changes').getBoundingClientRect()
+      const heading = document.querySelector('.timeline-view__head h2').getBoundingClientRect()
+      const follow = document.querySelector('.timeline-view__head button')
+      const followRect = follow.getBoundingClientRect()
+      const followHit = document.elementFromPoint(followRect.left + followRect.width / 2, followRect.top + followRect.height / 2)
+      const historyBtn = document.querySelector('.timeline-history__actions button')
+      const historyRect = historyBtn?.getBoundingClientRect()
+      const historyHit = historyRect ? document.elementFromPoint(historyRect.left + historyRect.width / 2, historyRect.top + historyRect.height / 2) : null
+      const scroll = document.querySelector('.workspace__scroll').getBoundingClientRect()
+      const composerTop = document.querySelector('.composer-resident:not([inert]) .composer__body').getBoundingClientRect().top
+      const cards = [...document.querySelectorAll('.swimlanes__card')].map(card => {
+        const r = card.getBoundingClientRect()
+        const visible = r.top >= scroll.top && r.bottom <= composerTop
+        const hit = visible ? document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) : null
+        return {
+          title: card.textContent?.trim().slice(0, 40),
+          right: Math.round(r.right),
+          visible,
+          clear: r.right <= inspector.left + 0.5,
+          hitTestable: !visible || (!!hit && card.contains(hit)),
+        }
+      })
+      return {
+        inspectorWidth: Math.round(inspector.width),
+        inspectorLeft: Math.round(inspector.left),
+        headingRight: Math.round(heading.right),
+        headingClear: heading.right <= inspector.left + 0.5,
+        followRight: Math.round(followRect.right),
+        followClear: followRect.right <= inspector.left + 0.5,
+        followHit: !!followHit && follow.contains(followHit),
+        historyRight: historyRect ? Math.round(historyRect.right) : null,
+        historyClear: !historyRect || historyRect.right <= inspector.left + 0.5,
+        historyHit: !historyRect || (!!historyHit && historyBtn.contains(historyHit)),
+        allCardsClear: cards.every(c => c.clear),
+        visibleCardsHit: cards.filter(c => c.visible).length > 0 && cards.every(c => c.hitTestable),
+        scrollY: window.scrollY,
+        overflowX: document.documentElement.scrollWidth > innerWidth,
+        cards: cards.slice(0, 4),
+      }
+    })()`) as {
+      inspectorWidth: number
+      inspectorLeft: number
+      headingRight: number
+      headingClear: boolean
+      followRight: number
+      followClear: boolean
+      followHit: boolean
+      historyRight: number | null
+      historyClear: boolean
+      historyHit: boolean
+      allCardsClear: boolean
+      visibleCardsHit: boolean
+      scrollY: number
+      overflowX: boolean
+      cards: Array<{ title: string | undefined; right: number; visible: boolean; clear: boolean; hitTestable: boolean }>
+    }
+    const dir = process.env.YCODING_WEB_CAPTURE_DIR
+    if (dir) {
+      await Bun.write(`${dir}/timeline-inspector-1000-dark.json`, JSON.stringify(geometry, null, 2))
+      await Bun.write(`${dir}/timeline-inspector-1000-dark.png`, Buffer.from(await page.screenshot(), "base64"))
+    }
+    expect(geometry.inspectorWidth).toBe(320)
+    expect(geometry.headingClear).toBe(true)
+    expect(geometry.followClear).toBe(true)
+    expect(geometry.followHit).toBe(true)
+    expect(geometry.historyClear).toBe(true)
+    expect(geometry.historyHit).toBe(true)
+    expect(geometry.allCardsClear).toBe(true)
+    expect(geometry.visibleCardsHit).toBe(true)
+    expect(geometry.scrollY).toBe(0)
+    expect(geometry.overflowX).toBe(false)
+
+    await click(page, '.swimlanes__card[data-kind="artifact"]')
+    await until(page, `[...document.querySelectorAll('.reader-evidence > button')].some(b => b.textContent?.includes('Inspect evidence'))`, "Inspect evidence action")
+    await page.evaluate(`[...document.querySelectorAll('.reader-evidence > button')].find(b => b.textContent?.includes('Inspect evidence')).click()`)
+    await until(page, `!!document.querySelector('.evidence-desk') && !document.querySelector('#reader-changes')`, "evidence desk opened from timeline inspector")
+    await page.evaluate(`document.activeElement?.blur?.()`)
+    expect(await page.evaluate(`document.activeElement === document.body`)).toBe(true)
+    await page.pressEscape()
+    await until(page, `!document.querySelector('.evidence-desk')`, "evidence desk dismissed by global Escape")
+    await settle(page)
+    expect(await page.evaluate(`document.activeElement === document.querySelector('.atelier-tabs [aria-selected="true"]')`)).toBe(true)
   } finally { await page.close() }
 }, 30_000)
 

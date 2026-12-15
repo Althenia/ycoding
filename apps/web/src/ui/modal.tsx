@@ -54,14 +54,34 @@ export function Modal(props: {
   }
   onMount(() => {
     onCleanup(watchVisualViewport((viewport) => setFrame(visualViewportFrame(viewport))))
-    element?.showModal()
-    queueMicrotask(() => {
-      if (!element?.open || element.contains(document.activeElement)) return
-      const control = element.querySelector<HTMLElement>('[autofocus]:not([disabled])')
-        ?? element.querySelector<HTMLElement>('input[type="radio"]:checked:not([disabled])')
+    const focusAuto = () => {
+      if (!element?.open) return
+      const preferred = element.querySelector<HTMLElement>('[autofocus]:not([disabled])')
+      if (preferred) {
+        const active = document.activeElement
+        if (!active || !element.contains(active) || active === element || active.classList.contains("overlay__close")) {
+          preferred.focus({ preventScroll: true })
+        }
+        return
+      }
+      if (element.contains(document.activeElement)) return
+      const control = element.querySelector<HTMLElement>('input[type="radio"]:checked:not([disabled])')
         ?? element.querySelector<HTMLElement>('input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])')
       control?.focus({ preventScroll: true })
+    }
+    const runInitialFocus = (action: () => void) => {
+      element?.setAttribute("data-modal-opening", "")
+      try {
+        action()
+      } finally {
+        element?.removeAttribute("data-modal-opening")
+      }
+    }
+    runInitialFocus(() => {
+      element?.showModal()
+      focusAuto()
     })
+    queueMicrotask(() => runInitialFocus(focusAuto))
     props.requestClose?.(close)
   })
   onCleanup(() => {
@@ -98,7 +118,8 @@ export function Modal(props: {
         const drawer = element?.classList.contains("overlay--sessions-sheet") === true
         const touch = event.touches[0]!
         const handle = event.target === surface && surface && getComputedStyle(surface, "::before").content === '""' && touch.clientY <= surface.getBoundingClientRect().top + parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--yc-hit-min"))
-        if (!drawer && ((!handle && !event.target.closest(".overlay__head")) || event.target.closest("button, a, input, select, textarea"))) return
+        const inHead = event.target.closest(".overlay__head") !== null
+        if (!drawer && ((!handle && !inHead) || event.target.closest(inHead ? "input, select, textarea" : "button, a, input, select, textarea"))) return
         gesture = { x: touch.clientX, y: touch.clientY, drawer }
       }}
       onTouchCancel={() => { gesture = undefined }}
@@ -109,7 +130,10 @@ export function Modal(props: {
         if (!start || !touch || event.touches.length) return
         const dx = touch.clientX - start.x
         const dy = touch.clientY - start.y
-        if (start.drawer ? dx < -48 && Math.abs(dx) > Math.abs(dy) * 1.5 : dy > 48 && dy > Math.abs(dx) * 1.5) close()
+        if (start.drawer ? dx < -48 && Math.abs(dx) > Math.abs(dy) * 1.5 : dy > 48 && dy > Math.abs(dx) * 1.5) {
+          event.preventDefault()
+          close()
+        }
       }}
       onKeyDown={(event) => {
         setPointerFocus(false)

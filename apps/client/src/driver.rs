@@ -26,7 +26,10 @@ use ycoding_moq::{
 };
 use ycoding_protocol::{
     OPERATIONS,
-    connection::{Budgets, Close, Config, Connection, Decision, Direction, Outcome, ProtocolError},
+    connection::{
+        Budgets, Close, Config, Connection, Decision, Direction, Outcome, ProtocolError,
+        RequestPriority, RequestTurns, request_priority,
+    },
     decode_strict, domain_json, limits, v5,
 };
 
@@ -43,6 +46,7 @@ const MAX_FLUSH_BATCH: usize = 32;
 const REQUESTS: usize = limits::PENDING_REQUESTS as usize;
 const SESSION_SHARE: usize = REQUESTS / 4;
 const LANE_CAPACITY: usize = REQUESTS - SESSION_SHARE;
+const RESERVED: usize = SESSION_SHARE / 2;
 
 struct Lane {
     slots: Arc<Semaphore>,
@@ -52,19 +56,18 @@ struct Lane {
 
 impl Lane {
     fn new(capacity: usize) -> Self {
+        Self::with_share(capacity, (capacity / 4).max(1))
+    }
+
+    fn with_share(capacity: usize, share: usize) -> Self {
         Self {
             slots: Arc::new(Semaphore::new(capacity)),
-            share: capacity / 4,
+            share: share.max(1),
             sessions: Mutex::default(),
         }
     }
 
     async fn reserve(&self, request: &Request) -> Result<Reservation, Error> {
-        let mut lane = self
-            .slots
-            .acquire_owned(1)
-            .await
-            .map_err(|_| Error::Unsent)?;
         let session = match &request.scope.target {
             Some(v5::scope::Target::Session(id) | v5::scope::Target::Form(id)) => {
                 let slots = {
@@ -77,47 +80,60 @@ impl Lane {
                         slots
                     })
                 };
-                if let Ok(slot) = slots.try_acquire_owned(1) {
-                    Some(slot)
-                } else {
-                    drop(lane);
-                    let slot = slots.acquire_owned(1).await.map_err(|_| Error::Unsent)?;
-                    lane = self
-                        .slots
-                        .acquire_owned(1)
-                        .await
-                        .map_err(|_| Error::Unsent)?;
-                    Some(slot)
-                }
+                Some(slots.acquire_owned(1).await.map_err(|_| Error::Unsent)?)
             }
             _ => None,
         };
         Ok(Reservation {
-            _lane: lane,
+            _lane: self
+                .slots
+                .acquire_owned(1)
+                .await
+                .map_err(|_| Error::Unsent)?,
+            selection: None,
             _session: session,
         })
     }
 }
 
 struct Reservation {
+    selection: Option<Arc<AtomicBool>>,
     _lane: OwnedPermit,
     _session: Option<OwnedPermit>,
 }
 
 const RETIREMENT_ERROR: Error = Error::Transport(crate::UNCONFIRMED_RETIREMENT);
 
+#[derive(Default)]
+struct Selections {
+    model: Weak<AtomicBool>,
+    agent: Weak<AtomicBool>,
+}
+
+impl Selections {
+    fn active(&self) -> bool {
+        self.model.strong_count() != 0 || self.agent.strong_count() != 0
+    }
+}
+
 #[derive(Clone)]
-pub(crate) struct Owner {
+pub(crate) struct Owner(Arc<OwnerInner>);
+
+struct OwnerInner {
     reads: Arc<Lane>,
     writes: Arc<Lane>,
+    intents: Arc<Lane>,
+    decisions: Arc<Lane>,
+    selections: Mutex<HashMap<String, Selections>>,
     waits: Arc<Lane>,
     read_commands: async_channel::Sender<DriverCommand>,
+    priority_commands: async_channel::Sender<DriverCommand>,
     write_commands: async_channel::Sender<DriverCommand>,
-    pub(crate) wake: Arc<WaitQueue>,
+    wake: Arc<WaitQueue>,
     stop: Arc<Stop>,
     retired: watch::Receiver<bool>,
     tracks: bool,
-    next_log: Arc<AtomicU64>,
+    next_log: AtomicU64,
 }
 
 #[derive(Default)]
@@ -149,20 +165,24 @@ impl Drop for WakeOnDrop<'_> {
 }
 
 impl Owner {
+    pub(crate) fn wake(&self) -> Arc<WaitQueue> {
+        self.0.wake.clone()
+    }
+
     pub(crate) fn has_matching_contract(&self) -> bool {
-        self.stop.same_contract.load(Ordering::Acquire)
+        self.0.stop.same_contract.load(Ordering::Acquire)
     }
 
     pub(crate) fn supports_tracks(&self) -> bool {
-        self.tracks
+        self.0.tracks
     }
 
     pub(crate) fn next_log_id(&self) -> String {
-        format!("log-{}", self.next_log.fetch_add(1, Ordering::Relaxed))
+        format!("log-{}", self.0.next_log.fetch_add(1, Ordering::Relaxed))
     }
 
     pub(crate) fn stopping(&self) -> bool {
-        *self.stop.lock()
+        *self.0.stop.lock()
     }
 
     pub(crate) async fn shutdown(&self) -> Result<(), Error> {
@@ -171,9 +191,10 @@ impl Owner {
 
     pub(crate) async fn close(&self, reason: &str) -> Result<(), Error> {
         {
-            let mut requested = self.stop.lock();
+            let mut requested = self.0.stop.lock();
             if !*requested {
                 *self
+                    .0
                     .stop
                     .reason
                     .lock()
@@ -182,8 +203,8 @@ impl Owner {
             }
             *requested = true;
         }
-        self.stop.notify.wake_all();
-        let mut retired = self.retired.clone();
+        self.0.stop.notify.wake_all();
+        let mut retired = self.0.retired.clone();
         loop {
             if *retired.borrow_and_update() {
                 return Ok(());
@@ -207,16 +228,53 @@ impl Owner {
         if self.stopping() {
             return Err(Error::Unsent);
         }
-        let _wake = WakeOnDrop(&self.wake);
+        let _wake = WakeOnDrop(&self.0.wake);
         let sent = Arc::new(AtomicBool::new(false));
-        let (commands, lane) = if request.operation.diagnostic_name == "session.wait" {
-            (&self.read_commands, &self.waits)
+        let name = request.operation.diagnostic_name.as_str();
+        let mut selection = None;
+        let mut dependencies = [None, None];
+        let (commands, lane) = if name == "session.wait" {
+            (&self.0.read_commands, &self.0.waits)
         } else if request.operation.mutation == v5::MutationClass::Read as i32 {
-            (&self.read_commands, &self.reads)
+            (&self.0.read_commands, &self.0.reads)
         } else {
-            (&self.write_commands, &self.writes)
+            match request_priority(name) {
+                RequestPriority::Decision => (&self.0.priority_commands, &self.0.decisions),
+                RequestPriority::Intent => {
+                    if let Some(v5::scope::Target::Session(id)) = &request.scope.target {
+                        let mut selections = self
+                            .0
+                            .selections
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        selections.retain(|_, state| state.active());
+                        match name {
+                            "session.switchModel" | "session.switchAgent" => {
+                                let state = Arc::new(AtomicBool::new(false));
+                                let pending = selections.entry(id.clone()).or_default();
+                                if name == "session.switchModel" {
+                                    pending.model = Arc::downgrade(&state);
+                                } else {
+                                    pending.agent = Arc::downgrade(&state);
+                                }
+                                selection = Some(state);
+                            }
+                            "session.prompt" | "session.command" | "session.turn.start"
+                            | "session.turn.steer" => {
+                                if let Some(pending) = selections.get(id) {
+                                    dependencies =
+                                        [pending.model.upgrade(), pending.agent.upgrade()];
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    (&self.0.priority_commands, &self.0.intents)
+                }
+                RequestPriority::Ordinary => (&self.0.write_commands, &self.0.writes),
+            }
         };
-        let reservation = {
+        let mut reservation = {
             let reserve = lane.reserve(&request).fuse();
             let closed = commands.closed().fuse();
             pin_mut!(reserve, closed);
@@ -225,7 +283,13 @@ impl Owner {
                 result = reserve => result?,
             }
         };
-        if self.stopping() {
+        reservation.selection = selection;
+        if self.stopping()
+            || dependencies
+                .iter()
+                .flatten()
+                .any(|selected| !selected.load(Ordering::Acquire))
+        {
             return Err(Error::Unsent);
         }
         commands
@@ -246,7 +310,8 @@ impl Owner {
         if self.stopping() {
             return Err(Error::Unsent);
         }
-        self.read_commands
+        self.0
+            .read_commands
             .try_send(DriverCommand::Voice(open))
             .map_err(|_| Error::Unsent)
     }
@@ -259,9 +324,10 @@ impl Owner {
         if self.stopping() {
             return Err(Error::Unsent);
         }
-        let _wake = WakeOnDrop(&self.wake);
+        let _wake = WakeOnDrop(&self.0.wake);
         let (reply, answer) = oneshot::channel();
-        self.read_commands
+        self.0
+            .read_commands
             .send(DriverCommand::SubscribeTrack { track, kind, reply })
             .await
             .map_err(|_| Error::Unsent)?;
@@ -340,6 +406,7 @@ impl Reply {
 
 struct Pending {
     read: bool,
+    priority: RequestPriority,
     _reservation: Option<Reservation>,
     sent: Arc<AtomicBool>,
     plan: Option<StreamPlan>,
@@ -510,6 +577,7 @@ struct Driver {
     read_backlog: VecDeque<Command>,
     write_backlog: VecDeque<Command>,
     read_streak: u8,
+    turns: RequestTurns,
     wake: Arc<WaitQueue>,
     streams: HashMap<String, Stream>,
     retired_streams: VecDeque<String>,
@@ -521,26 +589,38 @@ struct Driver {
     stop: Arc<Stop>,
 }
 
+struct DriverCommands {
+    read: async_channel::Receiver<DriverCommand>,
+    priority: async_channel::Receiver<DriverCommand>,
+    write: async_channel::Receiver<DriverCommand>,
+}
+
 pub(crate) async fn open(carrier: Carrier, source_epoch: Arc<str>) -> Result<Owner, Error> {
     let tracks = carrier.mapping() == Mapping::Tracks;
     let (ready, established) = oneshot::channel();
     let (read_commands, read_receive) = async_channel::bounded(limits::PENDING_REQUESTS as usize);
+    let (priority_commands, priority_receive) =
+        async_channel::bounded(limits::PENDING_REQUESTS as usize);
     let (write_commands, write_receive) = async_channel::bounded(limits::PENDING_REQUESTS as usize);
     let wake = Arc::new(WaitQueue::new());
     let stop = Arc::new(Stop::default());
     let (retire, retired) = watch::channel(false);
-    let owner = Owner {
+    let owner = Owner(Arc::new(OwnerInner {
         reads: Arc::new(Lane::new(LANE_CAPACITY - SESSION_SHARE)),
         writes: Arc::new(Lane::new(REQUESTS)),
+        intents: Arc::new(Lane::with_share(SESSION_SHARE, 1)),
+        decisions: Arc::new(Lane::with_share(SESSION_SHARE, 2)),
+        selections: Mutex::default(),
         waits: Arc::new(Lane::new(SESSION_SHARE)),
         read_commands,
+        priority_commands,
         write_commands,
         wake: wake.clone(),
         stop: stop.clone(),
         retired,
         tracks,
-        next_log: Arc::new(AtomicU64::new(1)),
-    };
+        next_log: AtomicU64::new(1),
+    }));
     if compio::runtime::Runtime::try_current().is_none() {
         return Err(Error::Transport("no compio runtime"));
     }
@@ -548,8 +628,11 @@ pub(crate) async fn open(carrier: Carrier, source_epoch: Arc<str>) -> Result<Own
         run(
             carrier,
             source_epoch,
-            read_receive,
-            write_receive,
+            DriverCommands {
+                read: read_receive,
+                priority: priority_receive,
+                write: write_receive,
+            },
             wake,
             ready,
             stop,
@@ -568,8 +651,7 @@ pub(crate) async fn open(carrier: Carrier, source_epoch: Arc<str>) -> Result<Own
 async fn run(
     mut carrier: Carrier,
     source_epoch: Arc<str>,
-    read_commands: async_channel::Receiver<DriverCommand>,
-    write_commands: async_channel::Receiver<DriverCommand>,
+    commands: DriverCommands,
     wake: Arc<WaitQueue>,
     ready: oneshot::Sender<Result<(), Error>>,
     stop: Arc<Stop>,
@@ -619,6 +701,7 @@ async fn run(
         read_backlog: VecDeque::new(),
         write_backlog: VecDeque::new(),
         read_streak: 0,
+        turns: RequestTurns::default(),
         wake: wake.clone(),
         streams: HashMap::new(),
         retired_streams: VecDeque::new(),
@@ -631,16 +714,14 @@ async fn run(
     };
     let result = {
         let stop_wait = stop.wait().fuse();
-        let drive = driver
-            .drive(&mut carrier, &read_commands, &write_commands, &wake, &stop)
-            .fuse();
+        let drive = driver.drive(&mut carrier, &commands, &wake, &stop).fuse();
         pin_mut!(stop_wait, drive);
         select_biased! {
             _ = stop_wait => Ok(()),
             result = drive => result,
         }
     };
-    for commands in [&read_commands, &write_commands] {
+    for commands in [&commands.priority, &commands.read, &commands.write] {
         commands.close();
         while let Ok(command) = commands.try_recv() {
             match command {
@@ -673,8 +754,7 @@ impl Driver {
     async fn drive(
         &mut self,
         carrier: &mut Carrier,
-        read_commands: &async_channel::Receiver<DriverCommand>,
-        write_commands: &async_channel::Receiver<DriverCommand>,
+        commands: &DriverCommands,
         wake: &WaitQueue,
         stop: &Stop,
     ) -> Result<(), Error> {
@@ -685,7 +765,7 @@ impl Driver {
         let mut voice = voice::Tracks::new(carrier);
         loop {
             let has_more = loop {
-                for commands in [read_commands, write_commands] {
+                for commands in [&commands.priority, &commands.write, &commands.read] {
                     for command in std::iter::from_fn(|| commands.try_recv().ok()).take(REQUESTS) {
                         match command {
                             DriverCommand::Request(command) => self.admit(command),
@@ -733,8 +813,9 @@ impl Driver {
                 Timer,
             }
             let wait_event = async {
-                let read_command = read_commands.recv().fuse();
-                let write_command = write_commands.recv().fuse();
+                let read_command = commands.read.recv().fuse();
+                let priority_command = commands.priority.recv().fuse();
+                let write_command = commands.write.recv().fuse();
                 let resumed = carrier.send_resumed().fuse();
                 let incoming = carrier.recv().fuse();
                 let woken = wake.wait().fuse();
@@ -748,6 +829,7 @@ impl Driver {
                 .fuse();
                 pin_mut!(
                     read_command,
+                    priority_command,
                     write_command,
                     incoming,
                     woken,
@@ -755,6 +837,7 @@ impl Driver {
                     resumed
                 );
                 futures_util::select! {
+                    command = priority_command => Event::Command(command),
                     command = read_command => Event::Command(command),
                     _ = voice.progress().fuse() => Event::Wake,
                     incoming = incoming => Event::Incoming(incoming),
@@ -828,6 +911,19 @@ impl Driver {
             .as_deref()
             .ok_or(ProtocolError::Epoch)?;
         let reserved = request.reserve(epoch);
+        let headroom = match request_priority(&request.operation.diagnostic_name) {
+            RequestPriority::Decision => 0,
+            RequestPriority::Intent => RESERVED,
+            RequestPriority::Ordinary => SESSION_SHARE,
+        } as u64
+            * 1024;
+        if !self
+            .connection
+            .borrow()
+            .has_normal_headroom(reserved, headroom)
+        {
+            return Err(ProtocolError::Limit);
+        }
         let now = self.now();
         self.connection.borrow_mut().request(
             request.operation.operation_id,
@@ -851,42 +947,97 @@ impl Driver {
 
     fn drain_backlog(&mut self) -> bool {
         let mut admitted = false;
-        let mut blocked = BTreeSet::new();
-        let mut deferred = VecDeque::new();
+        let mut blocked: BTreeSet<(Option<String>, bool)> = BTreeSet::new();
         let mut reads = self.read_backlog.len();
-        let mut writes = self.write_backlog.len();
-        let mut write_slots =
-            LANE_CAPACITY.saturating_sub(self.pending.values().filter(|item| !item.read).count());
-        while reads > 0 || (writes > 0 && write_slots > 0) {
-            let read = reads > 0 && (writes == 0 || write_slots == 0 || self.read_streak < 4);
-            let mut command = if read {
+        let mut ordinary = self
+            .pending
+            .values()
+            .filter(|p| p.priority == RequestPriority::Ordinary)
+            .count();
+        let mut writes = self
+            .pending
+            .values()
+            .filter(|p| !p.read && p.priority == RequestPriority::Ordinary)
+            .count();
+        let mut non_decisions = self
+            .pending
+            .values()
+            .filter(|p| p.priority != RequestPriority::Decision)
+            .count();
+        fn write_lane(request: &Request) -> (Option<&str>, bool) {
+            let lane = ycoding_protocol::connection::mutation_lane(&request.scope);
+            let decision = lane.is_some()
+                && ycoding_protocol::connection::independent_session_decision(
+                    &request.operation.diagnostic_name,
+                );
+            (lane, decision)
+        }
+        loop {
+            let mut lanes = BTreeSet::new();
+            let mut next = None;
+            for (index, command) in self.write_backlog.iter().enumerate() {
+                let lane = write_lane(&command.request);
+                if !lanes.insert(lane) || blocked.contains(&(lane.0.map(str::to_owned), lane.1)) {
+                    continue;
+                }
+                let priority = request_priority(&command.request.operation.diagnostic_name);
+                if priority == RequestPriority::Ordinary
+                    && (ordinary > LANE_CAPACITY || (ordinary == LANE_CAPACITY && writes != 0))
+                {
+                    continue;
+                }
+                if priority != RequestPriority::Decision && non_decisions >= REQUESTS - RESERVED {
+                    continue;
+                }
+                if next.is_none_or(|(_, best)| self.turns.rank(priority) > self.turns.rank(best)) {
+                    next = Some((index, priority));
+                }
+            }
+            let read = reads > 0
+                && (ordinary < LANE_CAPACITY || (ordinary == LANE_CAPACITY && writes == ordinary))
+                && non_decisions < REQUESTS - RESERVED
+                && next.is_none_or(|(_, priority)| {
+                    if priority == RequestPriority::Ordinary {
+                        self.read_streak < 4
+                    } else {
+                        self.turns.rank(RequestPriority::Ordinary) > self.turns.rank(priority)
+                    }
+                });
+            let (mut command, priority, index) = if read {
                 reads -= 1;
-                self.read_backlog.pop_front().unwrap()
+                (
+                    self.read_backlog.pop_front().unwrap(),
+                    RequestPriority::Ordinary,
+                    0,
+                )
+            } else if let Some((index, priority)) = next {
+                (self.write_backlog.remove(index).unwrap(), priority, index)
             } else {
-                writes -= 1;
-                self.write_backlog.pop_front().unwrap()
+                break;
             };
             if command.reply.abandoned(&command.sent) {
                 continue;
             }
-            let lane = ycoding_protocol::connection::mutation_lane(&command.request.scope)
-                .map(str::to_owned);
-            if !read && blocked.contains(&lane) {
-                deferred.push_back(command);
-                continue;
-            }
             match self.enqueue(&command.request) {
                 Ok(id) => {
-                    if read {
-                        self.read_streak = self.read_streak.saturating_add(1);
-                    } else {
-                        self.read_streak = 0;
-                        write_slots -= 1;
+                    self.turns.record(priority);
+                    if priority != RequestPriority::Decision {
+                        non_decisions += 1;
+                    }
+                    if priority == RequestPriority::Ordinary {
+                        ordinary += 1;
+                        if read {
+                            self.read_streak = self.read_streak.saturating_add(1);
+                        } else {
+                            self.read_streak = 0;
+                            writes += 1;
+                        }
                     }
                     self.pending.insert(
                         id,
                         Pending {
                             read,
+                            priority,
                             _reservation: command.reservation,
                             sent: command.sent,
                             plan: command.request.stream.take(),
@@ -906,16 +1057,13 @@ impl Driver {
                     if read {
                         self.read_backlog.push_back(command);
                     } else {
-                        blocked.insert(lane);
-                        deferred.push_back(command);
+                        let lane = write_lane(&command.request);
+                        blocked.insert((lane.0.map(str::to_owned), lane.1));
+                        self.write_backlog.insert(index, command);
                     }
                 }
                 Err(error) => command.reply.reject(Error::RequestRejected(error)),
             }
-        }
-        if !deferred.is_empty() {
-            deferred.append(&mut self.write_backlog);
-            self.write_backlog = deferred;
         }
         admitted
     }
@@ -1119,6 +1267,10 @@ impl Driver {
             })
             .collect::<Vec<_>>();
         for (id, is_index) in cleanup {
+            if self.pending.len() >= LANE_CAPACITY {
+                deferred = true;
+                break;
+            }
             let request = if is_index {
                 Request::new(
                     "index.unsubscribe",
@@ -1140,6 +1292,7 @@ impl Driver {
                         request_id,
                         Pending {
                             read: false,
+                            priority: RequestPriority::Ordinary,
                             _reservation: None,
                             sent: Arc::new(AtomicBool::new(false)),
                             plan: None,
@@ -1430,7 +1583,11 @@ impl Driver {
 
     fn settle(&mut self, id: &str, outcome: Outcome) -> Result<(), Error> {
         let Some(Pending {
-            plan, reply, sent, ..
+            plan,
+            reply,
+            sent,
+            _reservation,
+            ..
         }) = self.pending.remove(id)
         else {
             return Ok(());
@@ -1472,6 +1629,12 @@ impl Driver {
                 })
             }
         };
+        if let Some(selected) = _reservation
+            .as_ref()
+            .and_then(|slot| slot.selection.as_ref())
+        {
+            selected.store(result.is_ok(), Ordering::Release);
+        }
         match (reply, result) {
             (Reply::Call(reply), result) => {
                 let _ = reply.send(result);
@@ -2185,6 +2348,7 @@ mod budget_tests {
             read_backlog: VecDeque::new(),
             write_backlog: VecDeque::new(),
             read_streak: 0,
+            turns: RequestTurns::default(),
             wake: Arc::new(WaitQueue::new()),
             streams: HashMap::new(),
             retired_streams: VecDeque::new(),
@@ -2276,6 +2440,211 @@ mod budget_tests {
             },
             answer,
         )
+    }
+
+    fn session_write(
+        operation: &str,
+        id: &str,
+    ) -> (Command, oneshot::Receiver<Result<Domain, Error>>) {
+        let (mut command, answer) = test_command("server.get");
+        let params = wire::object([("sessionID", wire::text(id))]);
+        let body = match operation {
+            "session.switchModel" => wire::object([
+                ("params", params),
+                (
+                    "payload",
+                    wire::object([(
+                        "model",
+                        wire::object([
+                            ("providerID", wire::text("fixture")),
+                            ("id", wire::text("model")),
+                            ("variant", wire::text("high")),
+                        ]),
+                    )]),
+                ),
+            ]),
+            "session.prompt" => wire::object([
+                ("params", params),
+                ("payload", wire::object([("text", wire::text("hello"))])),
+            ]),
+            _ => wire::object([("params", params)]),
+        };
+        command.request = Request::new(operation, Scope::Session(id.into()), body, false).unwrap();
+        (command, answer)
+    }
+
+    #[test]
+    fn critical_writes_bounded_burst_under_read_pressure() {
+        let mut scheduling = Vec::new();
+        for _ in 0..100 {
+            let mut driver = test_driver();
+            let mut answers = Vec::new();
+            for _ in 0..16 {
+                let (command, answer) = test_command("server.get");
+                driver.admit(command);
+                answers.push(answer);
+            }
+            for i in 0..6 {
+                let (command, answer) = session_write("session.interrupt", &format!("ses_{i}"));
+                driver.admit(command);
+                answers.push(answer);
+            }
+            let start = Instant::now();
+            assert!(driver.drain_backlog());
+            for index in 0..5 {
+                let now = driver.now();
+                let mut connection = driver.connection.borrow_mut();
+                let prepared = connection.prepare_handoff(now).unwrap();
+                if index == 0 {
+                    scheduling.push(start.elapsed());
+                }
+                let Some(v5::frame::Body::Request(request)) = &prepared.frame().body else {
+                    panic!()
+                };
+                let expected = if index < 4 {
+                    "session.interrupt"
+                } else {
+                    "server.get"
+                };
+                assert_eq!(
+                    OPERATIONS
+                        .iter()
+                        .find(|op| op.operation_id == request.operation_id)
+                        .unwrap()
+                        .diagnostic_name,
+                    expected
+                );
+                let size = prepared.frame().encoded_len() as u64;
+                connection.handoff(prepared, size, now).unwrap();
+            }
+        }
+        scheduling.sort_unstable();
+        eprintln!("interrupt scheduling n=100 p95={:?}", scheduling[94]);
+        assert!(
+            scheduling[94] < Duration::from_millis(100),
+            "interrupt scheduling p95 exceeded 100ms: {:?}",
+            scheduling[94]
+        );
+    }
+
+    #[test]
+    fn critical_writes_survive_mixed_saturation() {
+        let mut driver = test_driver();
+        let mut answers = Vec::new();
+        for i in 0..REQUESTS {
+            let (command, answer) = test_command(if i % 2 == 0 {
+                "server.get"
+            } else {
+                "index.unsubscribe"
+            });
+            answers.push(answer);
+            driver.admit(command);
+        }
+        driver.drain_backlog();
+        for operation in ["session.switchModel", "session.prompt", "session.interrupt"] {
+            let (command, answer) = session_write(operation, "ses_a");
+            answers.push(answer);
+            driver.admit(command);
+            assert!(driver.drain_backlog(), "{operation} has no reserved slot");
+        }
+        assert!(driver.pending.len() <= REQUESTS);
+        assert!(
+            answers
+                .iter_mut()
+                .all(|answer| matches!(answer.try_recv(), Ok(None)))
+        );
+    }
+
+    #[test]
+    fn critical_writes_independent_session_decision_bypasses_saturated_ordinary_write() {
+        let mut driver = test_driver();
+        let mut answers = Vec::new();
+        for _ in 0..LANE_CAPACITY {
+            let (command, answer) = test_command("index.unsubscribe");
+            answers.push(answer);
+            driver.admit(command);
+        }
+        assert!(driver.drain_backlog());
+        assert_eq!(driver.pending.len(), LANE_CAPACITY);
+
+        let (pin, pin_answer) = session_write("session.pin", "ses_a");
+        answers.push(pin_answer);
+        driver.admit(pin);
+
+        let (mut permission, perm_answer) = test_command("server.get");
+        permission.request = Request::new(
+            "session.permission.reply",
+            Scope::Session("ses_a".into()),
+            wire::object([
+                (
+                    "params",
+                    wire::object([
+                        ("sessionID", wire::text("ses_a")),
+                        ("requestID", wire::text("per_1")),
+                    ]),
+                ),
+                ("payload", wire::object([("reply", wire::text("once"))])),
+            ]),
+            false,
+        )
+        .unwrap();
+        answers.push(perm_answer);
+        driver.admit(permission);
+
+        assert!(
+            driver.drain_backlog(),
+            "independent same-Session decision must not be head-of-line blocked by a saturated ordinary write"
+        );
+        assert_eq!(driver.pending.len(), LANE_CAPACITY + 1);
+        assert_eq!(driver.write_backlog.len(), 1);
+        assert_eq!(
+            driver.write_backlog[0].request.operation.diagnostic_name,
+            "session.pin"
+        );
+        assert!(
+            answers
+                .iter_mut()
+                .all(|answer| matches!(answer.try_recv(), Ok(None)))
+        );
+    }
+
+    #[test]
+    fn critical_writes_overtake_reads_without_reordering_model_and_prompt() {
+        let mut driver = test_driver();
+        let mut answers = Vec::new();
+        for (command, answer) in [
+            test_command("server.get"),
+            session_write("session.switchModel", "ses_a"),
+            session_write("session.prompt", "ses_a"),
+            session_write("session.interrupt", "ses_b"),
+        ] {
+            answers.push(answer);
+            driver.admit(command);
+            assert!(driver.drain_backlog());
+        }
+        for expected in [
+            "session.interrupt",
+            "session.switchModel",
+            "session.prompt",
+            "server.get",
+        ] {
+            let now = driver.now();
+            let mut connection = driver.connection.borrow_mut();
+            let prepared = connection.prepare_handoff(now).unwrap();
+            let Some(v5::frame::Body::Request(request)) = &prepared.frame().body else {
+                panic!()
+            };
+            assert_eq!(
+                OPERATIONS
+                    .iter()
+                    .find(|op| op.operation_id == request.operation_id)
+                    .unwrap()
+                    .diagnostic_name,
+                expected
+            );
+            let size = prepared.frame().encoded_len() as u64;
+            connection.handoff(prepared, size, now).unwrap();
+        }
     }
 
     fn project_read() -> (Command, oneshot::Receiver<Result<Domain, Error>>) {
@@ -2448,6 +2817,7 @@ mod budget_tests {
             id.clone(),
             Pending {
                 read: true,
+                priority: RequestPriority::Ordinary,
                 _reservation: None,
                 sent: Arc::new(AtomicBool::new(true)),
                 plan: None,

@@ -24,6 +24,50 @@ const messages: readonly RemoteMessageView[] = [
 ]
 
 describe("Timeline swimlanes", () => {
+  test("history separates two messages that reuse a local call ID and rejects a genuinely ambiguous event", () => {
+    const nodes = ["first", "second"].map(messageID => ({ id: "tool:check", label: "Tests", unitID: "u", messageID, column: 0, kind: "tool", state: "done" } as const))
+    const range = { from: historyKey(nodes[0]!), through: historyKey(nodes[1]!), filter: "all" } as const
+    expect(historyMatches(nodes, range).events).toEqual(nodes)
+    expect(historyMatches([...nodes, nodes[1]!], range).events).toEqual([])
+  })
+  test("Timeline orders untimed work by its recording, not a parallel child's future return", () => {
+    const events: readonly RemoteMessageView[] = [messages[0]!,
+      { kind: "assistant", id: "launch", created: t0, parts: [subagent("fork", "child", "completed", t0, t0 + 9000)] },
+      { kind: "assistant", id: "work", created: t0 + 1000, completed: t0 + 3000, parts: [
+        tool("edit", "edit", "completed", t0, { started: undefined, completed: undefined }),
+        { kind: "text", ordinal: 0, text: "Updated." },
+      ] },
+    ]
+    const result = swimlanes({ units: promptUnits(events), messages: events, tasks: [], changes: [], gates: [] })
+    expect(result.nodes.map(node => node.id)).toEqual(["prompt:u1", "fork:fork", "tool:edit", "reply:work:0", "merge:fork"])
+    expect(result.nodes[2]?.at).toBeUndefined()
+  })
+
+  test("Timeline keeps untimed work in its Step and separates reply failures from tool outcomes", () => {
+    const events: readonly RemoteMessageView[] = [messages[0]!,
+      { kind: "assistant", id: "work", created: t0, completed: t0 + 5000, parts: [
+        tool("check", "shell", "completed", t0, { structured: { exit: 1 } }),
+        { kind: "text", ordinal: 0, text: "The check failed." },
+      ] },
+      { kind: "assistant", id: "retry", created: t0 + 6000, error: "Provider unavailable", parts: [
+        tool("recheck", "shell", "completed", t0, { started: undefined, completed: undefined, structured: { exit: 0 } }),
+      ] },
+    ]
+    const result = swimlanes({ units: promptUnits(events), messages: events, tasks: [], changes: [], gates: [] })
+    expect(result.nodes.slice(1).map(node => [node.id, node.state, node.at])).toEqual([
+      ["tool:check", "failed", 0], ["reply:work:0", "done", 5000], ["tool:recheck", "done", undefined], ["reply:retry:error", "failed", undefined],
+    ])
+  })
+
+  test("Timeline does not turn unknown or still running calls into settled outcomes", () => {
+    const events: readonly RemoteMessageView[] = [messages[0]!, { kind: "assistant", id: "work", created: t0, parts: [
+      tool("unknown", "edit", "completed", t0, { status: "unknown" }),
+      tool("live", "shell", "completed", t0, { structured: { status: "running" } }),
+      tool("ordinary", "edit", "completed", t0, { structured: { status: "running" } }),
+    ] }]
+    const result = swimlanes({ units: promptUnits(events), messages: events, tasks: [], changes: [], gates: [] })
+    expect(result.nodes.slice(1).map(node => node.state)).toEqual(["interrupted", "running", "done"])
+  })
   test("tool actions are distinct without exposing command arguments, paths or unreported timings", () => {
     const events: readonly RemoteMessageView[] = [messages[0]!, { kind: "assistant", id: "work", created: t0, parts: [
       tool("a", "shell", "completed", t0, { input: { command: "cargo test --token PRIVATE" }, ran: t0 + 3000 }),
@@ -150,6 +194,32 @@ describe("Timeline history inspection", () => {
   const first = graph.nodes.find(node => node.id === "tool:before")!
   const last = graph.nodes.find(node => node.id === "tool:after")!
   const range = { from: historyKey(first), through: historyKey(last), filter: "checks" } as const
+
+  test("Timeline rejects pending gates as range endpoints even while they remain visible", () => {
+    expect(historyMatches(graph.nodes, { ...range, through: historyKey(graph.nodes.at(-1)!) })).toEqual({ events: [], error: "Range unavailable. Choose another endpoint or return to live." })
+  })
+
+  test("inspection revalidates the exact choice against the active range, filter and source", () => createRoot(dispose => {
+    const [scope, setScope] = createSignal("session/source")
+    const state = createTimelineHistory(scope)
+    state.toggle(graph.nodes)
+    state.update(range)
+    const key = historyKey(first)
+    expect(state.inspect(graph.nodes, key)).toBe(first)
+    expect(state.inspect([{ ...first, messageID: "different" }, last], key)).toBeUndefined()
+    state.update({ filter: "failed" })
+    expect(state.inspect(graph.nodes, key)).toBeUndefined()
+    expect(state.inspect(graph.nodes, historyKey(last))).toBe(last)
+    state.toggle(graph.nodes)
+    expect(state.inspect(graph.nodes, historyKey(last))).toBeUndefined()
+    state.toggle(graph.nodes)
+    setScope("session/new-source")
+    expect(state.inspect(graph.nodes, historyKey(last))).toBeUndefined()
+    state.toggle(graph.nodes)
+    state.reset()
+    expect(state.inspect(graph.nodes, key)).toBeUndefined()
+    dispose()
+  }))
 
   test("filters an inclusive range by recorded outcome without cutting the graph or its pending decision", () => {
     const ids = graph.nodes.map(node => node.id)

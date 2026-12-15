@@ -1,5 +1,5 @@
 import { isSessionID, noticeSequence } from "@ycoding-ai/remote"
-import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createRenderEffect, createSignal, on, onCleanup, onMount, untrack, type JSX } from "solid-js"
 import { Portal } from "solid-js/web"
 import { createThrottler } from "@tanstack/solid-pacer"
 import { useLocation, useNavigate, useRouter } from "@tanstack/solid-router"
@@ -148,6 +148,8 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   let navTrigger: HTMLButtonElement | undefined
   let workspaceNavTrigger: HTMLButtonElement | undefined
   let drawerTop = 0
+  let drawerAnchor: { readonly id: string; readonly offset: number } | undefined
+  let drawerRestoring = false
   const closeNav = () => {
     if (!navOpen()) return
     if (closeSessionsSheet) closeSessionsSheet()
@@ -512,7 +514,13 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const closeTeam = () => {
     if (!teamOpen()) return
     setTeamOpen(false)
-    companionTrigger?.focus({ preventScroll: true })
+    const trigger = companionTrigger
+    const target = trigger && trigger.isConnected && trigger.getClientRects().length > 0 && !trigger.closest("[inert]")
+      ? trigger
+      : trigger?.dataset.key
+        ? [...document.querySelectorAll<HTMLElement>(`.status-footer__item[data-key="${trigger.dataset.key}"]`)].find((node) => !node.closest("[inert]") && node.getClientRects().length > 0)
+        : undefined
+    target?.focus({ preventScroll: true })
     const layer = teamLayer
     requestAnimationFrame(() => void Promise.allSettled(layer?.getAnimations().map((animation) => animation.finished) ?? []).then(() => { if (!teamOpen()) setTeamVisible(false) }))
   }
@@ -693,12 +701,30 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const footerSession = () => !newSessionOpen() && state().view !== undefined && state().activeSessionID !== undefined && ownsSessionDevice()
   const openUsagePage = () => { const deviceID = state().activeDeviceID; if (deviceID) openUsage(deviceID); else void navigate({ to: "/remote/usage" }) }
   const composerHostsFooter = () => view() === "/remote/session" && selected() && !managedChild() && !officeShown() && !selectedLoading() && ownsSessionRoute()
+  let priorFooterHost = untrack(composerHostsFooter)
+  let pendingFooterKey: { readonly key: string; readonly element: HTMLElement } | undefined
+  createRenderEffect(() => {
+    const hosting = composerHostsFooter()
+    if (hosting === priorFooterHost) return
+    priorFooterHost = hosting
+    const focused = document.activeElement instanceof HTMLElement ? document.activeElement.closest<HTMLElement>(".status-footer__item") : null
+    if (focused?.dataset.key) pendingFooterKey = { key: focused.dataset.key, element: focused }
+  })
+  createEffect(() => {
+    void composerHostsFooter()
+    const pending = pendingFooterKey
+    if (!pending) return
+    pendingFooterKey = undefined
+    if (document.activeElement === pending.element && pending.element.isConnected && !pending.element.closest("[inert]") && pending.element.getClientRects().length > 0) return
+    const peer = [...document.querySelectorAll<HTMLElement>(`.status-footer__item[data-key="${pending.key}"]`)].find((node) => !node.closest("[inert]") && node.getClientRects().length > 0)
+    peer?.focus({ preventScroll: true })
+  })
   const sessionStatusShown = () => view() === "/remote/session" && selected() && ownsSessionDevice()
   const reader = createReadingRoom(atelier, () => sessionStatusShown() && !conversationHidden(), phoneLayout)
 
   return (
     <Show when={entry() === "workspace"} fallback={<SignInScreen />}>
-      <div ref={bindKeyboardChrome} class={`app app--${viewClass()}${view() === "/remote/session" && selected() && ownsSessionDevice() ? " app--selected" : view() === "/remote" ? " app--empty" : ""}${view() === "/remote/session" && managedChild() ? " app--managed-child" : ""}${view() === "/remote/session" && selectedLoading() ? " app--selected-loading" : ""}${officeShown() ? " app--office" : ""}${showNewSession() ? " app--new-session" : ""}${teamVisible() && view() === "/remote/session" && selected() ? " app--team-open" : ""}`}>
+      <div ref={bindKeyboardChrome} class={`app app--${viewClass()}${view() === "/remote/session" && selected() && ownsSessionDevice() ? " app--selected" : view() === "/remote" ? " app--empty" : ""}${view() === "/remote/session" && managedChild() ? " app--managed-child" : ""}${view() === "/remote/session" && selectedLoading() ? " app--selected-loading" : ""}${officeShown() ? " app--office" : ""}${showNewSession() ? " app--new-session" : ""}${teamOpen() && view() === "/remote/session" && selected() ? " app--team-open" : ""}`}>
         <a class="skip-link" href="#remote-main">Skip to content</a>
         <EvidenceContext.Provider value={reader.evidence}>
         <SharedWorkspaceFrame topBar={<>
@@ -822,7 +848,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
             </Show>
             <Show when={selected()}>
                 <RoutePanel active={!managedChild() && view() !== "/remote/projects" && (view() !== "/remote/session" || ownsSessionRoute())} preserve class="composer-resident"><Composer
-                  footer={<StatusFooterTail context={false} onUsage={openUsagePage} onTeam={openActivity} teamExpanded={teamOpen() && !teamClosing()} />}
+                  footer={composerHostsFooter() ? <StatusFooterTail context={false} onUsage={openUsagePage} onTeam={openActivity} teamExpanded={teamOpen() && !teamClosing()} /> : undefined}
                   glow={composerHostsFooter() && !conversationHidden()}
                   registerPaletteModel={registerPaletteModel}
                   registerPaletteApproval={registerPaletteApproval}
@@ -876,7 +902,37 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
             setNavClosing(false)
             setNavOpen(false)
           }}>
-            <div ref={(element) => { queueMicrotask(() => { element.scrollTop = drawerTop }) }} class="sessions-drawer__list" onScroll={(event) => { drawerTop = event.currentTarget.scrollTop }}><SessionPanel project={sessionProject} onSelectSession={openSession} onNavigate={closeNav} /></div>
+            <div ref={(element) => {
+              const targetTop = drawerTop
+              const targetAnchor = drawerAnchor
+              drawerRestoring = true
+              const align = () => {
+                if (!element.isConnected || !targetAnchor) return
+                const row = [...element.querySelectorAll<HTMLElement>("[data-session-id]")].find((node) => node.dataset.sessionId === targetAnchor.id)
+                if (!row) return
+                const delta = row.getBoundingClientRect().top - element.getBoundingClientRect().top - targetAnchor.offset
+                if (Math.abs(delta) > 0.5) element.scrollTop += delta
+              }
+              queueMicrotask(() => {
+                if (!element.isConnected) { drawerRestoring = false; return }
+                element.scrollTop = targetTop
+                requestAnimationFrame(() => {
+                  align()
+                  requestAnimationFrame(() => {
+                    align()
+                    drawerRestoring = false
+                    if (element.isConnected) drawerTop = element.scrollTop
+                  })
+                })
+              })
+            }} class="sessions-drawer__list" onScroll={(event) => {
+              if (drawerRestoring) return
+              const root = event.currentTarget
+              drawerTop = root.scrollTop
+              const rootTop = root.getBoundingClientRect().top
+              const anchor = [...root.querySelectorAll<HTMLElement>("[data-session-id]")].find((row) => row.getBoundingClientRect().bottom > rootTop)
+              drawerAnchor = anchor?.dataset.sessionId ? { id: anchor.dataset.sessionId, offset: anchor.getBoundingClientRect().top - rootTop } : undefined
+            }}><SessionPanel project={sessionProject} onSelectSession={openSession} onNavigate={closeNav} /></div>
             <aside class="sessions-drawer__rail" aria-label="Remote navigation">
               <SharedDestinations label="Workspace" items={destinations()} onNavigate={(item) => { closeNav(); void navigate({ href: item.href }) }} />
               <div class="sessions-drawer__host"><Icon name="server" size={16} /><span>Remote host</span><strong>{activeDeviceName()}</strong></div>
@@ -1531,7 +1587,15 @@ function ConversationView(props: {
       if (document.querySelector("dialog[open], .mini-composer__suggestions, .mini-picker__surface, .session-status__popover, .message-action-overlay")) return
       if (props.reader.evidence.visible() && !document.activeElement?.closest("input, textarea, select, [contenteditable='true']")) {
         event.preventDefault()
-        if (!props.reader.evidence.back()) props.reader.evidence.close()
+        if (!props.reader.evidence.back()) {
+          const wasInDesk = !!document.activeElement?.closest(".evidence-desk")
+          props.reader.evidence.close()
+          queueMicrotask(() => {
+            if (wasInDesk || !document.activeElement || document.activeElement === document.body || !document.activeElement.isConnected) {
+              document.querySelector<HTMLElement>('.atelier-tabs [aria-selected="true"]')?.focus({ preventScroll: true })
+            }
+          })
+        }
         return
       }
       const current = decisions()[0]

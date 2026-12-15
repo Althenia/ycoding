@@ -94,12 +94,15 @@ fn enter(window: &mut Window, cx: &mut App) {
     });
 }
 
-pub fn activity_journey(viewport: Option<&str>) -> Result<(), String> {
+pub fn activity_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Result<(), String> {
     let state = evidence::project();
     let source = Rc::new(Source {
         state: RefCell::new(Arc::new(state.clone())),
         unexpected: Cell::new(false),
     });
+    if let Some(dir) = &output {
+        fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    }
     let mut phase = 0;
     run_click_journey(
         viewport.or(Some("2000x1256")),
@@ -186,6 +189,22 @@ pub fn activity_journey(viewport: Option<&str>) -> Result<(), String> {
                 }
                 if let Some(id) = absent.iter().find(|id| probe(id).is_some()) {
                     return Err(format!("Unexpected {id}"));
+                }
+                if let Some(dir) = &output
+                    && let Some(name) = match phase {
+                        0 => Some("project-panel"),
+                        1 => Some("activity-open"),
+                        5 => Some("activity-truncated"),
+                        11 => Some("activity-empty"),
+                        13 => Some("activity-loading"),
+                        _ => None,
+                    }
+                {
+                    window
+                        .render_to_image()
+                        .map_err(|e| e.to_string())?
+                        .save(dir.join(format!("{name}.png")))
+                        .map_err(|e| e.to_string())?;
                 }
                 let target = match phase {
                     0 => "project-panel-activity",

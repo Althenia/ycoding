@@ -160,10 +160,25 @@ export function createRowVirtualizer(input: RowVirtualizerInput) {
   })
 
   let settledWidth: number | undefined
+  let observedWidth: number | undefined
   let settleFrame: number | undefined
   const trackWidth = () => {
-    if (input.list()?.offsetWidth === settledWidth || settleFrame !== undefined) return
-    settleFrame = requestAnimationFrame(() => { settleFrame = undefined; settledWidth = input.list()?.offsetWidth })
+    const width = input.list()?.offsetWidth
+    if (width === settledWidth) {
+      observedWidth = width
+      if (settleFrame !== undefined) { cancelAnimationFrame(settleFrame); settleFrame = undefined }
+      return
+    }
+    if (width === observedWidth && settleFrame !== undefined) return
+    observedWidth = width
+    if (settleFrame !== undefined) cancelAnimationFrame(settleFrame)
+    settleFrame = requestAnimationFrame(() => {
+      settleFrame = requestAnimationFrame(() => {
+        settleFrame = undefined
+        settledWidth = input.list()?.offsetWidth
+        observedWidth = settledWidth
+      })
+    })
   }
   const reflowing = () => {
     trackWidth()

@@ -2516,6 +2516,58 @@ mod tests {
         );
     }
 
+    #[compio::test]
+    async fn bridge_skill_renders_interaction_workflow_for_acp_and_claude_without_retired_tools() {
+        let mut acp_tool = tool("interaction");
+        acp_tool.description = "interaction: Chrome and macOS UI control.".into();
+        let acp_bridge = Bridge::open_with_names(
+            &[("interaction".to_owned(), acp_tool)],
+            Path::new("/synthetic/runtime"),
+            false,
+        )
+        .await
+        .unwrap();
+        {
+            let acp_catalog = acp_bridge.catalog.read().unwrap();
+            let acp_skill = acp_catalog
+                .skills
+                .read_resource(skills::SKILL_URI)
+                .expect("ACP skill")
+                .content
+                .as_str();
+            assert!(
+                acp_skill.contains("Browser and desktop interaction (`mcp_ycoding_interaction`)")
+            );
+            assert!(acp_skill.contains("platform: \"chrome\""));
+            assert!(acp_skill.contains("platform: \"macos\""));
+            assert!(!acp_skill.contains("mcp_ycoding_browser"));
+            assert!(!acp_skill.contains("mcp_ycoding_computer"));
+        }
+
+        let mut claude_tool = tool("interaction");
+        claude_tool.description = "interaction: Chrome and macOS UI control.".into();
+        let claude_bridge = Bridge::open_for_claude_with_names(
+            &[("interaction".to_owned(), claude_tool)],
+            Path::new("/synthetic/runtime"),
+        )
+        .await
+        .unwrap();
+        let claude_catalog = claude_bridge.catalog.read().unwrap();
+        let claude_skill = claude_catalog
+            .skills
+            .read_resource(skills::SKILL_URI)
+            .expect("Claude skill")
+            .content
+            .as_str();
+        assert!(
+            claude_skill.contains("Browser and desktop interaction (`mcp__ycoding__interaction`)")
+        );
+        assert!(claude_skill.contains("platform: \"chrome\""));
+        assert!(claude_skill.contains("platform: \"macos\""));
+        assert!(!claude_skill.contains("mcp__ycoding__browser"));
+        assert!(!claude_skill.contains("mcp__ycoding__computer"));
+    }
+
     async fn read_json_line(read: &mut LineReader<UnixStream>) -> serde_json::Value {
         let mut line = String::new();
         let bytes = timeout(Duration::from_secs(2), read.read_line(&mut line))

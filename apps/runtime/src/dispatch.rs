@@ -1,33 +1,161 @@
 use crate::{convert, locations::LocationServices, services::Environment};
+use maitake_sync::semaphore::OwnedPermit;
 use prost::{Message, Name};
 use std::{
     collections::BTreeMap,
     future::Future,
     pin::Pin,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, Mutex, PoisonError, atomic::AtomicBool},
     time::{Duration, Instant},
 };
-use ycoding_core::exec::{self, CorePool, ReadPool, TaskError};
+use ycoding_core::exec::{self, CorePool, ReadPool, TaskError, WritePriority};
 use ycoding_core::ycoding_schema::{
     DomainDecode, DomainEncode, JsonValue, LosslessString, session,
 };
+use ycoding_protocol::connection::{RequestPriority, RequestTurns, request_priority};
 use ycoding_protocol::{Asset, AssetMetadata, decode_compatible, decode_strict, limits, v5};
 
 pub type Boxed<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
+#[derive(Default)]
+struct WriteSlotCounts {
+    ordinary: usize,
+    intent: usize,
+    decision: usize,
+}
+
+pub(crate) struct WritePermit {
+    counts: Arc<Mutex<WriteSlotCounts>>,
+    priority: RequestPriority,
+}
+
+impl Drop for WritePermit {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        match self.priority {
+            RequestPriority::Ordinary => counts.ordinary -= 1,
+            RequestPriority::Intent => counts.intent -= 1,
+            RequestPriority::Decision => counts.decision -= 1,
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) enum SlotPermit {
+    Read(OwnedPermit),
+    Write(WritePermit),
+}
+
+pub(crate) struct WriteSlots {
+    counts: Arc<Mutex<WriteSlotCounts>>,
+}
+
+impl WriteSlots {
+    const TOTAL: usize = limits::PENDING_REQUESTS as usize;
+    const RESERVED: usize = 4;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            counts: Arc::new(Mutex::new(WriteSlotCounts::default())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available_permits(&self) -> usize {
+        let counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::TOTAL - (counts.ordinary + counts.intent + counts.decision)
+    }
+
+    pub(crate) fn acquire(&self, operation: &str) -> Option<WritePermit> {
+        let priority = request_priority(operation);
+        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        let used = counts.ordinary + counts.intent + counts.decision;
+        let non_decision = counts.ordinary + counts.intent;
+        let allowed = match priority {
+            RequestPriority::Decision => used < Self::TOTAL,
+            RequestPriority::Intent => {
+                used < Self::TOTAL && non_decision < Self::TOTAL - Self::RESERVED
+            }
+            RequestPriority::Ordinary => {
+                used < Self::TOTAL
+                    && non_decision < Self::TOTAL - Self::RESERVED
+                    && counts.ordinary < Self::TOTAL - 2 * Self::RESERVED
+            }
+        };
+        if !allowed {
+            return None;
+        }
+        match priority {
+            RequestPriority::Ordinary => counts.ordinary += 1,
+            RequestPriority::Intent => counts.intent += 1,
+            RequestPriority::Decision => counts.decision += 1,
+        }
+        Some(WritePermit {
+            counts: self.counts.clone(),
+            priority,
+        })
+    }
+}
+
+pub(crate) fn operation_priority(operation_id: u32) -> RequestPriority {
+    ycoding_protocol::OPERATIONS
+        .iter()
+        .find(|descriptor| descriptor.operation_id == operation_id)
+        .map(|descriptor| request_priority(&descriptor.diagnostic_name))
+        .unwrap_or(RequestPriority::Ordinary)
+}
+
+pub(crate) fn normal_response_headroom(priority: RequestPriority) -> u64 {
+    const RESERVED_BYTES: u64 = 4 * 1024;
+    match priority {
+        RequestPriority::Decision => 0,
+        RequestPriority::Intent => RESERVED_BYTES,
+        RequestPriority::Ordinary => 2 * RESERVED_BYTES,
+    }
+}
+
+pub(crate) async fn run_mutation<F>(
+    session: Option<&str>,
+    operation: &str,
+    job: F,
+) -> Result<(), TaskError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let priority = match request_priority(operation) {
+        RequestPriority::Ordinary => WritePriority::Ordinary,
+        RequestPriority::Intent => WritePriority::Session,
+        RequestPriority::Decision => WritePriority::Decision,
+    };
+    match CorePool::global() {
+        Some(pool) => {
+            let core = session.map_or_else(
+                || pool.select_responsive_core(None),
+                |key| pool.core_for_session(key),
+            );
+            pool.spawn_write_bounded(core, priority, job).await.await
+        }
+        None => exec::spawn(exec::with_write_priority(priority, job)).await,
+    }
+}
+
+pub(crate) async fn spawn_session_write<F, T>(session: &str, job: F) -> exec::TaskHandle<T>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    match CorePool::global() {
+        Some(pool) => {
+            pool.spawn_write_bounded(pool.core_for_session(session), WritePriority::Session, job)
+                .await
+        }
+        None => exec::spawn(exec::with_write_priority(WritePriority::Session, job)),
+    }
+}
+
 pub(crate) fn session_decision(operation: &str) -> bool {
-    matches!(
-        operation,
-        "session.permission.reply"
-            | "session.permission.reject"
-            | "session.guardrail.request.reply"
-            | "session.guardrail.request.cancel"
-            | "session.guardrail.request.retry"
-            | "session.question.reply"
-            | "session.question.reject"
-            | "session.subagent.answer"
-            | "session.review.decide"
-    )
+    ycoding_protocol::connection::independent_session_decision(operation)
+        || matches!(operation, "session.form.reply" | "session.form.cancel")
 }
 
 pub(crate) fn availability_read_deadline(operation: &str) -> Option<Instant> {
@@ -101,19 +229,155 @@ pub(crate) fn spawn_read_stream(
     })
 }
 
+#[derive(Clone)]
+pub(crate) struct CompletionSenders<T> {
+    read: async_channel::Sender<T>,
+    write: async_channel::Sender<T>,
+    intent: async_channel::Sender<T>,
+    decision: async_channel::Sender<T>,
+}
+
+impl<T> CompletionSenders<T> {
+    pub(crate) fn read(&self) -> &async_channel::Sender<T> {
+        &self.read
+    }
+
+    pub(crate) fn for_operation(
+        &self,
+        mutation: bool,
+        operation: &str,
+    ) -> &async_channel::Sender<T> {
+        if !mutation {
+            return &self.read;
+        }
+        match request_priority(operation) {
+            RequestPriority::Decision => &self.decision,
+            RequestPriority::Intent => &self.intent,
+            RequestPriority::Ordinary => &self.write,
+        }
+    }
+}
+
+pub(crate) fn completion_channels<T>(
+    capacity: usize,
+) -> (CompletionSenders<T>, CompletionReceivers<T>) {
+    let (read, reads) = async_channel::bounded(capacity);
+    let (write, writes) = async_channel::bounded(capacity);
+    let (intent, intents) = async_channel::bounded(capacity);
+    let (decision, decisions) = async_channel::bounded(capacity);
+    (
+        CompletionSenders {
+            read,
+            write,
+            intent,
+            decision,
+        },
+        CompletionReceivers {
+            read: reads,
+            write: writes,
+            intent: Some(intents),
+            decision: Some(decisions),
+            turns: RequestTurns::default(),
+            read_streak: 0,
+        },
+    )
+}
+
 pub(crate) struct CompletionReceivers<T> {
     read: async_channel::Receiver<T>,
     write: async_channel::Receiver<T>,
+    intent: Option<async_channel::Receiver<T>>,
+    decision: Option<async_channel::Receiver<T>>,
+    turns: RequestTurns,
     read_streak: u8,
 }
 
+#[derive(Clone, Copy)]
+enum CompletionKind {
+    Read,
+    OrdinaryWrite,
+    Intent,
+    Decision,
+}
+
 impl<T> CompletionReceivers<T> {
+    #[cfg(test)]
     pub(crate) fn new(read: async_channel::Receiver<T>, write: async_channel::Receiver<T>) -> Self {
         Self {
             read,
             write,
+            intent: None,
+            decision: None,
+            turns: RequestTurns::default(),
             read_streak: 0,
         }
+    }
+
+    fn record(&mut self, kind: CompletionKind) {
+        match kind {
+            CompletionKind::Read => {
+                self.turns.record(RequestPriority::Ordinary);
+                self.read_streak = (self.read_streak + 1).min(4);
+            }
+            CompletionKind::OrdinaryWrite => {
+                self.turns.record(RequestPriority::Ordinary);
+                self.read_streak = 0;
+            }
+            CompletionKind::Intent => self.turns.record(RequestPriority::Intent),
+            CompletionKind::Decision => self.turns.record(RequestPriority::Decision),
+        }
+    }
+
+    fn try_recv_ordinary(&mut self, accept_reads: bool, accept_writes: bool) -> Option<T> {
+        let first_read = self.read_streak < 4;
+        for is_read in [first_read, !first_read] {
+            if is_read {
+                if accept_reads && let Ok(value) = self.read.try_recv() {
+                    self.record(CompletionKind::Read);
+                    return Some(value);
+                }
+            } else if accept_writes && let Ok(value) = self.write.try_recv() {
+                self.record(CompletionKind::OrdinaryWrite);
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    fn try_recv_available(&mut self, accept_reads: bool, accept_writes: bool) -> Option<T> {
+        let mut order = [
+            RequestPriority::Decision,
+            RequestPriority::Intent,
+            RequestPriority::Ordinary,
+        ];
+        order.sort_by_key(|a| std::cmp::Reverse(self.turns.rank(*a)));
+        for priority in order {
+            match priority {
+                RequestPriority::Decision if accept_writes => {
+                    if let Some(rx) = &self.decision
+                        && let Ok(value) = rx.try_recv()
+                    {
+                        self.record(CompletionKind::Decision);
+                        return Some(value);
+                    }
+                }
+                RequestPriority::Intent if accept_writes => {
+                    if let Some(rx) = &self.intent
+                        && let Ok(value) = rx.try_recv()
+                    {
+                        self.record(CompletionKind::Intent);
+                        return Some(value);
+                    }
+                }
+                RequestPriority::Ordinary => {
+                    if let Some(value) = self.try_recv_ordinary(accept_reads, accept_writes) {
+                        return Some(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     pub(crate) async fn recv(&mut self) -> Result<T, async_channel::RecvError> {
@@ -125,37 +389,79 @@ impl<T> CompletionReceivers<T> {
         accept_reads: bool,
         accept_writes: bool,
     ) -> Result<T, async_channel::RecvError> {
-        use futures_util::future::{Either, select};
-        let read = std::pin::pin!(async {
-            if accept_reads {
-                self.read.recv().await
+        if let Some(value) = self.try_recv_available(accept_reads, accept_writes) {
+            return Ok(value);
+        }
+        let (kind, result) = {
+            use futures_util::future::{Either, select};
+            let decision = std::pin::pin!(async {
+                if accept_writes && let Some(rx) = &self.decision {
+                    (CompletionKind::Decision, rx.recv().await)
+                } else {
+                    std::future::pending().await
+                }
+            });
+            let intent = std::pin::pin!(async {
+                if accept_writes && let Some(rx) = &self.intent {
+                    (CompletionKind::Intent, rx.recv().await)
+                } else {
+                    std::future::pending().await
+                }
+            });
+            let read = std::pin::pin!(async {
+                if accept_reads {
+                    (CompletionKind::Read, self.read.recv().await)
+                } else {
+                    std::future::pending().await
+                }
+            });
+            let write = std::pin::pin!(async {
+                if accept_writes {
+                    (CompletionKind::OrdinaryWrite, self.write.recv().await)
+                } else {
+                    std::future::pending().await
+                }
+            });
+            let prefer_intent = self.turns.rank(RequestPriority::Intent)
+                > self.turns.rank(RequestPriority::Decision);
+            let priority = std::pin::pin!(async {
+                if prefer_intent {
+                    match select(intent, decision).await {
+                        Either::Left((value, _)) | Either::Right((value, _)) => value,
+                    }
+                } else {
+                    match select(decision, intent).await {
+                        Either::Left((value, _)) | Either::Right((value, _)) => value,
+                    }
+                }
+            });
+            let prefer_read = self.read_streak < 4;
+            let ordinary = std::pin::pin!(async {
+                if prefer_read {
+                    match select(read, write).await {
+                        Either::Left((value, _)) | Either::Right((value, _)) => value,
+                    }
+                } else {
+                    match select(write, read).await {
+                        Either::Left((value, _)) | Either::Right((value, _)) => value,
+                    }
+                }
+            });
+            let prefer_ordinary = self.turns.rank(RequestPriority::Ordinary)
+                > self.turns.rank(RequestPriority::Decision);
+            if prefer_ordinary {
+                match select(ordinary, priority).await {
+                    Either::Left((value, _)) | Either::Right((value, _)) => value,
+                }
             } else {
-                std::future::pending().await
-            }
-        });
-        let write = std::pin::pin!(async {
-            if accept_writes {
-                self.write.recv().await
-            } else {
-                std::future::pending().await
-            }
-        });
-        let (read, result) = if self.read_streak < 4 {
-            match select(read, write).await {
-                Either::Left((result, _)) => (true, result),
-                Either::Right((result, _)) => (false, result),
-            }
-        } else {
-            match select(write, read).await {
-                Either::Left((result, _)) => (false, result),
-                Either::Right((result, _)) => (true, result),
+                match select(priority, ordinary).await {
+                    Either::Left((value, _)) | Either::Right((value, _)) => value,
+                }
             }
         };
-        self.read_streak = if read {
-            (self.read_streak + 1).min(4)
-        } else {
-            0
-        };
+        if result.is_ok() {
+            self.record(kind);
+        }
         result
     }
 }
@@ -786,13 +1092,38 @@ impl Dispatcher {
         F: Fn(Invocation, Q) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<R, Failure>> + Send + 'static,
     {
+        self.register_handler(name, handler, false)
+    }
+
+    pub fn replace<Q, R, F, Fut>(&mut self, name: &str, handler: F) -> Result<(), RegistrationError>
+    where
+        Q: Message + Name + Default + 'static,
+        R: Message + Name + 'static,
+        F: Fn(Invocation, Q) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<R, Failure>> + Send + 'static,
+    {
+        self.register_handler(name, handler, true)
+    }
+
+    fn register_handler<Q, R, F, Fut>(
+        &mut self,
+        name: &str,
+        handler: F,
+        allow_replace: bool,
+    ) -> Result<(), RegistrationError>
+    where
+        Q: Message + Name + Default + 'static,
+        R: Message + Name + 'static,
+        F: Fn(Invocation, Q) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<R, Failure>> + Send + 'static,
+    {
         let entry = self.entry(name)?;
         if entry.descriptor.request_type != Q::full_name()
             || entry.descriptor.result_type != R::full_name()
         {
             return Err(RegistrationError::TypeMismatch(name.into()));
         }
-        if entry.handler.is_some() {
+        if !allow_replace && entry.handler.is_some() {
             return Err(RegistrationError::Duplicate(name.into()));
         }
         let handler = Arc::new(handler);
@@ -1937,6 +2268,41 @@ mod read_deadline_tests {
         write.try_send(8).unwrap();
         assert_eq!(results.recv_available(false, true).await.unwrap(), 8);
         assert_eq!(results.recv_available(true, false).await.unwrap(), 7);
+    }
+
+    #[compio::test]
+    async fn critical_writes_completions_prioritize_decisions_and_intents_with_bounded_fairness() {
+        let (senders, mut results) = completion_channels(8);
+        for value in ["r0", "r1"] {
+            senders
+                .for_operation(false, "session.list")
+                .try_send(value)
+                .unwrap();
+        }
+        senders
+            .for_operation(true, "session.rename")
+            .try_send("w0")
+            .unwrap();
+        for value in ["i0", "i1"] {
+            senders
+                .for_operation(true, "session.switchModel")
+                .try_send(value)
+                .unwrap();
+        }
+        for value in ["d0", "d1", "d2", "d3", "d4"] {
+            senders
+                .for_operation(true, "session.permission.reply")
+                .try_send(value)
+                .unwrap();
+        }
+        let mut received = Vec::new();
+        for _ in 0..10 {
+            received.push(results.recv().await.unwrap());
+        }
+        assert_eq!(
+            received,
+            ["d0", "d1", "d2", "d3", "r0", "i0", "d4", "i1", "r1", "w0"]
+        );
     }
 
     #[compio::test]

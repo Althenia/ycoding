@@ -157,6 +157,10 @@ export function heldSend(mutation: Pick<PendingMutation, "state" | "phase">) {
 
 export function promptReceipt(state: "pending" | "promoted" | "consumed" | undefined, delivery: "steer" | "queue" | undefined, mutation?: Pick<PendingMutation, "state" | "phase" | "detail">, processing = false): PromptReceipt {
   if (state === "consumed") return promptReceiptOf("read")
+  if (mutation?.phase === "evidence" && mutation.state !== "sending") {
+    const receipt = promptReceiptOf(mutation.state)
+    return { ...receipt, detail: mutation.detail ?? receipt.detail }
+  }
   if (mutation && heldModelSwitch(mutation)) {
     const label = mutation.state === "unknown" ? "Model switch unconfirmed" : "Model switch refused"
     return { state: mutation.state, label, detail: mutation.detail ?? label }

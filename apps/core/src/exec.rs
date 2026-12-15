@@ -423,6 +423,54 @@ impl<T> Future for TaskHandle<T> {
     }
 }
 
+pub use ycoding_store::{WritePriority, with_write_priority};
+
+fn scheduled_jobs<T>(
+    decision: async_channel::Receiver<T>,
+    session: async_channel::Receiver<T>,
+    ordinary: async_channel::Receiver<T>,
+) -> impl Stream<Item = T> {
+    let mut lanes = [decision, session, ordinary].map(Box::pin);
+    let mut decisions = 0u8;
+    let mut priority = 0u8;
+    futures_util::stream::poll_fn(move |cx| {
+        let order = if priority >= 8 && decisions >= 4 {
+            [2, 1, 0]
+        } else if priority >= 8 {
+            [2, 0, 1]
+        } else if decisions >= 4 {
+            [1, 0, 2]
+        } else {
+            [0, 1, 2]
+        };
+        let mut closed = true;
+        for index in order {
+            match lanes[index].as_mut().poll_next(cx) {
+                Poll::Ready(Some(job)) => {
+                    decisions = if index == 0 {
+                        decisions.saturating_add(1)
+                    } else {
+                        0
+                    };
+                    priority = if index == 2 {
+                        0
+                    } else {
+                        priority.saturating_add(1)
+                    };
+                    return Poll::Ready(Some(job));
+                }
+                Poll::Pending => closed = false,
+                Poll::Ready(None) => {}
+            }
+        }
+        if closed {
+            Poll::Ready(None)
+        } else {
+            Poll::Pending
+        }
+    })
+}
+
 type CoreJob = Box<dyn FnOnce(&Arc<CoreState>) + Send + 'static>;
 
 struct CoreState {
@@ -649,6 +697,8 @@ impl<T: Send + 'static> WorkerThread<T> {
 }
 
 pub struct CorePool {
+    decisions: Vec<async_channel::Sender<CoreJob>>,
+    sessions: Vec<async_channel::Sender<CoreJob>>,
     senders: Vec<async_channel::Sender<CoreJob>>,
     core_states: Vec<Arc<CoreState>>,
     epoch: Instant,
@@ -699,6 +749,8 @@ impl CorePool {
         #[cfg(not(target_os = "macos"))]
         let available_cpus = available_parallelism();
 
+        let mut decisions = Vec::with_capacity(cores);
+        let mut sessions = Vec::with_capacity(cores);
         let mut senders = Vec::with_capacity(cores);
         let mut core_states = Vec::with_capacity(cores);
         let mut threads: Vec<WorkerThread<()>> = Vec::with_capacity(cores);
@@ -708,6 +760,10 @@ impl CorePool {
 
         for core_id in 0..cores {
             let (tx, rx) = async_channel::bounded::<CoreJob>(queue_capacity);
+            let (decision_tx, decision_rx) = async_channel::bounded(queue_capacity.min(64));
+            let (session_tx, session_rx) = async_channel::bounded(queue_capacity.min(256));
+            decisions.push(decision_tx);
+            sessions.push(session_tx);
             let (ready_tx, ready_rx) =
                 std::sync::mpsc::sync_channel::<io::Result<compio::driver::DriverType>>(1);
             let worker_proactor = proactor_builder.clone();
@@ -748,7 +804,8 @@ impl CorePool {
                     };
                     CURRENT_CORE.with_borrow_mut(|core| *core = Some(worker_state.clone()));
                     worker_state.drive(&runtime, async {
-                        while let Ok(job) = rx.recv().await {
+                        let mut jobs = scheduled_jobs(decision_rx, session_rx, rx);
+                        while let Some(job) = jobs.next().await {
                             worker_changed.wake_all();
                             job(&worker_state);
                         }
@@ -776,7 +833,7 @@ impl CorePool {
                 Ok(handle) => handle,
                 Err(error) => {
                     drop(tx);
-                    drop(senders);
+                    drop((senders, decisions, sessions));
                     for thread in threads {
                         let _ = thread.join();
                     }
@@ -791,7 +848,7 @@ impl CorePool {
                 }
                 Ok(Err(error)) => {
                     drop(tx);
-                    drop(senders);
+                    drop((senders, decisions, sessions));
                     for thread in threads {
                         let _ = thread.join();
                     }
@@ -800,7 +857,7 @@ impl CorePool {
                 }
                 Err(_) => {
                     drop(tx);
-                    drop(senders);
+                    drop((senders, decisions, sessions));
                     for thread in threads {
                         let _ = thread.join();
                     }
@@ -815,6 +872,8 @@ impl CorePool {
             threads.push(handle);
         }
         Ok(Self {
+            decisions,
+            sessions,
             senders,
             core_states,
             epoch,
@@ -852,7 +911,8 @@ impl CorePool {
         let queue_depths = self
             .senders
             .iter()
-            .map(async_channel::Sender::len)
+            .enumerate()
+            .map(|(i, sender)| sender.len() + self.decisions[i].len() + self.sessions[i].len())
             .collect();
         PoolDiagnostics {
             cores: self.senders.len(),
@@ -1187,12 +1247,32 @@ impl CorePool {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
+        self.spawn_write_bounded(core, WritePriority::Ordinary, future)
+            .await
+    }
+
+    pub async fn spawn_write_bounded<F>(
+        &self,
+        core: usize,
+        priority: WritePriority,
+        future: F,
+    ) -> TaskHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
         let core = core % self.senders.len();
-        if self.is_current_core(core) && !self.senders[core].is_closed() {
+        let sender = match priority {
+            WritePriority::Decision => &self.decisions[core],
+            WritePriority::Session => &self.sessions[core],
+            WritePriority::Ordinary => &self.senders[core],
+        };
+        let future = with_write_priority(priority, future);
+        if self.is_current_core(core) && !sender.is_closed() {
             return spawn_tracked_local(move || future);
         }
         let (job, handle) = self.build_remote_job(move || future);
-        match self.senders[core].send(job).await {
+        match sender.send(job).await {
             Ok(()) => handle,
             Err(_) => TaskHandle::from_dispatch_error(DispatchError::Closed),
         }
@@ -1371,7 +1451,12 @@ impl CorePool {
     }
 
     pub fn shutdown(&self) {
-        for sender in &self.senders {
+        for sender in self
+            .senders
+            .iter()
+            .chain(&self.decisions)
+            .chain(&self.sessions)
+        {
             sender.close();
         }
         self.changed.wake_all();
@@ -1608,13 +1693,144 @@ where
     try_spawn_pinned(session_id, future).unwrap_or_else(TaskHandle::from_dispatch_error)
 }
 
+const BLOCKING_DECISION_QUEUE_RESERVE: usize = 64;
+const BLOCKING_SESSION_QUEUE_RESERVE: usize = 256;
+const BLOCKING_DECISION_WORKER_RESERVE: usize = 4;
+const BLOCKING_SESSION_WORKER_RESERVE: usize = 4;
+const BLOCKING_DECISION_BURST: u8 = 4;
+const BLOCKING_PRIORITY_BURST: u8 = 8;
+
 type BlockingJob = Box<dyn FnOnce() + Send + 'static>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockingWorkerTier {
+    General,
+    Session,
+    Decision,
+}
+
 struct BlockingQueue {
-    jobs: BTreeMap<u64, (Instant, BlockingJob)>,
+    jobs: [BTreeMap<u64, (Instant, BlockingJob)>; 3],
     next: u64,
-    threads: usize,
-    idle: usize,
+    threads: [usize; 3],
+    idle: [usize; 3],
+    consecutive_decisions: u8,
+    consecutive_priority: u8,
+}
+
+impl BlockingQueue {
+    fn total_jobs(&self) -> usize {
+        self.jobs.iter().map(BTreeMap::len).sum()
+    }
+
+    fn total_threads(&self) -> usize {
+        self.threads.iter().sum()
+    }
+
+    fn total_idle(&self) -> usize {
+        self.idle.iter().sum()
+    }
+
+    fn has_eligible(&self, tier: BlockingWorkerTier) -> bool {
+        self.jobs[tier as usize..]
+            .iter()
+            .any(|jobs| !jobs.is_empty())
+    }
+
+    fn has_idle_capacity(&self, priority: WritePriority) -> bool {
+        let decision = self.jobs[WritePriority::Decision as usize].len();
+        let session_and_decision = self.jobs[WritePriority::Session as usize].len() + decision;
+        match priority {
+            WritePriority::Ordinary => {
+                self.idle[BlockingWorkerTier::General as usize] >= self.total_jobs()
+            }
+            WritePriority::Session => {
+                self.idle[BlockingWorkerTier::Session as usize] >= session_and_decision
+                    || self.idle[BlockingWorkerTier::General as usize]
+                        + self.idle[BlockingWorkerTier::Session as usize]
+                        >= self.total_jobs()
+            }
+            WritePriority::Decision => {
+                self.idle[BlockingWorkerTier::Decision as usize] >= decision
+                    || self.idle[BlockingWorkerTier::Session as usize]
+                        + self.idle[BlockingWorkerTier::Decision as usize]
+                        >= session_and_decision
+                    || self.total_idle() >= self.total_jobs()
+            }
+        }
+    }
+
+    fn pop(&mut self, tier: BlockingWorkerTier) -> Option<(Instant, BlockingJob)> {
+        match tier {
+            BlockingWorkerTier::Decision => self.jobs[WritePriority::Decision as usize]
+                .pop_first()
+                .map(|(_, item)| item),
+            BlockingWorkerTier::Session => {
+                let order = if self.consecutive_decisions >= BLOCKING_DECISION_BURST {
+                    [WritePriority::Session, WritePriority::Decision]
+                } else {
+                    [WritePriority::Decision, WritePriority::Session]
+                };
+                for priority in order {
+                    if let Some((_, item)) = self.jobs[priority as usize].pop_first() {
+                        self.consecutive_decisions = if priority == WritePriority::Decision {
+                            self.consecutive_decisions.saturating_add(1)
+                        } else {
+                            0
+                        };
+                        self.consecutive_priority = self.consecutive_priority.saturating_add(1);
+                        return Some(item);
+                    }
+                }
+                None
+            }
+            BlockingWorkerTier::General => {
+                let order = if self.consecutive_priority >= BLOCKING_PRIORITY_BURST
+                    && self.consecutive_decisions >= BLOCKING_DECISION_BURST
+                {
+                    [
+                        WritePriority::Ordinary,
+                        WritePriority::Session,
+                        WritePriority::Decision,
+                    ]
+                } else if self.consecutive_priority >= BLOCKING_PRIORITY_BURST {
+                    [
+                        WritePriority::Ordinary,
+                        WritePriority::Decision,
+                        WritePriority::Session,
+                    ]
+                } else if self.consecutive_decisions >= BLOCKING_DECISION_BURST {
+                    [
+                        WritePriority::Session,
+                        WritePriority::Decision,
+                        WritePriority::Ordinary,
+                    ]
+                } else {
+                    [
+                        WritePriority::Decision,
+                        WritePriority::Session,
+                        WritePriority::Ordinary,
+                    ]
+                };
+                for priority in order {
+                    if let Some((_, item)) = self.jobs[priority as usize].pop_first() {
+                        self.consecutive_decisions = if priority == WritePriority::Decision {
+                            self.consecutive_decisions.saturating_add(1)
+                        } else {
+                            0
+                        };
+                        self.consecutive_priority = if priority == WritePriority::Ordinary {
+                            0
+                        } else {
+                            self.consecutive_priority.saturating_add(1)
+                        };
+                        return Some(item);
+                    }
+                }
+                None
+            }
+        }
+    }
 }
 
 // Blocking work never shares a pool with the core reactors: compio's shared asyncify pool
@@ -1722,12 +1938,14 @@ pub fn read_blocking_pool_stalled(bound: Duration) -> bool {
 impl BlockingPool {
     fn diagnostics(&self) -> BlockingPoolDiagnostics {
         let queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
+        let threads = queue.total_threads();
         BlockingPoolDiagnostics {
-            active_workers: queue.threads.saturating_sub(queue.idle),
-            queued_jobs: queue.jobs.len(),
-            threads: queue.threads,
+            active_workers: threads.saturating_sub(queue.total_idle()),
+            queued_jobs: queue.total_jobs(),
+            threads,
         }
     }
+
     fn new(limit: usize, capacity: usize) -> Arc<Self> {
         Arc::new(Self::with_epoch(limit, capacity, Instant::now()))
     }
@@ -1735,10 +1953,12 @@ impl BlockingPool {
     fn with_epoch(limit: usize, capacity: usize, epoch: Instant) -> Self {
         Self {
             queue: Mutex::new(BlockingQueue {
-                jobs: BTreeMap::new(),
+                jobs: Default::default(),
                 next: 0,
-                threads: 0,
-                idle: 0,
+                threads: [0; 3],
+                idle: [0; 3],
+                consecutive_decisions: 0,
+                consecutive_priority: 0,
             }),
             ready: Condvar::new(),
             limit,
@@ -1752,6 +1972,22 @@ impl BlockingPool {
         }
     }
 
+    fn queue_reserve(&self, priority: WritePriority) -> usize {
+        match priority {
+            WritePriority::Ordinary => 0,
+            WritePriority::Session => self.capacity.min(BLOCKING_SESSION_QUEUE_RESERVE),
+            WritePriority::Decision => self.capacity.min(BLOCKING_DECISION_QUEUE_RESERVE),
+        }
+    }
+
+    fn worker_reserve(&self, tier: BlockingWorkerTier) -> usize {
+        match tier {
+            BlockingWorkerTier::General => self.limit,
+            BlockingWorkerTier::Session => self.limit.min(BLOCKING_SESSION_WORKER_RESERVE),
+            BlockingWorkerTier::Decision => self.limit.min(BLOCKING_DECISION_WORKER_RESERVE),
+        }
+    }
+
     fn mark(&self, at: Instant) -> u64 {
         elapsed_ms_at(self.epoch, at).saturating_add(1)
     }
@@ -1759,8 +1995,10 @@ impl BlockingPool {
     fn publish_oldest(&self, queue: &BlockingQueue) {
         let oldest = queue
             .jobs
-            .first_key_value()
-            .map_or(0, |(_, (queued, _))| self.mark(*queued));
+            .iter()
+            .filter_map(|jobs| jobs.first_key_value().map(|(_, (queued, _))| *queued))
+            .min()
+            .map_or(0, |queued| self.mark(queued));
         self.oldest_queued_ms.store(oldest, Ordering::Release);
     }
 
@@ -1777,13 +2015,13 @@ impl BlockingPool {
 
     fn remove(&self, id: u64) -> bool {
         let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
-        let removed = queue.jobs.remove(&id);
-        if removed.is_some() {
+        let removed = queue.jobs.iter_mut().any(|jobs| jobs.remove(&id).is_some());
+        if removed {
             self.publish_oldest(&queue);
             self.rejecting_since_ms.store(0, Ordering::Release);
         }
         drop(queue);
-        removed.is_some()
+        removed
     }
 
     #[cfg(test)]
@@ -1792,9 +2030,27 @@ impl BlockingPool {
     }
 
     fn enqueue(self: &Arc<Self>, job: BlockingJob) -> Result<u64, DispatchError> {
+        self.enqueue_with_priority(WritePriority::Ordinary, job)
+    }
+
+    fn enqueue_with_priority(
+        self: &Arc<Self>,
+        priority: WritePriority,
+        job: BlockingJob,
+    ) -> Result<u64, DispatchError> {
         let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
         let now = Instant::now();
-        if queue.jobs.len() >= self.capacity {
+        let session_reserve = self.queue_reserve(WritePriority::Session);
+        let decision_reserve = self.queue_reserve(WritePriority::Decision);
+        let reserve = self.queue_reserve(priority);
+        let shared_used = queue.jobs[WritePriority::Ordinary as usize].len()
+            + queue.jobs[WritePriority::Session as usize]
+                .len()
+                .saturating_sub(session_reserve)
+            + queue.jobs[WritePriority::Decision as usize]
+                .len()
+                .saturating_sub(decision_reserve);
+        if queue.jobs[priority as usize].len() >= reserve && shared_used >= self.capacity {
             if self.rejecting_since_ms.load(Ordering::Relaxed) == 0 {
                 self.rejecting_since_ms
                     .store(self.mark(now), Ordering::Release);
@@ -1803,13 +2059,50 @@ impl BlockingPool {
         }
         let id = queue.next;
         queue.next = id.checked_add(1).ok_or(DispatchError::Closed)?;
-        queue.jobs.insert(id, (now, job));
+        queue.jobs[priority as usize].insert(id, (now, job));
         self.publish_oldest(&queue);
-        if queue.idle >= queue.jobs.len() || queue.threads >= self.limit {
-            self.ready.notify_one();
+        let eligible_idle: usize = queue.idle[..=(priority as usize)].iter().sum();
+        let wake = |queue: &BlockingQueue| {
+            if eligible_idle == 0 {
+                return;
+            }
+            if queue.idle[BlockingWorkerTier::Session as usize] > 0
+                || queue.idle[BlockingWorkerTier::Decision as usize] > 0
+            {
+                self.ready.notify_all();
+            } else {
+                self.ready.notify_one();
+            }
+        };
+        if queue.has_idle_capacity(priority) {
+            wake(&queue);
             return Ok(id);
         }
-        queue.threads += 1;
+        let spawn_tier = if queue.threads[BlockingWorkerTier::General as usize] < self.limit {
+            Some(BlockingWorkerTier::General)
+        } else {
+            match priority {
+                WritePriority::Ordinary => None,
+                WritePriority::Session
+                    if queue.threads[BlockingWorkerTier::Session as usize]
+                        < self.worker_reserve(BlockingWorkerTier::Session) =>
+                {
+                    Some(BlockingWorkerTier::Session)
+                }
+                WritePriority::Decision
+                    if queue.threads[BlockingWorkerTier::Decision as usize]
+                        < self.worker_reserve(BlockingWorkerTier::Decision) =>
+                {
+                    Some(BlockingWorkerTier::Decision)
+                }
+                _ => None,
+            }
+        };
+        let Some(tier) = spawn_tier else {
+            wake(&queue);
+            return Ok(id);
+        };
+        queue.threads[tier as usize] += 1;
         drop(queue);
         let pool = self.clone();
         let name = match &self.read_workers {
@@ -1819,15 +2112,31 @@ impl BlockingPool {
             ),
             None => self.worker_name.into(),
         };
-        match thread::Builder::new().name(name).spawn(move || pool.work()) {
+        match thread::Builder::new()
+            .name(name)
+            .spawn(move || pool.work(tier))
+        {
             Ok(_) => Ok(id),
             Err(_) => {
                 let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
-                queue.threads -= 1;
-                if queue.threads > 0 {
+                queue.threads[tier as usize] -= 1;
+                let has_eligible_worker: usize = queue.threads[..=(priority as usize)].iter().sum();
+                if has_eligible_worker > 0 {
+                    if queue.idle[..=(priority as usize)].iter().sum::<usize>() > 0 {
+                        self.ready.notify_all();
+                    }
                     return Ok(id);
                 }
-                let abandoned = std::mem::take(&mut queue.jobs);
+                let abandoned = if queue.total_threads() == 0 {
+                    std::mem::take(&mut queue.jobs)
+                } else {
+                    let mut dropped: [BTreeMap<u64, (Instant, BlockingJob)>; 3] =
+                        Default::default();
+                    if let Some(item) = queue.jobs[priority as usize].remove(&id) {
+                        dropped[priority as usize].insert(id, item);
+                    }
+                    dropped
+                };
                 self.publish_oldest(&queue);
                 drop(queue);
                 drop(abandoned);
@@ -1836,10 +2145,11 @@ impl BlockingPool {
         }
     }
 
-    fn work(&self) {
+    fn work(&self, tier: BlockingWorkerTier) {
         let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
+        let mut idle_since = Instant::now();
         loop {
-            if let Some((_, (queued, job))) = queue.jobs.pop_first() {
+            if let Some((queued, job)) = queue.pop(tier) {
                 self.progress_ms
                     .fetch_max(self.mark(Instant::now()), Ordering::Release);
                 self.publish_oldest(&queue);
@@ -1856,17 +2166,25 @@ impl BlockingPool {
                     .fetch_max(self.mark(Instant::now()), Ordering::Release);
                 queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
                 self.rejecting_since_ms.store(0, Ordering::Release);
+                idle_since = Instant::now();
                 continue;
             }
-            queue.idle += 1;
+            let remaining = BLOCKING_KEEP_ALIVE.saturating_sub(idle_since.elapsed());
+            if remaining.is_zero() {
+                queue.threads[tier as usize] -= 1;
+                return;
+            }
+            queue.idle[tier as usize] += 1;
             let (next, wait) = self
                 .ready
-                .wait_timeout(queue, BLOCKING_KEEP_ALIVE)
+                .wait_timeout(queue, remaining)
                 .unwrap_or_else(|error| error.into_inner());
             queue = next;
-            queue.idle -= 1;
-            if wait.timed_out() && queue.jobs.is_empty() {
-                queue.threads -= 1;
+            queue.idle[tier as usize] -= 1;
+            if (wait.timed_out() || idle_since.elapsed() >= BLOCKING_KEEP_ALIVE)
+                && !queue.has_eligible(tier)
+            {
+                queue.threads[tier as usize] -= 1;
                 return;
             }
         }
@@ -1901,10 +2219,22 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    submit_blocking(&READ_BLOCKING, f)
+    submit_blocking_with_priority(&READ_BLOCKING, WritePriority::Ordinary, f)
 }
 
 fn submit_blocking<F, T>(pool: &Arc<BlockingPool>, f: F) -> Result<TaskHandle<T>, DispatchError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    submit_blocking_with_priority(pool, WritePriority::current(), f)
+}
+
+fn submit_blocking_with_priority<F, T>(
+    pool: &Arc<BlockingPool>,
+    priority: WritePriority,
+    f: F,
+) -> Result<TaskHandle<T>, DispatchError>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
@@ -1919,14 +2249,14 @@ where
             let outcome = if cancelled.load(Ordering::Acquire) {
                 Err(TaskError::Cancelled)
             } else {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || priority.enter(f)))
                     .map_err(|_| TaskError::Panicked)
             };
             finished.store(true, Ordering::Release);
             let _ = result_tx.send(outcome);
         }
     });
-    let id = pool.enqueue(job)?;
+    let id = pool.enqueue_with_priority(priority, job)?;
     Ok(TaskHandle {
         kind: HandleKind::Remote {
             result: result_rx,
@@ -2604,6 +2934,394 @@ mod tests {
         assert_eq!(cancelled.await, Err(TaskError::Cancelled));
         assert!(!executed.load(Ordering::SeqCst));
         pool.shutdown();
+    }
+
+    #[compio::test]
+    async fn critical_write_scheduler_bounds_bursts_and_drains_each_fifo() {
+        let lane = |start| {
+            let (tx, rx) = async_channel::bounded(10);
+            for value in start..start + 10 {
+                tx.try_send(value).unwrap();
+            }
+            rx
+        };
+        let order = scheduled_jobs(lane(0), lane(10), lane(20))
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(&order[..9], &[0, 1, 2, 3, 10, 4, 5, 6, 20]);
+        for start in [0, 10, 20] {
+            assert!(
+                order
+                    .iter()
+                    .copied()
+                    .filter(|n| (start..start + 10).contains(n))
+                    .eq(start..start + 10)
+            );
+        }
+    }
+
+    #[compio::test]
+    async fn critical_write_admission_survives_full_ordinary_core() {
+        let pool = CorePool::new_with_capacity(1, 1).unwrap();
+        let (release, blocker) = wedge_core(&pool, 0);
+        let ordinary = pool.spawn_on_core(0, async { 1 });
+        let session = pool
+            .spawn_write_bounded(0, WritePriority::Session, async { 2 })
+            .now_or_never();
+        let decision = pool
+            .spawn_write_bounded(0, WritePriority::Decision, async { 3 })
+            .now_or_never();
+        let overflow = pool
+            .spawn_write_bounded(0, WritePriority::Decision, async { 4 })
+            .now_or_never();
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        assert!(
+            session.is_some() && decision.is_some(),
+            "critical writes waiting behind ordinary work"
+        );
+        assert!(overflow.is_none());
+        assert_eq!(ordinary.await, Ok(1));
+        assert_eq!(session.unwrap().await, Ok(2));
+        assert_eq!(decision.unwrap().await, Ok(3));
+        pool.shutdown();
+    }
+
+    #[compio::test]
+    async fn critical_write_blocking_propagates_priority_to_store_and_excludes_spawns() {
+        let store = ycoding_store::Store::disposable(
+            ycoding_store::Options {
+                queue_capacity: 1,
+                ..ycoding_store::Options::core()
+            },
+            ycoding_store::Catalog::new(1, &[]),
+            ycoding_store::Metadata::new([9; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocker = client
+            .submit(move |_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Ok(())
+            })
+            .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let ordinary = client.submit(|_| Ok(())).unwrap();
+        assert!(matches!(
+            client.submit(|_| Ok(())),
+            Err(ycoding_store::Error::QueueFull)
+        ));
+
+        let pool = CorePool::new(1).unwrap();
+        let session_client = client.clone();
+        let session_receipt = pool
+            .spawn_write_bounded(0, WritePriority::Session, async move {
+                spawn_blocking(move || session_client.submit(|_| Ok(())))
+                    .await
+                    .unwrap()
+            })
+            .await
+            .await
+            .unwrap();
+
+        let decision_client = client.clone();
+        let read_client = client.clone();
+        let bg_pool = pool.clone();
+        let bg_client = client.clone();
+        let (decision_receipt, read_result, bg_result) = pool
+            .spawn_write_bounded(0, WritePriority::Decision, async move {
+                let decision = spawn_blocking(move || decision_client.submit(|_| Ok(())))
+                    .await
+                    .unwrap();
+                let read = spawn_read_blocking(move || read_client.submit(|_| Ok(())))
+                    .await
+                    .unwrap();
+                let background = bg_pool
+                    .spawn_on_core(0, async move { bg_client.submit(|_| Ok(())) })
+                    .await
+                    .unwrap();
+                (decision, read, background)
+            })
+            .await
+            .await
+            .unwrap();
+
+        release_tx.send(()).unwrap();
+        blocker.wait().unwrap();
+        ordinary.wait().unwrap();
+        assert!(
+            session_receipt.is_ok(),
+            "Session write inside spawn_blocking must use Session store reserve"
+        );
+        assert!(
+            decision_receipt.is_ok(),
+            "Decision write inside spawn_blocking must use Decision store reserve"
+        );
+        session_receipt.unwrap().wait().unwrap();
+        decision_receipt.unwrap().wait().unwrap();
+        assert!(
+            matches!(read_result, Err(ycoding_store::Error::QueueFull)),
+            "read_blocking must not inherit critical write priority"
+        );
+        assert!(
+            matches!(bg_result, Err(ycoding_store::Error::QueueFull)),
+            "ordinary spawned core tasks must not inherit critical write priority"
+        );
+        pool.shutdown();
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn critical_write_blocking_pool_reserves_capacity_and_workers_under_pressure() {
+        let pool = BlockingPool::new(1, 2);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let wedged = submit_blocking(&pool, move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        })
+        .unwrap();
+        timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let queued_1 = submit_blocking(&pool, || 1usize).unwrap();
+        let queued_2 = submit_blocking(&pool, || 2usize).unwrap();
+        assert_eq!(
+            submit_blocking(&pool, || 3usize).unwrap_err(),
+            DispatchError::Full
+        );
+
+        let session_job = with_write_priority(WritePriority::Session, async {
+            submit_blocking(&pool, || 10usize)
+        })
+        .await;
+        let decision_job = with_write_priority(WritePriority::Decision, async {
+            submit_blocking(&pool, || 20usize)
+        })
+        .await;
+
+        assert!(
+            session_job.is_ok(),
+            "Session blocking work must be admitted when ordinary queue is full"
+        );
+        assert!(
+            decision_job.is_ok(),
+            "Decision blocking work must be admitted when ordinary queue is full"
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(2), session_job.unwrap()).await,
+            Ok(Ok(10))
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(2), decision_job.unwrap()).await,
+            Ok(Ok(20))
+        );
+
+        release_tx.send(()).unwrap();
+        wedged.await.unwrap();
+        assert_eq!(queued_1.await, Ok(1));
+        assert_eq!(queued_2.await, Ok(2));
+    }
+
+    #[compio::test]
+    async fn critical_write_blocking_pool_caps_reserves_isolates_workers_and_resets_after_panic() {
+        let pool = BlockingPool::new(1, 2);
+        let (ord_entered_tx, ord_entered_rx) = oneshot::channel();
+        let (ord_release_tx, ord_release_rx) = std::sync::mpsc::channel::<()>();
+        let wedged_ordinary = submit_blocking(&pool, move || {
+            let _ = ord_entered_tx.send(());
+            let _ = ord_release_rx.recv();
+        })
+        .unwrap();
+        timeout(Duration::from_secs(2), ord_entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let ord_ran = Arc::new(AtomicBool::new(false));
+        let ord_ran_flag = ord_ran.clone();
+        let queued_ord_1 = submit_blocking(&pool, move || {
+            ord_ran_flag.store(true, Ordering::SeqCst);
+            1usize
+        })
+        .unwrap();
+        let queued_ord_2 = submit_blocking(&pool, || 2usize).unwrap();
+        assert_eq!(
+            submit_blocking(&pool, || 3usize).unwrap_err(),
+            DispatchError::Full
+        );
+
+        let (ses_entered_tx, ses_entered_rx) = oneshot::channel();
+        let (ses_release_tx, ses_release_rx) = std::sync::mpsc::channel::<()>();
+        let wedged_session = WritePriority::Session
+            .enter(|| {
+                submit_blocking(&pool, move || {
+                    let _ = ses_entered_tx.send(());
+                    let _ = ses_release_rx.recv();
+                })
+            })
+            .unwrap();
+        timeout(Duration::from_secs(2), ses_entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let queued_ses_1 = WritePriority::Session
+            .enter(|| submit_blocking(&pool, || 11usize))
+            .unwrap();
+        let mut queued_ses_2 = WritePriority::Session
+            .enter(|| submit_blocking(&pool, || 12usize))
+            .unwrap();
+        assert_eq!(
+            WritePriority::Session.enter(|| submit_blocking(&pool, || 13usize).unwrap_err()),
+            DispatchError::Full
+        );
+        queued_ses_2.abort();
+        let replacement_ses = WritePriority::Session
+            .enter(|| submit_blocking(&pool, || 14usize))
+            .unwrap();
+        assert_eq!(
+            WritePriority::Session.enter(|| submit_blocking(&pool, || 15usize).unwrap_err()),
+            DispatchError::Full
+        );
+
+        let (dec_entered_tx, dec_entered_rx) = oneshot::channel();
+        let (dec_release_tx, dec_release_rx) = std::sync::mpsc::channel::<()>();
+        let wedged_decision = WritePriority::Decision
+            .enter(|| {
+                submit_blocking(&pool, move || {
+                    let _ = dec_entered_tx.send(());
+                    let _ = dec_release_rx.recv();
+                })
+            })
+            .unwrap();
+        timeout(Duration::from_secs(2), dec_entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let queued_dec_1 = WritePriority::Decision
+            .enter(|| submit_blocking(&pool, || -> usize { panic!("decision panic") }))
+            .unwrap();
+        let queued_dec_2 = WritePriority::Decision
+            .enter(|| submit_blocking(&pool, || 22usize))
+            .unwrap();
+        assert_eq!(
+            WritePriority::Decision.enter(|| submit_blocking(&pool, || 23usize).unwrap_err()),
+            DispatchError::Full
+        );
+        assert!(
+            !ord_ran.load(Ordering::SeqCst),
+            "reserve workers must not run queued ordinary jobs"
+        );
+
+        dec_release_tx.send(()).unwrap();
+        wedged_decision.await.unwrap();
+        assert_eq!(queued_dec_1.await, Err(TaskError::Panicked));
+        assert_eq!(queued_dec_2.await, Ok(22));
+        assert!(
+            !ord_ran.load(Ordering::SeqCst),
+            "idle decision reserve worker must not drain queued ordinary jobs"
+        );
+
+        ses_release_tx.send(()).unwrap();
+        wedged_session.await.unwrap();
+        assert_eq!(queued_ses_1.await, Ok(11));
+        assert_eq!(replacement_ses.await, Ok(14));
+        assert!(
+            !ord_ran.load(Ordering::SeqCst),
+            "idle session reserve worker must not drain queued ordinary jobs"
+        );
+
+        ord_release_tx.send(()).unwrap();
+        wedged_ordinary.await.unwrap();
+        assert_eq!(queued_ord_1.await, Ok(1));
+        assert_eq!(queued_ord_2.await, Ok(2));
+
+        let panic_pool = BlockingPool::new(1, 4);
+        let panicked = WritePriority::Decision
+            .enter(|| submit_blocking(&panic_pool, || -> () { panic!("reset priority") }))
+            .unwrap();
+        assert_eq!(panicked.await, Err(TaskError::Panicked));
+        let observed = submit_blocking(&panic_pool, WritePriority::current)
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(observed, WritePriority::Ordinary);
+    }
+
+    #[test]
+    fn blocking_queue_scheduler_bounds_bursts_and_drains_each_priority_fifo() {
+        let now = Instant::now();
+        let mut queue = BlockingQueue {
+            jobs: Default::default(),
+            next: 0,
+            threads: [1, 0, 0],
+            idle: [0; 3],
+            consecutive_decisions: 0,
+            consecutive_priority: 0,
+        };
+        let order = Arc::new(Mutex::new(Vec::new()));
+        for (priority, start) in [
+            (WritePriority::Decision, 0usize),
+            (WritePriority::Session, 10usize),
+            (WritePriority::Ordinary, 20usize),
+        ] {
+            for value in start..start + 10 {
+                let id = queue.next;
+                queue.next += 1;
+                let log = order.clone();
+                queue.jobs[priority as usize].insert(
+                    id,
+                    (
+                        now,
+                        Box::new(move || {
+                            log.lock().unwrap().push(value);
+                        }),
+                    ),
+                );
+            }
+        }
+        while let Some((_, job)) = queue.pop(BlockingWorkerTier::General) {
+            job();
+        }
+        let drained = order.lock().unwrap().clone();
+        assert_eq!(&drained[..9], &[0, 1, 2, 3, 10, 4, 5, 6, 20]);
+        for start in [0, 10, 20] {
+            assert!(
+                drained
+                    .iter()
+                    .copied()
+                    .filter(|n| (start..start + 10).contains(n))
+                    .eq(start..start + 10)
+            );
+        }
+
+        let mut capacity = BlockingQueue {
+            jobs: Default::default(),
+            next: 0,
+            threads: [1, 1, 0],
+            idle: [1, 0, 0],
+            consecutive_decisions: 0,
+            consecutive_priority: 0,
+        };
+        capacity.jobs[WritePriority::Ordinary as usize].insert(0, (now, Box::new(|| {})));
+        capacity.jobs[WritePriority::Decision as usize].insert(1, (now, Box::new(|| {})));
+        assert!(
+            !capacity.has_idle_capacity(WritePriority::Decision),
+            "one idle general worker cannot cover both ordinary and decision jobs"
+        );
+        capacity.idle = [0, 1, 0];
+        assert!(
+            capacity.has_idle_capacity(WritePriority::Decision),
+            "idle session worker covers decision job without spawning a decision reserve worker"
+        );
+        capacity.jobs[WritePriority::Session as usize].insert(2, (now, Box::new(|| {})));
+        assert!(
+            !capacity.has_idle_capacity(WritePriority::Decision),
+            "one idle session worker cannot cover both session and decision jobs"
+        );
     }
 
     #[compio::test]

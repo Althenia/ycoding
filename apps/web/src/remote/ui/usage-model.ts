@@ -379,3 +379,7 @@ export function spendCostText(value: Spend) {
   if (value.requests === 0) return "No retained requests"
   return reportCostText({ cost: value.costReported === false ? undefined : value.cost, costCoverage: value.costCoverage })
 }
+
+export function dayCostText(entry: SpendDay) {
+  return entry.requests > 0 ? spendCostText(entry) : ""
+}

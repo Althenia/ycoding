@@ -168,6 +168,9 @@ test("trusted scroll-away survives tool progress, footer settlement, todo and de
         await frames(page, 8)
         if (kind === "progress") expect(await page.evaluate(`document.querySelector('[data-message-id="probe_tail"] .transcript-tool__status')?.innerText`)).toContain("Running")
         if (kind === "decisions") {
+          await wait(page, `!!document.querySelector('.todo-panel__toggle')`)
+          await page.evaluate(`(() => { const toggle=document.querySelector('.todo-panel__toggle'); if (toggle?.getAttribute('aria-expanded') === 'false') toggle.click() })()`)
+          await frames(page, 4)
           expect(await page.evaluate(`document.querySelectorAll('.todo-panel__item').length`)).toBe(4)
           expect(await page.evaluate(`!!document.querySelector('#pending-requests')`)).toBe(true)
         }
@@ -231,7 +234,7 @@ test("a width reflow keeps the reading anchor whether the re-wrapping row is abo
         await open(page, "inventoryCount=150&pageRows=150")
         await readingGesture(page)
         await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop=0`)
-        await wait(page, `document.querySelector('[data-message-id="probe_reply_3"]') !== null`)
+        await wait(page, `(() => { const rows=[...document.querySelectorAll('.transcript-navigation__item')]; const target=rows.findIndex(row=>row.dataset.messageId==='probe_reply_3'); return target>0 && target+1<rows.length && rows.slice(0, target+1).every((row, index)=>row.offsetTop+row.offsetHeight===rows[index+1].offsetTop) })()`)
         await page.evaluate(placeRow(position))
         await frames(page, 8)
         const before = await page.evaluate(readerState, (value: unknown) => { const record = decodeRecord(value); return { ...record, anchor: (decodeString)(record["anchor"]), top: (decodeNumber)(record["top"]), replyHeight: (decodeNumber)(record["replyHeight"]), replyPosition: (decodeString)(record["replyPosition"]) } })

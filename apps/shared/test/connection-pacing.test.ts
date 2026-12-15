@@ -22,6 +22,7 @@ import {
   session_attachment_read_RequestSchema,
   session_attachment_read_ResultSchema,
   session_interrupt_RequestSchema,
+  session_interrupt_ResultSchema,
   session_todo_list_RequestSchema,
   session_todo_list_ResultSchema,
   TypedPayloadSchema,
@@ -922,9 +923,9 @@ for (const tracks of [false, true]) {
     expect(pair.relay.state).toBe("established")
   })
 
-  test(`transport audit: initial read preference has a bound and preserves write order (tracks=${tracks})`, () => {
+  test(`transport audit: decisions take four turns before an ordinary request and retain order (tracks=${tracks})`, () => {
     const pair = makePair(0, tracks)
-    const writes = [1, 2].map(() =>
+    const writes = Array.from({ length: 6 }, () =>
       pair.client.request(transportWrite.operationId, transportScope, transportInterrupt, 512, 1).requestID!,
     )
     const reads = Array.from({ length: 12 }, () =>
@@ -933,10 +934,26 @@ for (const tracks of [false, true]) {
     const dispatched = drain(pair.client, pair.relay, 2).decisions.flatMap((item) =>
       item.type === "dispatch" ? [item.requestID] : [],
     )
-    expect(dispatched[0]).toBe(reads[0])
-    expect(dispatched.filter((id) => writes.includes(id))).toEqual(writes)
-    expect(dispatched.indexOf(writes[0]!)).toBeLessThanOrEqual(4)
-    expect(dispatched.indexOf(writes[1]!)).toBeLessThanOrEqual(9)
+    expect(dispatched).toEqual([...writes.slice(0, 4), reads[0], ...writes.slice(4), ...reads.slice(1)])
+  })
+
+  test(`decision results overtake ordinary results without losing settlements (tracks=${tracks})`, () => {
+    const pair = makePair(0, tracks)
+    const read = pair.client.request(transportRead.operationId, transportScope, transportQuery, 512, 1).requestID!
+    const write = pair.client.request(transportWrite.operationId, transportScope, transportInterrupt, 512, 1).requestID!
+    for (const request of drain(pair.client, pair.relay, 1).sent)
+      pair.relay.consume(LedgerClass.NORMAL, request.deliveryOrdinal, 1)
+    for (const [requestId, operation, payload] of [
+      [read, transportRead, encodeStrict(session_todo_list_ResultSchema, create(session_todo_list_ResultSchema, { data: { items: [] } }))],
+      [write, transportWrite, encodeStrict(session_interrupt_ResultSchema, create(session_interrupt_ResultSchema, { data: {} }))],
+    ] as const) {
+      expect(pair.relay.enqueue({ case: "result", value: create(ResultSchema, {
+        requestId, operationId: operation.operationId, settlement: operation.settlement,
+        outcome: { case: "success", value: create(TypedPayloadSchema, { typeName: operation.resultType, payload }) },
+      }) }, 512, 2)).toEqual([])
+    }
+    const settled = drain(pair.relay, pair.client, 2).decisions.flatMap((item) => item.type === "settled" ? [item.requestID] : [])
+    expect(settled).toEqual([write, read])
   })
 }
 
@@ -1116,4 +1133,112 @@ test("Connection.nextDeadline suppresses tiny deadlines when reservation headroo
   expect(client.nextDeadline()).toBeUndefined()
   client.reservation.release(held)
   expect(client.nextDeadline()).toBe(defaultBudgets.creditDelayMs)
+})
+
+test("local priority requests bypass post-burst smoothing while respecting peer rate cap", () => {
+  const { client, relay } = makePair(0, true, undefined, undefined, true)
+  const answerRead = encodeStrict(
+    session_todo_list_ResultSchema,
+    create(session_todo_list_ResultSchema, { data: { items: [] } }),
+  )
+  const answerInterrupt = encodeStrict(
+    session_interrupt_ResultSchema,
+    create(session_interrupt_ResultSchema, { data: {} }),
+  )
+  const cap = defaultBudgets.clientRate
+  const burst = defaultBudgets.pendingRequests
+  const sendWindow = defaultBudgets.rateWindowMs + Math.floor(defaultBudgets.rateWindowMs / 4)
+  let now = 10
+
+  const settleOne = (op: typeof transportRead, payload: Uint8Array, answer: Uint8Array) => {
+    const requestID = client.request(op.operationId, transportScope, payload, payload.byteLength + 512, now).requestID!
+    const sent = drain(client, relay, now).sent
+    const req = sent.find((frame) => frame.body.case === "request")
+    expect(req).toBeDefined()
+    relay.consume(LedgerClass.NORMAL, req!.deliveryOrdinal, now)
+    relay.enqueue(
+      {
+        case: "result",
+        value: create(ResultSchema, {
+          requestId: requestID,
+          operationId: op.operationId,
+          settlement: op.settlement,
+          outcome: { case: "success", value: create(TypedPayloadSchema, { typeName: op.resultType, payload: answer }) },
+        }),
+      },
+      answer.byteLength + 512,
+      now,
+    )
+    drain(relay, client, now)
+    exchange(client, relay, now)
+  }
+
+  for (let i = 0; i < burst; i++) settleOne(transportRead, transportQuery, answerRead)
+
+  const readID = client.request(transportRead.operationId, transportScope, transportQuery, transportQuery.byteLength + 512, now).requestID!
+  expect(drain(client, relay, now).sent.some((frame) => frame.body.case === "request")).toBe(false)
+
+  const interruptID = client.request(transportWrite.operationId, transportScope, transportInterrupt, transportInterrupt.byteLength + 512, now).requestID!
+  const sentPriority = drain(client, relay, now).sent.filter((frame) => frame.body.case === "request")
+  expect(sentPriority).toHaveLength(1)
+  expect(sentPriority[0]!.body.case === "request" && sentPriority[0]!.body.value.requestId).toBe(interruptID)
+  relay.consume(LedgerClass.NORMAL, sentPriority[0]!.deliveryOrdinal, now)
+  relay.enqueue(
+    {
+      case: "result",
+      value: create(ResultSchema, {
+        requestId: interruptID,
+        operationId: transportWrite.operationId,
+        settlement: transportWrite.settlement,
+        outcome: { case: "success", value: create(TypedPayloadSchema, { typeName: transportWrite.resultType, payload: answerInterrupt }) },
+      }),
+    },
+    answerInterrupt.byteLength + 512,
+    now,
+  )
+  drain(relay, client, now)
+  exchange(client, relay, now)
+
+  let releasedRead: Frame | undefined
+  while (!releasedRead) {
+    const wake = client.nextDeadline()!
+    expect(wake).toBeGreaterThan(now)
+    now = wake
+    releasedRead = drain(client, relay, now).sent.find((frame) => frame.body.case === "request")
+    drain(relay, client, now)
+  }
+  expect(releasedRead.body.case === "request" && releasedRead.body.value.requestId).toBe(readID)
+  relay.consume(LedgerClass.NORMAL, releasedRead.deliveryOrdinal, now)
+  relay.enqueue(
+    {
+      case: "result",
+      value: create(ResultSchema, {
+        requestId: readID,
+        operationId: transportRead.operationId,
+        settlement: transportRead.settlement,
+        outcome: { case: "success", value: create(TypedPayloadSchema, { typeName: transportRead.resultType, payload: answerRead }) },
+      }),
+    },
+    answerRead.byteLength + 512,
+    now,
+  )
+  drain(relay, client, now)
+  exchange(client, relay, now)
+
+  for (let i = burst + 2; i < cap; i++) settleOne(transportWrite, transportInterrupt, answerInterrupt)
+
+  client.request(transportWrite.operationId, transportScope, transportInterrupt, transportInterrupt.byteLength + 512, now)
+  let releasedAt: number | undefined
+  while (releasedAt === undefined) {
+    const step = drain(client, relay, now)
+    if (step.sent.some((frame) => frame.body.case === "request")) {
+      releasedAt = now
+      break
+    }
+    drain(relay, client, now)
+    const wake = client.nextDeadline()!
+    expect(wake).toBeGreaterThan(now)
+    now = wake
+  }
+  expect(releasedAt).toBe(10 + sendWindow)
 })

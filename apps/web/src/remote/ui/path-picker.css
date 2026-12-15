@@ -60,7 +60,6 @@
   min-block-size: var(--yc-control-h-dense);
   color: var(--yc-ink-secondary);
   font: var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono);
-  cursor: pointer;
 }
 
 .path-picker__toggle input {

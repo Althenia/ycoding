@@ -4,13 +4,12 @@ import { parseUnifiedPatch, type DiffCell, type ParsedDiff } from "../file-chang
 import "./evidence-source.css"
 
 const pageSize = 100
-type Line = {
+export type Line = {
   readonly number: number
   readonly text: string
-  readonly kind?: DiffCell["kind"]
   readonly side?: "Before" | "After"
 }
-type Row = { readonly hunk?: string; readonly lines: readonly Line[] }
+type Row = { readonly hunk?: string; readonly lines: readonly (Line & { readonly kind?: DiffCell["kind"] })[] }
 
 function compareRows(diff: ParsedDiff): readonly Row[] {
   return diff.split.map((row): Row => row.kind === "hunk" ? { hunk: row.text, lines: [] } : {
@@ -26,13 +25,15 @@ export function EvidenceSource(props: {
   readonly text: string
   readonly path?: string
   readonly language?: string
+  readonly initialLine?: Line
+  readonly lineActive?: boolean
+  readonly onLine?: (line: Line | undefined) => void
 }): JSX.Element {
   const id = createUniqueId()
   const [wrap, setWrap] = createSignal(true)
-  const [compare, setCompare] = createSignal(false)
+  const initial = props.initialLine
+  const [compare, setCompare] = createSignal(!!initial?.side)
   const [query, setQuery] = createSignal<string>()
-  const [selected, select] = createSignal<Line>()
-  const [offset, setOffset] = createSignal(0)
   let scroll!: HTMLDivElement
   let filter!: HTMLButtonElement
   let input: HTMLInputElement | undefined
@@ -55,6 +56,14 @@ export function EvidenceSource(props: {
       }],
     }))
   })
+  const same = (line: Line, saved: Line) => line.number === saved.number && line.side === saved.side && line.text === saved.text
+  const position = initial ? rows().findIndex(row => row.lines.some(line => same(line, initial))) : -1
+  const [offset, setOffset] = createSignal(Math.floor(Math.max(position, 0) / pageSize) * pageSize)
+  const [selected, setSelected] = createSignal(position < 0 ? undefined : initial)
+  const select = (line: Line | undefined) => {
+    setSelected(line)
+    props.onLine?.(line && { number: line.number, text: line.text, side: line.side })
+  }
   const matches = createMemo(() => {
     const term = query()?.toLowerCase()
     return term ? rows().filter(row => row.hunk?.toLowerCase().includes(term) || row.lines.some(line => line.text.toLowerCase().includes(term))) : rows()
@@ -64,17 +73,20 @@ export function EvidenceSource(props: {
   const lines = createMemo(() => visible().flatMap(row => row.lines))
   const digits = createMemo(() => Math.max(1, ...lines().map(line => String(line.number).length)))
   const current = createMemo(() => {
+    if (props.lineActive === false) return undefined
     const saved = selected()
     if (!saved || lines().includes(saved)) return saved
-    return lines().find(line => line.number === saved.number && line.side === saved.side && line.text === saved.text)
+    return lines().find(line => same(line, saved))
   })
   const move = (next: number) => {
     setOffset(next)
+    if (props.lineActive !== false && selected() && !current()) select(undefined)
     scroll.scrollTo(0, 0)
   }
   const closeFilter = () => {
-    if (query()) move(0)
+    const filtered = !!query()
     setQuery(undefined)
+    if (filtered) move(0)
     filter.focus()
   }
   const navigate: JSX.EventHandler<HTMLButtonElement, KeyboardEvent> = event => {
@@ -96,6 +108,7 @@ export function EvidenceSource(props: {
       <Show when={props.text}>
         <Show when={diff()}>
           <button type="button" class="button button--ghost button--icon" aria-label="Compare lines" data-tooltip="Compare lines" aria-pressed={comparing()} onClick={() => {
+            if (current()) select(undefined)
             setCompare(!comparing())
             move(0)
           }}><Icon name="panel-left" size={16} /></button>
@@ -108,6 +121,9 @@ export function EvidenceSource(props: {
         <button type="button" class="button button--ghost button--icon" aria-label="Wrap lines" data-tooltip="Wrap lines" aria-pressed={wrap()} onClick={() => setWrap(!wrap())}><Icon name="wrap" size={16} /></button>
       </Show>
     </div>
+    <Show when={props.kind === "diff" && props.text && !diff()}>
+      <p class="evidence-source__hunk" role="status">Line comparison unavailable. Showing the original text.</p>
+    </Show>
     <Show when={query() !== undefined}>
       <div class="evidence-source__filter" id={`${id}-filter`}>
         <input ref={input} class="input" type="text" role="searchbox" placeholder="Filter lines" aria-label="Filter lines" aria-controls={id} value={query()} onInput={event => {

@@ -14,7 +14,7 @@ import { FileChangeCard } from "./file-change-card"
 import { FocusInspector } from "./focus-inspector"
 import { promptUnits } from "./prompt-units"
 import { createTimelineHistory } from "./timeline"
-import { relativeStamp, swimlanes, type TimelineNode } from "./timeline-model"
+import { historyKey, relativeStamp, swimlanes, type TimelineNode } from "./timeline-model"
 import "./reading-room.css"
 
 type Side = "sessions" | "changes"
@@ -75,8 +75,8 @@ export function createReadingRoom(atelier: AtelierViewStore, active: () => boole
   const evidence = createEvidenceContext(atelier, state, () => (graph() ?? readGraph()).nodes)
   const current = createMemo(() => {
     if (!timeline()) return undefined
-    if (selected()) return events().find(node => node.id === selected())
-    const item = evidence.selected()?.item
+    if (selected()) return events().find(node => historyKey(node) === selected())
+    const item = evidence.inspecting()?.item
     return item ? events().find(node => node.id === item.node.id && node.messageID === item.node.messageID && evidence.current(item)) : events().at(-1)
   })
   const open = (node: TimelineNode) => {
@@ -115,6 +115,12 @@ export function ReaderSwitch(props: { readonly room: ReadingRoom }): JSX.Element
   }}>
     <Show when={room.phone()}><button class="reader-switch__menu" type="button" aria-expanded={menu()} aria-controls="reader-options" onClick={() => setMenu(!menu())}>Panels<Icon name={menu() ? "chevron-up" : "chevron-down"} size={14} /></button></Show>
     <Show when={!room.phone() || menu()}><div class="reader-switch__options" id="reader-options">
+      <Show when={room.evidence.followed()}><button type="button" aria-label="Return to evidence" data-tooltip="Return to evidence" onClick={() => {
+        setMenu(false)
+        if (room.changes()) room.close("changes")
+        if (room.phone() && room.sessions()) room.close("sessions")
+        room.evidence.revisit()
+      }}><Icon name="bookmark" size={16} /><Show when={room.phone()}>Return to evidence</Show></button></Show>
       <For each={["sessions", "changes"] as const}>{side => <button type="button" aria-controls={`reader-${side}`} aria-expanded={room.opened(side)} onClick={() => { setMenu(false); room.toggle(side) }}>
         <Icon name={side === "sessions" ? "list" : room.timeline() ? "target" : "diff"} size={16} />{room.label(side)}
       </button>}</For>
@@ -138,8 +144,8 @@ function ReaderEvidence(props: { readonly room: ReadingRoom }): JSX.Element {
   </li>}</For></ul>
   return <div class="reader-evidence">
     <Show when={room.current()} fallback={<p>No event selected.</p>}>{node => <>
-      <CustomSelect label="Selected event" value={node().id} placeholder="Select an event" onChange={room.select}
-        options={room.events().map(item => ({ value: item.id, label: item.label, detail: item.summary }))} />
+      <CustomSelect label="Selected event" value={historyKey(node())} placeholder="Select an event" onChange={room.select}
+        options={room.events().map(item => ({ value: historyKey(item), label: item.label, detail: item.summary }))} />
       <p>{[node().at === undefined ? undefined : relativeStamp(node().at!), node().state, node().summary].filter(Boolean).join(" · ")}</p>
     </>}</Show>
     <Show when={files().length}>

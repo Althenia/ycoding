@@ -201,3 +201,48 @@ test("the open Session reads its own usage total, rereads after usage changes on
     expect(reads()).toHaveLength(before)
   } finally { store.dispose(); await relay.stop() }
 })
+
+test("INDEX_NOTICE_USAGE_UPDATED refreshes the open Session cost only for matching or unscoped publications", async () => {
+  const source: { cost?: number; priced: number; unpriced: number } = { cost: undefined, priced: 0, unpriced: 2 }
+  let indexHandlers: { readonly onIndexNotices?: (notices: readonly unknown[]) => void } | undefined
+  const relay = await startRelayDouble({ handler: (request) => {
+    if (request.operation !== "session.usageReport") return "default"
+    return { ok: true, value: { data: { group: "model", rows: [], rowCount: 1, scope: "session", total: { logical: 2, physical: 2, helpers: 0, continued: 0, fallback: 0,
+      tokens: fixtureTokens, ...(source.cost === undefined ? {} : { cost: source.cost, costProvenance: "current_catalog" }),
+      costCoverage: { pricedRequests: source.priced, unpricedRequests: source.unpriced } } } } }
+  } })
+  const clock = createRemoteStoreClock()
+  const store = createRemoteStore({
+    http: createRemoteHttp({ baseURL: relay.httpURL }),
+    createTransport: (id, handlers, fence) => {
+      indexHandlers = handlers
+      return createRemoteTransport({ ...fence, url: relay.wsURL(id), handlers })
+    },
+    schedule: clock.schedule,
+    monotonicNow: clock.now,
+  })
+  const settle = async (expected: () => boolean) => { for (let attempt = 0; attempt < 200 && !expected(); attempt += 1) { await clock.advanceBy(100); await Bun.sleep(5) } }
+  const reads = () => relay.requests.filter((request) => request.operation === "session.usageReport")
+  const text = () => store.state().sessionUsage?.sessionID === "ses_a" ? sessionCostText(store.state().sessionUsage?.total, store.state().sessionUsage?.unavailable) : undefined
+  try {
+    await store.load(); await waitFor(() => store.state().transport.kind === "open"); await store.selectSession("ses_a")
+    await settle(() => text() === "$0.00 · incomplete")
+    expect(reads()).toHaveLength(1)
+
+    source.cost = 438.37; source.priced = 1; source.unpriced = 1
+    indexHandlers?.onIndexNotices?.([{ kind: "INDEX_NOTICE_USAGE_UPDATED", session_id: "ses_other" }])
+    indexHandlers?.onIndexNotices?.([{ kind: "INDEX_NOTICE_QUOTA_PACE" }])
+    await clock.advanceBy(10_000); await Bun.sleep(20)
+    expect(reads()).toHaveLength(1)
+    expect(text()).toBe("$0.00 · incomplete")
+
+    indexHandlers?.onIndexNotices?.([{ kind: "INDEX_NOTICE_USAGE_UPDATED", session_id: "ses_a" }])
+    await settle(() => text() === "$438.37 · incomplete")
+    expect(reads()).toHaveLength(2)
+
+    source.cost = 438.41; source.priced = 2; source.unpriced = 0
+    indexHandlers?.onIndexNotices?.([{ kind: "INDEX_NOTICE_USAGE_UPDATED" }])
+    await settle(() => text() === "$438.41")
+    expect(reads()).toHaveLength(3)
+  } finally { store.dispose(); await relay.stop() }
+})

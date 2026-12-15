@@ -1,5 +1,6 @@
 use super::{
-    Budgets, Ledger, ReservationBudget, SharedReservation, event_reservation_bytes, events,
+    Budgets, Ledger, RequestPriority, RequestTurns, ReservationBudget, SharedReservation,
+    event_reservation_bytes, events, request_priority,
 };
 use crate::{limits, v5};
 use prost::{Message, Name};
@@ -190,6 +191,7 @@ pub struct Connection {
     pending_cancels: usize,
     deferred_cancels: VecDeque<String>,
     read_streak: u8,
+    request_turns: RequestTurns,
     subscriptions: BTreeMap<String, Subscription>,
     awaiting_subscription: BTreeMap<String, Pending>,
     abandoned: VecDeque<Abandoned>,
@@ -322,7 +324,8 @@ enum SubscriptionRegistration {
 
 pub fn mutation_lane(scope: &v5::Scope) -> Option<&str> {
     match &scope.target {
-        Some(v5::scope::Target::Session(id)) => Some(id),
+        Some(v5::scope::Target::Session(id) | v5::scope::Target::Form(id)) => Some(id),
+        Some(v5::scope::Target::GlobalForm(_)) => Some("global-form"),
         _ => None,
     }
 }
@@ -345,6 +348,13 @@ impl Connection {
             None => 0,
         };
         self.can_fit_normal(payload, bytes)
+    }
+
+    pub fn has_normal_headroom(&self, bytes: u64, reserve: u64) -> bool {
+        let capacity = self.config.budgets.normal_queue_bytes;
+        self.queued_bytes[0] == 0
+            || capacity <= reserve
+            || capacity.saturating_sub(self.queued_bytes[0]) >= bytes.saturating_add(reserve)
     }
 
     pub fn can_fit_normal(&self, payload: usize, bytes: u64) -> bool {
@@ -1538,6 +1548,7 @@ impl Connection {
             pending_cancels: 0,
             deferred_cancels: VecDeque::new(),
             read_streak: 0,
+            request_turns: RequestTurns::default(),
             subscriptions: BTreeMap::new(),
             awaiting_subscription: BTreeMap::new(),
             abandoned: VecDeque::new(),
@@ -1806,12 +1817,27 @@ impl Connection {
             }
         }
         if matches!(self.phase, Phase::Established | Phase::Confirm) {
-            for class in [0, 3] {
-                if !self.queues[class].is_empty()
-                    && let Some(release) = self.send_rate_release(class, 0)
-                {
+            if !self.queues[0].is_empty() {
+                let mut normal_release: Option<u64> = None;
+                let has_ordinary = (0..self.queues[0].len())
+                    .any(|position| self.queued_priority(0, position) == RequestPriority::Ordinary);
+                let has_priority = (0..self.queues[0].len())
+                    .any(|position| self.queued_priority(0, position) != RequestPriority::Ordinary);
+                if has_ordinary && let Some(release) = self.send_rate_release(0, 0, true) {
+                    normal_release = Some(release);
+                }
+                if has_priority && let Some(release) = self.send_rate_release(0, 0, false) {
+                    normal_release =
+                        Some(normal_release.map_or(release, |current| current.min(release)));
+                }
+                if let Some(release) = normal_release {
                     include(release.max(self.now));
                 }
+            }
+            if !self.queues[3].is_empty()
+                && let Some(release) = self.send_rate_release(3, 0, false)
+            {
+                include(release.max(self.now));
             }
         }
         if matches!(self.phase, Phase::Established | Phase::Confirm) {
@@ -2078,11 +2104,16 @@ impl Connection {
         if let Some(operation) = operation
             && let Ok(descriptor) = self.descriptor(operation)
         {
-            self.read_streak = if descriptor.mutation == v5::MutationClass::Read as i32 {
-                self.read_streak.saturating_add(1)
-            } else {
-                0
-            };
+            let priority = request_priority(&descriptor.diagnostic_name);
+            let read = descriptor.mutation == v5::MutationClass::Read as i32;
+            self.request_turns.record(priority);
+            if priority == RequestPriority::Ordinary {
+                self.read_streak = if read {
+                    self.read_streak.saturating_add(1)
+                } else {
+                    0
+                };
+            }
         }
         if let Some(v5::frame::Body::Request(request)) = &frame.body
             && let Some(pending) = self.requests.get_mut(&request.request_id)
@@ -3622,7 +3653,7 @@ impl Connection {
         window.saturating_add(window / 4)
     }
 
-    fn send_rate_release(&self, class: usize, reserved: usize) -> Option<u64> {
+    fn send_rate_release(&self, class: usize, reserved: usize, smooth: bool) -> Option<u64> {
         let window = self.send_rate_window();
         let rate = if class == 3 {
             &self.tiny_rates[0]
@@ -3643,7 +3674,10 @@ impl Connection {
                 .map(|entry| entry.0.saturating_add(window));
         }
         let burst = limits::PENDING_REQUESTS as usize;
-        if class == 0 && self.config.local_role == v5::PeerRole::LocalClient && live.len() >= burst
+        if class == 0
+            && smooth
+            && self.config.local_role == v5::PeerRole::LocalClient
+            && live.len() >= burst
         {
             let last = live[live.len() - 1].0;
             let gap = live
@@ -3686,9 +3720,9 @@ impl Connection {
                 .tiny_queue_count
                 .min(self.config.budgets.tiny_rate / 4);
         if reserved >= self.rate_cap(3, false) {
-            return (true, self.send_rate_release(3, 0));
+            return (true, self.send_rate_release(3, 0, false));
         }
-        match self.send_rate_release(3, reserved) {
+        match self.send_rate_release(3, reserved, false) {
             Some(at) => (true, Some(at)),
             None => (false, None),
         }
@@ -3943,26 +3977,39 @@ impl Connection {
         if self.eligible(3, 0) {
             return Some((3, 0));
         }
-        let mut first = None;
+        let mut best = None;
+        let mut ordinary_fixed = false;
         for (position, item) in self.queues[0].iter().enumerate() {
             if item.priority != 0 || !self.eligible(0, position) {
                 continue;
             }
-            let Some(mutation) = self.queued_mutation(position) else {
-                return Some((0, first.unwrap_or(position)));
+            let operation = match &item.frame.body {
+                Some(v5::frame::Body::Request(request)) => request.operation_id,
+                Some(v5::frame::Body::Result(result)) => result.operation_id,
+                _ => return Some((0, best.map_or(position, |(_, index)| index))),
             };
-            if mutation == v5::MutationClass::Mutation as i32
-                && matches!(&item.frame.body, Some(v5::frame::Body::Request(request)) if mutation_lane(&request.scope).is_none())
-            {
-                return Some((0, first.unwrap_or(position)));
+            let descriptor = self.descriptor(operation).ok();
+            let priority = descriptor.map_or(RequestPriority::Ordinary, |descriptor| {
+                request_priority(&descriptor.diagnostic_name)
+            });
+            let rank = self.request_turns.rank(priority);
+            let ordinary = priority == RequestPriority::Ordinary;
+            if ordinary && ordinary_fixed {
+                continue;
             }
-            if (mutation == v5::MutationClass::Read as i32) == (self.read_streak < 4) {
-                return Some((0, position));
+            let read = descriptor
+                .is_some_and(|descriptor| descriptor.mutation == v5::MutationClass::Read as i32);
+            let barrier = descriptor.is_none()
+                || (!read
+                    && matches!(&item.frame.body, Some(v5::frame::Body::Request(request)) if mutation_lane(&request.scope).is_none()));
+            let preferred = ordinary && !barrier && read == (self.read_streak < 4);
+            if best.is_none_or(|(current, _)| rank > current || (rank == current && preferred)) {
+                best = Some((rank, position));
             }
-            first.get_or_insert(position);
+            ordinary_fixed |= ordinary && (preferred || barrier);
         }
-        if let Some(first) = first {
-            return Some((0, first));
+        if let Some((_, position)) = best {
+            return Some((0, position));
         }
         if self.config.tracks {
             return self.select_tracks();
@@ -3987,6 +4034,28 @@ impl Connection {
         self.descriptor(operation_id)
             .ok()
             .map(|descriptor| descriptor.mutation)
+    }
+
+    fn queued_priority(&self, class: usize, position: usize) -> RequestPriority {
+        if class != 0 {
+            return RequestPriority::Ordinary;
+        }
+        let Some(operation_id) =
+            self.queues[0]
+                .get(position)
+                .and_then(|queued| match queued.frame.body.as_ref()? {
+                    v5::frame::Body::Request(request) => Some(request.operation_id),
+                    v5::frame::Body::Result(result) => Some(result.operation_id),
+                    _ => None,
+                })
+        else {
+            return RequestPriority::Ordinary;
+        };
+        self.descriptor(operation_id)
+            .ok()
+            .map_or(RequestPriority::Ordinary, |descriptor| {
+                request_priority(&descriptor.diagnostic_name)
+            })
     }
 
     fn select_tracks(&self) -> Option<(usize, usize)> {
@@ -4091,15 +4160,17 @@ impl Connection {
                     return false;
                 }
             }
-            if (class == 0 || class == 3) && self.send_rate_release(class, 0).is_some() {
+            let smooth =
+                class == 0 && self.queued_priority(class, position) == RequestPriority::Ordinary;
+            if (class == 0 || class == 3) && self.send_rate_release(class, 0, smooth).is_some() {
                 return false;
             }
             match &queued.frame.body {
                 Some(v5::frame::Body::Request(request)) if self.queued_mutation(position) == Some(v5::MutationClass::Mutation as i32) => {
-                    let lane = mutation_lane(&request.scope);
+                    let lane = self.request_mutation_lane(request);
                     !self.queues[0].iter().enumerate().any(|(index, earlier)| {
                         earlier.order < queued.order
-                            && matches!(&earlier.frame.body, Some(v5::frame::Body::Request(other)) if mutation_lane(&other.scope) == lane)
+                            && matches!(&earlier.frame.body, Some(v5::frame::Body::Request(other)) if self.request_mutation_lane(other) == lane)
                             && self.queued_mutation(index) == Some(v5::MutationClass::Mutation as i32)
                     })
                 }
@@ -4125,6 +4196,16 @@ impl Connection {
                 _ => true,
             }
         })
+    }
+
+    fn request_mutation_lane<'a>(&self, request: &'a v5::Request) -> (Option<&'a str>, bool) {
+        let lane = mutation_lane(&request.scope);
+        let decision = lane.is_some()
+            && self
+                .descriptor(request.operation_id)
+                .ok()
+                .is_some_and(|op| super::independent_session_decision(&op.diagnostic_name));
+        (lane, decision)
     }
 
     fn stream_end_ready(&self, subscription_id: &str, order: u64) -> bool {

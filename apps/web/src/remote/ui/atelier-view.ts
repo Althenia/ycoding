@@ -77,21 +77,32 @@ export function createAtelierView(phone: () => boolean, storage: StorageLike | n
   const [memories, setMemories] = createStore<Record<string, AtelierMemory>>({})
   const [created, setCreated] = createSignal<string>()
   const [initialFocus, setInitialFocus] = createSignal(false)
+  const [viewEpoch, setViewEpoch] = createSignal(0)
   const inCreatedSession = () => created() !== undefined && activeSession?.() === created()
   const view = (): AtelierView => initialFocus() && inCreatedSession() ? "focus" : stored() ?? (phone() ? "focus" : "board")
   const memory = (sessionID: string | undefined): AtelierMemory => (sessionID === undefined ? undefined : memories[sessionID]) ?? blank
   const remember = (sessionID: string, patch: Partial<AtelierMemory>) => setMemories(sessionID, { ...memory(sessionID), ...patch })
   return {
     view,
+    viewEpoch,
     inCreatedSession,
     focusCreated: (sessionID: string) => {
+      const from = view()
       setCreated(sessionID)
       setInitialFocus(true)
+      if (view() !== from) setViewEpoch(value => value + 1)
     },
-    clearCreated: () => setCreated(undefined),
+    clearCreated: () => {
+      const from = view()
+      setCreated(undefined)
+      if (view() !== from) setViewEpoch(value => value + 1)
+    },
     set: (next: AtelierView) => {
       const from = view()
-      if (next !== from) leave?.(from)
+      if (next !== from) {
+        leave?.(from)
+        setViewEpoch(value => value + 1)
+      }
       setStored(next)
       setInitialFocus(false)
       writeStored(storage, ATELIER_VIEW_KEY, next)

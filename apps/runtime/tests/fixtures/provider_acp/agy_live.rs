@@ -75,8 +75,7 @@ HOME={} exec {} "$@"
     std::fs::write(&file, format!("{result}\n")).unwrap();
     let executable = wrapper.canonicalize().unwrap();
     let configuration = format!(
-        r#"{{"efficiency":{{"title":"local","goal_synthesis":"local"}},"permissions":[{{"action":"*","resource":"*","effect":"deny"}},{{"action":"sandbox_escalation","resource":{},"effect":"allow"}},{{"action":"shell","resource":{},"effect":"allow"}},{{"action":"read","resource":"synthetic.txt","effect":"allow"}}]}}"#,
-        quoted(executable.to_str().unwrap()),
+        r#"{{"efficiency":{{"title":"local","goal_synthesis":"local"}},"permissions":[{{"action":"*","resource":"*","effect":"deny"}},{{"action":"shell","resource":{},"effect":"allow"}},{{"action":"read","resource":"synthetic.txt","effect":"allow"}}]}}"#,
         quoted(&format!("{} *", executable.display())),
     );
     let mut configuration = parse_json(&configuration).unwrap();

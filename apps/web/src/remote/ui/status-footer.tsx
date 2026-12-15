@@ -25,7 +25,16 @@ function Item(props: { readonly item: FooterItem }): JSX.Element {
 }
 
 export function fitFooter(row: HTMLElement, fitControls?: () => void) {
+  let commands: Element | null = null
+  const observeCommands = () => {
+    const next = row.querySelector('[data-key="commands"]')
+    if (next === commands) return
+    if (commands) resize.unobserve(commands)
+    commands = next
+    if (commands) resize.observe(commands)
+  }
   const fit = () => {
+    observeCommands()
     if (!row.clientWidth) return
     delete row.dataset.fit
     fitControls?.()
@@ -36,8 +45,6 @@ export function fitFooter(row: HTMLElement, fitControls?: () => void) {
   }
   const resize = new ResizeObserver(fit)
   resize.observe(row)
-  const commands = row.querySelector('[data-key="commands"]')
-  if (commands) resize.observe(commands)
   const changes = new MutationObserver(fit)
   changes.observe(row, { childList: true, subtree: true, characterData: true })
   onCleanup(() => {

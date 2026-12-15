@@ -10,6 +10,86 @@ use ycoding_runtime::{LocalAuth, standard};
 const CALLS: usize = 100;
 
 #[compio::test]
+async fn critical_writes_local_acknowledgement() {
+    let server = start(
+        services(LocalAuth::with_password("synthetic"), true),
+        standard().unwrap(),
+    )
+    .await;
+    let origin = format!("http://{}", server.address());
+    let client = Client::connect(Endpoint::explicit(&origin, Some("synthetic".into())).unwrap())
+        .await
+        .unwrap();
+    let mut samples = Vec::new();
+    for _ in 0..CALLS {
+        let input = from_json(parse_json(r#"{"params":{"sessionID":"ses_get"}}"#).unwrap());
+        let scope = Scope::Session("ses_get".into());
+        let start = std::time::Instant::now();
+        client
+            .call("session.interrupt", scope, input)
+            .await
+            .unwrap();
+        samples.push(start.elapsed());
+    }
+    client.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+    samples.sort_unstable();
+    let p95 = samples[(95 * CALLS).div_ceil(100) - 1];
+    eprintln!("idle interrupt acknowledgement n={CALLS} p95={p95:?}");
+    assert!(p95 < Duration::from_millis(100));
+}
+
+#[compio::test]
+async fn critical_writes_local_acknowledgement_under_read_pressure() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let server = start(
+        services(LocalAuth::with_password("synthetic"), true),
+        standard().unwrap(),
+    )
+    .await;
+    let origin = format!("http://{}", server.address());
+    let client = Client::connect(Endpoint::explicit(&origin, Some("synthetic".into())).unwrap())
+        .await
+        .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..16 {
+        let client = client.clone();
+        let stop = stop.clone();
+        readers.push(compio::runtime::spawn(async move {
+            while !stop.load(Ordering::Acquire) {
+                let input = from_json(parse_json("{}").unwrap());
+                let _ = client.call("server.get", Scope::Machine, input).await;
+            }
+        }));
+    }
+    let mut samples = Vec::new();
+    for _ in 0..CALLS {
+        let input = from_json(parse_json(r#"{"params":{"sessionID":"ses_get"}}"#).unwrap());
+        let scope = Scope::Session("ses_get".into());
+        let start = std::time::Instant::now();
+        client
+            .call("session.interrupt", scope, input)
+            .await
+            .unwrap();
+        samples.push(start.elapsed());
+    }
+    stop.store(true, Ordering::Release);
+    for reader in readers {
+        let _ = reader.await;
+    }
+    client.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+    samples.sort_unstable();
+    let p95 = samples[(95 * CALLS).div_ceil(100) - 1];
+    eprintln!("read-pressure interrupt acknowledgement n={CALLS} p95={p95:?}");
+    assert!(p95 < Duration::from_millis(100));
+}
+
+#[compio::test]
 async fn shared_subscription_disconnect_and_reconnect_leave_server_healthy() {
     timeout(Duration::from_secs(30), async {
         let server = start(

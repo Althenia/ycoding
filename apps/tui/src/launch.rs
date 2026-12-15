@@ -509,31 +509,160 @@ mod unix {
             .is_some_and(|address| address.ip().is_loopback() && address.port() != 0)
     }
 
-    pub(super) async fn matching_registration(url: String) -> Option<Endpoint> {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum LeaseState {
+        Held,
+        Released,
+        Absent,
+        Invalid,
+    }
+
+    fn registration_lease_state(path: &Path) -> LeaseState {
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return LeaseState::Absent,
+            Err(_) => return LeaseState::Invalid,
+        };
+        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            return LeaseState::Invalid;
+        }
+        match file.try_lock_shared() {
+            Ok(()) => {
+                let _ = file.unlock();
+                LeaseState::Released
+            }
+            Err(std::fs::TryLockError::WouldBlock) => LeaseState::Held,
+            Err(std::fs::TryLockError::Error(_)) => LeaseState::Invalid,
+        }
+    }
+
+    fn is_channel_registration_name(name: &str) -> bool {
+        if matches!(name, "service.json" | "service-local.json") {
+            return true;
+        }
+        let Some(hash) = name
+            .strip_prefix("service-")
+            .and_then(|rest| rest.strip_suffix(".json"))
+        else {
+            return false;
+        };
+        hash.len() == 40
+            && hash
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    }
+
+    fn default_state_dir() -> Option<PathBuf> {
+        let xdg = std::env::var_os("XDG_STATE_HOME")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
+        if let Some(xdg) = xdg {
+            return Some(xdg.join(if CHANNEL == "beta" {
+                "ycoding-beta"
+            } else {
+                "ycoding"
+            }));
+        }
+        let home = std::env::var_os("HOME")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())?;
+        Some(home.join(if CHANNEL == "beta" {
+            ".ycoding/beta/state"
+        } else {
+            ".ycoding/state"
+        }))
+    }
+
+    fn registration_candidates(state_dir: &Path, primary: Option<PathBuf>) -> Vec<PathBuf> {
+        let mut candidates = Vec::new();
+        let mut push_unique = |path: PathBuf| {
+            if !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        };
+        if let Some(primary) = primary {
+            push_unique(primary);
+        }
+        push_unique(state_dir.join("service.json"));
+        push_unique(state_dir.join("service-local.json"));
+        if let Ok(entries) = std::fs::read_dir(state_dir) {
+            let mut extra: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_str()?;
+                    is_channel_registration_name(name).then(|| entry.path())
+                })
+                .collect();
+            extra.sort();
+            for path in extra {
+                push_unique(path);
+            }
+        }
+        candidates
+    }
+
+    fn matching_registration_in(
+        state_dir: &Path,
+        primary: Option<PathBuf>,
+        url: &str,
+    ) -> Option<Endpoint> {
         use std::os::unix::fs::MetadataExt;
-        let path = Managed::resolve().await.ok()?.registration;
-        compio::runtime::spawn_blocking(move || {
-            let release = path.with_file_name("service.json");
-            let fallback = (path != release).then_some(release);
-            std::iter::once(path).chain(fallback).find_map(|path| {
-                let file = File::options()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(&path)
-                    .ok()?;
-                let metadata = file.metadata().ok()?;
-                if !metadata.is_file()
-                    || metadata.uid() != unsafe { libc::geteuid() }
-                    || metadata.mode() & 0o077 != 0
-                {
-                    return None;
-                }
-                Endpoint::registered_for_origin(&path, file, &url).ok()
-            })
-        })
-        .await
-        .ok()
-        .flatten()
+        let mut fallback = None;
+        for path in registration_candidates(state_dir, primary) {
+            let Ok(file) = File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)
+            else {
+                continue;
+            };
+            let Ok(metadata) = file.metadata() else {
+                continue;
+            };
+            if !metadata.is_file()
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.mode() & 0o077 != 0
+            {
+                continue;
+            }
+            let lease = registration_lease_state(&lease_path(&path));
+            if matches!(lease, LeaseState::Released | LeaseState::Invalid) {
+                continue;
+            }
+            let Ok(endpoint) = Endpoint::registered_for_origin(&path, file, url) else {
+                continue;
+            };
+            if lease == LeaseState::Held {
+                return Some(endpoint);
+            }
+            if fallback.is_none() {
+                fallback = Some(endpoint);
+            }
+        }
+        fallback
+    }
+
+    pub(super) async fn matching_registration(url: String) -> Option<Endpoint> {
+        let primary = Managed::resolve()
+            .await
+            .ok()
+            .map(|managed| managed.registration);
+        let state_dir = primary
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(default_state_dir)?;
+        compio::runtime::spawn_blocking(move || matching_registration_in(&state_dir, primary, &url))
+            .await
+            .ok()
+            .flatten()
     }
 
     impl Managed {
@@ -1234,6 +1363,115 @@ mod unix {
             ] {
                 assert!(!super::local_origin(origin), "{origin}");
             }
+        }
+
+        #[test]
+        fn explicit_loopback_discovery_scans_channels_and_skips_stale_leases() {
+            assert!(super::is_channel_registration_name("service.json"));
+            assert!(super::is_channel_registration_name("service-local.json"));
+            assert!(super::is_channel_registration_name(
+                "service-0123456789abcdef0123456789abcdef01234567.json"
+            ));
+            for invalid in [
+                "chrome-service.json",
+                "service.json.lock",
+                "service-local.json.lock",
+                "service-0123456789ABCDEF0123456789abcdef01234567.json",
+                "service-short.json",
+                "other.json",
+            ] {
+                assert!(!super::is_channel_registration_name(invalid), "{invalid}");
+            }
+
+            let root = std::env::temp_dir()
+                .join(format!("ycoding-tui-loopback-{}", random_hex().unwrap()));
+            fs::create_dir(&root).unwrap();
+            struct Cleanup(PathBuf);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = Cleanup(root.clone());
+
+            let write_reg = |name: &str, url: &str, password: &str, mode: u32| {
+                let path = root.join(name);
+                fs::write(
+                    &path,
+                    serde_json::json!({
+                        "id": "source-a",
+                        "version": VERSION,
+                        "pid": 101,
+                        "url": url,
+                        "password": password,
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+                path
+            };
+
+            let custom = "service-0123456789abcdef0123456789abcdef01234567.json";
+            let local_path = write_reg(
+                "service-local.json",
+                "http://127.0.0.1:42889",
+                "local-secret",
+                0o600,
+            );
+            let custom_path = write_reg(custom, "http://127.0.0.1:43123", "custom-secret", 0o600);
+            let _public = write_reg(
+                "service.json",
+                "http://127.0.0.1:44000",
+                "public-secret",
+                0o644,
+            );
+
+            assert!(
+                super::matching_registration_in(
+                    &root,
+                    Some(root.join("service.json")),
+                    "http://127.0.0.1:42889",
+                )
+                .is_some()
+            );
+            assert!(
+                super::matching_registration_in(
+                    &root,
+                    Some(root.join("service.json")),
+                    "http://127.0.0.1:43123",
+                )
+                .is_some()
+            );
+            assert!(
+                super::matching_registration_in(
+                    &root,
+                    Some(root.join("service.json")),
+                    "http://127.0.0.1:44000",
+                )
+                .is_none()
+            );
+
+            let stale_lock = fs::File::create(lease_path(&local_path)).unwrap();
+            drop(stale_lock);
+            assert!(
+                super::matching_registration_in(
+                    &root,
+                    Some(root.join("service.json")),
+                    "http://127.0.0.1:42889",
+                )
+                .is_none()
+            );
+
+            let live_lock = fs::File::create(lease_path(&custom_path)).unwrap();
+            live_lock.lock().unwrap();
+            assert!(
+                super::matching_registration_in(&root, None, "http://127.0.0.1:43123").is_some()
+            );
+            live_lock.unlock().unwrap();
+            assert!(
+                super::matching_registration_in(&root, None, "http://127.0.0.1:43123").is_none()
+            );
         }
 
         #[compio::test]

@@ -54,7 +54,7 @@ async function harness(count: number, statusGate?: Promise<void>) {
       return { data: { noticeVersion: 1, consent: { enabled: false, noticeVersion: 1, decidedAt: 1 } } }
     if (operation === "session.snapshot") return fixtureSnapshot(request.sessionID!).data
     if (operation === "session.log.read") return { data: [] }
-    if (["session.todo.list", "session.permission.list", "session.guardrail.request.list", "session.pending.list"].includes(operation))
+    if (["session.todo.list", "session.permission.list", "session.guardrail.request.list", "session.pending.list", "session.capturedChanges.list", "session.review.list"].includes(operation))
       return { data: [] }
     if (operation === "session.form.list") return []
     if (operation === "session.autonomy.get")
@@ -267,13 +267,14 @@ describe("remote request budget integration", () => {
         expect((await transport.request("session.active")).status).toBe("ok")
       const sent = transport.request("session.interrupt", { sessionID: "ses_test" })
       await waitFor(() => fixture.requests.length === pacedBudget - 1)
-      const queued = (timeoutMs: number) => Array.from({ length: WireLimit.PENDING_REQUESTS - 1 }, () => transport.request("session.prompt", {
+      const intentQueueBudget = WireLimit.PENDING_REQUESTS - Math.floor(WireLimit.PENDING_REQUESTS / 8)
+      const queued = (timeoutMs: number) => Array.from({ length: intentQueueBudget }, () => transport.request("session.prompt", {
         sessionID: "ses_test",
         input: { text: "Never replay this prompt" },
         timeoutMs,
       }))
       const expired = await Promise.all(queued(1))
-      expect(expired).toEqual(Array.from({ length: WireLimit.PENDING_REQUESTS - 1 }, () => ({
+      expect(expired).toEqual(Array.from({ length: intentQueueBudget }, () => ({
         status: "failed", error: { code: "timeout", message: "The request timed out." },
       })))
       expect(fixture.requests).toHaveLength(pacedBudget - 1)
@@ -282,6 +283,10 @@ describe("remote request budget integration", () => {
         settled += 1
         return outcome
       }))
+      expect(await transport.request("session.prompt", {
+        sessionID: "ses_test",
+        input: { text: "Overflow intent prompt" },
+      })).toEqual({ status: "unavailable", reason: "in-flight-limit" })
       expect(await transport.request("session.active")).toEqual({ status: "unavailable", reason: "in-flight-limit" })
       expect(fixture.core.closes).toEqual([])
       expect(settled).toBe(0)
@@ -289,8 +294,8 @@ describe("remote request budget integration", () => {
       expect(peakClientRate(fixture.core.clientFrames)).toBeLessThanOrEqual(WireLimit.CLIENT_RATE)
       fixture.core.drop()
       expect((await sent).status).toBe("unknown")
-      expect(await Promise.all(delayed)).toEqual(Array.from({ length: WireLimit.PENDING_REQUESTS - 1 }, () => ({ status: "unavailable", reason: "connection-changed" })))
-      expect(settled).toBe(WireLimit.PENDING_REQUESTS - 1)
+      expect(await Promise.all(delayed)).toEqual(Array.from({ length: intentQueueBudget }, () => ({ status: "unavailable", reason: "connection-changed" })))
+      expect(settled).toBe(intentQueueBudget)
       await waitFor(() => transport.status().kind === "open")
       expect((await transport.request("session.active")).status).toBe("ok")
       expect(count(fixture.requests, "session.prompt")).toBe(0)

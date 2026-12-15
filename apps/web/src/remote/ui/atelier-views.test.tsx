@@ -16,6 +16,16 @@ import { createAtelierView } from "./atelier-view"
 
 const source = (name: string) => Bun.file(new URL(name, import.meta.url)).text()
 
+test("the selected shell shares one evidence desk across the reader, live transcript and resident composer", async () => {
+  const shell = await source("shell.tsx")
+  const frame = shell.split("<EvidenceContext.Provider value={reader.evidence}>")[1]?.split("</EvidenceContext.Provider>")[0]
+  expect(!!frame).toBe(true)
+  expect(frame).toContain("<ReaderPanels room={reader}")
+  expect(frame).toContain("<ConversationView reader={reader}")
+  expect(frame).toContain("<Composer")
+  expect(shell.match(/aria-label="Activity"/g)).toHaveLength(2)
+})
+
 function withRemote(render: () => JSX.Element, state?: Partial<RemoteStoreState>): string {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
   Object.defineProperty(globalThis, "window", { configurable: true, value: { location: { search: "" } } })

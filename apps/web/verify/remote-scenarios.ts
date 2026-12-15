@@ -354,7 +354,7 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
   if (name === "connected-evidence") {
     const path = "src/selection.ts"
     const check = (id: string, exit: number, output: string, at: number) => ({
-      type: "tool", id, name: "shell", time: { created: at, ran: at, completed: at + 1000 },
+      type: "tool", id, name: "shell", executed: true, time: { created: at, ran: at, completed: at + 1000 },
       state: { status: "completed", input: { command: "bun test selection.test.ts" }, content: [text(output)], structured: { exit } },
     })
     const title = "Keep selection on sort"
@@ -362,10 +362,10 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
       ...common, view: "chat", tasks: [], sessions: [baseSession({ title, location: { directory: "/synthetic/repo" } })],
       messages: [
         { id: "msg_baseline", type: "user", time: { created: 1000 }, text: "Check the current selection behavior." },
-        { id: "msg_control", type: "assistant", agent: "YCoding", time: { created: 2000, completed: 4000 }, content: [check("call_before", 0, "18 passed, 0 failed", 2400), text("All selection checks passed.")] },
+        { id: "msg_control", type: "assistant", agent: "YCoding", model, time: { created: 2000, completed: 4000 }, content: [check("call_before", 0, "18 passed, 0 failed", 2400), text("All selection checks passed.")] },
         { id: "msg_reverse", type: "user", time: { created: 5000 }, text: "Reverse the list and keep the selected row in view." },
-        { id: "msg_candidate", type: "assistant", agent: "YCoding", time: { created: 6000, completed: 8000 }, content: [
-          { id: "call_edit", type: "tool", name: "edit", state: { status: "completed", input: { path }, content: [text("Updated selection")] } },
+        { id: "msg_candidate", type: "assistant", agent: "YCoding", model, time: { created: 6000, completed: 8000 }, content: [
+          { id: "call_edit", type: "tool", name: "edit", executed: true, time: { created: 6100, ran: 6100, completed: 6300 }, state: { status: "completed", input: { path }, content: [text("Updated selection")], structured: {} } },
           check("call_after", 1, "17 passed, 1 failed\nselection.test.ts:24 · expected row B, received row A", 6500), text("The selection moved after sorting."),
         ] },
       ],

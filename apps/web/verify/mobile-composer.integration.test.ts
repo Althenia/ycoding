@@ -252,6 +252,10 @@ test("below tablet width the approval chip toggles in place and Goal opens a nam
           expect(await page.evaluate(`document.querySelector('dialog.overlay--confirm').contains(document.activeElement)`)).toBe(true)
         }
         await capture(page, `mobile-goal-sheet-${width}-${reduced ? "reduced" : "motion"}`)
+        if (await page.evaluate(`!!document.querySelector('dialog.overlay--confirm[open] [role="tooltip"]')`)) {
+          await page.pressEscape()
+          await wait(page, `!!document.querySelector('dialog.overlay--confirm[open]') && !document.querySelector('[role="tooltip"]')`)
+        }
         await page.pressEscape()
         await wait(page, `document.querySelector('dialog.overlay--confirm') === null`)
       } else {

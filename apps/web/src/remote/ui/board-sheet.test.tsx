@@ -78,3 +78,46 @@ test("selection is additive and reversible without changing the filter", () => {
   expect(explore.selected().size).toBe(0)
   expect(explore.query()).toBe("compile")
 })
+
+test("Board exploration distinguishes reused attempts by message even in overview", () => {
+  const html = renderToString(() => <SheetView detail="overview" sheet={{
+    kind: "shell", lane: "artifacts", id: "shell:u", unitID: "u",
+    shells: ["first", "retry"].map(messageID => ({ id: "same", eventID: "tool:same", messageID, command: "bun test", status: "running" })),
+  }} handlers={{ now: () => 0, renderGate: () => null, onOpen: () => {}, onOpenSession: () => {}, onOpenTeam: () => {}, onAttempt: () => {} }} />)
+  expect(html.match(/data-attempt-message="[^"]+"/g)).toEqual(['data-attempt-message="first"', 'data-attempt-message="retry"'])
+  expect(html.match(/data-attempt="tool:same"/g)).toHaveLength(2)
+})
+
+test("Board exploration changes the file preview budget without dropping totals or selection", () => {
+  const explore = createBoardExplore(() => "source")
+  explore.toggle("diff:u")
+  const renderDiff = (detail: "overview" | "standard" | "detail") => renderToString(() => <SheetView explore={explore} detail={detail} sheet={{
+    kind: "diff", lane: "artifacts", id: "diff:u", unitID: "u", additions: 6, deletions: 0,
+    files: Array.from({ length: 6 }, (_, index) => ({ path: `src/file${index}.ts`, additions: 1, deletions: 0 })),
+  }} handlers={{ now: () => 0, renderGate: () => null, onOpen: () => {}, onOpenSession: () => {}, onOpenTeam: () => {} }} />)
+  const previews = [renderDiff("overview"), renderDiff("standard"), renderDiff("detail")]
+  expect(previews.map(html => html.match(/src\/file/g)?.length)).toEqual([1, 3, 6])
+  for (const html of previews) {
+    expect(html).toContain("6 files")
+    expect(html).toContain('aria-pressed="true"')
+    expect(html).toContain("Selected. Space toggles selection.")
+  }
+})
+
+test("clearing a changed filter restores the unfiltered Board anchor and both selections", () => {
+  const explore = createBoardExplore(() => "source")
+  const before = { id: "u2", left: 90, offset: -24 }
+  explore.remember(before)
+  explore.toggle("prompt:u2")
+  explore.setQuery("failed")
+  explore.toggle("shell:u1")
+  const filtered = { id: "u1", left: 0, offset: 12 }
+  explore.remember(filtered)
+  expect(explore.position()).toEqual(filtered)
+  explore.setQuery("no matches")
+  explore.remember(undefined)
+  expect(explore.position()).toBeUndefined()
+  explore.setQuery(" ")
+  expect(explore.position()).toEqual(before)
+  expect([...explore.selected()]).toEqual(["prompt:u2", "shell:u1"])
+})

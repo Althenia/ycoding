@@ -305,7 +305,7 @@ impl Client {
             connected,
             batch: None,
             cursor,
-            wake: self.owner.wake.clone(),
+            wake: self.owner.wake(),
             finished: false,
         })
     }
@@ -324,7 +324,7 @@ impl Client {
                 connected: None,
                 batch: None,
                 cursor: None,
-                wake: self.owner.wake.clone(),
+                wake: self.owner.wake(),
                 finished: false,
             });
         }
@@ -360,7 +360,7 @@ impl Client {
                 connected: None,
                 batch: None,
                 cursor: None,
-                wake: self.owner.wake.clone(),
+                wake: self.owner.wake(),
                 finished: false,
             });
         }
@@ -404,7 +404,7 @@ impl Client {
                 connected: None,
                 batch: None,
                 cursor: None,
-                wake: self.owner.wake.clone(),
+                wake: self.owner.wake(),
                 finished: false,
             });
         }

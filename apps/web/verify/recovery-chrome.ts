@@ -32,11 +32,18 @@ export async function withRecoveryChrome(executable: string, url: URL, done: Pro
     const deadline = Promise.withResolvers<void>()
     const diagnostics = async () => {
       const decoder = new TextDecoder()
+      const reader = chrome.stderr.getReader()
       let tail = ""
-      for await (const chunk of chrome.stderr) {
-        tail = (tail + decoder.decode(chunk, { stream: true })).slice(-4096)
-        if (/sandbox initialization failed|Failed to initialize sandbox/i.test(tail))
-          deadline.reject(new Error("Chrome sandbox initialization failed"))
+      try {
+        while (true) {
+          const next = await reader.read()
+          if (next.done) break
+          tail = (tail + decoder.decode(next.value, { stream: true })).slice(-4096)
+          if (/sandbox initialization failed|Failed to initialize sandbox/i.test(tail))
+            deadline.reject(new Error("Chrome sandbox initialization failed"))
+        }
+      } finally {
+        reader.releaseLock()
       }
     }
     const drained = diagnostics().catch(deadline.reject)

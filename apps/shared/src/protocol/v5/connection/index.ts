@@ -1,4 +1,5 @@
 import { create, isFieldSet } from "@bufbuild/protobuf"
+import { independentSessionDecision, mutationLane, requestPriority, RequestTurns } from "./request-priority"
 import {
   CONTRACT_DIGEST,
   FrameSchema,
@@ -269,6 +270,7 @@ export class Connection {
   private pending = new Map<string, Pending>()
   private pendingCancels = 0
   private deferredCancels: Frame["body"][] = []
+  private readonly requestTurns = new RequestTurns()
   private readStreak = 0
   private inbound = new Map<string, Pending>()
   private awaitingSubscription = new Map<string, Pending>()
@@ -1503,8 +1505,12 @@ export class Connection {
     }
     if (token.frame.body.case === "hello") this.helloHanded = true
     if (token.frame.body.case === "control" && token.frame.body.value.kind.case === "cancel") this.pendingCancels--
-    const mutation = this.mutation(token.frame)
-    if (mutation !== undefined) this.readStreak = mutation === MutationClass.READ ? this.readStreak + 1 : 0
+    const operation = this.frameOperation(token.frame)
+    if (operation) {
+      const priority = requestPriority(operation.diagnosticName)
+      this.requestTurns.record(priority)
+      if (priority === "ordinary") this.readStreak = operation.mutation === MutationClass.READ ? this.readStreak + 1 : 0
+    }
     if (token.frame.body.case === "control" && token.frame.body.value.kind.case === "ping") {
       this.outstandingPing = token.frame.body.value.kind.value.id
       this.lastPing = now
@@ -1584,11 +1590,30 @@ export class Connection {
       if (oldest) deadline = Math.min(deadline, oldest.time + this.budgets.deliveryTimeoutMs)
     }
     if (this.phase === "established" || this.phase === "confirm") {
-      for (const kind of [LedgerClass.NORMAL, LedgerClass.TINY] as const) {
-        if (this.queue.some((record) => this.classify(record.frame) === kind)) {
-          const release = this.sendRateRelease(kind, 0, this.now)
-          if (release !== undefined) deadline = Math.min(deadline, Math.max(release, this.now))
+      let hasOrdinaryNormal = false
+      let hasPriorityNormal = false
+      let hasTiny = false
+      for (const record of this.queue) {
+        const kind = this.classify(record.frame)
+        if (kind === LedgerClass.NORMAL) {
+          const op = this.frameOperation(record.frame)
+          if (!op || requestPriority(op.diagnosticName) === "ordinary") hasOrdinaryNormal = true
+          else hasPriorityNormal = true
+        } else if (kind === LedgerClass.TINY) {
+          hasTiny = true
         }
+      }
+      if (hasOrdinaryNormal) {
+        const release = this.sendRateRelease(LedgerClass.NORMAL, 0, this.now, true)
+        if (release !== undefined) deadline = Math.min(deadline, Math.max(release, this.now))
+      }
+      if (hasPriorityNormal) {
+        const release = this.sendRateRelease(LedgerClass.NORMAL, 0, this.now, false)
+        if (release !== undefined) deadline = Math.min(deadline, Math.max(release, this.now))
+      }
+      if (hasTiny) {
+        const release = this.sendRateRelease(LedgerClass.TINY, 0, this.now, false)
+        if (release !== undefined) deadline = Math.min(deadline, Math.max(release, this.now))
       }
     }
     if (this.phase === "established") {
@@ -2965,16 +2990,18 @@ export class Connection {
     return decisions
   }
 
-  private mutation(frame: Frame) {
-    if (frame.body.case === "request") return this.pending.get(frame.body.value.requestId)?.operation.mutation
-    if (frame.body.case === "result") return this.inbound.get(frame.body.value.requestId)?.operation.mutation
+  private frameOperation(frame: Frame) {
+    if (frame.body.case === "request") return this.pending.get(frame.body.value.requestId)?.operation
+    if (frame.body.case === "result") return this.inbound.get(frame.body.value.requestId)?.operation
     return undefined
   }
 
   private mutationLane(frame: Frame) {
-    if (frame.body.case !== "request" || this.mutation(frame) !== MutationClass.MUTATION) return undefined
-    const target = frame.body.value.scope?.target
-    return target?.case === "session" ? target.value : null
+    if (frame.body.case !== "request") return undefined
+    const operation = this.frameOperation(frame)
+    if (operation?.mutation !== MutationClass.MUTATION) return undefined
+    const lane = mutationLane(frame.body.value.scope)
+    return lane !== null && independentSessionDecision(operation.diagnosticName) ? `decision:${lane}` : lane
   }
 
   private pick(now: number) {
@@ -3057,7 +3084,10 @@ export class Connection {
         )
       )
         return false
-      if ((kind === LedgerClass.NORMAL || kind === LedgerClass.TINY) && this.sendRateRelease(kind, 0, now) !== undefined)
+      const smooth =
+        kind === LedgerClass.NORMAL &&
+        ((op) => !op || requestPriority(op.diagnosticName) === "ordinary")(this.frameOperation(record.frame))
+      if ((kind === LedgerClass.NORMAL || kind === LedgerClass.TINY) && this.sendRateRelease(kind, 0, now, smooth) !== undefined)
         return false
       if (record.available > now) return false
       const httpBulk = kind === LedgerClass.BULK ? this.httpHandedBytes : 0
@@ -3079,20 +3109,26 @@ export class Connection {
     }
     const tiny = this.queue.findIndex((record) => this.classify(record.frame) === LedgerClass.TINY && eligible(record))
     if (tiny >= 0) return tiny
-    const normal = this.queue.findIndex((record) => {
+    let normal = -1
+    let rank = Infinity
+    let ordinaryFixed = false
+    for (const [index, record] of this.queue.entries()) {
       const kind = this.classify(record.frame)
-      return (!kind || (kind === LedgerClass.NORMAL && record.priority === 0)) && eligible(record)
-    })
-    if (normal >= 0) {
-      const preferred = this.readStreak < 4 ? MutationClass.READ : MutationClass.MUTATION
-      for (const item of this.queue.slice(normal)) {
-        if (item.priority !== 0 || !eligible(item)) continue
-        const mutation = this.mutation(item.frame)
-        if (mutation === undefined || this.mutationLane(item.frame) === null) return normal
-        if (mutation === preferred) return this.queue.indexOf(item)
+      if ((kind && (kind !== LedgerClass.NORMAL || record.priority !== 0)) || !eligible(record)) continue
+      const operation = this.frameOperation(record.frame)
+      if (!operation) return normal < 0 ? index : normal
+      const priority = requestPriority(operation.diagnosticName)
+      if (priority === "ordinary" && ordinaryFixed) continue
+      const candidate = this.requestTurns.rank(priority)
+      const barrier = this.mutationLane(record.frame) === null
+      const preferred = priority === "ordinary" && !barrier && (operation.mutation === MutationClass.READ) === (this.readStreak < 4)
+      if (candidate < rank || (candidate === rank && preferred)) {
+        rank = candidate
+        normal = index
       }
-      return normal
+      if (priority === "ordinary" && (preferred || barrier)) ordinaryFixed = true
     }
+    if (normal >= 0) return normal
     if (this.tracksEnabled) return this.selectTracks(eligible)
     const event = this.rotate(LedgerClass.EVENT, this.lastEvent, eligible)
     const bulk = this.rotate(LedgerClass.BULK, this.lastBulk, eligible)
@@ -3302,7 +3338,7 @@ export class Connection {
     return window + Math.floor(window / 4)
   }
 
-  private sendRateRelease(kind: LedgerClass, reserved: number, now = this.now): number | undefined {
+  private sendRateRelease(kind: LedgerClass, reserved: number, now = this.now, smooth = true): number | undefined {
     if (kind !== LedgerClass.TINY && kind !== LedgerClass.NORMAL) return undefined
     const window = this.sendRateWindow()
     const tiny = kind === LedgerClass.TINY
@@ -3316,7 +3352,7 @@ export class Connection {
       return oldest === undefined ? undefined : oldest.time + window
     }
     const burst = this.budgets.pendingRequests
-    if (!tiny && this.options.role === PeerRole.LOCAL_CLIENT && live.length >= burst) {
+    if (!tiny && smooth && this.options.role === PeerRole.LOCAL_CLIENT && live.length >= burst) {
       const last = live[live.length - 1]!.time
       const gap = live.reduce((longest, start, index) => {
         const sent = live.length - index

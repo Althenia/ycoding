@@ -263,3 +263,13 @@ describe("continuous board", () => {
     expect(boardNeighbor(board, "missing", "down")).toBeUndefined()
   })
 })
+
+test("Board exploration matches visible model and command fallbacks without searching hidden arguments", () => {
+  const board = boardLayout(input([
+    unit(1, { model: "Atlas" }), unit(2, { shells: [{ ...shell, command: undefined }] }),
+    unit(3, { shells: [{ ...shell, command: "bun test not-in-preview" }] }),
+  ]))
+  expect(filterBoard(board, "atlas").groups.map(group => group.id)).toEqual(["u1"])
+  expect(filterBoard(board, "command unreported").groups.map(group => group.id)).toEqual(["u2"])
+  expect(filterBoard(board, "not-in-preview").groups).toHaveLength(0)
+})

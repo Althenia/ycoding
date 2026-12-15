@@ -1195,6 +1195,7 @@ mod tests {
             started: Instant::now(),
             work: BTreeMap::new(),
             responses: VecDeque::new(),
+            response_turns: ycoding_protocol::connection::RequestTurns::default(),
             transfers: VecDeque::new(),
             active_transfers: BTreeMap::new(),
             next_transfer: 1,

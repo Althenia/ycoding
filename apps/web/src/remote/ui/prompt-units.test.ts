@@ -20,6 +20,15 @@ const session: readonly RemoteMessageView[] = [
 ]
 
 describe("prompt units", () => {
+  test("Timeline recovery does not promote a failed partial answer over the successful retry", () => {
+    const failed = assistant("failed", [text(0, "Partial", "final_answer")], 2, { error: "Response interrupted" })
+    const retry = assistant("retry", [text(0, "Checks failed.")], 4)
+    const [unit] = promptUnits([user("u", "Check", 1), failed, retry])
+    expect(unit?.final).toEqual({ messageID: "retry", ordinal: 0, text: "Checks failed." })
+    expect(unit?.status).toBe("done")
+    expect(unit?.error).toBeUndefined()
+    expect(promptUnits([failed])[0]).toMatchObject({ status: "failed", error: "Response interrupted", final: { text: "Partial" } })
+  })
   test("keep the prompt's reported attachments whole so images can use the transcript's image read", () => {
     const attachments = [{ name: "shot.png", mime: "image/png", bytes: 12, digest: "sha256:a" }, { name: "notes.pdf", mime: "application/pdf", bytes: 3, digest: "sha256:b" }]
     const [unit] = promptUnits([{ ...user("u1", "Look", 1), attachments } as RemoteMessageView, assistant("a1", [text(0, "Seen")], 2)])

@@ -555,9 +555,9 @@ pub(crate) async fn read_session_spend(
     Ok(session_spend(field(&response, "data")?))
 }
 
-/// A Session's own cost: the reported total, qualified `incomplete` while any model in it is
-/// unpriced; a Session with no priced model is `$0.00 · incomplete` and one with no reported
-/// spend is unreported.
+/// A Session's own cost: the reported total, qualified `incomplete` while any request in it is
+/// unpriced; a Session with unpriced requests and no priced amount is `$0.00 · incomplete` and
+/// one with no reported spend is unreported.
 pub(crate) fn session_spend(summary: &Value) -> Spend {
     let amount = |value: &Value| {
         value
@@ -574,11 +574,44 @@ pub(crate) fn session_spend(summary: &Value) -> Spend {
     {
         return Spend::Unreported;
     }
-    let unpriced = models.iter().any(|model| model["cost"].is_null());
-    match (summary.get("cost"), unpriced) {
-        (Some(cost), _) if amount(cost).is_none() => Spend::Unreported,
-        (Some(cost), true) => Spend::Incomplete(amount(cost).unwrap_or_default()),
-        (Some(cost), false) => Spend::Priced(amount(cost).unwrap_or_default()),
+    let coverage = match summary.get("costCoverage") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => {
+            let priced = match map.get("pricedRequests") {
+                None | Some(Value::Null) => None,
+                Some(value) => match value.as_u64() {
+                    Some(count) => Some(count),
+                    None => return Spend::Unreported,
+                },
+            };
+            let unpriced = match map.get("unpricedRequests") {
+                Some(value) => match value.as_u64() {
+                    Some(count) => count,
+                    None => return Spend::Unreported,
+                },
+                None => return Spend::Unreported,
+            };
+            Some((priced, unpriced))
+        }
+        Some(_) => return Spend::Unreported,
+    };
+    if matches!(coverage, Some((Some(0), 0))) {
+        return Spend::Unreported;
+    }
+    let cost = match summary.get("cost") {
+        None | Some(Value::Null) => None,
+        Some(value) => match amount(value) {
+            Some(cost) => Some(cost),
+            None => return Spend::Unreported,
+        },
+    };
+    let unpriced = match coverage {
+        Some((_, missing)) => missing > 0,
+        None => models.iter().any(|model| model["cost"].is_null()),
+    };
+    match (cost, unpriced) {
+        (Some(cost), true) => Spend::Incomplete(cost),
+        (Some(cost), false) => Spend::Priced(cost),
         (None, true) => Spend::Incomplete(0.),
         (None, false) => Spend::Unreported,
     }
@@ -3278,6 +3311,35 @@ mod tests {
             session_spend(&summary(Some(-1.0), vec![model("a", Some(-1.0))], 1)),
             Spend::Unreported
         );
+        let mut same_model_partial = summary(Some(438.37), vec![model("a", Some(438.37))], 2);
+        same_model_partial["costCoverage"] = json!({"pricedRequests": 1, "unpricedRequests": 1});
+        assert_eq!(
+            session_spend(&same_model_partial),
+            Spend::Incomplete(438.37),
+            "request-level costCoverage must mark mixed same-model totals incomplete"
+        );
+        let mut unpriced_only = summary(None, Vec::new(), 2);
+        unpriced_only["costCoverage"] = json!({"pricedRequests": 0, "unpricedRequests": 2});
+        assert_eq!(session_spend(&unpriced_only).label(), "$0.00 · incomplete");
+        let mut unpriced_zero_subtotal = summary(Some(0.0), Vec::new(), 2);
+        unpriced_zero_subtotal["costCoverage"] =
+            json!({"pricedRequests": 0, "unpricedRequests": 2});
+        assert_eq!(
+            session_spend(&unpriced_zero_subtotal),
+            Spend::Incomplete(0.0),
+            "unpriced zero subtotal must stay incomplete"
+        );
+        let mut explicit_zero = summary(Some(0.0), vec![model("free", Some(0.0))], 1);
+        explicit_zero["costCoverage"] = json!({"pricedRequests": 1, "unpricedRequests": 0});
+        assert_eq!(session_spend(&explicit_zero), Spend::Priced(0.0));
+        let mut empty_covered = summary(None, Vec::new(), 0);
+        empty_covered["costCoverage"] = json!({"pricedRequests": 0, "unpricedRequests": 0});
+        assert_eq!(session_spend(&empty_covered), Spend::Unreported);
+        let null_cost = json!({"scope": "session", "cost": null, "models": [{"cost": null}]});
+        assert_eq!(session_spend(&null_cost), Spend::Incomplete(0.0));
+        let mut malformed = summary(Some(1.0), vec![model("a", Some(1.0))], 1);
+        malformed["costCoverage"] = json!({"pricedRequests": -1, "unpricedRequests": 0});
+        assert_eq!(session_spend(&malformed), Spend::Unreported);
     }
 
     #[test]

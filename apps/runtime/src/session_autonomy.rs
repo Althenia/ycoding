@@ -141,28 +141,35 @@ async fn submit(
     let worker = core.clone();
     let stopped = core.goal_workers.stopped.clone();
     let (reply, receipt) = futures_channel::oneshot::channel();
-    core.goal_workers.spawn(async move {
-        let result = accept(
-            &worker,
-            &id,
-            generation,
-            text,
-            max,
-            services.guardrails.enabled(),
-        )
-        .await;
-        match result {
-            Ok((accepted, work)) => {
-                let _ = reply.send(Ok(accepted));
-                if let Some(request) = work {
-                    run_goal(&worker, &id, request, stopped).await;
+    let session_key = convert::readable(id.as_lossless());
+    core.goal_workers
+        .spawn_session(&session_key, async move {
+            let result = accept(
+                &worker,
+                &id,
+                generation,
+                text,
+                max,
+                services.guardrails.enabled(),
+            )
+            .await;
+            match result {
+                Ok((accepted, work)) => {
+                    let _ = reply.send(Ok(accepted));
+                    if let Some(request) = work {
+                        ycoding_core::exec::with_write_priority(
+                            ycoding_core::exec::WritePriority::Ordinary,
+                            run_goal(&worker, &id, request, stopped),
+                        )
+                        .await;
+                    }
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error));
                 }
             }
-            Err(error) => {
-                let _ = reply.send(Err(error));
-            }
-        }
-    })?;
+        })
+        .await?;
     receipt
         .await
         .map_err(|_| Failure::Unavailable("Goal acceptance interrupted".into()))?
@@ -290,16 +297,22 @@ pub(crate) struct Workers {
 }
 
 impl Workers {
-    fn spawn(
+    async fn spawn_session(
         &self,
+        session: &str,
         work: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> Result<(), Failure> {
-        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         if self.stopped.is_cancelled() {
             return Err(Failure::Unavailable("Goal service is shutting down".into()));
         }
+        let mut handle = crate::dispatch::spawn_session_write(session, work).await;
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stopped.is_cancelled() {
+            handle.abort();
+            return Err(Failure::Unavailable("Goal service is shutting down".into()));
+        }
         while tasks.try_join_next().is_some() {}
-        tasks.spawn(work);
+        tasks.push(handle);
         Ok(())
     }
 

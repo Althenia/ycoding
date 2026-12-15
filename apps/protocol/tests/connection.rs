@@ -6360,3 +6360,315 @@ fn an_unnegotiated_or_malformed_relay_terminal_is_refused() {
         );
     }
 }
+
+#[test]
+fn priority_requests_bypass_local_smoothing_while_respecting_peer_rate_cap() {
+    let (mut client, mut server) = pair();
+    let burst = ycoding_protocol::limits::PENDING_REQUESTS as usize;
+    let cap = Budgets::default().client_rate;
+    let send_window = Budgets::default().rate_window_ms + Budgets::default().rate_window_ms / 4;
+    let interrupt_op = OPERATIONS
+        .iter()
+        .find(|op| op.diagnostic_name == "session.interrupt")
+        .unwrap();
+    let prompt_op = OPERATIONS
+        .iter()
+        .find(|op| op.diagnostic_name == "session.prompt")
+        .unwrap();
+    let lossless =
+        |s: &str| ycoding_protocol::encode_lossless(&s.encode_utf16().collect::<Vec<_>>());
+    let mut now = 10u64;
+    let send_and_settle = |client: &mut Binding,
+                           server: &mut Binding,
+                           op_id: u32,
+                           scope: v5::Scope,
+                           payload: Vec<u8>,
+                           now: u64| {
+        let id = client.request(op_id, scope, payload, now).unwrap();
+        let frame = loop {
+            let decisions = client.poll(now);
+            assert_eq!(closed(&decisions), None);
+            match decisions.into_iter().find_map(|d| match d {
+                Decision::Send(f) => Some(f),
+                _ => None,
+            }) {
+                Some(f) if matches!(f.body, Some(v5::frame::Body::Request(_))) => break f,
+                Some(f) => {
+                    let received = server.receive(f.clone(), f.encoded_len() as u64, now);
+                    assert_eq!(closed(&received), None);
+                }
+                None => return None,
+            }
+        };
+        let received = server.receive(frame.clone(), frame.encoded_len() as u64, now);
+        assert_eq!(closed(&received), None);
+        let ordinal = frame.delivery_ordinal.unwrap();
+        server
+            .consume(v5::LedgerClass::Normal, ordinal, now)
+            .unwrap();
+        let outcome = if op_id == interrupt_op.operation_id {
+            v5::SessionInterruptResult { data: v5::Empty {} }.encode_to_vec()
+        } else if op_id == prompt_op.operation_id {
+            v5::SessionPromptResult {
+                data: v5::SessionAdmissionReceipt {
+                    admitted_seq: 1,
+                    id: lossless("in_1"),
+                    session_id: lossless("ses_a"),
+                    time_created: 1.0,
+                    r#type: v5::SessionAdmissionReceiptType::User as i32,
+                    delivery: v5::SessionAdmissionReceiptDelivery::Queue as i32,
+                },
+            }
+            .encode_to_vec()
+        } else {
+            v5::BrowserStopResult { data: v5::Empty {} }.encode_to_vec()
+        };
+        let op = OPERATIONS.iter().find(|o| o.operation_id == op_id).unwrap();
+        server
+            .respond(
+                v5::Result {
+                    request_id: id.clone(),
+                    operation_id: op_id,
+                    settlement: op.settlement,
+                    outcome: Some(v5::result::Outcome::Success(v5::TypedPayload {
+                        type_name: op.result_type.clone(),
+                        payload: outcome,
+                    })),
+                },
+                now,
+            )
+            .unwrap();
+        let delivered = relay_frames(server, client, now);
+        assert!(
+            delivered
+                .iter()
+                .any(|d| matches!(d, Decision::Settled { request_id, .. } if *request_id == id))
+        );
+        relay_frames(client, server, now);
+        Some(id)
+    };
+    let stop_scope = v5::Scope {
+        target: Some(v5::scope::Target::Session("session".into())),
+    };
+    let stop_payload = v5::BrowserStopRequest {
+        params: v5::BrowserStopRequestParams {
+            session_id: lossless("session"),
+        },
+    }
+    .encode_to_vec();
+    for _ in 0..burst {
+        assert!(
+            send_and_settle(
+                &mut client,
+                &mut server,
+                3009,
+                stop_scope.clone(),
+                stop_payload.clone(),
+                now
+            )
+            .is_some()
+        );
+        now += 1;
+    }
+    let ordinary_id = stop(&mut client, now);
+    assert!(
+        client
+            .poll(now)
+            .into_iter()
+            .all(|d| !matches!(d, Decision::Send(f) if matches!(f.body, Some(v5::frame::Body::Request(_))))),
+        "ordinary request after burst must be smoothed"
+    );
+    let wake = client.machine.next_deadline().unwrap();
+    assert!(wake > now, "smoothed ordinary request schedules wake > now");
+    let session_scope = v5::Scope {
+        target: Some(v5::scope::Target::Session("ses_a".into())),
+    };
+    let interrupt_payload = v5::SessionInterruptRequest {
+        params: v5::SessionInterruptRequestParams {
+            session_id: lossless("ses_a"),
+        },
+    }
+    .encode_to_vec();
+    let prompt_payload = v5::SessionPromptRequest {
+        params: v5::SessionPromptRequestParams {
+            session_id: lossless("ses_a"),
+        },
+        payload: v5::SessionPromptRequestPayload {
+            id: None,
+            text: lossless("hello"),
+            files: None,
+            agents: None,
+            metadata: None,
+            delivery: None,
+            resume: None,
+            text_upload: None,
+        },
+    }
+    .encode_to_vec();
+    assert!(
+        send_and_settle(
+            &mut client,
+            &mut server,
+            interrupt_op.operation_id,
+            session_scope.clone(),
+            interrupt_payload.clone(),
+            now,
+        )
+        .is_some(),
+        "Decision must bypass post-burst local smoothing"
+    );
+    assert!(
+        send_and_settle(
+            &mut client,
+            &mut server,
+            prompt_op.operation_id,
+            session_scope.clone(),
+            prompt_payload,
+            now,
+        )
+        .is_some(),
+        "Intent must bypass post-burst local smoothing"
+    );
+    let same_lane_interrupt = client
+        .request(
+            interrupt_op.operation_id,
+            stop_scope.clone(),
+            v5::SessionInterruptRequest {
+                params: v5::SessionInterruptRequestParams {
+                    session_id: lossless("session"),
+                },
+            }
+            .encode_to_vec(),
+            now,
+        )
+        .unwrap();
+    assert!(
+        client
+            .poll(now)
+            .into_iter()
+            .all(|d| !matches!(d, Decision::Send(f) if matches!(f.body, Some(v5::frame::Body::Request(_))))),
+        "same-lane priority mutation must not overtake earlier queued ordinary mutation"
+    );
+    client.cancel_request(&same_lane_interrupt, now).unwrap();
+    let perm_op = OPERATIONS
+        .iter()
+        .find(|op| op.diagnostic_name == "session.permission.reply")
+        .unwrap();
+    let perm_payload = v5::SessionPermissionReplyRequest {
+        params: v5::SessionPermissionReplyRequestParams {
+            session_id: lossless("session"),
+            request_id: lossless("per_1"),
+        },
+        payload: v5::SessionPermissionReplyRequestPayload {
+            reply: v5::PermissionReply::Once as i32,
+            message: None,
+        },
+    }
+    .encode_to_vec();
+    let perm_id = client
+        .request(perm_op.operation_id, stop_scope.clone(), perm_payload, now)
+        .unwrap();
+    let perm_frame = send(client.poll(now));
+    assert!(
+        matches!(&perm_frame.body, Some(v5::frame::Body::Request(req)) if req.request_id == perm_id),
+        "independent same-Session decision must bypass rate-smoothed ordinary mutation"
+    );
+    let received = server.receive(perm_frame.clone(), perm_frame.encoded_len() as u64, now);
+    assert_eq!(closed(&received), None);
+    server
+        .consume(
+            v5::LedgerClass::Normal,
+            perm_frame.delivery_ordinal.unwrap(),
+            now,
+        )
+        .unwrap();
+    server
+        .respond(
+            v5::Result {
+                request_id: perm_id.clone(),
+                operation_id: perm_op.operation_id,
+                settlement: perm_op.settlement,
+                outcome: Some(v5::result::Outcome::Success(v5::TypedPayload {
+                    type_name: perm_op.result_type.clone(),
+                    payload: v5::SessionPermissionReplyResult { data: v5::Empty {} }
+                        .encode_to_vec(),
+                })),
+            },
+            now,
+        )
+        .unwrap();
+    relay_frames(&mut server, &mut client, now);
+    relay_frames(&mut client, &mut server, now);
+    assert_eq!(
+        ycoding_protocol::connection::mutation_lane(&v5::Scope {
+            target: Some(v5::scope::Target::GlobalForm(v5::GlobalFormScope {
+                directory: lossless("/workspace"),
+                workspace_id: None,
+            })),
+        }),
+        Some("global-form")
+    );
+    client.cancel_request(&ordinary_id, now).unwrap();
+    let remaining = cap - (burst + 3);
+    for _ in 0..remaining {
+        assert!(
+            send_and_settle(
+                &mut client,
+                &mut server,
+                interrupt_op.operation_id,
+                session_scope.clone(),
+                interrupt_payload.clone(),
+                now,
+            )
+            .is_some()
+        );
+    }
+    client
+        .request(
+            interrupt_op.operation_id,
+            session_scope,
+            interrupt_payload,
+            now,
+        )
+        .unwrap();
+    let release_at = loop {
+        let decisions = client.poll(now);
+        assert_eq!(closed(&decisions), None, "client closed at {now} ms");
+        match decisions.into_iter().find_map(|d| match d {
+            Decision::Send(f) => Some(f),
+            _ => None,
+        }) {
+            Some(f) if matches!(f.body, Some(v5::frame::Body::Request(_))) => break now,
+            Some(f) => {
+                let received = server.receive(f.clone(), f.encoded_len() as u64, now);
+                assert_eq!(closed(&received), None, "server closed at {now} ms");
+                while let Some(reply) = server.poll(now).into_iter().find_map(|d| match d {
+                    Decision::Send(frame) => Some(frame),
+                    _ => None,
+                }) {
+                    let ack = client.receive(reply.clone(), reply.encoded_len() as u64, now);
+                    assert_eq!(closed(&ack), None, "client closed at {now} ms");
+                }
+            }
+            None => {
+                let wake = client
+                    .machine
+                    .next_deadline()
+                    .expect("cap-blocked request reports next deadline");
+                assert!(
+                    wake > now,
+                    "cap-blocked request must not spin: {wake} at {now}"
+                );
+                now = wake;
+                while let Some(reply) = server.poll(now).into_iter().find_map(|d| match d {
+                    Decision::Send(frame) => Some(frame),
+                    _ => None,
+                }) {
+                    let ack = client.receive(reply.clone(), reply.encoded_len() as u64, now);
+                    assert_eq!(closed(&ack), None, "client closed at {now} ms");
+                }
+            }
+        }
+    };
+    assert_eq!(release_at, 10 + send_window);
+}

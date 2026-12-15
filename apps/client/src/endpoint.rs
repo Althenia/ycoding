@@ -88,12 +88,9 @@ impl Endpoint {
         let requested = Self::explicit(url, None)?;
         requested.require_loopback()?;
         let registration = read_registration_file(file)?;
-        if registration
-            .url
-            .strip_suffix('/')
-            .unwrap_or(&registration.url)
-            != url.strip_suffix('/').unwrap_or(url)
-        {
+        let registered =
+            Self::explicit(&registration.url, None).map_err(|_| Error::InvalidRegistration)?;
+        if registered.origin != requested.origin {
             return Err(Error::IdentityMismatch);
         }
         let version = registration.version.clone();
@@ -378,7 +375,7 @@ fn health_failure(error: &cyper::Error) -> &'static str {
 
 fn read_registration(path: &Path) -> Result<Registration, Error> {
     let io_error = |error: io::Error| Error::RegistrationIo(error.kind());
-    if !path.metadata().map_err(io_error)?.is_file() {
+    if !path.symlink_metadata().map_err(io_error)?.is_file() {
         return Err(Error::InvalidRegistration);
     }
     read_registration_file(File::open(path).map_err(io_error)?)
@@ -645,6 +642,121 @@ mod tests {
         assert!(matches!(
             Endpoint::from_registration(path, foreign, "test-v5"),
             Err(Error::InvalidEndpoint)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registered_for_origin_matches_only_exact_loopback_origin_and_fences_identity() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let write_reg = |name: &str, url: &str| {
+            let path = dir.path().join(name);
+            let body = serde_json::json!({
+                "id": "source-loopback",
+                "version": "0.3.0",
+                "pid": 4242,
+                "url": url,
+                "password": "loopback-secret",
+            });
+            std::fs::write(&path, body.to_string()).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            path
+        };
+
+        let ipv4_path = write_reg("service.json", "http://127.0.0.1:42889");
+        for requested in ["http://127.0.0.1:42889", "http://127.0.0.1:42889/"] {
+            let file = std::fs::File::open(&ipv4_path).unwrap();
+            let endpoint = Endpoint::registered_for_origin(&ipv4_path, file, requested).unwrap();
+            let request = endpoint.health_request(&http_client().unwrap()).unwrap();
+            assert_eq!(request.url().as_str(), "http://127.0.0.1:42889/api/health");
+            assert_eq!(
+                request.headers()[AUTHORIZATION],
+                "Basic eWNvZGluZzpsb29wYmFjay1zZWNyZXQ="
+            );
+            assert!(
+                endpoint
+                    .health(&body(
+                        r#""healthy":true,"version":"0.3.0","pid":4242,"sourceEpoch":"source-loopback""#
+                    ))
+                    .is_ok()
+            );
+            assert!(matches!(
+                endpoint.health(&body(
+                    r#""healthy":true,"version":"0.3.0","pid":9999,"sourceEpoch":"source-loopback""#
+                )),
+                Err(Error::IdentityMismatch)
+            ));
+            assert!(matches!(
+                endpoint.health(&body(
+                    r#""healthy":true,"version":"0.3.0","pid":4242,"sourceEpoch":"other-epoch""#
+                )),
+                Err(Error::IdentityMismatch)
+            ));
+        }
+
+        let ipv6_path = write_reg("service-ipv6.json", "http://[::1]:43123");
+        for requested in ["http://[::1]:43123", "http://[0:0:0:0:0:0:0:1]:43123/"] {
+            let file = std::fs::File::open(&ipv6_path).unwrap();
+            let endpoint = Endpoint::registered_for_origin(&ipv6_path, file, requested).unwrap();
+            assert_eq!(
+                endpoint
+                    .health_request(&http_client().unwrap())
+                    .unwrap()
+                    .url()
+                    .as_str(),
+                "http://[::1]:43123/api/health"
+            );
+        }
+
+        let wrong_port_file = std::fs::File::open(&ipv4_path).unwrap();
+        assert!(matches!(
+            Endpoint::registered_for_origin(&ipv4_path, wrong_port_file, "http://127.0.0.1:42890"),
+            Err(Error::IdentityMismatch)
+        ));
+
+        for (name, wildcard_url, requested) in [
+            (
+                "service-wild4.json",
+                "http://0.0.0.0:42889",
+                "http://127.0.0.1:42889",
+            ),
+            (
+                "service-wild6.json",
+                "http://[::]:42889",
+                "http://[::1]:42889",
+            ),
+        ] {
+            let path = write_reg(name, wildcard_url);
+            let file = std::fs::File::open(&path).unwrap();
+            assert!(matches!(
+                Endpoint::registered_for_origin(&path, file, requested),
+                Err(Error::IdentityMismatch)
+            ));
+        }
+
+        for rejected in [
+            "https://127.0.0.1:42889",
+            "http://localhost:42889",
+            "http://example.test:42889",
+            "http://192.0.2.1:42889",
+        ] {
+            let file = std::fs::File::open(&ipv4_path).unwrap();
+            assert!(
+                matches!(
+                    Endpoint::registered_for_origin(&ipv4_path, file, rejected),
+                    Err(Error::InvalidEndpoint)
+                ),
+                "{rejected}"
+            );
+        }
+
+        let symlink = dir.path().join("service-link.json");
+        std::os::unix::fs::symlink(&ipv4_path, &symlink).unwrap();
+        assert!(matches!(
+            super::read_registration(&symlink),
+            Err(Error::InvalidRegistration)
         ));
     }
 }

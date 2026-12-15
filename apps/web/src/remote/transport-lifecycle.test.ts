@@ -40,8 +40,26 @@ test.each([32, 1])("accepted log leaves the last of %i RPC slots available for w
     const pending = log(f, "ses_b")
     socket.result(socket.dispatches.at(-1)!, { subscription_id: "finite-b" })
     const offset = socket.dispatches.length
-    const reads = Array.from({ length: slots - 1 }, () => f.transport.request("session.list"))
-    expect(socket.dispatches.slice(offset).map((d) => d.operation.diagnosticName)).toEqual(reads.map(() => "session.list"))
+    const reserve = Math.floor(slots / 8)
+    const ordinary = Math.max(0, slots - 1 - Math.max(0, reserve * 2 - 1))
+    const intents = reserve
+    const decisions = Math.max(0, reserve - 1)
+    const fillers = [
+      ...Array.from({ length: ordinary }, () => f.transport.request("session.list")),
+      ...Array.from({ length: intents }, (_, index) => f.transport.request("session.switchModel", {
+        sessionID: `ses_intent_${index}`,
+        input: { model: { providerID: "fixture", id: "small", variant: "high" } },
+      })),
+      ...Array.from({ length: decisions }, (_, index) => f.transport.request("session.interrupt", {
+        sessionID: `ses_decision_${index}`,
+      })),
+    ]
+    const expectedOps = [
+      ...Array.from({ length: ordinary }, () => "session.list"),
+      ...Array.from({ length: intents }, () => "session.switchModel"),
+      ...Array.from({ length: decisions }, () => "session.interrupt"),
+    ]
+    expect(socket.dispatches.slice(offset).map((d) => d.operation.diagnosticName)).toEqual(expectedOps)
     const withdrawal = f.transport.request("event.unsubscribe", { ...target, timeoutMs: 100 })
     expect(socket.dispatches.at(-1)?.operation.diagnosticName).toBe("event.unsubscribe")
     expect((await withdrawal).status).toBe("ok")
@@ -54,8 +72,10 @@ test.each([32, 1])("accepted log leaves the last of %i RPC slots available for w
     expect(f.batches).toMatchObject([{ sessionID: "ses_c", events: [{ id: "still-live" }] }])
     socket.result(socket.dispatches.at(-1)!, { data: {} })
     expect((await command).status).toBe("ok")
-    for (const read of socket.dispatches.slice(offset, offset + reads.length)) socket.result(read, { data: { data: [], cursor: {} } })
-    expect((await Promise.all(reads)).map((outcome) => outcome.status)).toEqual(reads.map(() => "ok"))
+    for (const filler of socket.dispatches.slice(offset, offset + fillers.length)) {
+      socket.result(filler, filler.operation.diagnosticName === "session.list" ? { data: { data: [], cursor: {} } } : { data: {} })
+    }
+    expect((await Promise.all(fillers)).map((outcome) => outcome.status)).toEqual(fillers.map(() => "ok"))
     socket.log("ses_b", "finite-b", [], 3)
     expect(await pending).toEqual({ status: "ok", value: { watermark: 3 } })
     f.advance(15_001)

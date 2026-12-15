@@ -16,3 +16,90 @@ pub use state::{
     Close, Config, Connection, Decision, Direction, EventMetadata, Incoming, Outcome, Prepared,
     ProtocolError, RelayInterestDelta, Stats, mutation_lane,
 };
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum RequestPriority {
+    Ordinary,
+    Intent,
+    Decision,
+}
+
+pub fn independent_session_decision(name: &str) -> bool {
+    matches!(
+        name,
+        "session.permission.reply"
+            | "session.permission.reject"
+            | "session.guardrail.request.reply"
+            | "session.guardrail.request.cancel"
+            | "session.guardrail.request.retry"
+            | "session.question.reply"
+            | "session.question.reject"
+            | "session.subagent.answer"
+            | "session.review.decide"
+            | "session.interaction.resume"
+            | "session.interaction.stop"
+    )
+}
+
+pub fn request_priority(name: &str) -> RequestPriority {
+    match name {
+        "session.permission.reply"
+        | "session.permission.reject"
+        | "session.guardrail.request.reply"
+        | "session.guardrail.request.cancel"
+        | "session.guardrail.request.retry"
+        | "session.question.reply"
+        | "session.question.reject"
+        | "session.subagent.answer"
+        | "session.form.reply"
+        | "session.form.cancel"
+        | "session.review.decide"
+        | "session.interaction.resume"
+        | "session.interaction.stop"
+        | "session.interrupt"
+        | "session.turn.interrupt" => RequestPriority::Decision,
+        "session.switchModel"
+        | "session.switchAgent"
+        | "session.subagent.switchModel"
+        | "session.prompt"
+        | "session.command"
+        | "session.autonomy.set"
+        | "session.turn.start"
+        | "session.turn.steer"
+        | "session.pending.steer"
+        | "session.pending.remove" => RequestPriority::Intent,
+        _ => RequestPriority::Ordinary,
+    }
+}
+
+#[derive(Default)]
+pub struct RequestTurns {
+    urgent: u8,
+    decisions: u8,
+}
+
+impl RequestTurns {
+    pub fn record(&mut self, priority: RequestPriority) {
+        match priority {
+            RequestPriority::Ordinary => self.urgent = 0,
+            RequestPriority::Intent => {
+                self.urgent = self.urgent.saturating_add(1);
+                self.decisions = 0;
+            }
+            RequestPriority::Decision => {
+                self.urgent = self.urgent.saturating_add(1);
+                self.decisions = self.decisions.saturating_add(1);
+            }
+        }
+    }
+
+    pub fn rank(&self, priority: RequestPriority) -> u8 {
+        match priority {
+            RequestPriority::Ordinary if self.urgent >= 4 => 4,
+            RequestPriority::Intent if self.decisions >= 4 => 3,
+            RequestPriority::Decision => 2,
+            RequestPriority::Intent => 1,
+            RequestPriority::Ordinary => 0,
+        }
+    }
+}

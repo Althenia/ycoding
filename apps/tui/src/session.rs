@@ -7478,12 +7478,18 @@ impl App {
             if self.clipboard_binding(&commands) {
                 return None;
             }
+            let has_custom_other = commands.iter().any(|cmd| {
+                self.keymap.is_custom(cmd)
+                    && !matches!(*cmd, "panel_sessions" | "panel_evidence" | "panel_menu")
+            });
             for (binding, panel) in [
                 ("panel_sessions", Panel::Sessions),
                 ("panel_evidence", Panel::Evidence),
                 ("panel_menu", Panel::Menu),
             ] {
-                if commands.contains(&binding) {
+                if commands.contains(&binding)
+                    && (!has_custom_other || self.keymap.is_custom(binding))
+                {
                     self.leader = None;
                     return Some(self.panel(panel, size));
                 }
@@ -20839,9 +20845,18 @@ mod tests {
         );
         assert!(
             text.lines()
+                .any(|row| row.contains("Session estimated cost")
+                    && row.contains("$0.00 · incomplete")),
+            "{text}"
+        );
+        app.usage.as_mut().unwrap()["logical"] = json!(0);
+        assert!(
+            render(&app)
+                .lines()
                 .any(|row| row.contains("Session estimated cost") && row.contains("—")),
             "{text}"
         );
+        app.usage.as_mut().unwrap()["logical"] = json!(1);
         app.usage.as_mut().unwrap()["cost"] = json!(0);
         assert!(
             render(&app)
@@ -24052,7 +24067,7 @@ mod tests {
         let receipt = crate::message::receipt(
             &app,
             &json!({"id":"msg_wake_fail","type":"user","text":"ping","time":{"created":10}}),
-            160,
+            crate::ink::STEP_MS,
             false,
         );
         assert!(!receipt.retry);

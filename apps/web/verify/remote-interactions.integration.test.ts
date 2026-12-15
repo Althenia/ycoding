@@ -101,6 +101,9 @@ describe("remote and public product interactions", () => {
 
     const workspace = await remote("conversation-workspace", 390)
     try {
+      for (let attempt = 0; attempt < 40 && !await workspace.evaluate(`document.querySelector('.top-bar__switcher') !== null`); attempt += 1) await Bun.sleep(50)
+      await workspace.evaluate(`document.querySelector('.top-bar__switcher')?.click()`)
+      for (let attempt = 0; attempt < 40 && !await workspace.evaluate(`document.querySelector('a[href="/remote/settings"]') !== null`); attempt += 1) await Bun.sleep(50)
       await workspace.evaluate(`document.querySelector('a[href="/remote/settings"]')?.click()`)
       for (let attempt = 0; attempt < 40 && !await workspace.evaluate(`document.querySelector('[aria-label="Color scheme"]') !== null`); attempt += 1) await Bun.sleep(50)
       await workspace.evaluate(`document.querySelector('[aria-label="Color scheme"]')?.click()`)
@@ -159,6 +162,7 @@ describe("remote and public product interactions", () => {
     try {
       expect(await reviews.evaluate(`[...document.querySelectorAll('.request--guardrail .request__actions button')].map(button => button.textContent.trim())`)).toEqual(["Deny", "Allow once", "Allow for this Session"])
       await reviews.evaluate(`[...document.querySelectorAll('.request--guardrail .request__actions button')].find(button => button.textContent.trim() === 'Deny')?.click()`)
+      for (let attempt = 0; attempt < 20 && await reviews.evaluate(`document.querySelectorAll('.request--guardrail').length > 0`); attempt += 1) await Bun.sleep(50)
       expect(await reviews.evaluate(`document.querySelectorAll('.request--guardrail').length`)).toBe(0)
     } finally { await reviews.close() }
 
@@ -250,16 +254,16 @@ describe("remote and public product interactions", () => {
 
     const changelog = await openPublic("changelog", desktop)
     try {
-      expect(await changelog.evaluate(`document.getElementById('0.7.0')?.textContent?.includes('Open recorded file patches') ?? false`)).toBe(true)
-      const fixedFilter = ".docs--changelog .docs-shell__nav .filters--release .filters__group:nth-of-type(2) button:last-of-type"
+      expect(await changelog.evaluate(`document.getElementById('0.3.0')?.textContent?.includes('Project Home brings outcomes, decisions and member activity together') ?? false`)).toBe(true)
+      const fixedFilter = ".docs--changelog .release__inline-filters button:last-of-type"
       expect(await changelog.evaluate(`(() => { const button = document.querySelector(${JSON.stringify(fixedFilter)}); return button instanceof HTMLButtonElement && button.getBoundingClientRect().width > 0 && button.getAttribute('aria-pressed') === 'false' })()`)).toBe(true)
       for (let attempt = 0; attempt < 45 && !(await changelog.evaluate(`document.activeElement === document.querySelector(${JSON.stringify(fixedFilter)})`)); attempt += 1) await changelog.pressKey("Tab", "Tab", 9)
       expect(await changelog.evaluate(`document.activeElement === document.querySelector(${JSON.stringify(fixedFilter)}) && document.activeElement.matches(':focus-visible') && parseFloat(getComputedStyle(document.activeElement).outlineWidth) >= 2`)).toBe(true)
       await changelog.pressKey(" ", "Space", 32)
       expect(await changelog.evaluate(`document.querySelector(${JSON.stringify(fixedFilter)})?.getAttribute('aria-pressed') ?? ''`)).toBe("true")
       expect(await changelog.evaluate(`document.querySelectorAll('.release').length`)).toBeGreaterThan(0)
-      expect(await changelog.evaluate(`document.getElementById('0.7.0')?.textContent?.includes('Keep the selected machine and reconnect action') ?? false`)).toBe(true)
-      expect(await changelog.evaluate(`document.getElementById('0.7.0')?.textContent?.includes('Open recorded file patches') ?? false`)).toBe(false)
+      expect(await changelog.evaluate(`document.getElementById('0.3.0')?.textContent?.includes('Web review outcome toasts keep Retry and Close reachable') ?? false`)).toBe(true)
+      expect(await changelog.evaluate(`document.getElementById('0.3.0')?.textContent?.includes('Project Home brings outcomes, decisions and member activity together') ?? false`)).toBe(false)
       expect(await changelog.evaluate(`[...document.querySelectorAll('.release__change .tag')].length > 0 && [...document.querySelectorAll('.release__change .tag')].every(tag => tag.textContent.trim() === 'Fixed')`)).toBe(true)
     } finally { await changelog.close() }
 
@@ -277,9 +281,9 @@ describe("remote and public product interactions", () => {
       for (let attempt = 0; attempt < 45 && !(await offlinePage.evaluate(`document.activeElement === document.querySelector(${JSON.stringify(retry)})`)); attempt += 1) await offlinePage.pressKey("Tab", "Tab", 9)
       expect(await offlinePage.evaluate(`document.activeElement === document.querySelector(${JSON.stringify(retry)}) && document.activeElement.matches(':focus-visible') && parseFloat(getComputedStyle(document.activeElement).outlineWidth) >= 2`)).toBe(true)
       await offlinePage.pressKey("Enter", "Enter", 13)
-      for (let attempt = 0; attempt < 50 && !(await offlinePage.evaluate(`location.pathname === '/remote' && document.querySelector('.app.app--conversation') !== null`)); attempt += 1) await Bun.sleep(50)
+      for (let attempt = 0; attempt < 50 && !(await offlinePage.evaluate(`location.pathname === '/remote' && document.querySelector('.app.app--conversation') !== null && (document.querySelector('.device-notice strong')?.textContent?.trim() ?? '').length > 0`)); attempt += 1) await Bun.sleep(50)
       expect(await offlinePage.evaluate(`location.pathname`)).toBe("/remote")
-      expect(await offlinePage.evaluate(`document.querySelector('h1')?.textContent?.trim() ?? ''`)).toBe("Remote access is not available")
+      expect(await offlinePage.evaluate(`document.querySelector('.device-notice strong')?.textContent?.trim() ?? ''`)).toBe("Remote access is not available")
       expect(await offlinePage.evaluate(`document.querySelector('.offline-card') === null && document.querySelector('.app.app--conversation') !== null`)).toBe(true)
     } finally { await offlinePage.close() }
   }, 120_000)

@@ -188,7 +188,7 @@ export type PendingMutation = {
   readonly kind: "prompt" | "command" | "compact" | "skill" | "model" | "agent" | "interrupt" | "permission" | "guardrail" | "form" | "autonomy" | "goal" | "prediction" | "promptGenerate" | "review"
   readonly label: string
   readonly state: "sending" | "unknown" | "failed"
-  readonly phase?: "preparing" | "admitting"
+  readonly phase?: "preparing" | "admitting" | "evidence"
   readonly requestedModel?: ModelRefView
   readonly detail?: string
   readonly sessionID: string
@@ -387,7 +387,7 @@ export type RemoteStore = {
   readonly callMcpAppTool: (sessionID: string, messageID: string, callID: string, tool: string, args?: Record<string, unknown>) => Promise<unknown>
   readonly readMcpAppResource: (sessionID: string, messageID: string, callID: string, uri: string) => Promise<unknown>
   readonly loadShellOutputPage: (shellID: string) => Promise<void>
-  readonly sendPrompt: (input: { readonly text: string; readonly delivery: "steer" | "queue"; readonly files?: readonly FileAttachmentInput[]; readonly agents?: readonly AgentAttachmentInput[]; readonly skills?: readonly string[]; readonly agent?: string; readonly model?: ModelRefView; readonly forceModelSwitch?: boolean }) => Promise<boolean>
+  readonly sendPrompt: (input: { readonly text: string; readonly delivery: "steer" | "queue"; readonly files?: readonly FileAttachmentInput[]; readonly agents?: readonly AgentAttachmentInput[]; readonly skills?: readonly string[]; readonly agent?: string; readonly model?: ModelRefView; readonly forceModelSwitch?: boolean; readonly evidenceCurrent?: () => boolean }) => Promise<boolean>
   readonly runCommand: (input: { readonly command: string; readonly arguments?: string; readonly delivery: "steer" | "queue"; readonly files?: readonly FileAttachmentInput[]; readonly agents?: readonly AgentAttachmentInput[]; readonly agent?: string; readonly model?: ModelRefView; readonly forceModelSwitch?: boolean }) => Promise<boolean>
   readonly activateSkill: (skill: string) => Promise<boolean>
   readonly compactSession: () => Promise<boolean>
@@ -1853,11 +1853,12 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
 
   let economicsReads = 0
   const loadTeamEconomics = async (owner: RemoteTransport, token: number, rootID: string, sessionIDs: readonly string[], read: "diagnostics" | "accounting" | "both") => {
+    if (read === "accounting") return readTeamTaskCosts(owner, token, rootID, sessionIDs)
     economicsReads += 1
     if (container.state.team?.rootID === rootID) setState({ team: { ...container.state.team, economicsLoading: true } })
     try {
       await Promise.all([
-        ...(read === "accounting" ? [] : [readTeamEconomicsRows(owner, token, rootID, sessionIDs)]),
+        readTeamEconomicsRows(owner, token, rootID, sessionIDs),
         ...(read === "diagnostics" ? [] : [readTeamTaskCosts(owner, token, rootID, sessionIDs)]),
       ])
     } finally {
@@ -3866,6 +3867,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
 
   type SendProgress = {
     mutation: PendingMutation
+    readonly evidenceCurrent?: () => boolean
     readonly admittedFrom: number
     readonly deviceID: string
     readonly files?: readonly FileAttachmentInput[]
@@ -3972,7 +3974,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
 
   const progressSend = (progress: SendProgress, manual = false): Promise<void> => {
     if (progress.running) return progress.running
-    if (!manual && heldSend(progress.mutation)) return Promise.resolve()
+    if (!manual && (heldSend(progress.mutation) || progress.mutation.phase === "evidence")) return Promise.resolve()
     const sessionID = progress.mutation.sessionID
     const token = selectionToken
     const key = JSON.stringify([progress.deviceID, sessionID])
@@ -3982,18 +3984,33 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const owns = () => sends.get(progress.mutation.id) === progress && progress.deviceID === container.state.activeDeviceID &&
       token === selectionToken && placementReady(sessionID) && container.state.transport.kind === "open" &&
       container.state.connection.kind !== "offline"
+    const checked = (started = false) => {
+      if (!owns()) {
+        if (started && progress.evidenceCurrent && sends.get(progress.mutation.id) === progress)
+          finishMutation(progress.mutation.id, "failed", "Connection interrupted before the prompt was sent.", "evidence")
+        return false
+      }
+      if (!progress.evidenceCurrent || progress.evidenceCurrent()) return true
+      finishMutation(progress.mutation.id, progress.mutation.state === "unknown" ? "unknown" : "failed", "Recorded evidence changed or left this Session. Check the history before asking again.", "evidence")
+      return false
+    }
     const run = (async () => {
       try {
         await previous
-        if (!owns()) return
+        if (!checked()) return
         progress.cancelRetry?.()
         progress.cancelRetry = undefined
-        progress.mutation = { ...progress.mutation, state: "sending", detail: undefined }
+        progress.mutation = { ...progress.mutation, state: "sending", phase: progress.mutation.phase === "evidence" ? "preparing" : progress.mutation.phase, detail: undefined }
         setState({ mutations: container.state.mutations.map((entry) => entry.id === progress.mutation.id ? progress.mutation : entry) })
         if (progress.uploadedAt !== undefined && now() - progress.uploadedAt >= RemoteLimits.attachmentTtlMs && progress.files?.some((file) => file.uri.startsWith("data:"))) progress.uploadsReady = false
+        const reusedUploads = progress.uploadsReady
         if (!progress.uploadsReady) {
           progress.uploaded = await prepareUploads(sessionID, progress.files, token, progress.mutation.id)
           if (progress.files !== undefined && progress.uploaded === undefined) {
+            if (progress.evidenceCurrent) {
+              if (sends.get(progress.mutation.id) === progress) finishMutation(progress.mutation.id, "failed", "Attachment upload did not complete.", "evidence")
+              return
+            }
             if (owns()) scheduleSendRetry(progress)
             return
           }
@@ -4001,7 +4018,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           progress.uploadedAt = now()
         }
         for (const prerequisite of progress.prerequisites) {
-          if (!owns()) return
+          if (!checked(true)) return
           const view = container.state.view
           const model = readModelRef(prerequisite.input.model)
           if (prerequisite.completed) {
@@ -4033,15 +4050,20 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           }
           prerequisite.completed = false
           prerequisite.attempted = true
-          const outcome = await request({ ...progress.mutation, state: "sending", phase: "preparing" }, { sessionID, operation: prerequisite.operation, input: prerequisite.input, retain: true })
+          progress.mutation = { ...progress.mutation, state: "sending", phase: "preparing" }
+          const outcome = await request(progress.mutation, { sessionID, operation: prerequisite.operation, input: prerequisite.input, retain: true })
           if (prerequisite.operation === "session.switchModel" && (outcome.status === "unknown" ||
             outcome.status === "failed" && !transientModelSwitchFailures.has(outcome.error.code))) {
             if (sends.get(progress.mutation.id) === progress) finishMutation(progress.mutation.id, outcome.status, outcome.status === "unknown"
               ? `Model switch unconfirmed. ${outcome.error.message} Check the Session before retrying.`
-              : `Model switch refused. ${outcome.error.message}`)
+              : `Model switch refused. ${outcome.error.message}`, "preparing")
             return
           }
           if (outcome.status !== "ok") {
+            if (progress.evidenceCurrent) {
+              if (sends.get(progress.mutation.id) === progress) finishMutation(progress.mutation.id, outcome.status === "failed" ? "failed" : "unknown", describeOutcome(outcome, "Prompt"), "evidence")
+              return
+            }
             if (owns()) scheduleSendRetry(progress)
             return
           }
@@ -4053,24 +4075,40 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
             if (prerequisite.operation === "session.switchAgent" && typeof prerequisite.input.agent === "string") setState({ view: { ...container.state.view, agent: prerequisite.input.agent } })
           }
         }
-        if (!owns()) return
+        if (!checked(true)) return
         const input = { ...progress.mutation.input, ...(progress.files === undefined ? {} : { files: progress.stagedText ? progress.uploaded?.slice(0, -1) : progress.uploaded }),
           ...(progress.stagedText ? { text: "", textUpload: progress.uploaded?.at(-1)?.uri } : {}) }
         if (progress.prerequisites.length === 0 && progress.mutation.kind !== "skill") prepared.resolve()
-        const admission = await request({ ...progress.mutation, state: "sending", phase: "admitting" }, { sessionID, input })
+        progress.mutation = { ...progress.mutation, state: "sending", phase: "admitting" }
+        const admission = await request(progress.mutation, { sessionID, input })
         if (admission.status === "ok") {
           if (progress.mutation.kind === "prompt") latency.recordClient("prompt.admit", monotonicNow() - progress.admittedFrom)
           return
         }
-        const refreshUploads = admission.status === "failed" && admission.error.code === "invalid_message" && progress.files?.some((file) => file.uri.startsWith("data:")) === true
+        if (progress.evidenceCurrent) {
+          if (sends.get(progress.mutation.id) === progress) finishMutation(progress.mutation.id, admission.status === "failed" ? "failed" : "unknown", describeOutcome(admission, "Prompt"), "evidence")
+          return
+        }
+        const refreshUploads = reusedUploads && admission.status === "failed" && admission.error.code === "invalid_message" && progress.files?.some((file) => file.uri.startsWith("data:")) === true
         if (refreshUploads) {
           progress.uploadsReady = false
-        } else if ((progress.mutation.kind === "prompt" || progress.mutation.kind === "command") && admission.status === "failed" && !transientModelSwitchFailures.has(admission.error.code)) {
+        } else if ((progress.mutation.kind === "prompt" || progress.mutation.kind === "command") &&
+          admission.status === "failed" && !transientModelSwitchFailures.has(admission.error.code)) {
           if (sends.get(progress.mutation.id) === progress) finishMutation(progress.mutation.id, "failed", admission.error.message, "admitting")
+          return
+        } else if (progress.mutation.kind === "prompt" && admission.status === "unknown" && owns()) {
+          if (sends.get(progress.mutation.id) === progress) finishMutation(progress.mutation.id, "unknown", describeOutcome(admission, progress.mutation.label), "admitting")
           return
         }
         if (owns()) scheduleSendRetry(progress)
       } catch {
+        if (progress.evidenceCurrent) {
+          if (sends.get(progress.mutation.id) === progress) {
+            const admitting = progress.mutation.phase === "admitting"
+            finishMutation(progress.mutation.id, admitting ? "unknown" : "failed", admitting ? "The prompt receipt was lost." : "Prompt preparation failed.", "evidence")
+          }
+          return
+        }
         if (owns()) scheduleSendRetry(progress)
       } finally {
         prepared.resolve()
@@ -4088,12 +4126,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     return run
   }
 
-  const acceptSend = (mutation: PendingMutation, input: { readonly files?: readonly FileAttachmentInput[]; readonly agent?: string; readonly model?: ModelRefView; readonly forceModelSwitch?: boolean; readonly stagedText?: string }) => {
+  const acceptSend = (mutation: PendingMutation, input: { readonly files?: readonly FileAttachmentInput[]; readonly agent?: string; readonly model?: ModelRefView; readonly forceModelSwitch?: boolean; readonly stagedText?: string; readonly evidenceCurrent?: () => boolean }) => {
     if (placementStandalone(mutation.sessionID) || container.state.activeDeviceID === undefined) return false
     if (input.model) mutation = { ...mutation, requestedModel: input.model }
     const view = container.state.view ?? createSessionView(mutation.sessionID)
     const progress: SendProgress = {
       mutation,
+      evidenceCurrent: input.evidenceCurrent,
       admittedFrom: monotonicNow(),
       deviceID: container.state.activeDeviceID,
       files: input.stagedText === undefined ? input.files : [...input.files ?? [], { uri: `data:text/plain;base64,${input.stagedText}`, name: "prompt.txt" }],
@@ -4842,6 +4881,15 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           setState({ inventoryRevision: (container.state.inventoryRevision ?? 0) + 1 })
           for (const waiter of recoveryWaiters) if (waiter.dashboard) waiter.settle(true)
           invalidateUsage()
+          const active = container.state.activeSessionID
+          if (active !== undefined && notices.some((notice) => {
+            if (typeof notice !== "object" || notice === null) return false
+            if (Reflect.get(notice, "kind") !== "INDEX_NOTICE_USAGE_UPDATED") return false
+            const session = Reflect.get(notice, "session_id")
+            return typeof session !== "string" || session.length === 0 || session === active
+          })) {
+            readSessionUsageTotal(created, active, selectionToken)
+          }
         },
         onSessions: () => {
           if (!isCurrentConnection(created)) return
@@ -5521,7 +5569,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     retryMutation: async (id) => {
       const progress = sends.get(id)
       if (progress) {
-        if (progress.deviceID !== container.state.activeDeviceID || progress.mutation.sessionID !== container.state.activeSessionID || container.state.transport.kind !== "open") return
+        if (progress.deviceID !== container.state.activeDeviceID || progress.mutation.sessionID !== container.state.activeSessionID || container.state.transport.kind !== "open" || container.state.connection.kind === "offline") return
         progress.cancelRetry?.()
         progress.cancelRetry = undefined
         progress.retryAttempt = 0

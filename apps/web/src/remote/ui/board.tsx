@@ -11,7 +11,7 @@ import { wiresLive } from "./board-gates"
 import { BoardInspection, TerminalAttempts } from "./board-inspection"
 import { SwimlaneGraph, TimelineHistory, type TimelineHistoryState } from "./timeline"
 import { createDocumentVisibility } from "./visibility"
-import { timelineLive, timelineScrollTarget, type Swimlanes, type TimelineNode } from "./timeline-model"
+import { historyKey, timelineLive, timelineScrollTarget, type Swimlanes, type TimelineNode } from "./timeline-model"
 import { liveStatusLine, stepsLabel } from "./unit-status"
 import type { PromptUnit, UnitStatus } from "./prompt-units"
 import { ATELIER_PANEL_ID, ATELIER_VIEWS, atelierTabID, atelierTabTarget, type AtelierView } from "./atelier-view"
@@ -55,9 +55,17 @@ export function AtelierViewTabs(props: { readonly value: AtelierView; readonly o
   </div>
 }
 
+type BoardAnchor = { readonly id: string; readonly offset: number; readonly left: number }
+
 export function createBoardExplore(scope: () => string) {
   const source = createMemo(scope)
+  const anchors = createMemo(on(source, (): { current?: BoardAnchor; unfiltered?: BoardAnchor } => ({})))
   const [query, setQuery] = createSignal("")
+  const position = () => query().trim() ? anchors().current : anchors().unfiltered
+  const remember = (anchor: BoardAnchor | undefined) => {
+    anchors().current = anchor
+    if (!query().trim()) anchors().unfiltered = anchor
+  }
   const [selected, setSelected] = createSignal<ReadonlySet<string>>(new Set())
   const clear = () => setSelected(new Set<string>())
   const toggle = (key: string) => setSelected(current => {
@@ -66,7 +74,7 @@ export function createBoardExplore(scope: () => string) {
     return next
   })
   createComputed(on(source, () => { setQuery(""); clear() }, { defer: true }))
-  return { scope: source, query, setQuery, selected, toggle, clear }
+  return { scope: source, position, remember, query, setQuery, selected, toggle, clear }
 }
 
 export type BoardExplore = ReturnType<typeof createBoardExplore>
@@ -155,7 +163,7 @@ function SheetBody(props: { readonly sheet: CanvasSheet; readonly handlers: Shee
       const patch = preview()?.diff
       return patch ? parseUnifiedPatch(patch)?.unified : undefined
     })
-    const limit = () => props.detail === "detail" ? CANVAS.files * 2 : CANVAS.files
+    const limit = () => props.detail === "overview" ? 1 : props.detail === "detail" ? CANVAS.files * 2 : CANVAS.files
     return <>
     <header class="board-sheet__head"><p class="board-sheet__kicker">Diff<span class="board-sheet__more"> · {sheet.files.length === 1 ? leaf(sheet.files[0]!.path) : `${sheet.files.length} files`}</span></p><span class="board-sheet__delta"><span class="board-sheet__added">+{sheet.additions}</span> <span class="board-sheet__removed">−{sheet.deletions}</span></span></header>
     <Show when={diff()?.length}><div class="board-sheet__patch recess" role="region" aria-label={`Diff preview: ${preview()?.path ?? "file"}`}>
@@ -219,21 +227,26 @@ export function SheetView(props: {
     data-selected={selected() ? "" : undefined} data-related={props.related ? "" : undefined}
     data-working={(props.sheet.kind === "agent" || props.sheet.kind === "subagent") && props.sheet.working ? "" : undefined}
     tabindex="0" aria-label={sheetLabel(props.sheet)} data-cursor={props.sheet.kind === "gate" ? "surface" : "action"}
-    aria-description={props.sheet.kind === "gate" ? "When this gate is focused, y allows once, a allows for this Session and n denies, for the actions it offers." : undefined}
+    aria-description={props.sheet.kind === "gate" ? "When this gate is focused, y allows once, a allows for this Session and n denies, for the actions it offers." : selectable() ? `${selected() ? "Selected" : "Not selected"}. Space toggles selection.` : undefined}
     onClick={(event) => { if (props.sheet.kind !== "gate" && !interactive(event.target)) activate(props.sheet, props.handlers) }}
     onKeyDown={(event) => {
-      if (props.sheet.kind === "gate" && !event.ctrlKey && !event.metaKey && !event.altKey && ["y", "a", "n"].includes(event.key) && !(event.target instanceof HTMLElement && event.target.closest("input, textarea, select, [contenteditable='true']"))) {
+      if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+      if (props.sheet.kind === "gate" && !event.repeat && ["y", "a", "n"].includes(event.key) && !(event.target instanceof HTMLElement && event.target.closest("input, textarea, select, [contenteditable='true']"))) {
         const action = event.currentTarget.querySelector<HTMLButtonElement>(`[data-decision-key="${event.key}"]:not(:disabled)`)
         if (action) { event.preventDefault(); action.click() }
         return
       }
       if (event.target !== event.currentTarget) return
-      if (event.key === " " && !event.altKey && !event.ctrlKey && !event.metaKey && selectable()) {
+      if (event.key === " " && selectable()) {
         event.preventDefault()
         if (!event.repeat) props.explore?.toggle(key())
         return
       }
-      if (event.key === "Enter") { event.preventDefault(); activate(props.sheet, props.handlers); return }
+      if (event.key === "Enter") {
+        event.preventDefault()
+        if (!event.repeat && props.sheet.kind !== "gate") activate(props.sheet, props.handlers)
+        return
+      }
       props.onKey?.(event, props.sheet)
     }}>
     <SheetBody sheet={props.sheet} handlers={props.handlers} detail={props.detail} />
@@ -365,7 +378,8 @@ export function CanvasView(props: {
   const [board, setBoard] = createStore<{ value: Board }>({ value: props.board })
   createEffect(on(() => props.board, (next) => setBoard("value", reconcile(next, { key: "id" })), { defer: true }))
   const explore = props.handlers.explore ?? createBoardExplore(() => props.sessionID)
-  const filtered = createMemo(() => filterBoard(board.value, explore.query()))
+  const query = createMemo(() => explore.query().trim().toLowerCase())
+  const filtered = createMemo(() => filterBoard(board.value, query()))
   const sheets = createMemo(() => new Map(board.value.groups.flatMap(group => group.lanes.flatMap(lane => lane.sheets.map(sheet => [boardSheetKey(sheet), sheet] as const)))))
   const [inspection, setInspection] = createSignal<{ readonly trigger: HTMLElement; readonly keys: readonly string[] }>()
   const inspect = (trigger: HTMLElement, keys: readonly string[]) => setInspection({ trigger, keys })
@@ -389,7 +403,7 @@ export function CanvasView(props: {
   const scroller = () => plane?.closest<HTMLElement>(".workspace__scroll") ?? undefined
   let observer: ResizeObserver | undefined
   let observed = new Set<HTMLElement>()
-  let anchor: { readonly id: string; readonly offset: number; readonly newest: boolean } | undefined
+  let anchor = explore.position()
   let positioned = false
   /** Holds the newest unit in view until the reader scrolls, pans or zooms the desk themselves. */
   let pinned = false
@@ -415,7 +429,8 @@ export function CanvasView(props: {
     const first = groups.find((element) => element.getBoundingClientRect().bottom > top)
     const newest = groups.at(-1)
     const newestBox = newest?.getBoundingClientRect()
-    anchor = first === undefined ? undefined : { id: first.dataset.groupId!, offset: first.getBoundingClientRect().top - top, newest: first === newest }
+    anchor = first === undefined ? undefined : { id: first.dataset.groupId!, offset: first.getBoundingClientRect().top - top, left: stage?.scrollLeft ?? 0 }
+    explore.remember(anchor)
     const origin = plane.getBoundingClientRect()
     const scale = origin.height / Math.max(1, plane.offsetHeight)
     setView({ top: (top - origin.top) / scale, height: (bottom - top) / scale, newest: newestBox === undefined || newestBox.top < bottom && newestBox.bottom > top })
@@ -431,8 +446,7 @@ export function CanvasView(props: {
   }
   const measure = () => {
     if (!plane) return
-    if (pinned) revealGroup(newestID())
-    else hold()
+    if (!positioned && stage && zoom() !== 1) setSize({ width: stage.clientWidth, height: plane.offsetHeight, stage: stage.clientWidth })
     const origin = connectors?.getBoundingClientRect() ?? plane.getBoundingClientRect()
     const scale = plane.getBoundingClientRect().width / Math.max(1, plane.offsetWidth)
     const next = new Set(plane.querySelectorAll<HTMLElement>("[data-sheet-id], [data-group-id]"))
@@ -446,11 +460,14 @@ export function CanvasView(props: {
     })))
     if (!positioned) {
       positioned = true
+      if (stage) stage.scrollLeft = anchor?.left ?? 0
       const top = props.position()
       const target = scroller()
       if (top !== undefined && target) target.scrollTop = top
-      else { pinned = true; revealGroup(newestID()) }
+      else pinned = !anchor && !query()
     }
+    if (pinned) revealGroup(newestID())
+    else hold()
     track()
   }
   let frame = 0
@@ -468,32 +485,29 @@ export function CanvasView(props: {
     const inputs = ["wheel", "touchstart", "keydown", "pointerdown"] as const
     target?.addEventListener("scroll", track, { passive: true })
     for (const type of inputs) target?.addEventListener(type, release, { passive: true })
+    stage?.addEventListener("scroll", track, { passive: true })
     stage?.addEventListener("wheel", pinch, { passive: false })
     onCleanup(() => {
       observer?.disconnect()
       cancelAnimationFrame(frame)
       target?.removeEventListener("scroll", track)
       for (const type of inputs) target?.removeEventListener(type, release)
+      stage?.removeEventListener("scroll", track)
       stage?.removeEventListener("wheel", pinch)
     })
     measure()
     if (props.returned !== undefined) restoreSheet(plane, props.returned, props.onReturned)
   })
-  const session = createMemo(() => props.sessionID)
-  let unfilteredAnchor: typeof anchor
-  createEffect(on(session, () => { positioned = false; pinned = false; anchor = undefined; unfilteredAnchor = undefined; schedule() }, { defer: true }))
-  createEffect(on(explore.query, (query, previous) => {
-    if (!previous?.trim()) unfilteredAnchor = anchor
-    anchor = query.trim() ? undefined : unfilteredAnchor
+  createEffect(on(explore.scope, () => { positioned = false; pinned = false; anchor = undefined; schedule() }, { defer: true }))
+  createEffect(on(query, value => {
+    anchor = value ? undefined : explore.position()
     pinned = false
     const target = scroller()
-    if (target && query.trim()) target.scrollTop = 0
+    if (target && value) target.scrollTop = 0
+    if (stage) stage.scrollLeft = anchor?.left ?? 0
     queueMicrotask(measure)
   }, { defer: true }))
-  createEffect(on(() => board.value.groups.length, () => {
-    if (!explore.query().trim() && anchor?.newest === true && anchor.id !== newestID()) pinned = true
-    schedule()
-  }, { defer: true }))
+  createEffect(on(() => board.value.groups.length, schedule))
   createEffect(on(() => [board.value, zoom()] as const, schedule))
   const [wires, setWires] = createStore<{ value: readonly CanvasWire[] }>({ value: [] })
   createEffect(() => setWires("value", reconcile(canvasWires(filtered(), rects(), 16), { key: "id" })))
@@ -511,7 +525,16 @@ export function CanvasView(props: {
   const latest = () => board.value.groups.at(-1)
   const gateLane = () => latest()?.lanes.find((lane) => lane.id === "gate")
   const gateCount = () => gateLane()?.sheets.length ?? 0
-  const focusSheet = (id: string) => locate(id)?.focus({ preventScroll: false })
+  const focusSheet = (id: string) => {
+    const sheet = locate(id)
+    if (!sheet) return
+    sheet.focus()
+    const region = openRegion(sheet)
+    const box = sheet.getBoundingClientRect()
+    const delta = box.height > region.bottom - region.top ? box.top - region.top : revealDelta(box, region)
+    if (delta) scroller()?.scrollBy({ top: delta })
+    track()
+  }
   const onKey = (event: KeyboardEvent, sheet: CanvasSheet) => {
     const direction = event.key === "ArrowLeft" ? "left" : event.key === "ArrowRight" ? "right" : event.key === "ArrowUp" ? "up" : event.key === "ArrowDown" ? "down" : undefined
     if (direction === undefined) return
@@ -531,7 +554,9 @@ export function CanvasView(props: {
     const subject = boardDetail(next) === detail() ? undefined : document.elementFromPoint(point.x, point.y)?.closest<HTMLElement>("[data-sheet-id], [data-group-id]")
     const boxBefore = subject?.getBoundingClientRect()
     const fraction = boxBefore && boxBefore.height > 0 ? (point.y - boxBefore.top) / boxBefore.height : undefined
+    pinned = false
     props.onZoom(next)
+    setSize({ ...size(), height: plane.offsetHeight })
     const after = plane.getBoundingClientRect()
     stage.scrollLeft += after.left + desk.x * next - point.x
     const boxAfter = subject?.getBoundingClientRect()
@@ -613,14 +638,14 @@ export function CanvasView(props: {
   }
   return <div ref={root} class="canvas" data-detail={detail()} data-live={live() ? "" : undefined} data-visible={visible() ? "" : undefined} data-entering={entering() ? "" : undefined} onAnimationEnd={(event) => { if (event.animationName === "sheet-rise") setEntering(false) }}>
     <div class="canvas__bar" role="group" aria-label="Board">
-      <div class="board-controls">
-        <input class="input" type="search" aria-label="Filter Board" placeholder="Filter Board" value={explore.query()} onInput={event => explore.setQuery(event.currentTarget.value)} />
-        <button type="button" class="button button--ghost button--small" disabled={!explore.query()} aria-label="Clear filter" data-tooltip="Clear filter" onClick={() => explore.setQuery("")}><Icon name="close" size={14} /></button>
-        <button type="button" class="button button--ghost button--small" disabled={!explore.selected().size} aria-label="Inspect selected sheets" aria-description={`${explore.selected().size} selected`} data-tooltip="Inspect selected sheets" aria-haspopup="dialog" onClick={event => inspect(event.currentTarget, [...explore.selected()])}><Icon name="check-all" size={16} /><span>{explore.selected().size}<span> selected</span></span></button>
-        <button type="button" class="button button--ghost button--small" disabled={!explore.selected().size} aria-label="Clear selection" data-tooltip="Clear selection" onClick={() => explore.clear()}><Icon name="reset" size={14} /></button>
-      </div>
-      <Show when={!view().newest && filtered().groups.length > 1}><button type="button" class="button button--ghost button--small canvas__newest" onClick={() => { pinned = true; revealGroup(newestID()); track() }}><Icon name="arrow-down" size={16} />{explore.query().trim() ? "Last shown prompt" : "Newest prompt"}</button></Show>
+      <Show when={!view().newest && filtered().groups.length > 1}><button type="button" class="button button--ghost button--small canvas__newest" onClick={() => { pinned = !query(); revealGroup(newestID()); track() }}><Icon name="arrow-down" size={16} />{explore.query().trim() ? "Last shown prompt" : "Newest prompt"}</button></Show>
       <Show when={pending() !== undefined && !reach.clear() ? pending() : undefined}>{(sheet) => <NeedsYou gate={sheet().gate} count={gateCount()} onJump={revealGate} />}</Show>
+    </div>
+    <div class="board-controls" role="group" aria-label="Board controls">
+      <input class="input" type="search" aria-label="Filter Board" placeholder="Filter Board" value={explore.query()} onInput={event => explore.setQuery(event.currentTarget.value)} />
+      <button type="button" class="button button--ghost button--small" disabled={!explore.query()} aria-label="Clear filter" data-tooltip="Clear filter" onClick={() => explore.setQuery("")}><Icon name="close" size={14} /></button>
+      <button type="button" class="button button--ghost button--small" disabled={!explore.selected().size} aria-label="Inspect selected sheets" aria-description={`${explore.selected().size} selected`} data-tooltip="Inspect selected sheets" aria-haspopup="dialog" onClick={event => inspect(event.currentTarget, [...explore.selected()])}><Icon name="check-all" size={16} /><span>{explore.selected().size}<span> selected</span></span></button>
+      <button type="button" class="button button--ghost button--small" disabled={!explore.selected().size} aria-label="Clear selection" data-tooltip="Clear selection" onClick={() => explore.clear()}><Icon name="reset" size={14} /></button>
     </div>
     <Show when={explore.query().trim()} fallback={<Show when={latest()}>{(last) => <header class="canvas__thread">
       <span>Thread</span>
@@ -693,7 +718,7 @@ export function TimelineView(props: {
   readonly onLive?: () => void
   readonly inspection?: boolean
   readonly title?: string
-  readonly selectedID?: string
+  readonly selectedKey?: string
   readonly onInspect?: (id: string) => void
   readonly sessionID: string
   readonly position: () => number | undefined
@@ -708,16 +733,25 @@ export function TimelineView(props: {
   readonly pendingCount: number
 }): JSX.Element {
   let root: HTMLDivElement | undefined
-  const [graph, setGraph] = createStore<Swimlanes>(props.lanes)
-  createEffect(on(() => props.lanes, next => setGraph(reconcile(next, { key: "id" })), { defer: true }))
+  const keyed = (lanes: Swimlanes) => ({ ...lanes, nodes: lanes.nodes.map(node => ({ ...node, key: historyKey(node) })), lanes: lanes.lanes.map(lane => ({ ...lane, key: lane.id })) })
+  const [graph, setGraph] = createStore(keyed(props.lanes))
+  createEffect(on(() => props.lanes, next => setGraph(reconcile(keyed(next), { key: "key" })), { defer: true }))
   const [entering, setEntering] = createSignal(true)
   const [following, setFollowing] = createSignal(true)
   const scroller = () => root?.closest<HTMLElement>(".workspace__scroll")
+  let lastTop = 0
+  let lastHeight = 0
+  let lastClient = 0
   const settle = () => {
     const target = scroller()
     if (!target) return
     const top = timelineScrollTarget(target, following() && !props.history?.current()?.expanded && !props.inspection)
-    if (top !== undefined) target.scrollTop = top
+    if (top !== undefined) {
+      target.scrollTop = top
+      lastTop = target.scrollTop
+    }
+    lastHeight = target.scrollHeight
+    lastClient = target.clientHeight
   }
   const newest = () => {
     props.history?.reset()
@@ -736,9 +770,24 @@ export function TimelineView(props: {
     const target = scroller()
     if (!root || !target) return
     const top = props.position()
-    const track = () => setFollowing(target.scrollHeight - target.clientHeight - target.scrollTop <= 1)
+    lastTop = target.scrollTop
+    lastHeight = target.scrollHeight
+    lastClient = target.clientHeight
+    const track = () => {
+      const current = target.scrollTop
+      const resized = target.scrollHeight !== lastHeight || target.clientHeight !== lastClient
+      const atBottom = target.scrollHeight - target.clientHeight - current <= 1
+      if (atBottom) setFollowing(true)
+      else if (resized && following()) {
+        settle()
+        return
+      } else if (current < lastTop - 1) setFollowing(false)
+      lastTop = current
+      lastHeight = target.scrollHeight
+      lastClient = target.clientHeight
+    }
     if (top === undefined) settle()
-    else { target.scrollTop = top; track() }
+    else { target.scrollTop = top; lastTop = target.scrollTop; setFollowing(target.scrollHeight - target.clientHeight - target.scrollTop <= 1) }
     const resize = () => {
       settle()
       reach.schedule()
@@ -760,11 +809,11 @@ export function TimelineView(props: {
   })
   const visible = createDocumentVisibility()
   const live = () => timelineLive({ visible: visible(), running: graph.running, waiting: props.pending !== undefined })
-  createEffect(on(() => props.inspection && props.selectedID, id => {
+  createEffect(on(() => props.inspection && props.selectedKey, id => {
     if (!id) return
     setFollowing(false)
     const reveal = () => {
-      const el = root?.querySelector<HTMLElement>(`[data-sheet-id="event:${CSS.escape(id)}"]`)
+      const el = root?.querySelector<HTMLElement>(`[data-event-key="${CSS.escape(id)}"]`)
       const target = scroller()
       if (!target || !el) return
       const height = target.clientHeight - (Number.parseFloat(getComputedStyle(target).paddingBottom) || 0)
@@ -774,7 +823,7 @@ export function TimelineView(props: {
     const frame = requestAnimationFrame(reveal)
     onCleanup(() => cancelAnimationFrame(frame))
   }))
-  const openEvent = (node: TimelineNode) => props.onInspect ? props.onInspect(node.id)
+  const openEvent = (node: TimelineNode) => props.onInspect ? props.onInspect(historyKey(node))
     : props.onHistory && (props.inspection || props.history?.current()?.expanded) ? props.onHistory(node)
       : props.handlers.onOpen(node.unitID, `event:${node.id}`, node.messageID)
   return <div ref={root} class="timeline-view" data-live={live() ? "" : undefined} data-entering={entering() ? "" : undefined} onAnimationEnd={(event) => { if (event.animationName === "sheet-rise") setEntering(false) }}>
@@ -784,9 +833,9 @@ export function TimelineView(props: {
     </div>
     <Show when={props.olderHistory}><p class="canvas__older"><button type="button" class="button button--ghost button--small" disabled={props.olderLoading} onClick={props.onLoadOlder}>{props.olderLoading ? "Loading older…" : "Load older history"}</button></p></Show>
     <Show when={props.title}><header class="timeline-view__head"><h2>{props.title}</h2><button type="button" class="button button--ghost" onClick={newest}><Icon name="arrow-down" size={14} />Follow latest</button></header></Show>
-    <Show when={props.history}>{history => <TimelineHistory lanes={graph} selectedID={props.selectedID} history={history()} onSelect={node => props.onHistory?.(node)} onLive={newest} />}</Show>
+    <Show when={props.history}>{history => <TimelineHistory lanes={graph} inspection={props.inspection} selectedKey={props.selectedKey} history={history()} onSelect={node => props.onHistory?.(node)} onLive={newest} />}</Show>
     <Show when={graph.nodes.length > 0} fallback={<p class="timeline-view__empty">No units in this Session yet.</p>}>
-      <SwimlaneGraph selectedID={props.selectedID} lanes={graph} onOpen={openEvent} renderGate={props.handlers.renderGate} renderAttachments={attachments => <PromptAttachments attachments={attachments} />} />
+      <SwimlaneGraph selectedKey={props.selectedKey} lanes={graph} onOpen={openEvent} renderGate={props.handlers.renderGate} renderAttachments={attachments => <PromptAttachments attachments={attachments} />} />
     </Show>
   </div>
 }

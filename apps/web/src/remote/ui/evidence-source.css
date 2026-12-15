@@ -63,6 +63,7 @@
 .evidence-source__scroll {
   max-block-size: min(40dvh, 24rem);
   overflow: auto;
+  scrollbar-color: var(--yc-line-field) transparent;
   overscroll-behavior-inline: contain;
   padding-block: var(--yc-space-1);
   border-radius: 0 0 var(--yc-radius-control) var(--yc-radius-control);
@@ -136,4 +137,11 @@
   }
   .evidence-source__line[data-side="After"] { grid-column: 2; }
   .evidence-source__line button span:not(:last-child) { display: none; }
+}
+
+@media (pointer: coarse) {
+  .evidence-source__line button {
+    min-inline-size: var(--yc-hit-min);
+    min-block-size: var(--yc-hit-min);
+  }
 }

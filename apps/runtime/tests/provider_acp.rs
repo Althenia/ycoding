@@ -126,6 +126,128 @@ async fn antigravity_subscription_tools_route_configured_children_through_the_se
 }
 
 #[compio::test]
+async fn sandboxed_antigravity_children_and_coordinators_run_and_switch_without_escalation() {
+    const HIGH: &str = r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"high"}"#;
+    timeout(Duration::from_secs(90), async {
+        let directory = launcher::Directory::new();
+        let (mut runtime, _, client, scope) = spawn_server(&directory, None, false).await;
+        let location = quoted(directory.0.join("project").to_str().unwrap());
+        let created = call(
+            &client,
+            "session.create",
+            scope,
+            &format!(
+                r#"{{"payload":{{"title":"Managed","location":{{"directory":{location}}}}}}}"#
+            ),
+        )
+        .await;
+        let parent = launcher::string(field(&created, "data"), "id");
+        let assert_sandboxed = async |id: &str| {
+            let autonomy = call(
+                &client,
+                "session.autonomy.get",
+                Scope::Session(id.into()),
+                &format!(r#"{{"params":{{"sessionID":"{id}"}}}}"#),
+            )
+            .await;
+            assert_eq!(
+                launcher::string(field(field(&autonomy, "data"), "effective"), "execution"),
+                "sandboxed"
+            );
+        };
+        assert_sandboxed(&parent).await;
+        switch_fixture_model(&client, &parent, MODEL, "Antigravity").await;
+
+        let launch_and_switch = async |call_id: &str, message_id: &str| {
+            let launched = call(
+                &client,
+                "session.subagent.launch",
+                Scope::Session(parent.clone()),
+                &format!(
+                    r#"{{"params":{{"parentID":"{parent}"}},"payload":{{"parentAssistantMessageID":"{message_id}","toolCallID":"{call_id}","agent":"wittgenstein","description":"Synthetic managed child","prompt":"fresh fixture steer","model":{MODEL},"background":true}}}}"#
+                ),
+            )
+            .await;
+            let task = field(&launched, "data");
+            let child = launcher::string(task, "sessionID");
+            assert_eq!(launcher::string(task, "parentID"), parent);
+            let expected = parse_json(MODEL).unwrap();
+            for key in ["id", "providerID", "variant"] {
+                assert_eq!(field(field(task, "model"), key), field(&expected, key));
+            }
+            assert!(optional(field(task, "model"), "profile").is_none());
+            let mut events = subscribe(&client, &child).await;
+            let history = log(&client, &child, None).await;
+            if !history
+                .iter()
+                .any(|event| kind(event) == Some("session.execution.succeeded"))
+            {
+                assert!(
+                    !history
+                        .iter()
+                        .any(|event| kind(event) == Some("session.execution.failed"))
+                );
+                next(&mut events, "session.execution.succeeded", None, true).await;
+            }
+            let history = log(&client, &child, None).await;
+            assert_eq!(
+                history
+                    .iter()
+                    .filter(|event| kind(event) == Some("session.execution.succeeded"))
+                    .count(),
+                1
+            );
+            assert!(history.iter().any(|event| {
+                kind(event) == Some("session.text.ended")
+                    && optional(field(event, "data"), "text").and_then(string)
+                        == Some("fresh answer")
+            }));
+            let switched = call(
+                &client,
+                "session.subagent.switchModel",
+                Scope::Session(parent.clone()),
+                &format!(
+                    r#"{{"params":{{"parentID":"{parent}","childID":"{child}"}},"payload":{{"expectedModel":{MODEL},"model":{HIGH}}}}}"#
+                ),
+            )
+            .await;
+            let switched_model = field(field(&switched, "data"), "model");
+            let expected_high = parse_json(HIGH).unwrap();
+            for key in ["id", "providerID", "variant"] {
+                assert_eq!(field(switched_model, key), field(&expected_high, key));
+            }
+            assert_sandboxed(&child).await;
+            assert_sandboxed(&parent).await;
+            drop(events);
+        };
+
+        launch_and_switch("agy-synthetic-child", "msg_ag_parent").await;
+
+        let group = call(
+            &client,
+            "coordination.create",
+            Scope::Machine,
+            &format!(
+                r#"{{"payload":{{"name":"Antigravity coordinator","masterSessionID":"{parent}","memberSessionIDs":[]}}}}"#
+            ),
+        )
+        .await;
+        assert_eq!(
+            launcher::string(field(field(&group, "data"), "master"), "sessionID"),
+            parent
+        );
+
+        launch_and_switch("agy-coordinator-child", "msg_ag_coord").await;
+
+        client.shutdown().await.unwrap();
+        drop(runtime.child.stdin.take());
+        assert!(runtime.wait().success());
+    })
+    .await
+    .expect("sandboxed Antigravity child and coordinator flow timed out");
+}
+
+#[compio::test]
 async fn navigating_an_antigravity_family_with_running_children_keeps_one_connection_and_health() {
     let rounds = env_usize("YCODING_NAVIGATION_ROUNDS", 6);
     timeout(
@@ -1656,7 +1778,7 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
       "model_fallbacks":{"anthropic/claude-haiku-5-5":["antigravity/gemini-4-neon#low"]},
       "permissions":[
         {"action":"shell","resource":"*","effect":"allow"},
-        {"action":"sandbox_escalation","resource":"*","effect":"allow"},
+        {"action":"sandbox_escalation","resource":"*","effect":"deny"},
         {"action":"subagent","resource":"worker","effect":"allow"},
         {"action":"skill","resource":"acp-sample","effect":"allow"},
         {"action":"skill","resource":"acp-second","effect":"allow"},

@@ -34,25 +34,20 @@ fn main() -> Result<(), String> {
             | "--activity-journey"
     ) {
         let viewport = args.next().and_then(|value| value.into_string().ok());
-        let output = if matches!(
-            scene.as_str(),
-            "--evidence-journey" | "--sent-context-journey"
-        ) {
-            args.next().map(Into::into)
-        } else {
-            None
-        };
+        let output = args.next().map(Into::into);
         if args.next().is_some() {
             return Err("unexpected argument".into());
         }
         if scene == "--activity-journey" {
             return ycoding_desktop::gpui_host::visual_fixture::activity_journey(
                 viewport.as_deref(),
+                output,
             );
         }
         if scene == "--history-journey" {
             return ycoding_desktop::gpui_host::visual_fixture::history_journey(
                 viewport.as_deref(),
+                output,
             );
         }
         if scene == "--sent-context-journey" {

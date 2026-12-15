@@ -2260,6 +2260,7 @@ form .request__actions .button--secondary {
   .new-session__trigger kbd { display: none; }
   .app--team-open .workspace, .app--team-open .workspace__main { overflow: hidden; }
   .team-control__panel { position: relative; grid-area: companion; inset: auto; z-index: 3; inline-size: 100%; border-inline-start: 0; border-block-start: 1px solid var(--yc-line-subtle); box-shadow: none; }
+  .team-control__panel.team-control--exiting { position: fixed; inset-inline: 0; inset-block-end: 0; block-size: 62%; }
   .companion__header .rl-pane-policy { flex: 1 1 auto; min-inline-size: 0; margin-inline-start: 0; }
   .companion .companion__back { min-block-size: var(--yc-hit-min); margin-inline-end: auto; white-space: nowrap; }
   .companion__header > .rl-pane-kicker { display:none; }

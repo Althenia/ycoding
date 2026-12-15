@@ -84,7 +84,9 @@ export function activityLabel(part: ToolPart): string {
 }
 
 function finalAnswer(assistants: readonly Assistant[]) {
-  const texts = assistants.flatMap((message) => message.parts.flatMap((part) =>
+  const attempt = assistants.at(-1)?.error !== undefined ? assistants.slice(-1)
+    : assistants.slice(assistants.findLastIndex(message => message.error !== undefined) + 1)
+  const texts = attempt.flatMap((message) => message.parts.flatMap((part) =>
     part.kind === "text" && part.text.trim() !== "" ? [{ messageID: message.id, ordinal: part.ordinal, text: part.text, phase: part.phase }] : []))
   const chosen = texts.findLast((entry) => entry.phase === "final_answer") ?? texts.at(-1)
   return chosen === undefined ? undefined : { messageID: chosen.messageID, ordinal: chosen.ordinal, text: chosen.text }
@@ -175,7 +177,7 @@ function unitShells(group: readonly RemoteMessageView[]): readonly UnitShell[] {
       if (part.kind !== "tool" || !isShellTool(part)) return []
       const shellID = toolShellID(part)
       if (shellID && standalone.has(shellID)) return []
-      const command = field(part, "command")
+      const command = field(part, "command") ?? commandPreview(field(part, "commandPreview"))
       const exit = part.structured?.exit
       return [{
         id: part.callID, eventID: `tool:${part.callID}`, messageID: message.id,

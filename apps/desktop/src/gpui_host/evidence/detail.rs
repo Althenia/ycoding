@@ -441,6 +441,7 @@ impl Detail<'_> {
             cx.stop_propagation();
         };
         let viewport = div().id(format!("{}-lines", self.key))
+            .scene_probe(&format!("{}-lines", self.key))
             .role(Role::Region)
             .aria_label("Recorded lines. Up and Down select a row, Shift extends, Space clears, Command C copies. Page Up and Page Down change pages.")
             .focusable().tab_stop(true).focus_visible(move |style| style.shadow(shell::glow(palette)))

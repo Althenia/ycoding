@@ -15,6 +15,8 @@ pub(super) enum Action {
     ClearPicks,
     Compare(Option<String>),
     Choose,
+    CancelChoose,
+    Revisit,
     Timeline,
     Code(Option<String>),
     Attach(Vec<Pin>),
@@ -22,6 +24,13 @@ pub(super) enum Action {
     Display(detail::Change),
     Expand,
     Close,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Saved {
+    pub selected: String,
+    pub compare: Option<String>,
+    pub return_to: Option<(View, String)>,
 }
 
 #[derive(Default)]
@@ -32,10 +41,12 @@ pub(super) struct Workbench {
     pub expanded: bool,
     pub reveal: bool,
     pub following: Option<String>,
+    pub last: Option<Saved>,
+    pub followed: Option<Saved>,
     pub display: detail::Display,
     pub path: Option<String>,
-    choosing: bool,
-    scroll: ScrollHandle,
+    pub choosing: bool,
+    pub scroll: ScrollHandle,
     opener: Option<FocusHandle>,
 }
 
@@ -43,8 +54,22 @@ impl Workbench {
     pub fn close(&mut self) {
         *self = Self {
             picks: std::mem::take(&mut self.picks),
+            last: self.last.take(),
+            followed: self.followed.take(),
+            following: self.following.take(),
             ..Default::default()
         };
+    }
+
+    pub(super) fn snapshot(&self, return_to: Option<(View, String)>) -> Option<Saved> {
+        self.selected
+            .clone()
+            .map(|selected| Saved {
+                selected,
+                compare: self.compare.clone(),
+                return_to,
+            })
+            .or_else(|| self.last.clone())
     }
 
     fn top(&mut self) {
@@ -112,11 +137,13 @@ impl Desktop {
                     self.notice = Some("This attempt is no longer available. Load the original history to inspect it.".into());
                     return;
                 }
-                if self.atelier_view != View::Focus {
+                let same_view = self.atelier_view == View::Focus;
+                if !same_view {
                     self.atelier_return = Some((self.atelier_view, key.clone()));
                 }
+                let opener = same_view.then(|| window.focused(cx)).flatten();
                 self.evidence.close();
-                self.evidence.opener = window.focused(cx);
+                self.evidence.opener = opener;
                 self.evidence.selected = Some(key.clone());
                 self.focus_jump = Some(key);
                 self.set_atelier_view(View::Focus);
@@ -151,6 +178,33 @@ impl Desktop {
                 self.evidence.top();
                 self.evidence.choosing = true;
             }
+            Action::CancelChoose => {
+                self.evidence.choosing = false;
+                window.focus(&self.evidence_focus, cx);
+            }
+            Action::Revisit => {
+                let Some(saved) = self.evidence.followed.clone() else {
+                    return;
+                };
+                let Some(messages) =
+                    view::displayable(&self.state.chat.transcript, &self.state.connection)
+                else {
+                    return;
+                };
+                if Attempt::find(messages, &saved.selected).is_none() {
+                    self.notice = Some("This attempt is no longer available. Load the original history to inspect it.".into());
+                    return;
+                }
+                self.reading.menu = false;
+                let opener = window.focused(cx);
+                self.evidence.close();
+                self.evidence.opener = opener;
+                self.evidence.selected = Some(saved.selected.clone());
+                self.evidence.compare = saved.compare;
+                self.atelier_return = saved.return_to;
+                self.focus_jump = Some(saved.selected);
+                window.focus(&self.evidence_focus, cx);
+            }
             Action::Timeline => {
                 self.set_atelier_view(View::Timeline);
                 self.evidence.expanded = false;
@@ -182,8 +236,15 @@ impl Desktop {
                     self.notice = Some("Remove an attached attempt before adding another.".into());
                     return;
                 }
+                if let Some(selected) = self.evidence.selected.clone() {
+                    self.evidence.last = Some(Saved {
+                        selected,
+                        compare: self.evidence.compare.clone(),
+                        return_to: self.atelier_return.clone(),
+                    });
+                }
                 self.draft.evidence = next;
-                self.evidence.expanded = false;
+                self.evidence.close();
                 window.focus(&self.composer.focus_handle(cx), cx);
             }
             Action::Remove(key) => {
@@ -199,11 +260,7 @@ impl Desktop {
             Action::Close => {
                 let opener = self.evidence.opener.take();
                 self.evidence.close();
-                if self.atelier_return.is_some() {
-                    self.handle(super::Action::AtelierBack, window, cx);
-                } else {
-                    window.focus(opener.as_ref().unwrap_or_else(|| self.atelier_tab()), cx);
-                }
+                window.focus(opener.as_ref().unwrap_or_else(|| self.atelier_tab()), cx);
             }
         }
     }
@@ -526,7 +583,7 @@ impl Desktop {
                     body = body.child("This file is not in the current capture.");
                 }
             } else if let Some(other) = &comparison {
-                let split = width >= 960.;
+                let split = width >= 768.;
                 let available = if split { width / 2. - 22. } else { width - 24. };
                 body = body.child(
                     div()
@@ -606,12 +663,18 @@ impl Desktop {
                 palette,
                 super::Action::Evidence(Action::Close),
             ));
-        let panel_height = if comparison.is_some() && width < 960. {
+        let split = width >= 768.;
+        let panel_height = if comparison.is_some() && !split {
             336.
         } else if comparison.is_some() {
             264.
         } else {
             340.
+        };
+        let min_height = if comparison.is_some() && split {
+            208.
+        } else {
+            120.
         };
         Some(
             column()
@@ -622,7 +685,8 @@ impl Desktop {
                 .when(expanded, |panel| panel.flex_1().min_h_0())
                 .when(!expanded, |panel| {
                     panel
-                        .flex_none()
+                        .flex_shrink(1.)
+                        .min_h(px(min_height))
                         .h(px(f32::min(panel_height, (height - 264.).max(192.))))
                 })
                 .rounded(px(8.))

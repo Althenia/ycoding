@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { createRoot } from "solid-js"
-import { evidencePrompt } from "@ycoding-ai/remote/atelier"
+import { composition, evidencePrompt } from "@ycoding-ai/remote/atelier"
 import { remoteScenario } from "../../../verify/remote-scenarios"
 import { createAtelierView } from "./atelier-view"
 import { createEvidenceContext } from "./evidence-context"
@@ -13,6 +13,91 @@ import { swimlanes } from "./timeline-model"
 const sample = remoteScenario(new URLSearchParams("scenario=connected-evidence-1440"))!
 const view = { ...createSessionView("ses_fixture"), sourceEpoch: "one", messages: readMessageList({ data: sample.messages }), capturedChanges: readCapturedChangesPage({ data: sample.capturedChanges })?.data }
 const history = (input: SessionView) => evidenceHistory(input, swimlanes({ messages: input.messages, units: promptUnits(input.messages), changes: input.capturedChanges ?? [], tasks: [], gates: [] }).nodes)
+
+test("a preview-only check has a subject on Board but cannot establish a prior success or attach while running", () => {
+  const messages = view.messages.map(message => message.kind !== "assistant" || message.id !== "msg_candidate" ? message : {
+    ...message, parts: message.parts.map(part => part.kind === "tool" && part.callID === "call_after"
+      ? { ...part, input: { commandPreview: "bun test" }, structured: { status: "running" } } : part),
+  })
+  const events = history({ ...view, messages })
+  const attempt = evidenceAt(events, "tool:call_after", "msg_candidate")!
+  expect(promptUnits(messages).at(-1)?.shells[0]?.command).toBe("bun test")
+  expect(attempt.command).toBeUndefined()
+  expect(priorSuccess(events, attempt)).toBeUndefined()
+  expect(evidenceReference(attempt)).toBeUndefined()
+})
+
+test("selected output and patch lines bind to the original attempt, not a similar row", async () => createRoot(async dispose => {
+  const state = { activeDeviceID: "device", activeSessionID: view.id, view, drafts: { [view.id]: "Explain" } }
+  const desk = createEvidenceContext(createAtelierView(() => false, null), () => state, () => history(state.view).map(item => item.node))
+  desk.open("tool:call_after", "msg_candidate", "shell:msg_reverse")
+  const failed = desk.selected()!.item
+  const line = { number: 2, text: "selection.test.ts:24 · expected row B, received row A" }
+  const selected = { ...failed, pick: { line } }
+  const ref = evidenceReference(selected)!
+  expect(ref.excerpt).not.toContain("17 passed")
+  expect(ref.excerpt).toContain(line.text)
+  expect(ref.source).not.toEqual(evidenceReference(failed)?.source)
+  expect(evidenceReference({ ...failed, pick: { line: { ...line, number: 1 } } })).toBeUndefined()
+  const patch = { ...failed, pick: { file: "src/selection.ts", line: { number: 1, side: "After" as const, text: "return rows[index]" } } }
+  expect(evidenceReference(patch)?.excerpt).toContain("src/selection.ts")
+  expect(evidenceReference({ ...patch, pick: { ...patch.pick, file: "other.ts" } })).toBeUndefined()
+  expect(desk.attach([patch, desk.previous()!])).toBe(true)
+  expect(desk.attach([selected])).toBe(false)
+  const sent: string[] = []
+  expect(await desk.submit(view.id, "Explain", async text => { sent.push(text); return true })).toBe(true)
+  const records = JSON.parse(sent[0]!.split("\n").at(-1)!)
+  expect(records[0].excerpt).toContain("After line 1")
+  expect(records[0].excerpt).toContain("return rows[index]")
+  expect(records[1].excerpt).toContain("18 passed")
+  expect(desk.selected()?.origin?.attempt).toBe(failed.node.id)
+  expect(desk.followed()).toBeTruthy()
+  expect(desk.visible()).toBeUndefined()
+  desk.revisit()
+  expect(desk.visible()?.item.output).toBe(failed.output)
+  expect(sent).toHaveLength(1)
+  dispose()
+}))
+
+test("model data selection uses source row identity and never becomes a recorded tool", async () => createRoot(async dispose => {
+  const part = (value: string) => ["```ycoding-ui", JSON.stringify({ v: 1, id: "call_after", kind: "table", title: "Counts", text: "Measurements", columns: ["Group", "Count"], rows: [["First", value], ["Second", "7"]] }), "```"].join("\n")
+  const revised = (value: string) => ({ ...view, messages: view.messages.map(message => message.kind !== "assistant" || message.id !== "msg_candidate" ? message : {
+    ...message, parts: message.parts.map(p => p.kind === "text" ? { ...p, text: part(value) } : p),
+  }) })
+  const state = { activeDeviceID: "device", activeSessionID: view.id, view: revised("6"), drafts: { [view.id]: "Explain" } }
+  const desk = createEvidenceContext(createAtelierView(() => false, null), () => state, () => history(state.view).map(item => item.node))
+  const item = evidenceAt(desk.events(), "reply:msg_candidate:0", "msg_candidate")!
+  const pick = { componentID: "call_after", rows: [1] }
+  const ref = evidenceReference({ ...item, pick })!
+  expect(ref.excerpt).not.toContain("First")
+  expect(ref.excerpt).toContain("Second")
+  expect(ref.label).toContain("Model")
+  expect(ref.eventID).toBe("reply:msg_candidate:0")
+  expect(evidenceReference({ ...item, pick: { ...pick, rows: [2] } })).toBeUndefined()
+  desk.openComponent("msg_candidate", 0, composition(part("6")).components[0]!, [1])
+  expect(desk.attach([desk.selected()!.item])).toBe(true)
+  expect(evidenceReference(desk.attached()[0]!)).toEqual(ref)
+  const sent: string[] = []
+  expect(await desk.submit(view.id, "Explain", async text => { sent.push(text); return false })).toBe(false)
+  expect(sent).toHaveLength(1)
+  expect(sent[0]).toContain("Second")
+  expect(sent[0]).not.toContain("First")
+  state.view = revised("9")
+  expect(await desk.submit(view.id, "Explain", async () => { throw new Error("Substitution") })).toBe(false)
+  dispose()
+}))
+
+test("success consumed while away clears only the sent device draft references without hijacking the active view", async () => createRoot(async dispose => {
+  const state = { activeDeviceID: "device", activeSessionID: view.id, view, drafts: { [view.id]: "Ask" } }
+  const desk = createEvidenceContext(createAtelierView(() => false, null), () => state, () => history(state.view).map(item => item.node))
+  const failed = evidenceAt(desk.events(), "tool:call_after", "msg_candidate")!
+  desk.attach([failed])
+  expect(await desk.submit(view.id, "Ask", async () => { state.activeDeviceID = "other"; return true })).toBe(true)
+  expect(desk.follow()).toBe(0)
+  state.activeDeviceID = "device"
+  expect(desk.attached()).toHaveLength(0)
+  dispose()
+}))
 
 test("Board → Focus → Timeline → compare → draft → a single explicit prompt follows live work", async () => createRoot(async dispose => {
   const state = { activeDeviceID: "device", activeSessionID: view.id, view, drafts: { [view.id]: "What changed?" } }
@@ -179,5 +264,60 @@ test("a revised native patch invalidates the reference even when the tool's text
   expect(await pending).toBe(false)
   expect(sent).toHaveLength(0)
   expect(desk.attached()).toEqual([item])
+  dispose()
+}))
+
+test("selecting a recorded file diff line on a Model composition reply drops Model provenance and rejects hybrid picks", () => createRoot(dispose => {
+  const composed = {
+    ...view,
+    messages: view.messages.map(message => message.kind !== "assistant" || message.id !== "msg_candidate" ? message : {
+      ...message,
+      parts: message.parts.map(part => part.kind === "text"
+        ? { ...part, text: "```ycoding-ui\n{\"v\":1,\"id\":\"order\",\"kind\":\"table\",\"title\":\"Order\",\"text\":\"Row order\",\"columns\":[\"Row\",\"Value\"],\"rows\":[[\"A\",\"1\"]]}\n```" }
+        : part),
+    }),
+  }
+  const reply = history(composed).find(item => item.node.messageID === "msg_candidate" && item.node.kind === "reply")!
+  const ordinal = Number(reply.node.id.split(":").at(-1))
+  const component = composition(reply.output ?? "").components[0]!
+  expect(reply.files[0]?.path).toBe("src/selection.ts")
+  const hybrid = { ...reply, pick: { componentID: component.id, file: "src/selection.ts", line: { number: 1, side: "After" as const, text: "return rows[index]" } } }
+  expect(evidenceReference(hybrid)).toBeUndefined()
+  const state = { activeDeviceID: "device", activeSessionID: view.id, view: composed, drafts: { [view.id]: "Explain" } }
+  const desk = createEvidenceContext(createAtelierView(() => false, null), () => state, () => history(state.view).map(item => item.node))
+  desk.openComponent("msg_candidate", ordinal, component)
+  const opened = desk.selected()!.item
+  expect(evidenceReference(desk.marked(opened))?.label).toBe("Model table · Order")
+  desk.mark(opened, { componentID: undefined, file: "src/selection.ts", line: { number: 1, side: "After", text: "return rows[index]" } })
+  const diffRef = evidenceReference(desk.marked(opened))
+  expect(diffRef?.label).toBe("Reply · src/selection.ts After line 1")
+  expect(diffRef?.label).not.toContain("Model")
+  desk.mark(opened, { componentID: opened.pick?.componentID, file: undefined, line: undefined })
+  expect(evidenceReference(desk.marked(opened))?.label).toBe("Model table · Order")
+  dispose()
+}))
+
+test("closing Evidence Desk exits Timeline inspection on desktop while phone Locate keeps inspection until cleared or left", () => createRoot(dispose => {
+  const atelier = createAtelierView(() => false, null)
+  const state = { activeDeviceID: "device", activeSessionID: view.id, view, drafts: { [view.id]: "Explain" } }
+  const desk = createEvidenceContext(atelier, () => state, () => history(state.view).map(item => item.node))
+  desk.open("tool:call_after", "msg_candidate")
+  desk.locate(false)
+  expect(atelier.view()).toBe("timeline")
+  expect(desk.inspecting()?.item.node.id).toBe("tool:call_after")
+  desk.close()
+  expect(desk.visible()).toBeUndefined()
+  expect(desk.inspecting()).toBeUndefined()
+  desk.revisit()
+  expect(desk.inspecting()?.item.node.id).toBe("tool:call_after")
+  desk.locate(true)
+  expect(desk.visible()).toBeUndefined()
+  expect(desk.inspecting()?.item.node.id).toBe("tool:call_after")
+  desk.open("tool:call_after", "msg_candidate")
+  desk.close()
+  expect(desk.inspecting()?.item.node.id).toBe("tool:call_after")
+  atelier.set("focus")
+  atelier.set("timeline")
+  expect(desk.inspecting()).toBeUndefined()
   dispose()
 }))

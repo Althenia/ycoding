@@ -61,8 +61,51 @@ impl Options {
 
 const GROUP_COMMIT_MAX: usize = 16;
 const HIGH_BURST: usize = 8;
+const DECISION_RESERVE: usize = 4;
+const SESSION_RESERVE: usize = 8;
 
 type Request = Box<dyn FnOnce(&mut WriteBatch<'_>, Durability) + Send>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WritePriority {
+    Ordinary,
+    Session,
+    Decision,
+}
+
+thread_local! {
+    static WRITE_PRIORITY: std::cell::Cell<WritePriority> = const { std::cell::Cell::new(WritePriority::Ordinary) };
+}
+
+impl WritePriority {
+    pub fn current() -> Self {
+        WRITE_PRIORITY.get()
+    }
+
+    pub fn enter<T>(self, run: impl FnOnce() -> T) -> T {
+        struct Reset(WritePriority);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                WRITE_PRIORITY.set(self.0);
+            }
+        }
+        let _reset = Reset(WRITE_PRIORITY.replace(self));
+        run()
+    }
+
+    fn reserve(self, capacity: usize) -> usize {
+        match self {
+            Self::Ordinary => 0,
+            Self::Session => capacity.min(SESSION_RESERVE),
+            Self::Decision => capacity.min(DECISION_RESERVE),
+        }
+    }
+}
+
+pub async fn with_write_priority<F: Future>(priority: WritePriority, future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| priority.enter(|| future.as_mut().poll(cx))).await
+}
 
 #[derive(Clone, Copy)]
 enum Lane {
@@ -71,12 +114,14 @@ enum Lane {
 }
 
 struct QueuedRequest {
+    priority: WritePriority,
     run: Request,
     snapshot: bool,
 }
 
 #[derive(Default)]
 struct WriteQueues {
+    admitted: [usize; 3],
     high: VecDeque<QueuedRequest>,
     low: VecDeque<QueuedRequest>,
     consecutive_high: usize,
@@ -86,18 +131,18 @@ struct WriteQueues {
 
 impl WriteQueues {
     fn pop(&mut self) -> Option<QueuedRequest> {
-        if self.low.is_empty() {
+        if !self.low.is_empty() && (self.high.is_empty() || self.consecutive_high >= HIGH_BURST) {
             self.consecutive_high = 0;
-            return self.high.pop_front();
+            return self.low.pop_front();
         }
-        if self.consecutive_high < HIGH_BURST
-            && let Some(request) = self.high.pop_front()
-        {
-            self.consecutive_high += 1;
-            return Some(request);
-        }
-        self.consecutive_high = 0;
-        self.low.pop_front()
+        let request = self.high.pop_front()?;
+        self.consecutive_high = if self.low.is_empty() {
+            0
+        } else {
+            self.consecutive_high + 1
+        };
+        self.admitted[request.priority as usize] -= 1;
+        Some(request)
     }
 }
 
@@ -116,14 +161,29 @@ impl WriteQueue {
         if queues.closed {
             return Err(Error::Closed);
         }
-        let lane = match lane {
-            Lane::Interactive => &mut queues.high,
-            Lane::Background => &mut queues.low,
-        };
-        if lane.len() >= capacity {
-            return Err(Error::QueueFull);
+        match lane {
+            Lane::Interactive => {
+                let priority = request.priority;
+                let reserve = priority.reserve(capacity);
+                let index = priority as usize;
+                let shared_used = queues.admitted[WritePriority::Ordinary as usize]
+                    + queues.admitted[WritePriority::Session as usize]
+                        .saturating_sub(WritePriority::Session.reserve(capacity))
+                    + queues.admitted[WritePriority::Decision as usize]
+                        .saturating_sub(WritePriority::Decision.reserve(capacity));
+                if queues.admitted[index] >= reserve && shared_used >= capacity {
+                    return Err(Error::QueueFull);
+                }
+                queues.admitted[index] += 1;
+                queues.high.push_back(request);
+            }
+            Lane::Background => {
+                if queues.low.len() >= capacity {
+                    return Err(Error::QueueFull);
+                }
+                queues.low.push_back(request);
+            }
         }
-        lane.push_back(request);
         drop(queues);
         self.ready.notify_one();
         Ok(())
@@ -1556,7 +1616,14 @@ impl Client {
         self.0.queue.push(
             lane,
             self.0.options.queue_capacity,
-            QueuedRequest { run, snapshot },
+            QueuedRequest {
+                run,
+                snapshot,
+                priority: match lane {
+                    Lane::Interactive => WRITE_PRIORITY.get(),
+                    Lane::Background => WritePriority::Ordinary,
+                },
+            },
         )?;
         Ok(Receipt {
             completion,
@@ -3745,6 +3812,140 @@ mod tests {
         assert_eq!(calls.try_recv().unwrap(), join_thread);
         drop(store);
         assert!(calls.try_recv().is_err());
+    }
+
+    #[test]
+    fn critical_write_scope_resets_on_pending_and_unwind() {
+        use super::{WRITE_PRIORITY, WritePriority::*, with_write_priority};
+        use std::future::Future;
+        let mut task = std::pin::pin!(with_write_priority(Decision, async {
+            assert_eq!(WRITE_PRIORITY.get(), Decision);
+            std::future::pending::<()>().await;
+        }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(WRITE_PRIORITY.get(), Ordinary);
+        Session.enter(|| {
+            assert!(std::panic::catch_unwind(|| Decision.enter(|| panic!("probe"))).is_err());
+            assert_eq!(WRITE_PRIORITY.get(), Session);
+        });
+        assert_eq!(WRITE_PRIORITY.get(), Ordinary);
+    }
+
+    #[test]
+    fn critical_write_reserves_are_capped_and_share_unused_ordinary_space() {
+        use super::WritePriority::{Decision, Session};
+        for (priority, slots, other, other_slots) in
+            [(Decision, 4, Session, 8), (Session, 8, Decision, 4)]
+        {
+            let store = Store::disposable(
+                Options {
+                    queue_capacity: 10,
+                    ..Options::core()
+                },
+                STAMP_CATALOG,
+                Metadata::new([7; 16], 1),
+            )
+            .unwrap();
+            let client = store.client();
+            let (entered, release, blocker) = hold_writer(&client);
+            entered.recv_timeout(Duration::from_secs(10)).unwrap();
+            let mut receipts = Vec::new();
+            for (class, count) in [(priority, slots + 10), (other, other_slots)] {
+                class.enter(|| {
+                    for _ in 0..count {
+                        receipts.push(client.submit(|_| Ok(())).unwrap());
+                    }
+                    assert!(matches!(client.submit(|_| Ok(())), Err(Error::QueueFull)));
+                });
+            }
+            assert!(matches!(client.submit(|_| Ok(())), Err(Error::QueueFull)));
+            release.send(()).unwrap();
+            blocker.wait().unwrap();
+            for receipt in receipts {
+                receipt.wait().unwrap();
+            }
+            store.shutdown().unwrap();
+        }
+
+        let store = Store::disposable(
+            Options {
+                queue_capacity: 10,
+                ..Options::core()
+            },
+            STAMP_CATALOG,
+            Metadata::new([7; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let (entered, release, blocker) = hold_writer(&client);
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut receipts = Vec::new();
+        for _ in 0..10 {
+            receipts.push(client.submit(|_| Ok(())).unwrap());
+        }
+        assert!(matches!(client.submit(|_| Ok(())), Err(Error::QueueFull)));
+        Session.enter(|| {
+            for _ in 0..8 {
+                receipts.push(client.submit(|_| Ok(())).unwrap());
+            }
+            assert!(matches!(client.submit(|_| Ok(())), Err(Error::QueueFull)));
+        });
+        Decision.enter(|| {
+            for _ in 0..4 {
+                receipts.push(client.submit(|_| Ok(())).unwrap());
+            }
+            assert!(matches!(client.submit(|_| Ok(())), Err(Error::QueueFull)));
+            for _ in 0..10 {
+                receipts.push(client.submit_background(|_| Ok(())).unwrap());
+            }
+            assert!(matches!(
+                client.submit_background(|_| Ok(())),
+                Err(Error::QueueFull)
+            ));
+        });
+        release.send(()).unwrap();
+        blocker.wait().unwrap();
+        for receipt in receipts {
+            receipt.wait().unwrap();
+        }
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn critical_write_admission_preserves_writer_order_and_bounds() {
+        let store = Store::disposable(
+            Options {
+                queue_capacity: 1,
+                ..Options::core()
+            },
+            STAMP_CATALOG,
+            Metadata::new([7; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let (entered, release, blocker) = hold_writer(&client);
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let ordinary = client.submit(|tx| tx.put::<Stamp>(&1)).unwrap();
+        use super::WritePriority::{Decision, Session};
+        let model = Session.enter(|| client.submit(|tx| tx.put::<Stamp>(&2)));
+        assert!(matches!(
+            Session.enter(|| client.submit(|_| Ok(()))),
+            Err(Error::QueueFull)
+        ));
+        let decision = Decision.enter(|| client.submit(|tx| tx.get::<Stamp>(&2_u64.to_be_bytes())));
+        assert!(matches!(
+            Decision.enter(|| client.submit(|_| Ok(()))),
+            Err(Error::QueueFull)
+        ));
+        let overflow = client.submit(|_| Ok(()));
+        release.send(()).unwrap();
+        blocker.wait().unwrap();
+        ordinary.wait().unwrap();
+        model.expect("session reserve").wait().unwrap();
+        assert_eq!(decision.expect("decision reserve").wait().unwrap(), Some(2));
+        assert!(matches!(overflow, Err(Error::QueueFull)));
+        store.shutdown().unwrap();
     }
 
     #[test]

@@ -1739,7 +1739,7 @@ function createFixtureStore(): Fixture {
     if (operation === "session.prompt" && promptOutcome === "hold") {
       return new Promise((resolve) => {
         heldPrompts.push((result) => resolve(result === "ok" ? { status: "ok", value: { data: { id: input?.id, sessionID: targetSessionID, type: "user", delivery: input?.delivery ?? "steer", admittedSeq: 43, timeCreated: Date.now() } } } : result === "failed"
-          ? { status: "failed", error: { code: "internal_error", message: "Synthetic failed prompt" } }
+          ? { status: "failed", error: { code: "invalid_message", message: "Synthetic failed prompt" } }
           : { status: "unknown", error: { code: "outcome_unknown", message: "Synthetic unknown prompt outcome" } }))
       })
     }

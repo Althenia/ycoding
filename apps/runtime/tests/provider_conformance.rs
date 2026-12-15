@@ -245,13 +245,12 @@ async fn run_inventory_protocol_conformance(host: &production_owner::Host) {
         "shell",
         "glob",
         "grep",
+        "lsp",
         "memory",
         "skill",
         "worktree",
         "webfetch",
         "websearch",
-        "browser",
-        "computer",
         "interaction",
         "project",
         "meeting_history",
@@ -259,6 +258,7 @@ async fn run_inventory_protocol_conformance(host: &production_owner::Host) {
         "subagent_control",
         "subagent_report",
         "goal",
+        "session_control",
         "question",
         "decision",
         "todowrite",
@@ -270,6 +270,12 @@ async fn run_inventory_protocol_conformance(host: &production_owner::Host) {
         assert!(
             inventory_names.contains(required),
             "live production ToolRegistry missing expected tool {required:?}; available: {inventory_names:?}"
+        );
+    }
+    for retired in ["browser", "computer"] {
+        assert!(
+            !inventory_names.contains(retired),
+            "live production ToolRegistry must not expose retired tool {retired:?}; available: {inventory_names:?}"
         );
     }
 
@@ -441,6 +447,30 @@ async fn verify_provider_protocol_conformance(
         skill_body.contains(expected_contract),
         "{kind:?}: skill://ycoding-tools/SKILL.md must embed provider downstream contract"
     );
+    let interaction_mcp_name = name_map
+        .mcp_name("interaction")
+        .expect("interaction must be mapped");
+    let interaction_call = format!("{}{}", kind.prefix(), interaction_mcp_name);
+    assert!(
+        skill_body.contains(&format!(
+            "Browser and desktop interaction (`{interaction_call}`)"
+        )),
+        "{kind:?}: skill://ycoding-tools/SKILL.md must document interaction workflow"
+    );
+    assert!(
+        skill_body.contains("platform: \"chrome\"") && skill_body.contains("platform: \"macos\""),
+        "{kind:?}: skill://ycoding-tools/SKILL.md must cover chrome and macos interaction targets"
+    );
+    for retired in ["browser", "computer"] {
+        assert!(
+            !listed_by_name.contains_key(retired),
+            "{kind:?}: retired tool {retired:?} must not appear in tools/list"
+        );
+        assert!(
+            !skill_body.contains(&format!("{}{}", kind.prefix(), retired)),
+            "{kind:?}: skill://ycoding-tools/SKILL.md must not reference retired tool {retired:?}"
+        );
+    }
 
     // 5. 100% protocol-level callability across EVERY SINGLE tool in tools/list.
     let mut protocol_callable_tools = 0usize;
@@ -502,6 +532,123 @@ async fn verify_provider_protocol_conformance(
         protocol_callable_tools, authorized_tools,
         "{kind:?}: 100% of authorized tools must be protocol-callable"
     );
+
+    let interaction_uuid = "123e4567-e89b-42d3-a456-426614174000";
+    for (label, args) in [
+        (
+            "chrome request owned",
+            json_object(vec![
+                ("operation", Value::String("request".into())),
+                (
+                    "selection",
+                    json_object(vec![
+                        ("platform", Value::String("chrome".into())),
+                        ("mode", Value::String("owned".into())),
+                        ("url", Value::String("https://example.com".into())),
+                    ]),
+                ),
+            ]),
+        ),
+        (
+            "chrome perform fill",
+            json_object(vec![
+                ("operation", Value::String("perform".into())),
+                ("generation", Value::String(interaction_uuid.into())),
+                ("revision", Value::from(1u64)),
+                (
+                    "action",
+                    json_object(vec![
+                        ("platform", Value::String("chrome".into())),
+                        ("type", Value::String("fill".into())),
+                        ("elementID", Value::String(interaction_uuid.into())),
+                        ("text", Value::String("hello".into())),
+                    ]),
+                ),
+            ]),
+        ),
+        (
+            "chrome run script",
+            json_object(vec![
+                ("operation", Value::String("run".into())),
+                ("generation", Value::String(interaction_uuid.into())),
+                ("revision", Value::from(2u64)),
+                (
+                    "script",
+                    json_object(vec![
+                        ("mode", Value::String("script".into())),
+                        ("source", Value::String("return document.title;".into())),
+                    ]),
+                ),
+            ]),
+        ),
+        (
+            "macos request",
+            json_object(vec![
+                ("operation", Value::String("request".into())),
+                (
+                    "selection",
+                    json_object(vec![("platform", Value::String("macos".into()))]),
+                ),
+            ]),
+        ),
+        (
+            "macos perform setValue",
+            json_object(vec![
+                ("operation", Value::String("perform".into())),
+                ("generation", Value::String(interaction_uuid.into())),
+                ("revision", Value::from(3u64)),
+                (
+                    "action",
+                    json_object(vec![
+                        ("platform", Value::String("macos".into())),
+                        ("type", Value::String("setValue".into())),
+                        ("elementID", Value::String(interaction_uuid.into())),
+                        ("text", Value::String("hello".into())),
+                    ]),
+                ),
+            ]),
+        ),
+    ] {
+        let expected_reply = Value::String(format!("interaction-ok:{label}"));
+        let call_fut = connection.call_tool(interaction_mcp_name, args.clone(), None);
+        let handle_fut = async {
+            let proposal = timeout(Duration::from_secs(10), bridge.next())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("{kind:?}: timed out waiting for interaction Proposal ({label})")
+                })
+                .unwrap_or_else(|| {
+                    panic!("{kind:?}: bridge closed before interaction Proposal ({label})")
+                });
+            assert_eq!(proposal.name, interaction_mcp_name);
+            assert_eq!(
+                proposal.arguments, args,
+                "{kind:?}: interaction arguments mismatch for {label}"
+            );
+            proposal
+                .reply_value(expected_reply.clone())
+                .unwrap_or_else(|_| panic!("{kind:?}: failed to reply for {label}"));
+        };
+        let (result, ()) = futures_util::join!(call_fut, handle_fut);
+        let result = result.unwrap_or_else(|error| {
+            panic!("{kind:?}: interaction {label} failed with args {args}: {error}")
+        });
+        assert!(
+            !result.is_error,
+            "{kind:?}: interaction {label} returned isError=true: {:?}",
+            result.content
+        );
+    }
+    for retired in ["browser", "computer"] {
+        let retired_err = connection
+            .call_tool(retired, json_object(vec![]), None)
+            .await
+            .expect_err("retired tool call must be rejected");
+        assert!(
+            matches!(retired_err, McpClientError::Rpc { code: -32602, .. }),
+            "{kind:?}: expected JSON-RPC -32602 for retired tool {retired:?}, got {retired_err:?}"
+        );
+    }
 
     // 6. Schema-invalid call must be rejected with JSON-RPC -32602 (Invalid params).
     let read_mcp_name = name_map.mcp_name("read").unwrap();

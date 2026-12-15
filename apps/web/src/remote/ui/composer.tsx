@@ -97,7 +97,10 @@ export function MiniComposer(props: {
   onCleanup(appUpdate.holdWhile(() => reading() > 0 || Object.values(drafts()).some(item => item.attachments.length > 0)))
   const hasSubmission = () => props.allowEmpty === true || props.text.trim() !== "" || attachments().length > 0
   const interruptAction = () => props.running && props.onInterrupt && !hasSubmission()
-  const sendUnavailable = () => props.sendDisabled || reading() > 0 || !hasSubmission() || context()?.preparing() === true
+  const sendUnavailable = () => {
+    const desk = context()
+    return props.sendDisabled || reading() > 0 || !hasSubmission() || !!desk && (desk.preparing() || desk.attached().some(item => !desk.current(item)))
+  }
   const [dragging, setDragging] = createSignal(false)
   const parts = () => draft()?.parts ?? emptyParts
   const setParts = (value: readonly MentionPart[]) => updateDraft((current) => ({ ...current, parts: value }))
@@ -162,10 +165,10 @@ export function MiniComposer(props: {
     if (!target || !("sessionID" in target)) return undefined
     return remote.state().queuedPromptDrafts?.[target.sessionID]
   }
-  const heldSwitches = createMemo(() => {
+  const heldSends = createMemo(() => {
     const target = props.target
     if (!target || !("sessionID" in target)) return []
-    return remote.state().mutations.filter(item => item.sessionID === target.sessionID && (item.kind === "prompt" || item.kind === "command") && heldSend(item))
+    return remote.state().mutations.filter(item => item.sessionID === target.sessionID && (item.kind === "prompt" || item.kind === "command") && (heldSend(item) || item.phase === "evidence" && item.state !== "sending"))
   })
   const collapsed = () => dockCollapsed() && sessionTarget()
   const predictionView = () => props.target && "sessionID" in props.target && remote.state().view?.id === props.target.sessionID ? remote.state().view : undefined
@@ -789,12 +792,12 @@ export function MiniComposer(props: {
       <Show when={pendingSend()}>{item => <p class="field__hint" role="status">{item().requestedModel && item().phase === "preparing" ? `Preparing ${footerModelName(item().requestedModel, undefined)}${item().requestedModel?.variant ? ` · ${item().requestedModel?.variant}` : ""} · ` : ""}Sending {item().label}…</p>}</Show>
       <Show when={!pendingSend() && modelPending()}><p class="field__hint" role="status">Next send: {modelText()}</p></Show>
       <Show when={unresolved() === props.text}><p class="field__hint" role="status">{targetCatalog()?.status === "ready" || targetCatalog()?.commandStatus === "ready" && targetCatalog()?.commands.some(item => props.text.trim().split(/\s/, 1)[0] === `/${item.name}`) ? "Catalog updated. Send again to continue." : catalog()?.status === "loading" && catalog()?.commandStatus !== "error" ? "Checking slash commands… Draft not sent." : "Command not verified. Draft not sent."}</p></Show>
-      <Show when={heldSwitches().length > 0}><div class="composer__held-switches">
-        <For each={heldSwitches()}>{(item) => <div class="composer__held-switch">
-          <p class="field__hint" role="status">{item.label} not sent. {item.detail}</p>
+      <Show when={heldSends().length > 0}><div class="composer__held-switches">
+        <For each={heldSends()}>{(item) => <div class="composer__held-switch">
+          <p class="field__hint" role="status">{item.state === "unknown" && item.phase !== "preparing" ? "Outcome unknown. Check the Session before retrying." : `${item.label} not sent.`} {item.detail}</p>
           <span class="composer__held-preview">{typeof item.input.text === "string" && recordedPrompt(item.input.text).text || (typeof item.input.arguments === "string" ? item.input.arguments : item.label)}</span>
-          <button type="button" class="button button--secondary button--small" disabled={props.disabled || remote.state().transport.kind !== "open" || remote.state().connection.kind !== "connected"} onClick={() => void remote.store.retryMutation(item.id)}>{heldModelSwitch(item) ? "Retry model switch and send" : `Retry ${item.label.toLowerCase()}`}</button>
-          <button type="button" class="button button--ghost button--small" onClick={() => remote.store.dismissMutation(item.id)}>Discard unsent {item.label}</button>
+          <button type="button" class="button button--secondary button--small" disabled={props.disabled || remote.state().transport.kind !== "open" || remote.state().connection.kind !== "connected"} onClick={() => void remote.store.retryMutation(item.id)}>{item.phase === "evidence" ? "Recheck and retry prompt" : heldModelSwitch(item) ? "Retry model switch and send" : `Retry ${item.label.toLowerCase()}`}</button>
+          <button type="button" class="button button--ghost button--small" onClick={() => remote.store.dismissMutation(item.id)}>{item.phase === "evidence" ? "Dismiss prompt" : `Discard unsent ${item.label}`}</button>
         </div>}</For>
       </div></Show>
       <Show when={attachmentError()}><p class="composer__attachment-error" role="alert">{attachmentError()}</p></Show>
@@ -917,7 +920,7 @@ export function Composer(props: { readonly footer?: JSX.Element; readonly glow?:
       }
       const result = value.kind === "command" ? await remote.store.runCommand(value.input)
         : value.kind === "prompt" ? evidence?.attached().length
-          ? await evidence.submit(sessionID, value.input.text, text => remote.store.sendPrompt({ ...value.input, text }))
+          ? await evidence.submit(sessionID, value.input.text, (text, evidenceCurrent) => remote.store.sendPrompt({ ...value.input, text, evidenceCurrent }))
           : await remote.store.sendPrompt(value.input)
           : value.kind === "compact" ? await remote.store.compactSession()
           : value.kind === "goal" ? await remote.store.setGoal(value.input.goal)
