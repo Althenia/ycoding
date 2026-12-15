@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { runInNewContext } from "node:vm"
+import { copyChromeExtension } from "../../../script/chrome-extension.ts"
 import { createChromeController, storedLink } from "../controller.js"
 import { createChromeKernel, scriptMethods } from "../kernel.js"
 import { pageOperation, previewFrame } from "../page.js"
@@ -22,7 +26,8 @@ async function rejectsWith(promise, code) {
 function observationPage(rows) {
   const location = new URL(page.url)
   const clicked = []
-  const document = { querySelector: () => null, querySelectorAll: (selector) => selector.startsWith("button,") ? buttons : [] }
+  const document = { querySelector: () => null, querySelectorAll: (selector) =>
+    selector.startsWith("button,") || selector.startsWith("iframe,frame,form,") ? buttons : [] }
   class HTMLButtonElement {
     isConnected = true
     tagName = "BUTTON"
@@ -30,21 +35,25 @@ function observationPage(rows) {
     get type() { return this.row.type ?? "button" }
     get form() { return this.row.form }
     constructor(row) { this.row = row }
-    getAttribute(name) { return name === "aria-label" ? this.row.label : name === "role" ? this.row.role : null }
+    getAttribute(name) { return name === "aria-label" ? this.row.label : name === "role" ? this.row.role : this.row.attributes?.[name] ?? null }
     closest() { return null }
-    matches(selector) { return selector.startsWith("button,") }
+    matches(selector) { return selector.startsWith("button,") || this.row.editable && selector === "textarea,input,[contenteditable]" }
     checkVisibility() { return true }
     getBoundingClientRect() { return { width: 1, height: 1 } }
     click() { clicked.push(this.row) }
   }
   const buttons = rows.map((row) => new HTMLButtonElement(row))
   let nextID = 0
-  const operate = runInNewContext(`(${pageOperation.toString()})`, {
+  const context = {
     location, document, window: { frames: [] }, HTMLElement: HTMLButtonElement, HTMLButtonElement, TextEncoder,
     HTMLInputElement: class { type = "text" },
     crypto: { getRandomValues(bytes) { bytes[15] = ++nextID; return bytes } },
-  })
-  return { clicked, operate: (input) => operate({ ...input, isolated: true, origin: location.origin, pathname: location.pathname }) }
+  }
+  let operate
+  return { clicked, operate(input, declaration = pageOperation.toString()) {
+    operate ??= runInNewContext(`(${declaration})`, context)
+    return operate({ origin: location.origin, pathname: location.pathname, ...input, isolated: true })
+  } }
 }
 
 test("shared Chrome observations fit UTF-8 wire frames and only published rows can be clicked", () => {
@@ -63,6 +72,19 @@ test("shared Chrome observations fit UTF-8 wire frames and only published rows c
   expect(wide.clicked).toEqual([])
   expect(wide.operate({ operation: "click", elementID: elements[0].id })).toEqual({ applied: true })
   expect(wide.clicked).toHaveLength(1)
+})
+
+test.each([
+  ["sensitive", { autocomplete: "one-time-code" }],
+  ["captcha", { id: "human-check" }],
+])("Chrome checks for %s changes after observation before writing to the page", (reason, attributes) => {
+  const row = { role: "textbox", label: "Lookup", editable: true, attributes: {} }
+  const browser = observationPage([row])
+  const [element] = browser.operate({ operation: "observe" }).elements
+  expect(element.editable).toBe(true)
+  row.attributes = attributes
+  expect(browser.operate({ operation: "fill", elementID: element.id, text: "fixture" })).toEqual({ refusal: reason })
+  expect(browser.clicked).toEqual([])
 })
 
 function fixture(overrides = {}) {
@@ -107,6 +129,30 @@ async function lease(f) {
   const challenge = await pending(f)
   return f.controller.attach({ target: challenge.target, proof: f.controller.approve({ ...challenge.request, grouping: "move" }, selection) })
 }
+
+test("cancelling a routine attach during Chrome setup disposes the only target and cannot replay", async () => {
+  const started = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  const f = fixture({ attach: async (tab) => {
+    started.resolve()
+    await finish.promise
+    return { tabId: tab.id, windowId: tab.windowId }
+  } })
+  f.controller.allowRoutine({ ...f.tabs.get(1) })
+  const request = { candidateID: crypto.randomUUID(), sessionID: "session-a", purpose: "attach", expiresAt: 600, deadline: 600,
+    routineAllowed: true, selection: { platform: "chrome", mode: "tab" } }
+  f.controller.offer(request)
+  const [target] = await f.controller.inventory(request)
+  const proof = await f.controller.routineProof(request)
+  const result = f.controller.attach({ target, proof }).catch((error) => error)
+  await started.promise
+  expect(f.controller.dismiss(request)).toBe(true)
+  finish.resolve()
+  expect(await result).toMatchObject({ code: "stopped" })
+  expect(f.effects).toEqual([["detach", 1]])
+  expect(f.controller.localState(selection).active).toEqual([])
+  await rejectsWith(f.controller.attach({ target, proof }), "consent")
+})
 
 test("a matching local approval attaches once to the exact selected tab and cannot transfer to another Session", async () => {
   const f = fixture()
@@ -564,7 +610,7 @@ function windowKernel(options = {}) {
   const effects = []
   const commands = []
   const icons = new Map()
-  const kernel = createChromeKernel({
+  const api = {
     windows: { update: async (...args) => { effects.push(["windows.update", ...args]) } },
     tabs: {
       create: async (params) => {
@@ -576,8 +622,9 @@ function windowKernel(options = {}) {
       update: async (...args) => { effects.push(["tabs.update", ...args]) },
       highlight: async (...args) => { effects.push(["tabs.highlight", ...args]) },
       get: async (id) => ({ ...tabs.get(id) }),
-      query: async (filter) => [...tabs.values()].filter((tab) => filter.groupId !== undefined ? tab.groupId === filter.groupId :
-        filter.windowId === undefined || tab.windowId === filter.windowId),
+      query: async (filter) => [...tabs.values()].filter((tab) => (filter.groupId === undefined || tab.groupId === filter.groupId) &&
+        (filter.windowId === undefined || tab.windowId === filter.windowId) && (filter.active === undefined || tab.active === filter.active))
+        .map((tab) => ({ ...tab })),
       group: async (options) => {
         effects.push(["group", options])
         const id = options.groupId ?? 7
@@ -608,14 +655,17 @@ function windowKernel(options = {}) {
         commands.push(method === "Runtime.callFunctionOn" ? `${method}:${params.arguments?.[0]?.value?.operation}` : method)
         options.onCommand?.(method, params, tabs)
         const input = params.arguments?.[0]?.value
-        if (method === "Runtime.callFunctionOn" && options.browser && ["observe", "click"].includes(input?.operation))
-          return { result: { value: options.browser.operate(input) } }
+        if (method === "Runtime.callFunctionOn" && options.browser && ["observe", "click", "fill"].includes(input?.operation))
+          return { result: { value: options.browser.operate(input, params.functionDeclaration) } }
         if (method === "Page.getFrameTree") return { frameTree: { frame: { id: `top-${tabId}`, loaderId: tabs.get(tabId).loaderId ?? "document", url: tabs.get(tabId).url, securityOrigin: "https://example.test" } } }
         if (method === "Page.navigate") {
           const loaderId = "reloaded"
           tabs.get(tabId).url = params.url
           tabs.get(tabId).loaderId = loaderId
-          kernel.nativeEvent({ tabId }, "Page.lifecycleEvent", { name: "DOMContentLoaded", loaderId })
+          const event = api.debugger.onEvent?.listener
+          const payload = { name: "DOMContentLoaded", loaderId }
+          if (event) event({ tabId }, "Page.lifecycleEvent", payload)
+          else kernel.nativeEvent({ tabId }, "Page.lifecycleEvent", payload)
           return { loaderId }
         }
         if (method === "Page.createIsolatedWorld") return { executionContextId: tabId }
@@ -640,9 +690,312 @@ function windowKernel(options = {}) {
       setBadgeBackgroundColor: async () => {},
       setIcon: async ({ tabId, path }) => { icons.set(tabId, path[16]) },
     },
-  }, options.kernel)
-  return { kernel, tabs, groups, effects, commands, icons }
+  }
+  const kernel = createChromeKernel(api, options.kernel)
+  return { api, kernel, tabs, groups, effects, commands, icons }
 }
+
+async function packagedChrome(options, check) {
+  const root = await mkdtemp(join(tmpdir(), "interaction-consent-"))
+  const { api, tabs, effects, commands } = windowKernel({ active: 1, browser: options.browser })
+  const event = () => ({ addListener(listener) { this.listener = listener } })
+  const profileID = "p".repeat(43)
+  const credential = "c".repeat(43)
+  const stored = {}
+  const sockets = []
+  const tick = () => new Promise((resolve) => setImmediate(resolve))
+  const extension = "chrome-extension://fixture/"
+  const service = { address: "http://127.0.0.1:42188", channel: "latest" }
+  if (options.paired) stored.connection = { address: service.address, profileID, credential }
+  api.storage = { local: { get: async (key) => ({ [key]: structuredClone(stored[key]) }),
+    set: async (data) => Object.assign(stored, structuredClone(data)), remove: async (key) => Reflect.deleteProperty(stored, key) } }
+  api.alarms = { onAlarm: event(), create() {}, clear() {}, get() {} }
+  api.runtime = { id: "fixture", onMessage: event(), onStartup: event(), onInstalled: event(), getURL: (path) => extension + path,
+    async sendNativeMessage(host, input) {
+      expect(host).toBe("com.ycoding.extension")
+      if (input.method === "profile.connect") return { ...service, profileID }
+      expect(input).toEqual({ method: "service.address" })
+      return service
+    },
+    sendMessage: (message) => new Promise((resolve) => api.runtime.onMessage.listener(message, { id: "fixture", url: extension + "popup.html" }, resolve)),
+  }
+  api.windows.getCurrent = async () => ({ id: 2 })
+  api.windows.getLastFocused = async (options) => {
+    expect(options).toEqual({ windowTypes: ["normal"] })
+    return { id: 2, type: "normal", incognito: false }
+  }
+  for (const key of ["onActivated", "onUpdated", "onCreated", "onRemoved", "onMoved", "onDetached", "onAttached", "onReplaced"]) api.tabs[key] = event()
+  Object.assign(api.debugger, { onEvent: event(), onDetach: event() })
+  Object.assign(api.tabGroups, { onUpdated: event(), onRemoved: event() })
+  class Socket extends EventTarget {
+    static OPEN = 1
+    readyState = 1
+    sent = []
+    constructor(url) {
+      super()
+      expect(url.href).toBe("ws://127.0.0.1:42188/api/interaction/chrome/connect")
+      sockets.push(this)
+    }
+    send(text) { this.sent.push(JSON.parse(text)) }
+    receive(frame) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(frame) })) }
+    close(code = 1006) {
+      this.readyState = 3
+      this.dispatchEvent(Object.assign(new Event("close"), { code }))
+    }
+  }
+  const socket = () => sockets.at(-1)
+  const request = (mode, routineAllowed = true) => ({ candidateID: crypto.randomUUID(), sessionID: "session-a", purpose: "attach", expiresAt: Date.now() + 60000,
+    ...(routineAllowed ? { routineAllowed: true } : {}),
+    selection: { platform: "chrome", mode, ...(mode === "owned" ? { url: page.url } : {}) } })
+  const rpc = async (op, input) => {
+    const id = crypto.randomUUID()
+    socket().receive({ type: "request", op, id, input, deadline: Date.now() + 8000 })
+    await tick()
+    return socket().sent.find((frame) => frame.id === id)
+  }
+  const inventory = async (input, approved) => {
+    const start = socket().sent.length
+    socket().receive({ type: "pending", input })
+    const response = await rpc("inventory", input)
+    const replies = socket().sent.slice(start)
+    expect(replies.map((item) => item.type)).toEqual(approved ? ["result", "approved"] : ["result"])
+    if (!approved) {
+      socket().receive({ type: "cancel", input })
+      return undefined
+    }
+    const proof = replies[1].proof
+    expect(proof).toMatchObject({ sessionID: input.sessionID, candidateID: input.candidateID, targetID: response.result[0].id })
+    return { proof, target: response.result[0] }
+  }
+  const reconnect = async (close = true) => {
+    if (close) socket().close()
+    api.alarms.onAlarm.listener({ name: "ycoding-reconnect" })
+    await tick()
+    socket().dispatchEvent(new Event("open"))
+    expect(socket().sent).toEqual([{ type: "authenticate", version: 2, profileID, credential, extensionID: "fixture" }])
+    socket().receive({ type: "authenticated", version: 2 })
+    await tick()
+  }
+  try {
+    const dir = await copyChromeExtension(root)
+    const text = (name) => Bun.file(join(dir, name)).text()
+    runInNewContext(await text("service-worker.js"), { chrome: api, WebSocket: Socket, navigator: { userAgent: "Chrome/153" },
+      URL, crypto, TextEncoder, setInterval, clearInterval, setTimeout, clearTimeout, AbortController })
+    await tick()
+    const node = () => ({ children: [], dataset: {}, textContent: "", addEventListener(type, fn) { this[type] = fn },
+      append(...items) { this.children.push(...items) }, replaceChildren(...items) { this.children = items } })
+    const nodes = new Map(Array.from((await text("popup.html")).matchAll(/id="([^"]+)"/g), (match) => [`#${match[1]}`, node()]))
+    const popup = { chrome: api, document: { querySelector: (key) => nodes.get(key), createElement: node }, setInterval(fn) { popup.poll = fn } }
+    runInNewContext(await text("popup.js"), popup)
+    await tick()
+    const click = async (key) => {
+      popup.poll()
+      await tick()
+      expect(nodes.get(key).hidden).toBe(false)
+      nodes.get(key).click({ isTrusted: true })
+      await tick()
+    }
+    await check({ api, tabs, effects, commands, stored, sockets, socket, request, rpc, inventory, reconnect, click, tick,
+      service, profileID, credential })
+  } finally {
+    socket()?.close(4401)
+    await tick()
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
+test("packaged Connect and exact inclusion bind fresh proofs, never actions, across cancellation, Stop, reconnect and Forget", () =>
+  packagedChrome({}, async ({ api, tabs, effects, stored, sockets, socket, request, rpc, inventory, reconnect, click, tick,
+    service, profileID, credential }) => {
+    expect(sockets).toHaveLength(0)
+    await click("#include-tab")
+    socket().dispatchEvent(new Event("open"))
+    expect(socket().sent).toEqual([{ type: "enroll", version: 2, profileID, profileLabel: "Chrome 153" }])
+    socket().receive({ type: "authenticated", version: 2, credential })
+    tabs.get(1).active = false
+    tabs.get(2).active = true
+    const exact = await inventory(request("tab"), true)
+    expect(stored.connection).toEqual({ address: service.address, serviceChannel: service.channel, credential, profileID, routine: "owned-v1" })
+    expect((await rpc("attach", { ...exact, proof: { ...exact.proof, sessionID: "other" } })).code).toBe("consent")
+    expect((await rpc("attach", { ...exact, target: { ...exact.target, id: crypto.randomUUID() } })).code).toBe("consent")
+    expect(effects).toEqual([])
+    const lease = (await rpc("attach", exact)).result
+    expect((await rpc("attach", exact)).code).toBe("consent")
+    expect(effects[0]).toEqual(["group", { tabIds: [1], createProperties: { windowId: 2 } }])
+    expect((await rpc("observe", { ...lease, sessionID: "other" })).code).toBe("ownership")
+    const observed = (await rpc("observe", lease)).result
+    expect((await rpc("run", { ...lease, revision: observed.revision, runID: crypto.randomUUID(), mode: "script", source: "return 1", timeoutMs: 1000 })).result)
+      .toEqual({ outcome: "refused", reason: "policy" })
+    const action = { platform: "chrome", type: "click", elementID: ref, destructive: true }
+    const call = { ...lease, revision: observed.revision, callID: crypto.randomUUID(), action }
+    expect((await rpc("perform", call)).code).toBe("consent")
+    const confirmation = { ...request("tab"), purpose: "confirm", action, revision: observed.revision, targetID: lease.targetID }
+    delete confirmation.selection
+    await inventory(confirmation, false)
+    socket().receive({ type: "cancel", input: confirmation })
+    const scroll = { ...call, action: { platform: "chrome", type: "scroll", deltaY: 10 } }
+    expect((await rpc("perform", scroll)).result).toEqual({ outcome: "applied" })
+    expect((await rpc("perform", scroll)).code).toBe("stale")
+    expect((await rpc("perform", { ...scroll, callID: crypto.randomUUID() })).code).toBe("stale")
+    expect((await rpc("perform", call)).code).toBe("stale")
+    expect(await api.runtime.sendMessage({ type: "stop", ...lease })).toMatchObject({ ok: true })
+    expect((await rpc("observe", lease)).code).toBe("ownership")
+    await inventory(request("tab"), false)
+    await inventory(request("owned", false), false)
+    const pending = request("owned")
+    const cancelled = await inventory(pending, true)
+    socket().receive({ type: "cancel", input: pending })
+    expect((await rpc("attach", cancelled)).code).toBe("consent")
+    expect(effects.some(([name]) => name === "create")).toBe(false)
+    await click("#include-tab")
+    await reconnect()
+    await inventory(request("tab"), false)
+    const owned = await inventory(request("owned"), true)
+    expect((await rpc("attach", { ...owned, target: { ...owned.target, url: page.url + "?changed" } })).code).toBe("consent")
+    const created = (await rpc("attach", owned)).result
+    expect(effects.filter(([name]) => name === "create")).toEqual([["create", { active: false, windowId: 2, url: "about:blank" }]])
+    await click("#revoke")
+    expect((await rpc("observe", created)).code).toBe("ownership")
+    expect(stored.connection.routine).toBeUndefined()
+    await reconnect()
+    await inventory(request("owned"), false)
+    await click("#connect")
+    expect(sockets).toHaveLength(3)
+    await inventory(request("owned"), true)
+    socket().close()
+    await tick()
+    await click("#revoke")
+    expect(stored.connection).toEqual({ address: service.address, serviceChannel: service.channel, credential, profileID })
+    await reconnect(false)
+    await inventory(request("owned"), false)
+    await click("#forget")
+    expect(stored.connection).toEqual({ address: service.address, serviceChannel: service.channel, forget: { credential, profileID } })
+    socket().dispatchEvent(new Event("open"))
+    expect(socket().sent).toEqual([{ type: "forget", extensionID: "fixture", profileID, credential, version: 2 }])
+    socket().close(4401)
+    await tick()
+    expect(stored.connection).toEqual({ address: service.address })
+    const [first, second] = [tabs.get(1), tabs.get(2)]
+    first.active = true
+    second.active = false
+    await click("#include-tab")
+    socket().dispatchEvent(new Event("open"))
+    first.active = false
+    second.active = true
+    await api.runtime.sendMessage({ type: "status", windowId: 2 })
+    api.tabs.onUpdated.listener(first.id, { status: "loading" }, first)
+    socket().receive({ type: "authenticated", version: 2, credential })
+    await tick()
+    await inventory(request("tab"), false)
+    await inventory(request("owned"), true)
+  }))
+
+test("packaged cancellation after attach but before runtime acceptance releases only that Session's target", () =>
+  packagedChrome({ paired: true }, async ({ reconnect, click, socket, request, inventory, rpc, effects, commands, tick }) => {
+    await reconnect(false)
+    await click("#connect")
+    const pending = request("owned")
+    const lease = (await rpc("attach", await inventory(pending, true))).result
+    const cancel = (sessionID) => socket().receive({ type: "cancel", input: { sessionID, candidateID: pending.candidateID } })
+    cancel("other")
+    await tick()
+    expect(commands).not.toContain("debugger.detach")
+    cancel(pending.sessionID)
+    await tick()
+    expect((await rpc("observe", lease)).code).toBe("ownership")
+    expect(commands.filter((entry) => entry === "debugger.detach")).toHaveLength(1)
+    expect(effects.filter(([name]) => name === "remove")).toEqual([["remove", 4]])
+  }))
+
+test("packaged inclusion expires when a tab moves and returns to its old index", () =>
+  packagedChrome({ paired: true }, async ({ api, tabs, reconnect, click, request, inventory, effects }) => {
+    await reconnect(false)
+    await click("#include-tab")
+    for (const toIndex of [1, 0]) {
+      const fromIndex = tabs.get(1).index
+      tabs.get(1).index = toIndex
+      tabs.get(2).index = fromIndex
+      api.tabs.onMoved.listener?.(1, { windowId: 2, fromIndex, toIndex })
+    }
+    await inventory(request("tab"), false)
+    await inventory(request("owned"), true)
+    expect(effects).toEqual([])
+  }))
+
+test("packaged legacy link requires opt-in before any routine proof, without pairing again", () =>
+  packagedChrome({ paired: true }, async ({ sockets, reconnect, stored, click, request, inventory, effects }) => {
+    await reconnect(false)
+    expect(stored.connection.routine).toBeUndefined()
+    await inventory(request("owned"), false)
+    await inventory(request("tab"), false)
+    await click("#connect")
+    expect(sockets).toHaveLength(1)
+    expect(stored.connection.routine).toBe("owned-v1")
+    await inventory(request("owned"), true)
+    await inventory(request("tab"), false)
+    expect(effects).toEqual([])
+  }))
+
+test("packaged default Connect only opens an inactive owned tab; takeover and protected fields pause without replay", async () => {
+  const row = { role: "textbox", label: "Lookup", editable: true, attributes: {} }
+  const submit = { role: "button", label: "Submit", type: "submit", form: {} }
+  const browser = observationPage([row, submit])
+  await packagedChrome({ browser }, async ({ api, tabs, effects, commands, click, socket, request, inventory, rpc, credential, tick }) => {
+    await click("#connect")
+    socket().dispatchEvent(new Event("open"))
+    expect(socket().sent.map((frame) => frame.type)).toEqual(["enroll"])
+    socket().receive({ type: "authenticated", version: 2, credential })
+    await tick()
+    await inventory(request("tab"), false)
+    const proof = await inventory(request("owned"), true)
+    expect(effects).toEqual([])
+    const lease = (await rpc("attach", proof)).result
+    expect(tabs.get(4)).toMatchObject({ url: page.url, active: false, windowId: 2 })
+    expect(effects.filter(([name]) => name === "group")).toEqual([["group", { tabIds: [4], createProperties: { windowId: 2 } }]])
+    const select = (id) => {
+      for (const tab of tabs.values()) tab.active = tab.id === id
+      api.tabs.onActivated.listener({ tabId: id, windowId: 2 })
+    }
+    for (const [reason, attributes] of [["user_takeover", {}], ["sensitive", { autocomplete: "one-time-code" }], ["captcha", { id: "human-check" }]]) {
+      const observed = (await rpc("observe", lease)).result
+      lease.revision = observed.revision
+      const action = { platform: "chrome", type: "fill", elementID: observed.elements[0].id, text: "fixture" }
+      const call = { ...lease, action, callID: crypto.randomUUID() }
+      if (reason === "user_takeover") select(4)
+      row.attributes = attributes
+      expect((await rpc("perform", call)).result).toEqual({ outcome: "paused", reason })
+      expect(socket().sent.filter((frame) => frame.type === "paused").at(-1)).toMatchObject({ leaseID: lease.leaseID, reason })
+      select(1)
+      row.attributes = {}
+      expect((await rpc("observe", lease)).code).toBe("paused")
+      expect((await rpc("perform", call)).result).toEqual({ outcome: "paused", reason })
+      expect(await api.runtime.sendMessage({ type: "resume", ...lease })).toMatchObject({ ok: true, done: true })
+      expect((await rpc("perform", { ...call, callID: crypto.randomUUID() })).code).toBe("stale")
+    }
+    expect(commands.filter((name) => name === "Runtime.callFunctionOn:fill")).toHaveLength(2)
+    const fresh = (await rpc("observe", lease)).result
+    const action = { platform: "chrome", type: "click", elementID: fresh.elements[1].id }
+    const call = { ...lease, revision: fresh.revision, action, callID: crypto.randomUUID() }
+    expect((await rpc("perform", call)).result).toEqual({ outcome: "refused", reason: "confirmation_required" })
+    const confirmation = { candidateID: crypto.randomUUID(), sessionID: lease.sessionID, purpose: "confirm", expiresAt: Date.now() + 60_000,
+      action, revision: fresh.revision, targetID: lease.targetID }
+    socket().receive({ type: "pending", input: confirmation })
+    await rpc("inventory", confirmation)
+    const approvals = () => socket().sent.filter((frame) => frame.type === "approved")
+    expect(approvals()).toHaveLength(1)
+    expect(browser.clicked).toEqual([])
+    select(4)
+    const [pending] = (await api.runtime.sendMessage({ type: "status", windowId: 2 })).pending
+    expect(await api.runtime.sendMessage({ ...pending, type: "approve", windowId: 2 })).toMatchObject({ ok: true })
+    select(1)
+    expect(approvals()).toHaveLength(2)
+    const approved = { ...call, callID: crypto.randomUUID(), consent: approvals()[1].proof }
+    expect((await rpc("perform", approved)).result).toEqual({ outcome: "applied" })
+    expect((await rpc("perform", approved)).code).toBe("stale")
+    expect(browser.clicked).toEqual([submit])
+    expect(effects.filter(([name]) => ["tabs.update", "windows.update", "tabs.highlight"].includes(name))).toEqual([])
+  })
+})
 
 test.each(["tab", "owned"])("popup approval binds the %s target through background dispatch and a second observation", async (mode) => {
   const { kernel, tabs, effects } = windowKernel({ active: 1 })

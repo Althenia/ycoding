@@ -71,7 +71,7 @@ pub async fn execute(
             None
         };
         return Ok(
-            json!({"type":"status","status":authority.request(session,selection.clone()).map_err(|e|e.to_string())?}),
+            json!({"type":"status","status":authority.request_with_scope(session,selection.clone(),true).map_err(|e|e.to_string())?}),
         );
     }
     let generation = text(&input, "generation");

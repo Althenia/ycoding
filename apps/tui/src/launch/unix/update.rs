@@ -120,7 +120,7 @@ fn run_interactive(
     mut run: impl FnMut(Command) -> io::Result<std::process::Output>,
 ) -> io::Result<crate::updates::Outcome> {
     use crate::updates::Outcome;
-    let check = run(installer(None, true))?;
+    let check = run(installer(None, "--check"))?;
     if !check.status.success() {
         return Err(io::Error::other("Release check failed. Try /update again."));
     }
@@ -136,7 +136,10 @@ fn run_interactive(
             "Release changed. Check again with /update.",
         ));
     }
-    if !run(installer(Some(version), false))?.status.success() {
+    if !run(installer(Some(version), "--cli-only"))?
+        .status
+        .success()
+    {
         return Err(io::Error::other(
             "Installation failed. Run `ycoding update` for details.",
         ));
@@ -148,7 +151,7 @@ fn update(options: &Options) -> io::Result<ExitCode> {
     let target_install = install_directory()?;
     let mut progress = ProgressBar::stderr("Checking ycoding release");
     progress.update(10, "Checking release");
-    let check = installer(options.version.as_deref(), true)
+    let check = installer(options.version.as_deref(), "--check")
         .stdout(Stdio::piped())
         .output()?;
     if !check.status.success() {
@@ -173,6 +176,10 @@ fn update(options: &Options) -> io::Result<ExitCode> {
     let same_version = selected.core == current.core && selected.pre == current.pre;
     if !target_install.migrating && !options.force && same_version {
         progress.clear();
+        if cfg!(target_os = "macos") && !installer(None, "--repair-chrome-host").status()?.success()
+        {
+            eprintln!("ycoding update: warning: Chrome host registration was not repaired");
+        }
         if options.version.is_some() {
             println!("ycoding {installed} is already installed");
         } else {
@@ -222,7 +229,7 @@ fn update(options: &Options) -> io::Result<ExitCode> {
 }
 
 fn run_installer_with_progress(target: &str, progress: &mut ProgressBar) -> io::Result<()> {
-    let mut child = installer(Some(target), false)
+    let mut child = installer(Some(target), "--cli-only")
         .env("YCODING_PROGRESS", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -319,14 +326,9 @@ fn install_directory() -> io::Result<InstallTarget> {
     )))
 }
 
-fn installer(version: Option<&str>, check: bool) -> Command {
+fn installer(version: Option<&str>, mode: &str) -> Command {
     let mut command = Command::new("/bin/sh");
-    command.arg("-c").arg(INSTALLER).arg("install.sh");
-    if check {
-        command.arg("--check");
-    } else {
-        command.arg("--cli-only");
-    }
+    command.arg("-c").arg(INSTALLER).arg("install.sh").arg(mode);
     match version {
         Some(version) => command.env("YCODING_VERSION", version),
         None => command.env_remove("YCODING_VERSION"),

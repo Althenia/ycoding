@@ -56,6 +56,8 @@ Type `/connect` in the composer to add a provider profile, then describe your ta
 
 `ycoding --help` lists every option. See [installation](https://ycoding.althenia.app/docs/installation) for version selection and signature checks.
 
+If Chrome can’t find the native host after an update, open Chrome once and run `sh install.sh --repair-chrome-host` with the current downloaded installer. This restores missing registrations without reinstalling YCoding or restarting the service. Reload the unpacked extension and choose **Connect**.
+
 Desktop starts its own private runtime or attaches to the shared one. Use **Settings → Updates** in Desktop to update Desktop, the terminal and the runtime together. Both archives are also available from [GitHub Releases](https://github.com/Althenia/ycoding/releases). To use a browser or phone, sign in to the [remote workspace](https://ycoding.althenia.app/remote/) and turn on **Remote connection** in the terminal's command palette on an enrolled machine.
 
 > [!WARNING]

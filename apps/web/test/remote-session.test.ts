@@ -2937,6 +2937,60 @@ describe("remote store integration", () => {
     }
   })
 
+  test("Review toast retries dispatch once per in-flight item and allow deliberate retry after refusal", async () => {
+    const items = ["rvw_recovery", "rvw_other"].map((itemID) => ({
+      itemID, sessionID: `ses_${itemID}`, rootSessionID: "ses_a", sessionTitle: "Child", created: 1, reason: "restart", kind: "recovery",
+      origin: { messageID: "msg_1", callID: "call_1" }, child: { agent: "general", description: "Prepare" },
+      payload: { type: "recovery", tools: [{ messageID: "msg_1", callID: "call_1", name: "shell" }] },
+    }))
+    const first = { itemID: "rvw_recovery", decision: { kind: "recovery", choice: "stop" } } as const
+    const other = { itemID: "rvw_other", decision: { kind: "recovery", choice: "continue" } } as const
+    let release!: () => void
+    const held = new Promise<void>((resolve) => { release = resolve })
+    let attempts = 0
+    let otherAttempts = 0
+    const app = await harness({ handler: async (request) => {
+      if (request.operation === "session.review.list") return { ok: true, value: { data: items } }
+      if (request.operation !== "session.review.decide") return "default" as const
+      const independent = request.input?.itemID === other.itemID
+      const attempt = independent ? ++otherAttempts : ++attempts
+      if (!independent && attempt === 2) await held
+      if (attempt === 1 || !independent && attempt === 2) return { ok: false, code: "invalid_message", message: `Refused ${attempt}` } as const
+      return { ok: true, value: null }
+    } })
+    const decisions = () => app.relay.requests.filter((request) => request.operation === "session.review.decide")
+      .map(({ sessionID, input }) => ({ sessionID, input }))
+    const id = `review_${first.itemID}`
+    const otherID = `review_${other.itemID}`
+    const mutation = (key: string) => app.store.state().mutations.find((entry) => entry.id === key)
+    try {
+      await app.store.load()
+      await waitFor(() => app.store.state().sessions.length > 0)
+      await app.store.selectSession("ses_a")
+      await app.runUntil(() => app.store.state().view?.review?.items.length === 2)
+      for (const { itemID, decision } of [first, other]) expect(await app.store.decideReview(itemID, decision)).toBe(false)
+      expect(app.store.state().mutationToasts?.map((toast) => toast.id)).toEqual([id, otherID])
+      const retry = app.store.retryMutation(id)
+      await app.runUntil(() => attempts === 2)
+      const repeat = app.store.retryMutation(id)
+      const independent = app.store.retryMutation(otherID)
+      await app.runUntil(() => !mutation(otherID))
+      expect(mutation(id)?.state).toBe("sending")
+      release()
+      await Promise.all([retry, repeat, independent])
+      expect(decisions()).toEqual([first, other, first, other].map((input) => ({ sessionID: "ses_a", input })))
+      expect(mutation(id)).toMatchObject({ state: "failed", detail: "Refused 2" })
+      expect(app.store.state().mutationToasts).toMatchObject([{ id, state: "failed", detail: "Refused 2" }])
+      await app.store.retryMutation(id)
+      expect(mutation(id)).toBeUndefined()
+      expect(app.store.state().mutationToasts).toEqual([])
+      expect(decisions()).toEqual([first, other, first, other, first].map((input) => ({ sessionID: "ses_a", input })))
+    } finally {
+      release()
+      await app.stop()
+    }
+  })
+
   test("lists the family's review items on selection, re-lists after review events, and decides each item once without waking", async () => {
     let items: Record<string, unknown>[] = [
       { itemID: "rvw_delete", sessionID: "ses_a", rootSessionID: "ses_a", sessionTitle: "A", created: 1, reason: "escalated", kind: "guardrail", origin: { requestID: "grq_1" },

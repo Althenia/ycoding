@@ -277,6 +277,11 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
 
   return {
     recover,
+    async backgroundWindow() {
+      const window = await api.windows.getLastFocused({ windowTypes: ["normal"] })
+      if (window.type === "normal" && !window.incognito && Number.isSafeInteger(window.id) && window.id >= 0) return window
+      return undefined
+    },
     list: async () => (await api.tabs.query({})).slice(0, 64),
     tab: (id) => api.tabs.get(id),
     snapshot,
@@ -491,7 +496,6 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
     detach,
     ownedChange: (id) => creating.has(id) || attached.get(id)?.navigating === true,
     groupingChange: (id, groupId) => grouping.has(id) || groupId !== undefined && attached.get(id)?.group === groupId,
-    controlled: (id) => attached.has(id),
     forgetGroup(id) {
       for (const [windowId, groupId] of controlGroups) if (groupId === id) dropGroup(windowId)
     },

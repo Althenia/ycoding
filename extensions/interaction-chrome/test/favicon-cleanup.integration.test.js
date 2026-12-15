@@ -2,10 +2,10 @@ import { afterAll, beforeAll, expect, test } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { copyChromeExtension } from "../../../script/chrome-extension.ts"
 import { MARK, pageOperation } from "../page.js"
 
 const chrome = process.env.YCODING_TEST_ISOLATED_BROWSER_CHROME
-const extension = join(import.meta.dir, "..")
 const icon = `data:image/svg+xml,${encodeURIComponent(MARK)}`
 const ownIcon = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#C02030"/></svg>`
 const svg = { headers: { "content-type": "image/svg+xml" } }
@@ -36,18 +36,21 @@ const state = {}
 
 beforeAll(async () => {
   if (!chrome || !(await Bun.file(chrome).exists())) throw new Error("Set YCODING_TEST_ISOLATED_BROWSER_CHROME to a Chrome for Testing executable (152 or newer)")
-  state.profile = await mkdtemp(join(tmpdir(), "ycoding-favicon-cleanup-"))
+  state.directory = await mkdtemp(join(tmpdir(), "ycoding-favicon-cleanup-"))
+  state.profile = join(state.directory, "profile")
+  const extension = await copyChromeExtension(join(state.directory, "bin"))
   state.browser = Bun.spawn([chrome, "--headless=new", "--remote-debugging-port=0", `--user-data-dir=${state.profile}`, "--no-first-run",
     "--no-default-browser-check", `--disable-extensions-except=${extension}`, `--load-extension=${extension}`, "about:blank"],
   { stdout: "ignore", stderr: "ignore" })
   const port = await waitFor(async () => {
     const file = Bun.file(join(state.profile, "DevToolsActivePort"))
     return await file.exists() ? (await file.text()).split("\n")[0] : undefined
-  }, (value) => !!value, "DevTools port")
+  }, (value) => typeof value === "string" && /^\d+$/.test(value), "DevTools port", 20_000)
   state.cdp = await connect((await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()).webSocketDebuggerUrl)
   const worker = await waitFor(async () => (await state.cdp.send("Target.getTargets")).targetInfos
     .find((target) => target.type === "service_worker" && target.url.endsWith("/service-worker.js")), Boolean, "extension service worker")
   state.worker = (await state.cdp.send("Target.attachToTarget", { targetId: worker.targetId, flatten: true })).sessionId
+  await waitFor(() => evaluate(state.worker, "typeof globalThis.chrome?.tabs?.query"), (value) => value === "function", "extension tabs API")
 }, 30_000)
 
 afterAll(async () => {
@@ -56,7 +59,7 @@ afterAll(async () => {
   await state.browser?.exited
   await bare.stop(true)
   await fallback.stop(true)
-  if (state.profile) await rm(state.profile, { recursive: true, force: true })
+  if (state.directory) await rm(state.directory, { recursive: true, force: true })
 })
 
 test.each([
@@ -91,7 +94,8 @@ test("an expired control mark on a page with no icon leaves Chrome's default fav
 async function open(url, before) {
   const { targetId } = await state.cdp.send("Target.createTarget", { url, background: true })
   const session = (await state.cdp.send("Target.attachToTarget", { targetId, flatten: true })).sessionId
-  await waitFor(() => evaluate(session, "document.readyState"), (ready) => ready === "complete", "page load")
+  await waitFor(() => evaluate(session, `location.href === ${JSON.stringify(url)} && document.readyState === 'complete'`),
+    (ready) => ready === true, "fixture page load")
   if (before) await waitFor(() => tabFavicon(url), (value) => value === before, "the page's own favicon")
   if (!before) await waitFor(async () => requests.filter((path) => path === "/favicon.ico").length, (count) => count > 0, "the default favicon request")
   const frame = (await state.cdp.send("Page.getFrameTree", {}, session)).frameTree.frame

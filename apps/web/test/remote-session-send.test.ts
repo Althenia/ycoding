@@ -26,6 +26,7 @@ async function harness(handler: RelayRequestHandler, now?: () => number, determi
   const store = createRemoteStore({
     http: createRemoteHttp({ baseURL: relay.httpURL }),
     createTransport: (deviceID, handlers) => (transport = createRemoteTransport({ ...noResend, url: relay.wsURL(deviceID), handlers, resetDelayMs: 10, maxDelayMs: 20,
+      now: () => 0,
       schedule: (callback, ms) => {
         if (ms === RemoteLimits.compactionTimeoutMs) {
           modelDeadline = callback

@@ -319,6 +319,11 @@ struct Lease {
     input: Value,
     awaiting: bool,
 }
+struct Offer {
+    session: String,
+    expires: u64,
+    inventoried: async_channel::Receiver<()>,
+}
 struct Connection {
     transport: Weak<Transport>,
     peer: Peer,
@@ -328,7 +333,7 @@ struct Connection {
     pending_count: AtomicU64,
     profile: Mutex<Option<String>>,
     native: Mutex<Option<Native>>,
-    offers: Mutex<HashMap<String, Value>>,
+    offers: Mutex<HashMap<String, Offer>>,
     answering: Mutex<HashSet<String>>,
     waiting: Mutex<HashMap<String, Reply>>,
     leases: Mutex<HashMap<String, Lease>>,
@@ -553,13 +558,25 @@ impl Connection {
     }
     fn tell_pending(self: &Arc<Self>, request: Value) {
         let id = text(&request, "candidateID").to_owned();
+        let Some(expires) = request["expiresAt"].as_u64() else {
+            return;
+        };
+        let (inventory, inventoried) = async_channel::bounded(1);
         {
             let mut offers = self.offers.lock().unwrap_or_else(|e| e.into_inner());
-            offers.retain(|_, r| r["expiresAt"].as_u64().is_some_and(|v| v > now()));
-            if offers.len() >= 8 || offers.contains_key(&id) {
+            let time = now();
+            offers.retain(|_, offer| offer.expires > time);
+            if expires <= time || offers.len() >= 8 || offers.contains_key(&id) {
                 return;
             }
-            offers.insert(id.clone(), request.clone());
+            offers.insert(
+                id.clone(),
+                Offer {
+                    session: text(&request, "sessionID").to_owned(),
+                    expires,
+                    inventoried,
+                },
+            );
         }
         if !self.send(json!({"type":"pending","input":request})) {
             return;
@@ -575,6 +592,7 @@ impl Connection {
             {
                 native.reject(&id);
             }
+            drop(inventory);
         });
         self.tasks
             .lock()
@@ -629,18 +647,18 @@ impl Connection {
                     return Err(Error("invalid"));
                 }
                 let id = text(proof, "candidateID").to_owned();
-                let request = self
+                let inventory = self
                     .offers
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&id)
-                    .cloned();
-                if request.is_none_or(|r| {
-                    r["sessionID"] != proof["sessionID"]
-                        || r["expiresAt"].as_u64().is_none_or(|v| v <= now())
-                }) {
+                    .filter(|offer| {
+                        offer.session == text(proof, "sessionID") && offer.expires > now()
+                    })
+                    .map(|offer| offer.inventoried.clone());
+                let Some(inventory) = inventory else {
                     return Ok(());
-                }
+                };
                 if !self
                     .answering
                     .lock()
@@ -649,6 +667,7 @@ impl Connection {
                 {
                     return Ok(());
                 }
+                let _ = inventory.recv().await;
                 if !native.approve(proof.clone()).await {
                     self.send(json!({"type":"cancel","input":{"candidateID":id,"sessionID":proof["sessionID"]}}));
                 }

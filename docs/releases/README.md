@@ -22,6 +22,8 @@ For combined releases including 0.1.0, `script/install.sh` installs the CLI and 
 
 The CLI installer removes artifacts from `~/.local/bin` only after it verifies the legacy installation and the destination installation in `~/.ycoding/bin`. A cleanup failure leaves the new installation in place and identifies the artifact that could not be removed. The installer warns when a remaining legacy executable takes precedence on `PATH` and prints shell command-cache guidance when it removes the old executable.
 
+Chrome host registration runs after the installation commits. A registration failure does not roll back the release. The updater runs the installer embedded in the **starting** executable, not the downloaded one. Test upgrades from an older installer separately from fresh installs. For [registration-only recovery](../browser-extension.md#if-connect-fails), `sh install.sh --repair-chrome-host` uses the installed release without downloading assets, changing shell profiles or restarting a service.
+
 ## Workflow invariants
 
 These rules bind every change to `.github/workflows/release.yml`, `.github/workflows/test.yml`, the setup actions and the release scripts under `script/`.

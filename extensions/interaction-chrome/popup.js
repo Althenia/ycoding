@@ -3,6 +3,11 @@ const headerStatus = document.querySelector("#header-status")
 const connection = document.querySelector("#connection")
 const status = document.querySelector("#status")
 const connect = document.querySelector("#connect")
+const scope = document.querySelector("#scope")
+const scopeNote = document.querySelector("#scope-note")
+const tabNote = document.querySelector("#tab-note")
+const includeTab = document.querySelector("#include-tab")
+const revoke = document.querySelector("#revoke")
 const forget = document.querySelector("#forget")
 const openPanel = document.querySelector("#open-panel")
 const feedback = document.querySelector("#feedback")
@@ -38,6 +43,8 @@ let reading
 let busy = false
 let rendered = ""
 let firstActive
+let connectInput
+let includeInput
 
 function button(label, kind, input) {
   const control = document.createElement("button")
@@ -73,8 +80,31 @@ function syncVisibility() {
   feedback.hidden = !feedback.textContent.trim()
   requests.hidden = requests.children.length === 0
   active.hidden = active.children.length === 0
-  connection.hidden = status.hidden && connect.hidden
+  connection.hidden = status.hidden
   deckBody.hidden = connection.hidden && requests.hidden && active.hidden && feedback.hidden
+}
+
+function showScope(result, info) {
+  const connected = result?.status === "connected" && result.authorized
+  const reconnect = result?.authorized && !connected
+  const routine = connected && result.routine
+  const savedRoutine = routine || result?.savedRoutine
+  scope.hidden = !connected && !savedRoutine && !["disconnected", "error"].includes(info.state)
+  connect.hidden = scope.hidden || !!routine
+  revoke.hidden = !savedRoutine
+  includeTab.hidden = scope.hidden || reconnect || !result?.choice || !!result.included
+  tabNote.hidden = includeTab.hidden && !result?.included
+  const type = connected ? "allowRoutine" : "connect"
+  connectInput = reconnect ? { type: "reconnect" } : { type, scope: "owned" }
+  includeInput = includeTab.hidden ? undefined : { type, scope: "owned-and-tab", choice: result.choice }
+  connect.textContent = reconnect ? "Reconnect" : connected ? "Allow background tabs" : "Connect"
+  includeTab.textContent = routine ? "Include this tab" : connected ? "Allow background tabs and this tab" : "Connect and include this tab"
+  const intro = routine ? "Routine access is on." : connected ? "Ask each time is on. Allow routine access?" : "Connect to allow routine access."
+  scopeNote.textContent = reconnect ? (savedRoutine ? "Routine access is saved for reconnect. You can revoke it now." : "Reconnect with your saved access settings.") :
+    `${intro} YCoding Sessions ${routine ? "can" : "will be able to"} open, group, read and control new background tabs in this profile without asking again. Access lasts across reconnects until you revoke it. Irreversible actions still need confirmation. Scripts need a separately approved tab.`
+  if (routine) scopeNote.textContent += " Revoking stops routine control."
+  tabNote.textContent = result?.included ? `${result.included === "this" ? "This tab is" : "Another tab is"} included for the next existing-tab request before disconnect. Switch away before actions.` :
+    "Optional: also let the next Session requesting an existing tab before disconnect move this tab into the YCoding control group and control it. Switch away before actions."
 }
 
 async function statusRead() {
@@ -98,7 +128,7 @@ async function statusRead() {
     status.textContent = info.text
     status.dataset.state = info.state
   }
-  connect.hidden = info.state !== "disconnected" && info.state !== "error"
+  showScope(result, info)
   forget.hidden = !result?.authorized
   firstActive = result?.active?.[0]
   openPanel.hidden = !firstActive
@@ -156,7 +186,13 @@ async function send(message, control) {
 }
 
 connect.addEventListener("click", (event) => {
-  if (event.isTrusted) void send({ type: "connect" }, connect)
+  if (event.isTrusted && !connect.hidden) void send(connectInput, connect)
+})
+includeTab.addEventListener("click", (event) => {
+  if (event.isTrusted && includeInput) void send(includeInput, includeTab)
+})
+revoke.addEventListener("click", (event) => {
+  if (event.isTrusted && !revoke.hidden) void send({ type: "revokeRoutine" }, revoke)
 })
 forget.addEventListener("click", (event) => {
   if (event.isTrusted) void send({ type: "forget" }, forget)

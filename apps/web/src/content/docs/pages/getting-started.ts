@@ -190,6 +190,10 @@ export const gettingStartedPages: readonly DocPage[] = [
           },
           { kind: "code", language: "sh", label: "Install the newest release", code: "ycoding update" },
           {
+            kind: "paragraph",
+            text: "If Chrome can’t find the YCoding native host, open Chrome once. A same-version `ycoding update` can restore a missing registration without reinstalling or restarting the server. For an older updater, including 0.2.2, run `sh install.sh --repair-chrome-host` with the current downloaded installer. Reload the unpacked extension and choose **Connect**.",
+          },
+          {
             kind: "code",
             language: "sh",
             label: "Install one published version",

@@ -29,12 +29,13 @@ It does not own consent, grants, permissions or enrollment authority (the Chrome
 
 ## Rules
 
-- Pairing and approval are separate. A stored credential restores only the link; no grant, debugger attachment, group, capture or preview survives a reconnect, and the service asks again.
+- A stored credential restores the link, not a grant. Only explicitly saved routine access to new background tabs survives reconnect. Existing-tab inclusion, grants, debugger attachments, groups, captures and previews do not. Requests outside that scope still need approval.
 - A run's debugger commands are limited to `scriptMethods` in `kernel.js` and to the granted tab's top-level target. Do not add a `Target`, `Browser`, `Storage`, `Network`, navigation, screenshot or input method to that set; the isolation list in [Control in Chrome](../../docs/browser-extension.md#control-in-chrome) is the contract.
 - Stop revokes action admission before it waits for Chrome cleanup. Cleanup is confirmed (favicon, badge, group) or reported as not confirmed; never report success on an unconfirmed detach.
 - Never move a tab out of a user-owned group, activate a tab, focus a window or raise Chrome. Check the exact inactive tab at dispatch, including after asynchronous setup. A selected tab pauses with `user_takeover`; keep Resume and Stop available after the user switches away. A JavaScript dialog pauses control and is answered only by the person.
 - Error codes sent to the service come from `safeCodes` in `service-worker.js`; any other failure becomes `unavailable`. Send no page text, URL queries or credentials in an error.
 - Only a trusted Connect click in the popup starts pairing. Do not ask for or display an address or match code. Visual values live in `DESIGN.md` first, then in CSS, and `test/design-md.test.js` enforces both directions.
+- Saved routine access is explicit and revocable, including offline. It supplies exact attach proofs only for eligible model-tool offers; it never supplies action confirmations or allows Script or Code. The optional existing tab is single-use and connection-local.
 - `service-worker.js` is bundled by `script/chrome-extension.ts` from its imports. A new static file (HTML, CSS, icon) must be added to `interactionExtensionFiles` in `script/release-layout.ts`, which `script/install.test.ts` asserts against the installed folder.
 - The wire to the service is defined in `specs/interaction.md` and `apps/core/src/platform/interaction`; change both sides in one change.
 - Discovery refreshes automatic links on reconnect, preserves bound channels, and never pairs. The native host name, its methods and the reply shape are shared with `apps/runtime/src/bin/ycoding-chrome-host.rs` and the manifest `script/install.sh` registers; change all three in one change.

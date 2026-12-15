@@ -108,6 +108,7 @@ async fn tool_consent_permissions_pauses_and_fences_match_the_public_contract() 
     let status = authority.status("ses_tool");
     let generation = status["generation"].as_str().unwrap();
     let candidate = native.pending()[0].clone();
+    assert_eq!(candidate["routineAllowed"], true);
     native
         .inventory(candidate["candidateID"].as_str().unwrap())
         .await;
@@ -156,6 +157,44 @@ async fn tool_consent_permissions_pauses_and_fences_match_the_public_contract() 
     assert!(stopped.output.is_none());
     authority.shutdown().await.unwrap();
     fixture.cleanup();
+}
+#[compio::test]
+async fn chrome_routine_requests_do_not_create_an_offer_when_permission_or_policy_denies() {
+    use ycoding_schema::guardrail::RuleDecision;
+    let configured = ToolFixture::new();
+    configured.deny("interaction", "*");
+    let inherited = ToolFixture::new();
+    inherited.authority.session(
+        "ses_tool",
+        None,
+        2,
+        false,
+        Some(vec![ycoding_schema::permission::Rule {
+            action: "interaction".into(),
+            resource: "*".into(),
+            effect: ycoding_schema::permission::Effect("deny".into()),
+        }]),
+    );
+    for fixture in [
+        configured,
+        inherited,
+        ToolFixture::new().with_guardrail_rule(RuleDecision::Deny, "browser_owned_open"),
+    ] {
+        let authority = Authority::new(Options::default());
+        let native = authority
+            .register("chrome", Arc::new(Chrome(AtomicU64::new(0))))
+            .unwrap();
+        let tool = Interaction {
+            authority: authority.clone(),
+            paths: fixture.paths(),
+            policy: fixture.policy.clone(),
+        };
+        let input = parse_json(r#"{"operation":"request","selection":{"platform":"chrome","mode":"owned","url":"https://example.test/"}}"#).unwrap();
+        assert!(tool.settle(input, fixture.context()).await.is_err());
+        assert!(native.pending().is_empty());
+        authority.shutdown().await.unwrap();
+        fixture.cleanup();
+    }
 }
 #[compio::test]
 async fn tool_rejects_unknown_operations_and_never_exposes_preview_pixels() {

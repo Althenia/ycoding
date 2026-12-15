@@ -1570,6 +1570,9 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         assert!(instructions.contains("automatically"));
+        assert!(instructions.contains("new background tabs"));
+        assert!(instructions.contains("this tab"));
+        assert!(instructions.contains("Revoke routine access"));
         assert!(!instructions.contains("Advanced") && !instructions.contains("match code"));
         assert!(last.iter().any(|line| line.contains("127.0.0.1")));
         assert!(

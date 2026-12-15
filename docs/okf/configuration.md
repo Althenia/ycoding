@@ -19,7 +19,7 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-14T23:00:31Z'
+  at: '2026-12-15T01:34:35Z'
 verified: []
 ---
 
@@ -49,7 +49,7 @@ Any invalid `guardrails` value becomes `{ "enabled": true }` with default limits
 In terminal Focus and Timeline, `panel_sessions` (F6) toggles Sessions, `panel_evidence` (F7) toggles Changes or Inspector, and `panel_menu` (F8) toggles the Panels menu.[^config-doc]
 
 The `ycoding` executable accepts the interactive form plus `service`, `update`, `api`, `decision` and `mcp`, and it has no `run` command.[^config-doc]
-On installer-managed Apple silicon installations, `/update` checks or offers the exact version for confirmation. Unlike `ycoding update`, it leaves the running service alone. The global `autoupdate: false` setting and `YCODING_DISABLE_AUTOUPDATE` suppress only automatic TUI checks.[^config-doc]
+On installer-managed Apple silicon installations, `/update` checks or offers the exact version for confirmation. It leaves the running service alone. On macOS a same-version `ycoding update` without force or migration repairs missing Chrome host registrations without reinstalling or restarting. The current installer also supports standalone `--repair-chrome-host` for an older CLI. The global `autoupdate: false` setting and `YCODING_DISABLE_AUTOUPDATE` suppress only automatic TUI checks.[^config-doc]
 `ycoding api <operation>` calls one named v5 operation on the selected runtime and prints its result as JSON.[^config-doc]
 A private runtime started with `--standalone` takes its configuration and store from environment variables such as `YCODING_CONFIG`, `YCODING_CONFIG_CONTENT`, the XDG directories and `YCODING_DB`, and `YCODING_DB=:memory:` gives a disposable store with no persisted Sessions.[^config-doc]
 The runtime keeps Sessions in one redb file in the data directory, named `core.redb` on the `latest` and `prod` channels, `ycoding.redb` on the beta channel and `ycoding-<channel>.redb` on other channels.[^config-doc]

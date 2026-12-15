@@ -166,6 +166,130 @@ describe("combined installer", () => {
     expect(await readdir(path.join(support, "Google Chrome"))).toEqual([])
   })
 
+  test("repairs missing Chrome registration after the 0.2.1 embedded installer updates to 0.2.2", async () => {
+    const f = await desktopFixture("0.2.2")
+    const support = path.join(f.home, "Library/Application Support")
+    const chrome = path.join(support, "Google/Chrome/NativeMessagingHosts")
+    const manifest = path.join(chrome, `${interactionChromeHostManifest}.json`)
+    const chromium = path.join(support, "Chromium/NativeMessagingHosts", `${interactionChromeHostManifest}.json`)
+    await mkdir(chrome, { recursive: true })
+    await writeFile(path.join(chrome, "other.json"), "other")
+    await mkdir(path.join(support, "Chromium"))
+    const previous = await desktopFixture("0.2.1")
+    const old = path.join(f.fixture, "previous.sh")
+    await writeFile(old, (await readFile(path.join(f.fixture, "install.sh"), "utf8")).replaceAll("Google/Chrome", "Google Chrome"))
+    const first = await runInstaller({ ...previous, home: f.home }, {}, ["--cli-only"], old)
+    expect(first.exitCode, first.stderr).toBe(0)
+    const upgrade = await runInstaller(f, {}, ["--cli-only"], old)
+    expect(upgrade.exitCode, upgrade.stderr).toBe(0)
+    const host = path.join(f.install, interactionChromeHostExecutable)
+    expect(await readFile(host, "utf8")).toBe(chromeHostExecutable)
+    const snapshot = async () => Promise.all([host, "ycoding", "ycoding-runtime", ".ycoding-native-release", chromium, path.join(f.home, ".zshrc")]
+      .map(async (file) => (await lstat(path.resolve(f.install, file))).ino))
+    const before = await snapshot()
+    await rm(path.join(f.fixture, "requests"))
+    const check = await f.invoke(["--check"])
+    expect(check.stdout).toBe("0.2.2 0.2.2\n")
+    expect(await Bun.file(manifest).exists()).toBe(false)
+    const repair = await f.invoke(["--repair-chrome-host"], { YCODING_VERSION: "" })
+    expect(await Bun.file(manifest).exists(), repair.stderr).toBe(true)
+    expect(repair.exitCode).toBe(0)
+    expect(await Bun.file(manifest).json()).toEqual({
+      name: interactionChromeHostManifest,
+      description: interactionChromeHostManifestDescription,
+      path: host,
+      type: "stdio",
+      allowed_origins: interactionChromeHostOrigins,
+    })
+    const registered = await lstat(manifest)
+    expect((await f.invoke(["--repair-chrome-host"])).exitCode).toBe(0)
+    expect((await lstat(manifest)).ino).toBe(registered.ino)
+    expect(await snapshot()).toEqual(before)
+    expect(await readFile(path.join(chrome, "other.json"), "utf8")).toBe("other")
+    expect(await releaseRequests(f)).toEqual([])
+    expect((await readdir(support)).sort()).toEqual(["Chromium", "Google"])
+  })
+
+  test("repair preserves a conflicting manifest, handles browsers independently and recovers after removal", async () => {
+    const f = await desktopFixture("0.2.2")
+    expect((await f.invoke(["--cli-only"], f.pins)).exitCode).toBe(0)
+    const support = path.join(f.home, "Library/Application Support")
+    const chrome = path.join(support, "Google/Chrome/NativeMessagingHosts")
+    const manifest = path.join(chrome, `${interactionChromeHostManifest}.json`)
+    const chromium = path.join(support, "Chromium")
+    await mkdir(chrome, { recursive: true })
+    await mkdir(chromium)
+    const foreign = JSON.stringify({ name: interactionChromeHostManifest, description: interactionChromeHostManifestDescription,
+      path: path.join(f.fixture, "foreign-host"), type: "stdio", allowed_origins: interactionChromeHostOrigins })
+    await writeFile(manifest, foreign)
+    const conflict = await f.invoke(["--repair-chrome-host"])
+    expect(conflict.exitCode).toBe(1)
+    expect(conflict.stderr).toContain("leaving a different registration")
+    expect(await readFile(manifest, "utf8")).toBe(foreign)
+    expect(await Bun.file(path.join(chromium, "NativeMessagingHosts", path.basename(manifest))).exists()).toBe(true)
+    await rm(manifest)
+    await symlink(f.fixture, manifest)
+    expect((await f.invoke(["--repair-chrome-host"])).exitCode).toBe(1)
+    expect((await lstat(manifest)).isSymbolicLink()).toBe(true)
+    await rm(manifest)
+    expect((await f.invoke(["--repair-chrome-host"])).exitCode).toBe(0)
+    expect(await readdir(chrome)).toEqual([path.basename(manifest)])
+    const compact = JSON.stringify(await Bun.file(manifest).json())
+    await writeFile(manifest, compact)
+    expect((await f.invoke(["--repair-chrome-host"])).exitCode).toBe(0)
+    expect(await readFile(manifest, "utf8")).toBe(compact)
+  })
+
+  test("repair refuses a directory that appears at publication and leaves no staged manifest", async () => {
+    const f = await desktopFixture("0.2.4")
+    expect((await f.invoke(["--cli-only"])).exitCode).toBe(0)
+    const chrome = path.join(f.home, "Library/Application Support/Google/Chrome/NativeMessagingHosts")
+    const manifest = path.join(chrome, `${interactionChromeHostManifest}.json`)
+    await mkdir(chrome, { recursive: true })
+    for (const command of ["mv", "link"]) {
+      await writeExecutable(path.join(f.path.split(":")[0]!, command), `#!/bin/sh
+set -eu
+for arg do target=$arg; done
+case "$target" in */com.ycoding.extension.json) mkdir "$target" ;; esac
+exec /bin/${command} "$@"
+`)
+    }
+    const blocked = await f.invoke(["--repair-chrome-host"])
+    expect(blocked.exitCode).toBe(1)
+    expect(blocked.stderr).toContain("failed to register")
+    expect(await readdir(manifest)).toEqual([])
+    expect(await readdir(chrome)).toEqual([path.basename(manifest)])
+    await rm(manifest, { recursive: true })
+    for (const command of ["mv", "link"]) await rm(path.join(f.path.split(":")[0]!, command))
+    expect((await f.invoke(["--repair-chrome-host"])).exitCode).toBe(0)
+    expect(await Bun.file(manifest).json()).toMatchObject({ name: interactionChromeHostManifest, path: path.join(f.install, interactionChromeHostExecutable) })
+  })
+
+  test("repair requires the release receipt and a verified owned executable, never an install or --check", async () => {
+    const f = await desktopFixture("0.2.2")
+    expect((await f.invoke(["--cli-only"])).exitCode).toBe(0)
+    const chrome = path.join(f.home, "Library/Application Support/Google/Chrome")
+    await mkdir(chrome, { recursive: true })
+    await rm(path.join(f.fixture, "requests"))
+    const repair = ["--repair-chrome-host"]
+    for (const arg of ["--check", "--cli-only", "--replace-bun"]) expect((await f.invoke([...repair, arg])).exitCode).toBe(1)
+    expect((await f.invoke(repair, f.pins)).exitCode).toBe(1)
+    const host = path.join(f.install, interactionChromeHostExecutable)
+    await chmod(host, 0o600)
+    expect((await f.invoke(repair)).exitCode).toBe(1)
+    await writeExecutable(host, "#!/bin/sh\nexit 99\n")
+    expect((await f.invoke(repair)).exitCode).toBe(1)
+    await rm(host)
+    await symlink(path.join(f.fixture, interactionChromeHostExecutable), host)
+    expect((await f.invoke(repair)).exitCode).toBe(1)
+    await rm(host)
+    await writeExecutable(host, chromeHostExecutable)
+    await writeFile(path.join(f.install, "ycoding-runtime"), "changed")
+    expect((await f.invoke(repair)).exitCode).toBe(1)
+    expect(await readdir(chrome)).toEqual([])
+    expect(await releaseRequests(f)).toEqual([])
+  })
+
   test("pinned CLI commits despite browser registration failure and never edits the profile", async () => {
     const f = await desktopFixture()
     await Bun.write(path.join(f.home, "Library/Application Support/Google/Chrome/NativeMessagingHosts"), "blocked")
@@ -1344,12 +1468,14 @@ async function desktopFixture(version = "0.1.2", fault = "") {
     await writeFile(script, (await readFile(script, "utf8")).replaceAll("/usr/bin/plutil", "fixture-plutil"))
     await writeExecutable(path.join(f.path.split(":")[0]!, "fixture-plutil"), `#!/usr/bin/python3
 import json, plistlib, sys
-assert sys.argv[1] == '-extract' and sys.argv[3:6] == ['raw', '-o', '-'] and len(sys.argv) == 7
-with open(sys.argv[6], 'rb') as file:
+assert sys.argv[1] == '-extract' and sys.argv[3] == 'raw' and sys.argv[-3:-1] == ['-o', '-']
+with open(sys.argv[-1], 'rb') as file:
     value = plistlib.load(file) if file.name.endswith('.plist') else json.load(file)
 for key in sys.argv[2].split('.'):
-    value = value[key]
-print(value)
+    value = value[int(key)] if isinstance(value, list) else value[key]
+if sys.argv[4] == '-expect':
+    assert isinstance(value, {'array': list, 'string': str}[sys.argv[5]])
+print(len(value) if isinstance(value, list) else value)
 `)
   }
   const name = "YCoding Desktop.app"

@@ -73,6 +73,11 @@ async function mountPopup(initial, next) {
     "#header-status",
     "#connection",
     "#status",
+    "#scope",
+    "#scope-note",
+    "#tab-note",
+    "#include-tab",
+    "#revoke",
     "#connect",
     "#forget",
     "#open-panel",
@@ -154,6 +159,7 @@ describe("interaction-chrome popup states and contracts", () => {
       ok: true,
       status: "connected",
       authorized: true,
+      routine: true,
       groupingUnavailable: false,
       pending: [],
       active: [],
@@ -166,6 +172,8 @@ describe("interaction-chrome popup states and contracts", () => {
     expect(nodes.get("#connection").hidden).toBe(true)
     expect(nodes.get("#deck-body").hidden).toBe(true)
     expect(nodes.get("#connect").hidden).toBe(true)
+    expect(nodes.get("#revoke").hidden).toBe(false)
+    expect(nodes.get("#scope-note").textContent).toContain("Routine access is on")
     expect(nodes.get("#requests").hidden).toBe(true)
     expect(nodes.get("#active").hidden).toBe(true)
     expect(nodes.get("#feedback").hidden).toBe(true)
@@ -225,7 +233,7 @@ describe("interaction-chrome popup states and contracts", () => {
     expect(nodes.get("#deck-body").hidden).toBe(false)
   })
 
-  test("disconnected idle shows primary Not connected status and Connect action, preserving message payload", async () => {
+  test("disconnected idle shows primary Not connected status and Connect limits routine access to owned tabs", async () => {
     const { nodes, calls, click } = await mountPopup(
       [
         {
@@ -251,17 +259,45 @@ describe("interaction-chrome popup states and contracts", () => {
     expect(nodes.get("#status").textContent).toBe("Not connected")
     expect(nodes.get("#status").dataset.state).toBe("disconnected")
     expect(nodes.get("#connect").hidden).toBe(false)
+    expect(nodes.get("#scope-note").textContent).toContain("new background tabs")
+    expect(nodes.get("#scope-note").textContent).toContain("across reconnects until you revoke it")
+    expect(nodes.get("#scope-note").textContent).toContain("Irreversible actions still need confirmation")
     expect(nodes.get("#forget").hidden).toBe(true)
 
     await click("#connect", false)
     expect(calls.filter((call) => call.type === "connect")).toHaveLength(0)
 
     await click("#connect", true)
-    expect(calls.filter((call) => call.type === "connect")).toEqual([{ type: "connect", windowId: 7 }])
+    expect(calls.filter((call) => call.type === "connect")).toEqual([{ type: "connect", windowId: 7, scope: "owned" }])
     expect(nodes.get("#header-status").hidden).toBe(true)
     expect(nodes.get("#status").textContent).toBe("Connecting…")
     expect(nodes.get("#status").dataset.state).toBe("waiting")
     expect(nodes.get("#connect").hidden).toBe(true)
+  })
+
+  test.each([false, true])("exact-tab choice needs its own trusted click, paired=%s", async (authorized) => {
+    const { nodes, calls, click } = await mountPopup({ status: authorized ? "connected" : "idle", authorized, choice: "selected" })
+    expect(nodes.get("#include-tab").hidden).toBe(false)
+    expect(nodes.get("#tab-note").textContent).toContain("move this tab into the YCoding control group")
+    expect(nodes.get("#connect").textContent).toBe(authorized ? "Allow background tabs" : "Connect")
+    await click("#include-tab", false)
+    expect(calls.map((item) => item.type)).toEqual(["status"])
+    await click("#include-tab")
+    expect(calls[1]).toEqual({ type: authorized ? "allowRoutine" : "connect", scope: "owned-and-tab", choice: "selected", windowId: 7 })
+  })
+
+  test("a saved profile can opt in and revoke without pairing or selecting another tab", async () => {
+    const paired = { status: "connected", authorized: true, choice: "selected" }
+    const { nodes, calls, click } = await mountPopup([paired, { ...paired, routine: true, included: "other" }, paired])
+    expect(nodes.get("#scope-note").textContent).toContain("Ask each time")
+    await click("#connect")
+    expect(calls[1]).toEqual({ type: "allowRoutine", scope: "owned", windowId: 7 })
+    expect(nodes.get("#include-tab").hidden).toBe(true)
+    expect(nodes.get("#tab-note").textContent).toContain("Another tab")
+    await click("#revoke", false)
+    await click("#revoke")
+    expect(calls.filter((call) => call.type === "revokeRoutine")).toEqual([{ type: "revokeRoutine", windowId: 7 }])
+    expect(nodes.get("#revoke").hidden).toBe(true)
   })
 
   test.each([
@@ -436,7 +472,9 @@ describe("interaction-chrome popup states and contracts", () => {
     expect(html).toContain('role="alert"')
     expect(html.indexOf('id="status"')).toBeGreaterThan(html.indexOf('id="deck-body"'))
     expect(html).not.toMatch(/<input|match-code|Advanced|127\.0\.0\.1/)
-    expect(html).toContain("Tab control needs separate approval.")
+    expect(html).toContain('aria-label="Routine access"')
+    expect(html).toContain("Connect and include this tab")
+    expect(html).toContain("Revoke routine access")
 
     const styleRules = css.split("/* generated:fonts begin")[0]
     expect(styleRules).not.toMatch(/\.status-(?:pill|value)\s*\{[^}]*text-overflow:\s*ellipsis/)

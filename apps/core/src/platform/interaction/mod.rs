@@ -354,7 +354,15 @@ impl Authority {
         .then(|| entry.target.clone())
         .flatten()
     }
-    pub fn request(self: &Arc<Self>, session: &str, mut selection: Value) -> Result<Value, Error> {
+    pub fn request(self: &Arc<Self>, session: &str, selection: Value) -> Result<Value, Error> {
+        self.request_with_scope(session, selection, false)
+    }
+    fn request_with_scope(
+        self: &Arc<Self>,
+        session: &str,
+        mut selection: Value,
+        routine_allowed: bool,
+    ) -> Result<Value, Error> {
         if !valid("Request", &selection) {
             return Ok(json!({"state":"unavailable"}));
         }
@@ -392,7 +400,10 @@ impl Authority {
         let status =
             json!({"state":"pending","platform":selection["platform"],"generation":generation});
         let label = (self.options.label)(session);
-        let request = json!({"candidateID":uuid()?,"sessionID":session,"sessionLabel":label.as_ref().map(|s|bounded_label(s)).unwrap_or_default(),"purpose":"attach","selection":selection,"expiresAt":now()+60000});
+        let mut request = json!({"candidateID":uuid()?,"sessionID":session,"sessionLabel":label.as_ref().map(|s|bounded_label(s)).unwrap_or_default(),"purpose":"attach","selection":selection,"expiresAt":now()+60000});
+        if routine_allowed && key == "chrome" {
+            request["routineAllowed"] = json!(true);
+        }
         let timer = self.expiry(session, &generation, Duration::from_secs(60));
         let driver = state.drivers[&key].clone();
         state.entries.insert(

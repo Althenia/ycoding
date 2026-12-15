@@ -1,4 +1,4 @@
-import { ChromeFault, createChromeController, storedLink } from "./controller.js"
+import { candidateTab, ChromeFault, createChromeController, sameTab, storedLink } from "./controller.js"
 import { createDiscovery, pair } from "./discovery.js"
 import { createChromeKernel } from "./kernel.js"
 
@@ -22,11 +22,16 @@ const operations = new Set(["inventory", "attach", "observe", "perform", "previe
 const safeCodes = new Set(["consent", "ownership", "stale", "stopped", "busy", "invalid", "unavailable", "cleanup", "marker",
   "unsupported", "sensitive", "captcha", "policy", "permission", "target_lost", "confirmation_required", "paused"])
 const pages = new Set(["/popup.html", "/panel.html"])
+const choices = new Map()
 let channel
 let status = "idle"
 let attempt = 0
 let retryTimer
 let pairing = false
+let pairingChoice
+let forgetting = false
+let revokingRoutine = false
+let routineSuppressed = false
 let linkRevision = 0
 
 function code(error) {
@@ -64,13 +69,13 @@ function send(current, frame) {
   }
 }
 
-function open(service, first) {
+function open(service, first, routine, choice) {
   const { address } = service
   const url = new URL(address)
   url.protocol = "ws:"
   url.pathname = "/api/interaction/chrome/connect"
   const socket = new WebSocket(url)
-  const current = { socket, first, service: { address, serviceChannel: service.serviceChannel }, ready: false, opened: false, seen: new Set() }
+  const current = { socket, first, routine, choice, service: { address, serviceChannel: service.serviceChannel }, ready: false, opened: false, seen: new Set() }
   channel = current
   status = first.type === "enroll" ? "enrolling" : first.type === "forget" ? "forgetting" : attempt ? "reconnecting" : "connecting"
   current.timer = setTimeout(() => socket.close(), 10_000)
@@ -85,6 +90,7 @@ function open(service, first) {
 async function closed(current, closeCode) {
   if (channel !== current) return
   linkRevision++
+  choices.clear()
   channel = undefined
   clearTimeout(current.timer)
   clearInterval(current.ping)
@@ -121,20 +127,21 @@ function retry() {
 }
 
 async function resume() {
-  if (channel) return
+  if (channel || forgetting || revokingRoutine) return
   const revision = linkRevision
   const saved = await load()
   if (channel) return
   if (!saved.forget && (!saved.credential || !saved.profileID)) return
   if (!await api.alarms.get(reconnectAlarm)) await api.alarms.create(reconnectAlarm, { periodInMinutes: 0.5 })
   const service = await discover()
-  if (channel || revision !== linkRevision) return
+  if (channel || forgetting || revokingRoutine || revision !== linkRevision) return
   if (service.error || saved.serviceChannel && saved.serviceChannel !== "manual" && saved.serviceChannel !== service.serviceChannel) {
     status = saved.forget ? "forgetting" : service.error ?? "offline"
     return retry()
   }
   if (saved.forget) return open(service, { type: "forget", extensionID: api.runtime.id, ...saved.forget })
-  open(service, { type: "authenticate", extensionID: api.runtime.id, profileID: saved.profileID, credential: saved.credential })
+  open(service, { type: "authenticate", extensionID: api.runtime.id, profileID: saved.profileID, credential: saved.credential },
+    routineSuppressed ? undefined : saved.routine)
 }
 
 async function receive(current, raw) {
@@ -149,17 +156,28 @@ async function receive(current, raw) {
     current.socket.close()
     return
   }
+  if (current.authenticating) await current.authenticating
+  if (channel !== current) return
   if (!current.ready) {
-    await authenticated(current, frame)
+    current.authenticating = authenticated(current, frame).catch(() => current.socket.close())
+    await current.authenticating
+    current.authenticating = undefined
     return
   }
   if (frame.type === "pending") {
+    const selection = frame.input?.selection
+    if (frame.input?.purpose === "attach" && (selection?.platform !== "chrome" ||
+      selection.mode !== undefined && !["owned", "tab"].includes(selection.mode) ||
+      Object.keys(selection).some((key) => !["platform", "mode", "url"].includes(key)))) {
+      current.socket.close()
+      return
+    }
     try { controller.offer({ ...frame.input, mode: frame.input?.selection?.mode, url: frame.input?.selection?.url }) }
     catch { current.socket.close() }
     return
   }
   if (frame.type === "cancel") {
-    if (frame.input) controller.dismiss(frame.input)
+    if (frame.input) await controller.cancel(frame.input).catch(() => console.warn("Chrome control cleanup was not confirmed"))
     return
   }
   if (frame.type !== "request" || typeof frame.id !== "string" || frame.id.length !== 36 || !operations.has(frame.op) ||
@@ -173,7 +191,11 @@ async function receive(current, raw) {
     if (Date.now() >= frame.deadline && frame.op !== "detach" && frame.op !== "cancelRun") throw new ChromeFault("stopped")
     const input = { ...frame.input, deadline: frame.deadline }
     const result = await controller[frame.op](input)
-    send(current, { type: "result", id: frame.id, result: result ?? null })
+    if (!send(current, { type: "result", id: frame.id, result: result ?? null })) return
+    if (frame.op === "inventory") {
+      const proof = await controller.routineProof(input)
+      if (proof && !send(current, { type: "approved", proof })) current.socket.close()
+    }
   } catch (error) {
     send(current, { type: "error", id: frame.id, code: code(error) })
   }
@@ -187,9 +209,14 @@ async function authenticated(current, frame) {
     return
   }
   if (enrolling || current.first.type === "authenticate") {
-    await save({ ...current.service, profileID: current.first.profileID, credential: enrolling ? frame.credential : current.first.credential })
+    const link = { ...current.service, profileID: current.first.profileID, credential: enrolling ? frame.credential : current.first.credential }
+    if (current.routine) link.routine = current.routine
+    await save(link)
+    current.link = link
   }
   if (channel !== current) return
+  if (current.routine && !routineSuppressed) controller.allowRoutine(current.choice?.tab)
+  current.choice = undefined
   current.ready = true
   clearTimeout(current.timer)
   clearTimeout(retryTimer)
@@ -199,14 +226,33 @@ async function authenticated(current, frame) {
   if (enrolling) await api.alarms.create(reconnectAlarm, { periodInMinutes: 0.5 })
 }
 
-async function connect() {
-  if (channel || pairing) return
+async function connect(message) {
+  if (pairing || forgetting || revokingRoutine) throw new ChromeFault("busy")
   pairing = true
   const revision = linkRevision
+  const current = channel
   try {
     const saved = await load()
-    if (saved.forget) throw new ChromeFault("busy")
-    if (saved.credential) return await resume()
+    if (saved.forget || revision !== linkRevision || current !== channel) throw new ChromeFault("busy")
+    if (message.type === "reconnect" && saved.credential && !current) return await resume()
+    if (message.type !== (saved.credential ? "allowRoutine" : "connect") || !["owned", "owned-and-tab"].includes(message.scope) ||
+      !Number.isSafeInteger(message.windowId) || (saved.credential ? !current?.ready : current)) throw new ChromeFault("invalid")
+    const choice = message.scope === "owned-and-tab" ? choices.get(message.windowId) : undefined
+    if (message.scope === "owned-and-tab") {
+      if (!choice || message.choice !== choice.id) throw new ChromeFault("consent")
+      pairingChoice = choice
+      const [tab] = await api.tabs.query({ active: true, windowId: message.windowId })
+      if (current !== channel || revision !== linkRevision || !choice.tab || !sameTab(tab, choice.tab)) throw new ChromeFault("stale")
+    }
+    if (current) {
+      const link = { ...current.link, routine: "owned-v1" }
+      await save(link)
+      if (current !== channel) throw new ChromeFault("stopped")
+      current.link = link
+      routineSuppressed = false
+      controller.allowRoutine(choice?.tab)
+      return
+    }
     status = "enrolling"
     const service = await pair(api)
     if (channel || revision !== linkRevision) return
@@ -216,15 +262,54 @@ async function connect() {
     }
     clearTimeout(retryTimer)
     attempt = 0
-    open(service, { type: "enroll", profileID: service.profileID, profileLabel: profileLabel() })
+    routineSuppressed = false
+    open(service, { type: "enroll", profileID: service.profileID, profileLabel: profileLabel() }, "owned-v1", choice)
   } finally {
+    pairingChoice = undefined
     pairing = false
   }
 }
 
+async function revokeRoutine() {
+  if (pairing || forgetting || revokingRoutine) throw new ChromeFault("busy")
+  revokingRoutine = true
+  routineSuppressed = true
+  const revision = ++linkRevision
+  choices.clear()
+  const current = channel
+  const cleanup = controller.revokeRoutine().then(() => true, () => false)
+  try {
+    await current?.authenticating
+    const saved = await load()
+    if (revision !== linkRevision || !saved.credential || saved.forget) throw new ChromeFault("unavailable")
+    delete saved.routine
+    if (current) {
+      current.routine = undefined
+      current.choice = undefined
+      if (current.link) delete current.link.routine
+    }
+    await save(saved)
+    if (!await cleanup) throw new ChromeFault("cleanup")
+  } finally {
+    await cleanup
+    revokingRoutine = false
+  }
+}
+
 async function forget() {
+  if (forgetting || revokingRoutine) throw new ChromeFault("busy")
+  forgetting = true
+  try {
+    await disconnectProfile()
+  } finally {
+    forgetting = false
+  }
+  await resume()
+}
+
+async function disconnectProfile() {
   linkRevision++
-  const saved = await load()
+  choices.clear()
   clearTimeout(retryTimer)
   attempt = 0
   const current = channel
@@ -233,6 +318,7 @@ async function forget() {
   clearInterval(current?.ping)
   current?.socket.close()
   await controller.reset("stopped")
+  const saved = await load()
   if (!saved.credential || !saved.profileID) {
     await save({ address: saved.address })
     await api.alarms.clear(reconnectAlarm)
@@ -240,7 +326,6 @@ async function forget() {
     return
   }
   await save({ address: saved.address, serviceChannel: saved.serviceChannel, forget: { profileID: saved.profileID, credential: saved.credential } })
-  await resume()
 }
 
 async function openPanel(leaseID) {
@@ -253,9 +338,14 @@ async function openPanel(leaseID) {
 
 async function onLocal(message, page) {
   const current = channel
-  if (message?.type === "connect") {
+  if (["connect", "allowRoutine", "reconnect"].includes(message?.type)) {
     if (page !== "/popup.html") throw new ChromeFault("invalid")
-    await connect()
+    await connect(message)
+    return { status }
+  }
+  if (message?.type === "revokeRoutine") {
+    if (page !== "/popup.html") throw new ChromeFault("invalid")
+    await revokeRoutine()
     return { status }
   }
   if (message?.type === "forget") {
@@ -288,7 +378,12 @@ async function onLocal(message, page) {
   const state = controller.localState(selection)
   if (message?.type === "status") {
     const saved = await load()
-    return { status, authorized: !!saved.credential, ...state }
+    if (current !== channel) throw new ChromeFault("unavailable")
+    const eligible = tab.groupId === -1 && candidateTab(tab)
+    const prior = choices.get(windowId)
+    if (!eligible) choices.delete(windowId)
+    if (eligible && (!prior?.tab || !sameTab(tab, prior.tab))) choices.set(windowId, { id: crypto.randomUUID(), tab })
+    return { status, authorized: !!saved.credential, savedRoutine: !!saved.routine, choice: choices.get(windowId)?.id, ...state }
   }
   if (!current?.ready) throw new ChromeFault("unavailable")
   if (message?.type === "approve") {
@@ -307,12 +402,25 @@ async function onLocal(message, page) {
 
 api.runtime.onMessage.addListener((message, sender, reply) => {
   const url = typeof sender.url === "string" && URL.canParse(sender.url) ? new URL(sender.url) : undefined
-  if (sender.id !== api.runtime.id || url?.origin !== new URL(api.runtime.getURL("")).origin || !pages.has(url.pathname)) return false
+  if (sender.id !== api.runtime.id || url?.protocol !== "chrome-extension:" || url.hostname !== api.runtime.id || !pages.has(url.pathname)) return false
   void onLocal(message, url.pathname).then((result) => reply({ ok: true, ...result }), (error) => reply({ ok: false, code: code(error) }))
   return true
 })
 
-function lost(id) { controller.invalidate(id, "target_lost") }
+function discardChoice(id) {
+  if (pairingChoice?.tab?.id === id) pairingChoice.tab = undefined
+  if (channel?.choice?.tab?.id === id) channel.choice.tab = undefined
+  for (const [windowId, choice] of choices) {
+    if (choice.tab && choice.tab.id !== id) continue
+    choices.delete(windowId)
+    choice.tab = undefined
+  }
+}
+
+function lost(id) {
+  discardChoice(id)
+  controller.invalidate(id, "target_lost")
+}
 
 function groupChanged(group, removed = false) {
   if (!removed && group.title === "YCoding control" && group.color === "green" && !group.collapsed) return
@@ -328,17 +436,21 @@ api.tabs.onUpdated.addListener((id, change) => {
   if (change.groupId !== undefined) {
     const members = kernel.targetsInGroup(change.groupId)
     if (kernel.foreignMember(change.groupId, id)) for (const member of members) lost(member)
-    if (kernel.controlled(id) && !kernel.groupingChange(id, change.groupId)) lost(id)
+    if (!kernel.groupingChange(id, change.groupId)) lost(id)
   }
 })
 api.tabs.onCreated.addListener((tab) => {
   const members = kernel.targetsInGroup(tab.groupId)
   if (kernel.foreignMember(tab.groupId, tab.id)) for (const member of members) lost(member)
 })
-api.tabs.onRemoved.addListener((id) => controller.invalidate(id, "target_lost"))
+api.tabs.onRemoved.addListener(lost)
+api.tabs.onMoved.addListener((id) => {
+  discardChoice(id)
+  controller.moved(id)
+})
 api.tabs.onDetached.addListener((id) => lost(id))
 api.tabs.onAttached.addListener((id) => lost(id))
-api.tabs.onReplaced.addListener((_added, removed) => controller.invalidate(removed, "target_lost"))
+api.tabs.onReplaced.addListener((_added, removed) => lost(removed))
 api.debugger.onEvent.addListener((source, method, params) => kernel.nativeEvent(source, method, params))
 api.debugger.onDetach.addListener(({ tabId }, reason) => {
   kernel.nativeDetached(tabId)

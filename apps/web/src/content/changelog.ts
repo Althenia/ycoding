@@ -22,6 +22,26 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.2.4",
+    date: "2026-12-15",
+    title: "Chrome connection and Web toast fixes",
+    tags: ["Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Changed",
+        text: "Chrome’s Connect button explains routine access to new background tabs. You can include just the current tab for the next request, or revoke routine access without forgetting the profile. Previously paired profiles must opt in.",
+      },
+      {
+        tag: "Fixed",
+        text: "A same-version `ycoding update` on macOS can restore a missing Chrome native host registration without reinstalling YCoding or restarting its service.",
+      },
+      {
+        tag: "Fixed",
+        text: "Web review outcome toasts keep Retry and Close reachable on narrow screens and with enlarged text.",
+      },
+    ],
+  },
+  {
     version: "0.2.3",
     date: "2026-12-15",
     title: "More reliable Session lists and restarts",

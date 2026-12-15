@@ -4,19 +4,20 @@ import { renderToString } from "solid-js/web"
 import { RemoteProvider } from "../context"
 import { createRemoteHttp } from "../http"
 import { applySessionEvent, createSessionView, type PendingRequestView, type RemoteMessageView } from "../projection"
-import { createRemoteStore, type PendingMutation } from "../store"
+import { createRemoteStore, type MutationToast, type PendingMutation } from "../store"
+import { declarationsWhere, readStylesheet } from "../../styles/css-rules"
 import { MiniComposer } from "./composer"
 import { MessageRow, RequestCard, TranscriptActivityRow } from "./conversation"
 import { ToastLayer } from "./notifications"
 import { ReviewItemCard } from "./review-box"
 import { foldRecallEvents } from "../presentation/cue-recall"
 
-function render(view: () => JSX.Element, running = false, mutations: readonly PendingMutation[] = []): string {
+function render(view: () => JSX.Element, running = false, mutations: readonly PendingMutation[] = [], mutationToasts: readonly MutationToast[] = []): string {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
   Object.defineProperty(globalThis, "window", { configurable: true, value: { location: { search: "" } } })
   const store = createRemoteStore({ http: createRemoteHttp(), createTransport: () => { throw new Error("Transcript rendering must not connect") } })
   try {
-    store.container.setState((current) => ({ ...current, mutations, activeSessionID: "ses_a", view: { ...createSessionView("ses_a"), status: running ? "running" : "idle" }, connection: { kind: "connected", deviceName: "Fixture" }, transport: { kind: "open" } }))
+    store.container.setState((current) => ({ ...current, mutations, mutationToasts, activeSessionID: "ses_a", view: { ...createSessionView("ses_a"), status: running ? "running" : "idle" }, connection: { kind: "connected", deviceName: "Fixture" }, transport: { kind: "open" } }))
     return renderToString(() => <RemoteProvider createStore={() => ({ ...store, load: async () => {} })}>{view()}</RemoteProvider>)
   } finally {
     store.dispose()
@@ -28,6 +29,25 @@ function render(view: () => JSX.Element, running = false, mutations: readonly Pe
 const user: RemoteMessageView = { kind: "user", id: "msg_user", text: "Review the change", state: "consumed", delivery: "queue", created: 1 }
 const assistant: RemoteMessageView = { kind: "assistant", id: "msg_agent", created: 2, completed: 5, agent: "build", parts: [{ kind: "text", ordinal: 0, text: "Done" }] }
 const labels = (html: string) => [...html.matchAll(/aria-label="([^"]*)"/g)].map((match) => match[1])
+
+for (const retry of [true, false]) test(`review outcome reserves a trailing dismiss track ${retry ? "with" : "without"} Retry`, async () => {
+  const toast = { id: "review_fixture", sessionID: "ses_a", label: "Review decision", state: "failed", detail: "Restart recovery cannot be decided in the current task state" } as const
+  const html = render(() => <ToastLayer sessionID="ses_a" onOpenSession={() => {}} />, false,
+    retry ? [{ ...toast, kind: "review", operation: "session.review.decide", input: {} }] : [], [toast])
+  expect(html).toContain('role="alert"')
+  expect(html).toContain(toast.detail)
+  expect(labels(html)).toEqual(["Toasts", ...(retry ? ["Retry Review decision"] : []), "Dismiss Review decision outcome"])
+  const sheet = await readStylesheet("../remote/ui/notifications.css")
+  const tracks = [false, true].map(coarse => {
+    const columns = (selector: string) => declarationsWhere(sheet, rule => rule.header === selector &&
+      (!rule.conditions.length || coarse && rule.conditions.includes("@media (pointer: coarse)")))["grid-template-columns"]
+    const shared = columns(".yc-toast.mutation-toast") ?? columns(".yc-toast")
+    return html.includes("yc-toast__open") ? shared : columns(".yc-toast:not(:has(> .yc-toast__open))") ?? shared
+  })
+  expect(tracks).toEqual(retry
+    ? ["34px minmax(0, 1fr) auto 28px", "34px minmax(0, 1fr) auto var(--yc-hit-min)"]
+    : ["34px minmax(0, 1fr) auto", "34px minmax(0, 1fr) auto"])
+})
 
 test("an empty toast layer does not attach a header measurement listener", () => {
   const measurements: string[] = []

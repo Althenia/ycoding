@@ -155,7 +155,7 @@ jsonc, protocol, schema ← tui, desktop
 | --- | --- |
 | `ycoding [--server <url> \| --standalone] [-c \| -s <session>] [--workspace <id>] [directory]` | Open the terminal interface. `--server` connects to one endpoint; `--standalone` owns a private sibling runtime for this terminal. |
 | `ycoding service <start\|stop\|restart\|status\|compact>` | Control the managed background runtime and offline store compaction on macOS and Linux. |
-| `ycoding update [--version <version>] [-f \| --force]` | Replace the installer-managed installation through the embedded `script/install.sh` (with TTY progress bar on `stderr`) and restart an idle managed runtime, or reinstall and restart regardless with `-f`/`--force`, on macOS and Linux. |
+| `ycoding update [--version <version>] [-f \| --force]` | Replace the installer-managed installation through the embedded `script/install.sh` (with TTY progress bar on `stderr`) and restart an idle managed runtime, or reinstall and restart regardless with `-f`/`--force`, on macOS and Linux. On macOS a matching version without migration or force repairs missing Chrome host registrations without reinstalling or restarting. |
 | `ycoding api [flags] <operation>` | Call one v5 operation listed in `apps/tui/assets/cli-surface.json`. |
 | `ycoding decision <list\|watch>` | List pending decisions across Sessions, or wait until a Session needs one. |
 | `ycoding mcp` | Bridge stdio MCP to the runtime's `POST /mcp` endpoint. |

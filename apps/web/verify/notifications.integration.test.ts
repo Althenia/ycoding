@@ -11,7 +11,9 @@ beforeAll(async () => {
   server = Bun.spawn(["bun", "run", "dev", "--", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], {
     cwd: new URL("..", import.meta.url).pathname, stdout: "ignore", stderr: "ignore",
   })
-  for (let attempt = 0; attempt < 60; attempt += 1) {
+  const deadline = Date.now() + 20_000
+  while (Date.now() < deadline) {
+    if (server.exitCode !== null) throw new Error(`Notifications fixture exited with code ${server.exitCode}`)
     if (await fetch(`http://127.0.0.1:${port}/verify/notifications-fixture.html`).then((response) => response.ok, () => false)) {
       browser = await launchBrowser(executable, 390, 844)
       return
@@ -19,7 +21,7 @@ beforeAll(async () => {
     await Bun.sleep(100)
   }
   throw new Error("Notifications fixture did not start")
-})
+}, 30_000)
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
 async function open(width: number, theme: "light" | "dark", initial = "seeded", extra = "") {
@@ -27,7 +29,8 @@ async function open(width: number, theme: "light" | "dark", initial = "seeded", 
   const page = await browser.openPage()
   await page.setViewport(width, 844)
   await page.navigate(`http://127.0.0.1:${port}/verify/notifications-fixture.html?theme=${theme}&initial=${initial}${extra}`)
-  for (let attempt = 0; attempt < 60; attempt += 1) {
+  const deadline = Date.now() + 8_000
+  while (Date.now() < deadline) {
     if (await page.evaluate(`document.querySelector('.yc-notification-center__trigger') !== null`)) return page
     await Bun.sleep(50)
   }
@@ -36,6 +39,126 @@ async function open(width: number, theme: "light" | "dark", initial = "seeded", 
 }
 
 describe("notification center and live toasts", () => {
+  for (const [width, theme, coarse, scale] of [[1440, "dark", false, 1], [390, "dark", true, 1], [320, "light", true, 2]] as const) {
+    test(`review outcome keeps Retry and dismiss visible at ${width}px`, async () => {
+      const page = await open(width, theme, "empty")
+      try {
+        await page.setViewport(width, 844, 2)
+        await page.setCoarsePointer(coarse)
+        await page.setReducedMotion(true)
+        await page.evaluate(`for (const name of ['--yc-size-xs', '--yc-size-sm']) {
+          const root = document.documentElement
+          root.style.setProperty(name, parseFloat(getComputedStyle(root).getPropertyValue(name)) * ${scale} + 'px')
+        }`)
+        for (const retry of [true, false]) {
+          await page.evaluate(`window.remoteReviewFailure(${retry})`)
+          await page.evaluate(`document.fonts.ready.then(() => Promise.all(document.querySelector('.mutation-toast').getAnimations().map(a => a.finished))).then(() => true)`)
+          expect(await page.evaluate(`Array.from(document.querySelectorAll('.mutation-toast .yc-toast__body > *'), el => el.textContent)`)).toEqual([
+            "Review decision · Failed", "Restart recovery cannot be decided in the current task state",
+          ])
+          if (retry && process.env.YCODING_TOAST_CAPTURE_DIR) {
+            await Bun.write(`${process.env.YCODING_TOAST_CAPTURE_DIR}/review-${width}-${theme}@2x.png`, Buffer.from(await page.screenshot(), "base64"))
+          }
+          expect(await page.evaluate(`(() => {
+            const toast = document.querySelector('.mutation-toast'), box = toast.getBoundingClientRect()
+            const controls = [...toast.querySelectorAll('button')]
+            const close = controls.at(-1).getBoundingClientRect()
+            const body = toast.querySelector('.yc-toast__body').getBoundingClientRect()
+            const action = toast.querySelector('.yc-toast__open')?.getBoundingClientRect()
+            const centered = r => Math.abs(r.y + r.height / 2 - close.y - close.height / 2) < 1
+            return {
+              frame: box.left >= 0 && box.right <= innerWidth && box.bottom <= innerHeight && box.top >= document.querySelector('header').getBoundingClientRect().bottom && devicePixelRatio === 2 && (innerWidth < 1440 || box.width === 390),
+              action: !action || (${scale} === 1 ? centered(action) && action.left >= body.right && action.right <= close.left : action.top >= body.bottom && action.left === body.left),
+              names: controls.map(b => b.getAttribute('aria-label')),
+              trailing: centered(body) && close.left >= body.right && close.right <= box.right - 4,
+              text: [...toast.querySelectorAll('strong, .yc-toast__body span, .yc-toast__open')].every(el => {
+                const range = document.createRange()
+                range.selectNodeContents(el)
+                const r = el.getBoundingClientRect()
+                return [...range.getClientRects()].every(line => line.left >= r.left - 1 && line.right <= r.right + 1 && line.top >= box.top && line.bottom <= box.bottom)
+              }),
+              fits: [...toast.querySelectorAll('strong, .yc-toast__body span, button, svg')].every(el => {
+                const r = el.getBoundingClientRect()
+                return r.left >= box.left && r.right <= box.right && r.top >= box.top && r.bottom <= box.bottom && el.scrollWidth <= el.clientWidth
+              }),
+              reachable: controls.every(b => {
+                const r = b.getBoundingClientRect()
+                return Math.min(r.width, r.height) >= ${coarse ? 44 : 24} && b.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+              }),
+            }
+          })()`)).toEqual({ names: [...(retry ? ["Retry Review decision"] : []), "Dismiss Review decision outcome"], frame: true, action: true, text: true, trailing: true, fits: true, reachable: true })
+          await page.evaluate(`document.querySelector('.yc-notification-center__trigger').focus()`)
+          await page.pressKey("Tab", "Tab", 9)
+          expect(await page.evaluate(`document.activeElement.matches('.mutation-toast .yc-toast__${retry ? "open" : "close"}:focus-visible')`)).toBe(true)
+          if (retry) {
+            await page.pressKey("Tab", "Tab", 9)
+            expect(await page.evaluate(`document.activeElement.matches('.mutation-toast .yc-toast__close:focus-visible')`)).toBe(true)
+            await page.pressKey("Tab", "Tab", 9, undefined, 8)
+            expect(await page.evaluate(`document.activeElement.matches('.mutation-toast .yc-toast__open:focus-visible')`)).toBe(true)
+          }
+          await page.pressKey("Enter", "Enter", 13, "\r")
+          for (let attempt = 0; attempt < 30 && await page.evaluate(`!!document.querySelector('.mutation-toast')`); attempt++) await Bun.sleep(30)
+          expect(await page.evaluate(`document.querySelector('.mutation-toast') === null`)).toBe(true)
+          expect(await page.evaluate(`window.remoteOutcomeActions()`)).toEqual({ retries: ["review_fixture"], dismissals: retry ? ["review_fixture"] : ["review_fixture", "review_fixture"] })
+        }
+        await page.evaluate(`window.remoteNotify('approval-requested', 'ses_alpha')`)
+        expect(await page.evaluate(`(() => {
+          const toast = document.querySelector('.yc-toast--approval-requested')
+          const open = toast.querySelector('.yc-toast__open').getBoundingClientRect()
+          const close = toast.querySelector('.yc-toast__close').getBoundingClientRect()
+          return open.right <= close.left && close.right <= toast.getBoundingClientRect().right && open.top < close.bottom && close.top < open.bottom
+        })()`)).toBe(true)
+      } finally { await page.close() }
+    }, 15_000)
+  }
+
+  test("review outcome stays paused until both hover and focus leave", async () => {
+    const page = await open(390, "dark", "empty")
+    try {
+      await page.evaluate(`window.remoteReviewFailure(true)`)
+      const [x, y] = await page.evaluate(`(() => {
+        const r = document.querySelector('.mutation-toast').getBoundingClientRect()
+        return [r.x + r.width / 2, r.y + r.height / 2]
+      })()`, decodeArray(decodeNumber))
+      const state = () => page.evaluate(`(() => {
+        const toast = document.querySelector('.mutation-toast')
+        return [toast.matches(':hover'), toast.matches(':focus-within'), toast.classList.contains('yc-toast--paused')]
+      })()`)
+      if (x === undefined || y === undefined) throw new Error("Missing review outcome coordinates")
+      await page.mouse("mouseMoved", x, y)
+      await page.pressKey("Tab", "Tab", 9)
+      await page.pressKey("Tab", "Tab", 9)
+      expect(await state()).toEqual([true, true, true])
+      await page.pressKey("Tab", "Tab", 9, undefined, 8)
+      expect(await state()).toEqual([true, false, true])
+      await page.pressKey("Tab", "Tab", 9)
+      await page.mouse("mouseMoved", 1, 1)
+      expect(await state()).toEqual([false, true, true])
+      await page.pressKey("Tab", "Tab", 9, undefined, 8)
+      expect(await state()).toEqual([false, false, false])
+    } finally { await page.close() }
+  })
+
+  test("review outcome retries once during exit and Close only dismisses", async () => {
+    const page = await open(390, "dark", "empty")
+    try {
+      for (const action of ["open", "close"]) {
+        await page.evaluate(`window.remoteReviewFailure(true); document.querySelector('.yc-notification-center__trigger').focus()`)
+        await page.pressKey("Tab", "Tab", 9)
+        if (action === "close") await page.pressKey("Tab", "Tab", 9)
+        expect(await page.evaluate(`document.activeElement.matches('.mutation-toast .yc-toast__${action}:focus-visible')`)).toBe(true)
+        await page.pressKey("Enter", "Enter", 13, "\r")
+        if (action === "open") {
+          await page.pressKey("Enter", "Enter", 13, "\r")
+          expect(await page.evaluate(`!!document.querySelector('.mutation-toast.yc-toast--leaving')`)).toBe(true)
+        }
+        for (let attempt = 0; attempt < 30 && await page.evaluate(`!!document.querySelector('.mutation-toast')`); attempt++) await Bun.sleep(30)
+        expect(await page.evaluate(`document.querySelector('.mutation-toast') === null`)).toBe(true)
+        expect(await page.evaluate(`window.remoteOutcomeActions()`)).toEqual({ retries: ["review_fixture"], dismissals: action === "open" ? ["review_fixture"] : ["review_fixture", "review_fixture"] })
+      }
+    } finally { await page.close() }
+  })
+
   test("an unresolved Session title updates its visible row and toast without restarting either", async () => {
     for (const [width, theme] of [[390, "light"], [1440, "dark"]] as const) {
       const page = await open(width, theme, "empty")

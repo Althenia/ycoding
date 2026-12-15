@@ -5439,8 +5439,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         return
       }
       const mutation = container.state.mutations.find((entry) => entry.id === id)
-      if (!mutation) return
+      if (!mutation || mutation.state === "sending") return
+      const owner = transport
+      const token = selectionToken
       const outcome = await request({ ...mutation, state: "sending", detail: undefined }, { sessionID: mutation.sessionID })
+      if (mutation.kind === "review" && outcome.status === "ok" && mutation.sessionID && owner &&
+        token === selectionToken && isCurrentConnection(owner) && container.state.activeSessionID === mutation.sessionID)
+        void loadReview(owner, mutation.sessionID, token)
       if (mutation.sessionID && isGoalSetting(mutation)) applyAutonomyResponse(outcome, mutation.sessionID)
     },
     dismissMutation: (id) => dismissSend(id),

@@ -257,8 +257,8 @@ export async function launchBrowser(executable: string, width: number, height: n
           }
           await Bun.sleep(250)
         },
-        async setViewport(nextWidth: number, nextHeight: number) {
-          await call("Emulation.setDeviceMetricsOverride", { width: nextWidth, height: nextHeight, deviceScaleFactor: 1, mobile: false })
+        async setViewport(nextWidth: number, nextHeight: number, deviceScaleFactor = 1) {
+          await call("Emulation.setDeviceMetricsOverride", { width: nextWidth, height: nextHeight, deviceScaleFactor, mobile: false })
         },
         setSafeAreaInsets: (top: number, bottom: number) => call("Emulation.setSafeAreaInsetsOverride", { insets: { top, bottom, left: 0, right: 0 } }),
         async setMobileViewport(nextWidth: number, nextHeight: number) {

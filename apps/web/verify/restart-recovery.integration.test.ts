@@ -86,6 +86,26 @@ test("an unconfirmed or refused decision stays visible with its item and is neve
   }
 }, 60_000)
 
+test("a refused Review toast retry can be retried deliberately and clears the recovered item", async () => {
+  const page = await openReview("&reviewDecide=fail-twice")
+  const retry = '.mutation-toast [aria-label="Retry Review decision"]'
+  const decision = { itemID: "rvw_recovery", decision: { kind: "recovery", choice: "stop" } }
+  try {
+    await click(page, `${card} .request__actions button`, "Stop")
+    await wait(page, `document.querySelector('.mutation-toast')?.textContent.includes('Decision was not accepted') && document.querySelector('${retry}') !== null`)
+    expect(await decisions(page)).toEqual([decision])
+    await page.evaluate(`window.firstRetry = document.querySelector('${retry}'); window.firstRetry.focus()`)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    await wait(page, `!window.firstRetry.isConnected && document.querySelector('${retry}') !== null && document.querySelector('.mutation-toast')?.textContent.includes('Decision was not accepted')`)
+    expect(await decisions(page)).toEqual([decision, decision])
+    expect(await page.evaluate(`document.querySelector('${card}') !== null`)).toBe(true)
+    await page.evaluate(`document.querySelector('${retry}').focus()`)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    await wait(page, `!document.querySelector('.mutation-toast') && !document.querySelector('[data-review-row="rvw_recovery"]') && !document.querySelector('${card}')`)
+    expect(await decisions(page)).toEqual([decision, decision, decision])
+  } finally { await page.close() }
+}, 30_000)
+
 const row = (id: string) => `.team-view__task[data-session-id="${id}"]`
 const events = (page: Page) => page.evaluate(`window.teamEvents()`, decodeArray(decodeString))
 async function openTeam(extra = "") {

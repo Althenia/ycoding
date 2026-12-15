@@ -242,7 +242,8 @@ body:has(> .deck-body[hidden]) .deck-foot {
   text-wrap: balance;
 }
 
-#connection:has(#connect[hidden]) .pair-note,
+#scope { padding: 12px; gap: 8px; }
+
 .deck-foot:not(:has(button:not([hidden]))) { display: none; }
 
 .status-value[data-state="disconnected"] {

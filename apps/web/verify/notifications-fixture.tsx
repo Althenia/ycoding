@@ -27,11 +27,15 @@ base.container.setState((state) => ({ ...state, notifications: initial, noticeSy
 let serial = 0
 const opened: string[] = []
 const openedUsage: string[] = []
+const retries: string[] = []
+const dismissals: string[] = []
 const publish = (notifications: readonly RemoteNotificationView[]) => {
   base.container.setState((state) => ({ ...state, notifications, noticeSync: syncState(notifications) }))
 }
 const store: RemoteStore = {
   ...base,
+  retryMutation: async (id) => { retries.push(id) },
+  dismissMutationToast: (id) => { dismissals.push(id); base.dismissMutationToast(id) },
   load: async () => {},
   readNotification: async (id) => { publish(base.state().notifications.filter((entry) => entry.id !== id)) },
   readAllNotifications: async () => { publish([]) },
@@ -39,6 +43,14 @@ const store: RemoteStore = {
   reloadNotifications: async () => {},
 }
 Object.assign(window, {
+  remoteOutcomeActions: () => ({ retries, dismissals }),
+  remoteReviewFailure: (retry: boolean) => {
+    const toast = { id: "review_fixture", sessionID: "ses_alpha", label: "Review decision", state: "failed" as const, detail: "Restart recovery cannot be decided in the current task state" }
+    base.container.setState((state) => ({
+      ...state, mutationToasts: [toast],
+      mutations: retry ? [{ ...toast, kind: "review", operation: "session.review.decide", input: {} }] : [],
+    }))
+  },
   remoteNotify: (category: RemoteNotificationView["category"] = "approval-requested", sessionID = "ses_alpha", titled = true, synced = category !== "approval-requested") => {
     const entry = baseline(`notice_live_${++serial}`, category, Date.now(), sessionID, titled, true, synced)
     publish([entry, ...base.state().notifications].slice(0, 50))
@@ -60,6 +72,6 @@ render(() => <RemoteProvider createStore={() => store}>
       <NotificationCenter onOpenSession={(id) => opened.push(id)} onOpenUsage={(id) => openedUsage.push(id)} />
     </header>
     <p style={{ padding: "var(--yc-space-6) var(--yc-gutter)" }}>Conversation workspace</p>
-    <ToastLayer sessionID={undefined} onOpenSession={(id) => opened.push(id)} />
+    <ToastLayer sessionID="ses_alpha" onOpenSession={(id) => opened.push(id)} />
   </main>
 </RemoteProvider>, root)

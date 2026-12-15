@@ -725,6 +725,54 @@ async fn update_migrates_verified_legacy_install_and_restarts_from_new_directory
     assert!(install.log().contains("ycoding service restart\n"));
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn update_same_version_warns_instead_of_registering_an_unverified_host() {
+    let install = Install::new("0.2.2");
+    let chrome = install
+        .root
+        .join("home/Library/Application Support/Google/Chrome");
+    std::fs::create_dir_all(&chrome).unwrap();
+    write_executable(
+        &install.dir().join("ycoding-chrome-host"),
+        "#!/bin/sh\nexit 17\n",
+    );
+    let before = install.snapshot();
+    let output = install.update(&["--version", "0.2.2"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("Cannot verify ycoding-chrome-host"));
+    assert!(!chrome.join("NativeMessagingHosts").exists());
+    assert!(install.requests().is_empty());
+    assert_eq!(install.snapshot(), before);
+    assert_eq!(install.log(), "");
+}
+
+#[test]
+fn update_same_version_repairs_missing_chrome_registration_without_reinstalling() {
+    if !pinned_signing() {
+        return;
+    }
+    let install = Install::new("0.2.2");
+    install.releases(&[("v0.2.2", false, false)]);
+    let host = install.dir().join("ycoding-chrome-host");
+    std::fs::copy("/usr/bin/true", &host).unwrap();
+    sign("chrome-host", &host);
+    let chrome = install
+        .root
+        .join("home/Library/Application Support/Google/Chrome");
+    std::fs::create_dir_all(&chrome).unwrap();
+    let before = install.snapshot();
+    let output = install.update(&[]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let manifest = chrome.join("NativeMessagingHosts/com.ycoding.extension.json");
+    assert!(manifest.is_file(), "{}", text(&output.stderr));
+    let registration: Value = serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+    assert_eq!(registration["path"], json!(host));
+    assert_eq!(install.requests(), [RELEASE_LIST]);
+    assert_eq!(install.snapshot(), before);
+    assert_eq!(install.log(), "");
+}
+
 #[test]
 fn update_without_version_never_reinstalls_or_downgrades() {
     let install = Install::new("0.15.2");

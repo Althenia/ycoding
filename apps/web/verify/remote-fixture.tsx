@@ -1681,7 +1681,9 @@ function createFixtureStore(): Fixture {
     }
     if (operation === "session.review.decide") {
       if (accountParams.get("reviewDecide") === "unknown") return { status: "unknown", error: { code: "outcome_unknown", message: "Synthetic unknown review outcome" } }
-      if (accountParams.get("reviewDecide") === "failed") return { status: "failed", error: { code: "invalid_message", message: "Decision was not accepted" } }
+      const mode = accountParams.get("reviewDecide")
+      if (mode === "failed" || (mode === "fail-twice" && (operationCounts.get(operation) ?? 0) <= 2))
+        return { status: "failed", error: { code: "invalid_message", message: "Decision was not accepted" } }
       reviewItems = reviewItems.filter((item) => item.itemID !== input?.itemID)
       return { status: "ok", value: null }
     }

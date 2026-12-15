@@ -1026,9 +1026,9 @@ pub(crate) fn row(width: usize, cells: Vec<(usize, String, ContentStyle)>) -> Li
 
 const CHROME_CONNECTION: [&str; 4] = [
     "In chrome://extensions, turn on Developer mode and use Load unpacked to select ycoding-chrome-extension beside ycoding. Reload the extension after an update if it still shows the old popup.",
-    "Open the YCoding Interaction popup and choose Connect once. The extension finds YCoding automatically and pairs this Chrome profile.",
-    "Chrome reconnects on its own after that. Use Forget this profile in the popup to disconnect it.",
-    "Connecting needs the signed macOS package with YCoding listening on 127.0.0.1. Session control and site access require separate approval.",
+    "Open the YCoding Interaction popup and review the scope before Connect. It pairs this Chrome profile automatically and allows routine control of new background tabs. Including this tab is optional.",
+    "Chrome reconnects on its own. Use Revoke routine access to return to per-tab approval, or Forget this profile to disconnect it. Previously paired profiles must opt in.",
+    "Connecting needs the signed macOS package with YCoding listening on 127.0.0.1. For a missing native host, a same-version ycoding update repairs registration. Site permissions and irreversible-action confirmation still apply.",
 ];
 
 pub(crate) fn chrome_panel(scroll: usize, size: (usize, usize)) -> Panel {

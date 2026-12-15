@@ -3,6 +3,7 @@
 set -eu
 
 repository="Althenia/ycoding"
+signer=f1e7c84dcbf980e9bfd3aa046f56111796a7d363
 install_dir="$HOME/.ycoding/bin"
 legacy_install_dir="$HOME/.local/bin"
 receipt="$install_dir/.ycoding-native-release"
@@ -232,12 +233,10 @@ report_progress() {
   fi
 }
 
-command -v curl >/dev/null 2>&1 || fail "curl is required"
-command -v tar >/dev/null 2>&1 || fail "tar is required"
-
 replace_bun=${YCODING_REPLACE_BUN:-}
 check=false
 cli_only=false
+repair_chrome_host=false
 pinned=false
 # An unknown argument fails rather than being ignored, because silently accepting
 # a misspelled flag would install less than the user asked for.
@@ -246,6 +245,7 @@ while [ "$#" -gt 0 ]; do
     --replace-bun) replace_bun=1 ;;
     --check) check=true ;;
     --cli-only) cli_only=true ;;
+    --repair-chrome-host) repair_chrome_host=true ;;
     *) fail "Unknown argument: $1" ;;
   esac
   shift
@@ -290,43 +290,82 @@ reject_downgrade() {
   ' || fail "Refusing to downgrade verified ycoding $1 to $version"
 }
 
+verify_chrome_host_signature() {
+  /usr/bin/codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"$signer\"" "$1"
+}
+
+json_host_path() {
+  case "$1" in /*) ;; *) return 1 ;; esac
+  [ "$(printf '%s' "$1" | LC_ALL=C tr -d '[:cntrl:]')" = "$1" ] || return 1
+  printf '%s\n' "$1" | sed 's/["\\]/\\&/g'
+}
+
 # Chrome reads a native messaging host only from a manifest it already knows about.
 # Register the host for every browser profile directory that already exists, and
 # never create one for a browser that is not installed.
 register_chrome_host() {
+  registration_status=0
+  host_path=$(json_host_path "$1") || { printf 'ycoding installer: Warning: invalid Chrome host path\n' >&2; return 1; }
   if [ "$operating_system" = darwin ]; then
-    register_chrome_host_profile "$HOME/Library/Application Support/Google/Chrome" "$1"
-    register_chrome_host_profile "$HOME/Library/Application Support/Chromium" "$1"
+    if [ -L "$HOME/Library" ] || [ -L "$HOME/Library/Application Support" ]; then
+      printf 'ycoding installer: Warning: cannot register Chrome host through a linked support directory\n' >&2
+      return 1
+    fi
+    register_chrome_host_profile "$HOME/Library/Application Support/Google/Chrome" "$1" || registration_status=1
+    register_chrome_host_profile "$HOME/Library/Application Support/Chromium" "$1" || registration_status=1
   else
-    register_chrome_host_profile "${XDG_CONFIG_HOME:-$HOME/.config}/google-chrome" "$1"
-    register_chrome_host_profile "${XDG_CONFIG_HOME:-$HOME/.config}/chromium" "$1"
+    register_chrome_host_profile "${XDG_CONFIG_HOME:-$HOME/.config}/google-chrome" "$1" || registration_status=1
+    register_chrome_host_profile "${XDG_CONFIG_HOME:-$HOME/.config}/chromium" "$1" || registration_status=1
   fi
+  return "$registration_status"
 }
 
 register_chrome_host_profile() {
-  [ -d "$1" ] || return 0
+  [ -e "$1" ] || [ -L "$1" ] || return 0
   directory="$1/NativeMessagingHosts"
   host_manifest="$directory/com.ycoding.extension.json"
-  if [ -L "$1" ] || [ -L "$directory" ] || [ -L "$host_manifest" ] ||
+  if [ ! -d "$1" ] || [ ! -O "$1" ] || [ -L "$1" ] || [ -L "${1%/*}" ] ||
+    [ -L "$directory" ] || { [ -e "$directory" ] && [ ! -O "$directory" ]; } || [ -L "$host_manifest" ] ||
     { [ -e "$host_manifest" ] && { [ ! -f "$host_manifest" ] || [ ! -O "$host_manifest" ]; }; } ||
-    { [ "$pinned" = true ] && [ -f "$host_manifest" ] && ! grep -Fq "\"path\": \"$2\"" "$host_manifest"; } ||
-    ! mkdir -p "$directory" || ! manifest=$(mktemp "$directory/.com.ycoding.extension.XXXXXX"); then
+    { [ "$pinned" = true ] && [ -f "$host_manifest" ] && ! grep -Fq "\"path\": \"$host_path\"" "$host_manifest"; }; then
     printf 'ycoding installer: Warning: failed to prepare %s\n' "$host_manifest" >&2
-    return 0
+    return 1
   fi
-  if ! printf '%s\n' "{
+  registration="{
   \"name\": \"com.ycoding.extension\",
   \"description\": \"Discovers YCoding and pairs a Chrome profile on Connect\",
-  \"path\": \"$2\",
+  \"path\": \"$host_path\",
   \"type\": \"stdio\",
   \"allowed_origins\": [\"chrome-extension://gdhiogddidamidlaagllklagfnghpjmn/\"]
-}" >"$manifest" || ! mv -f "$manifest" "$host_manifest"; then
-    rm -f "$manifest"
-    printf 'ycoding installer: Warning: failed to register %s\n' "$host_manifest" >&2
+}"
+  if [ "$repair_chrome_host" = true ] && [ -f "$host_manifest" ]; then
+    if [ "$(/usr/bin/plutil -extract name raw -expect string -o - "$host_manifest")" = com.ycoding.extension ] &&
+      [ "$(/usr/bin/plutil -extract path raw -expect string -o - "$host_manifest")" = "$2" ] &&
+      [ "$(/usr/bin/plutil -extract type raw -expect string -o - "$host_manifest")" = stdio ] &&
+      [ "$(/usr/bin/plutil -extract allowed_origins raw -expect array -o - "$host_manifest")" = 1 ] &&
+      [ "$(/usr/bin/plutil -extract allowed_origins.0 raw -expect string -o - "$host_manifest")" = chrome-extension://gdhiogddidamidlaagllklagfnghpjmn/ ]; then
+      return 0
+    fi
+    printf 'ycoding installer: Warning: leaving a different registration at %s\n' "$host_manifest" >&2
+    return 1
   fi
+  if ! mkdir -p "$directory" || ! manifest=$(mktemp "$directory/.com.ycoding.extension.XXXXXX"); then
+    printf 'ycoding installer: Warning: failed to prepare %s\n' "$host_manifest" >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$registration" >"$manifest" ||
+    { [ "$repair_chrome_host" = true ] && ! link "$manifest" "$host_manifest"; } ||
+    { [ "$repair_chrome_host" = false ] && ! mv -f "$manifest" "$host_manifest"; }; then
+    printf 'ycoding installer: Warning: failed to register %s\n' "$host_manifest" >&2
+    rm -f "$manifest"
+    return 1
+  fi
+  if [ "$repair_chrome_host" = true ]; then rm -f "$manifest"; fi
 }
 
 unregister_chrome_host() {
+  host_path=$(json_host_path "$install_dir/ycoding-chrome-host") || return 1
+  legacy_host_path=$(json_host_path "$legacy_install_dir/ycoding-chrome-host") || return 1
   if [ "$operating_system" = darwin ]; then
     unregister_chrome_host_profile "$HOME/Library/Application Support/Google/Chrome"
     unregister_chrome_host_profile "$HOME/Library/Application Support/Chromium"
@@ -339,8 +378,8 @@ unregister_chrome_host() {
 unregister_chrome_host_profile() {
   host_manifest="$1/NativeMessagingHosts/com.ycoding.extension.json"
   [ -f "$host_manifest" ] && [ ! -L "$host_manifest" ] && [ -O "$host_manifest" ] || return 0
-  if grep -Fq "\"path\": \"$install_dir/ycoding-chrome-host\"" "$host_manifest" ||
-    grep -Fq "\"path\": \"$legacy_install_dir/ycoding-chrome-host\"" "$host_manifest"; then
+  if grep -Fq "\"path\": \"$host_path\"" "$host_manifest" ||
+    grep -Fq "\"path\": \"$legacy_host_path\"" "$host_manifest"; then
     rm -f "$host_manifest" || printf 'ycoding installer: Warning: failed to remove %s\n' "$host_manifest" >&2
   fi
 }
@@ -472,6 +511,24 @@ stable_rust_version() {
     }
   ' "$1"
 }
+
+if [ "$repair_chrome_host" = true ]; then
+  [ "$check" = false ] && [ "$cli_only" = false ] && [ "$pinned" = false ] && [ -z "$replace_bun" ] ||
+    fail "Use --repair-chrome-host alone"
+  [ "$(uname -s)" = Darwin ] || fail "Chrome host repair requires macOS"
+  operating_system=darwin
+  [ ! -L "$HOME/.ycoding" ] && installed_native_in "$install_dir" || fail "Cannot verify the installed YCoding release"
+  if ! layout_at_least "$installed_version" 15; then exit 0; fi
+  host="$install_dir/ycoding-chrome-host"
+  [ -f "$host" ] && [ ! -L "$host" ] && [ -O "$host" ] && [ -x "$host" ] && [ -s "$host" ] &&
+    verify_chrome_host_signature "$host" ||
+    fail "Cannot verify ycoding-chrome-host; rerun the current YCoding installer"
+  register_chrome_host "$host" || fail "Could not repair Chrome host registration"
+  exit 0
+fi
+
+command -v curl >/dev/null 2>&1 || fail "curl is required"
+command -v tar >/dev/null 2>&1 || fail "tar is required"
 
 version=${YCODING_VERSION:-}
 if [ -z "$version" ]; then
@@ -747,7 +804,6 @@ if [ "$app_required" = true ]; then
     fail "Computer helper app has an invalid icon reference"
   if [ "$interaction_layout" = true ]; then
     report_progress 82 signatures
-    signer=f1e7c84dcbf980e9bfd3aa046f56111796a7d363
     /usr/bin/codesign --verify --strict -R "=identifier \"app.ycoding.cli\" and certificate leaf = H\"$signer\"" "$binary_file" ||
       fail "YCoding executable signature verification failed"
     if [ "$runtime_required" = true ]; then
@@ -757,7 +813,7 @@ if [ "$app_required" = true ]; then
       [ "$runtime_version" = "ycoding-runtime $version" ] || fail "The ycoding-runtime version does not match $version"
     fi
     if [ "$chrome_host_required" = true ]; then
-      /usr/bin/codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"$signer\"" "$chrome_host_file" ||
+      verify_chrome_host_signature "$chrome_host_file" ||
         fail "ycoding-chrome-host signature verification failed"
     fi
     /usr/bin/codesign --verify --deep --strict -R "=identifier \"$bundle_id\" and certificate leaf = H\"$signer\"" "$app" ||
@@ -866,7 +922,7 @@ if [ "$pinned" = true ]; then
 fi
 if [ "$pinned" = true ] || [ -n "$desktop_asset" ]; then
   if [ -f "$install_dir/ycoding-chrome-host" ]; then
-    /usr/bin/codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"$signer\"" "$install_dir/ycoding-chrome-host" ||
+    verify_chrome_host_signature "$install_dir/ycoding-chrome-host" ||
       fail "Cannot replace an unverified Chrome host"
   fi
   if [ -e "$install_dir/$app_name" ]; then
@@ -1065,7 +1121,7 @@ if [ -n "$computer_use_backup" ]; then rm -rf "$computer_use_backup"; fi
 if [ -n "$legacy_helper_backup" ]; then rm -f "$legacy_helper_backup"; fi
 if [ -n "$extension_backup" ]; then rm -rf "$extension_backup"; fi
 if [ "$chrome_host_required" = true ]; then
-  register_chrome_host "$install_dir/ycoding-chrome-host"
+  register_chrome_host "$install_dir/ycoding-chrome-host" || :
 else
   unregister_chrome_host
 fi

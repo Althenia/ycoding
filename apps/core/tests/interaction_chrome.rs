@@ -93,21 +93,20 @@ async fn enrolled_extension_is_confined_to_the_consented_lease_and_pauses_on_foc
     let candidate = next(&receive, "pending").await["input"].clone();
     let inventory = next(&receive, "request").await;
     assert_eq!(inventory["op"], "inventory");
+    assert_eq!(candidate["routineAllowed"], Value::Null);
     let target = "10000000-0000-4000-8000-000000000001";
     let lease = "10000000-0000-4000-8000-000000000002";
+    let approved = json!({"type":"approved","proof":{"candidateID":candidate["candidateID"],"sessionID":"ses_chrome","targetID":target,"authorization":"native-fixture-proof"}}).to_string();
+    let consent = channel.receive(&approved);
+    let mut consent = std::pin::pin!(consent);
+    assert!(futures_util::poll!(&mut consent).is_pending());
+    assert!(receive.try_recv().is_err());
     channel.receive(&json!({"type":"result","id":inventory["id"],"result":[{"kind":"chrome-tab","id":target,"label":"Fixture","origin":"https://example.test","pathname":"/safe"}]}).to_string()).await;
-    ycoding_core::exec::yield_now().await;
-    let approved = json!({"type":"approved","proof":{"candidateID":candidate["candidateID"],"sessionID":"ses_chrome","targetID":target,"authorization":"native-fixture-proof"}});
-    let consent = ycoding_core::exec::spawn({
-        let channel = channel.clone();
-        async move {
-            channel.receive(&approved.to_string()).await;
-        }
-    });
-    let attach = next(&receive, "request").await;
-    assert_eq!(attach["op"], "attach");
-    channel.receive(&json!({"type":"result","id":attach["id"],"result":{"leaseID":lease,"sessionID":"ses_chrome","targetID":target,"pathname":"/safe","epoch":1,"revision":1}}).to_string()).await;
-    consent.await.unwrap();
+    futures_util::future::join(consent, async {
+        let attach = next(&receive, "request").await;
+        assert_eq!(attach["op"], "attach");
+        channel.receive(&json!({"type":"result","id":attach["id"],"result":{"leaseID":lease,"sessionID":"ses_chrome","targetID":target,"pathname":"/safe","epoch":1,"revision":1}}).to_string()).await;
+    }).await;
     assert_eq!(authority.status("ses_chrome")["state"], "active");
     let observing = ycoding_core::exec::spawn({
         let authority = authority.clone();
@@ -180,6 +179,25 @@ async fn enrolled_extension_is_confined_to_the_consented_lease_and_pauses_on_foc
         .receive(&json!({"type":"resumed","leaseID":lease,"epoch":1}).to_string())
         .await;
     assert_eq!(authority.status("ses_chrome")["state"], "active");
+    let stopped = authority
+        .request("ses_cancel", json!({"platform":"chrome"}))
+        .unwrap();
+    let candidate = next(&receive, "pending").await["input"].clone();
+    let inventory = next(&receive, "request").await;
+    assert_eq!(inventory["op"], "inventory");
+    let approved = json!({"type":"approved","proof":{"candidateID":candidate["candidateID"],"sessionID":"ses_cancel","targetID":target,"authorization":"native-fixture-proof"}}).to_string();
+    let mut consent = std::pin::pin!(channel.receive(&approved));
+    assert!(futures_util::poll!(&mut consent).is_pending());
+    assert!(authority.stop("ses_cancel", stopped["generation"].as_str().unwrap()));
+    channel.receive(&json!({"type":"result","id":inventory["id"],"result":[{"kind":"chrome-tab","id":target,"label":"Fixture","origin":"https://example.test","pathname":"/safe"}]}).to_string()).await;
+    ycoding_core::exec::timeout(Duration::from_secs(2), consent)
+        .await
+        .unwrap();
+    assert_eq!(authority.status("ses_cancel")["state"], "stopped");
+    while let Ok(raw) = receive.try_recv() {
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        assert_ne!(frame["op"], "attach");
+    }
     channel.disconnect();
     assert_eq!(authority.status("ses_chrome")["state"], "stopped");
     assert_eq!(closed.load(Ordering::SeqCst), 1008);
