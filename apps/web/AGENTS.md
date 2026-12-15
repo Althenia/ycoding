@@ -98,3 +98,9 @@ The production service worker (`src/service-worker.ts`, built to `sw.js`) carrie
 ## Fatal records
 
 `src/boot.tsx` and `src/lib/crash.ts` record a failed start (`boot`) or an unhandled root render failure (`root_render`) as a bounded, fixed-field entry under `localStorage["ycoding.crash"]`, once per page load, and rethrow the original error. Never store an error message, stack, URL, route or payload there, and never record an error an inner boundary handled. Run `bun test src/boot.test.tsx`; the record's contract is in [Crash records](../../docs/runtime.md#crash-records).
+
+## Composer discovery
+
+`store.loadCatalog` starts two `catalog.get` reads per Session or workspace: `commandsOnly: true` in the input and an ordinary full read. A scoped command result updates slash and palette options without enabling agent, model or skill controls. The full result supersedes it. A replacement Session source invalidates both lanes; never let a late reply repopulate that target. Retry refreshes discovery only, not the draft. Keep local actions independent of both reads and keep template execution on the runtime.
+
+Run `bun test --cwd apps/web ./src/remote/ui/composer-logic.test.ts ./src/remote/ui/composer-action.test.ts ./src/remote/ui/conversation-folio.test.tsx ./src/remote/recovery.test.ts ./test/remote-session-send.test.ts ./test/remote-data.test.ts ./verify/remote-catalog-recovery.integration.test.ts`. With the configured browser, run `bun test --cwd apps/web verify/model-replay.integration.test.ts -t 'instant slash'`.

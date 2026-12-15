@@ -133,12 +133,16 @@ pub struct State {
     pub usage_clear_confirm: Option<crate::usage::GuidanceClear>,
     pub usage_clear_pending: bool,
     pub usage: Read<AtRevision<crate::usage::Report>>,
+    pub model_changes: std::collections::BTreeMap<String, ModelChange>,
+    pub retry_send: Option<String>,
     pub models: Read<AtRevision<ModelCatalog>>,
     pub model_catalog_epoch: u64,
     pub recent_models: Option<AtRevision<Vec<(u64, ModelChoice)>>>,
     pub opened_directory: Option<AtRevision<Directory>>,
     pub send: Option<SendResult>,
     pub notice: Option<String>,
+    pub composer_source: Option<ModelSource>,
+    pub composer_generation: u64,
     pub composer: Read<AtRevision<crate::slash::ComposerCatalog>>,
     pub composer_files: Option<FileSearch>,
     pub session_action: SessionAction,
@@ -1348,6 +1352,13 @@ pub struct Directory {
     pub name: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelChange {
+    pub revision: u64,
+    pub choice: ModelChoice,
+    pub failure: Option<crate::workspace::WorkspaceError>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ModelSource {
     Session(String),
@@ -1950,6 +1961,7 @@ pub enum Intent {
         revision: u64,
         source: ModelSource,
     },
+    RetrySend(String),
     ReadComposer {
         revision: u64,
         source: ModelSource,

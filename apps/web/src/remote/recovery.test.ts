@@ -561,6 +561,7 @@ describe("selected Session recovery", () => {
     let promptID: string | undefined
     const prompts: { readonly peer: BinarySocket; readonly id: unknown }[] = []
     const catalogs: BinarySocket[] = []
+    const commandPeers: BinarySocket[] = []
     const f = storeTracksFixture({
       respond: (request, dispatch, peer) => {
         first ??= peer
@@ -570,7 +571,8 @@ describe("selected Session recovery", () => {
           return true
         }
         if (request.operation === "catalog.get") {
-          catalogs.push(peer)
+          if (request.input?.commandsOnly === true) commandPeers.push(peer)
+          else catalogs.push(peer)
           if (peer !== first)
             peer.result(dispatch, { data: { agents: [{ id: "build", name: "Build", mode: "primary", hidden: false }], models: [], commands: [], skills: [], references: [], resources: [] } })
           return true
@@ -591,6 +593,7 @@ describe("selected Session recovery", () => {
       await f.advance(10)
       expect(prompts).toHaveLength(1)
       expect(catalogs).toHaveLength(1)
+      expect(commandPeers).toEqual(catalogs)
       promptID = f.store.state().mutations.find((mutation) => mutation.kind === "prompt")?.id
       expect(promptID).toBeDefined()
 
@@ -608,6 +611,7 @@ describe("selected Session recovery", () => {
 
       expect(catalogs).toHaveLength(2)
       expect(catalogs[1]).toBe(f.sockets[1])
+      expect(commandPeers).toEqual(catalogs)
       expect(f.store.state().catalogs["session:ses_a"]).toMatchObject({ status: "ready" })
       expect(prompts.length).toBeGreaterThanOrEqual(1)
       expect(prompts.every((prompt) => prompt.id === promptID)).toBe(true)
@@ -731,17 +735,22 @@ describe("transcript presentation", () => {
   })
 })
 
-test("instant slash replaces a delayed catalog on a same-Session source change", async () => {
+test.each(["source", "location"])("instant slash replaces a delayed catalog on a same-Session %s change", async change => {
+  let directory = "/work"
   let epoch = fixtureSourceEpoch
+  const full: Array<(name: string) => void> = []
   const replies: Array<(name: string) => void> = []
   const f = storeTracksFixture({ respond(request, dispatch, peer) {
     if (request.sessionID !== "ses_a") return false
     if (request.operation === "session.snapshot") {
-      peer.result(dispatch, snapshot("ses_a", [], 1, epoch))
+      const head = snapshot("ses_a", [], 1, epoch)
+      head.data.session.location.directory = directory
+      peer.result(dispatch, head)
       return true
     }
     if (request.operation !== "catalog.get") return false
-    replies.push(name => peer.result(dispatch, { data: { commands: [{ name }], models: [], skills: [], agents: [], resources: [], references: [] } }))
+    const lane = request.input?.commandsOnly === true ? replies : full
+    lane.push(name => peer.result(dispatch, { data: { commands: [{ name }], models: [], skills: [], agents: [], resources: [], references: [] } }))
     return true
   } })
   try {
@@ -750,15 +759,24 @@ test("instant slash replaces a delayed catalog on a same-Session source change",
     void f.store.loadCatalog({ sessionID: "ses_a" })
     await f.advance(10)
     expect(replies).toHaveLength(1)
-    epoch = "epoch_new"
+    expect(full).toHaveLength(1)
+    if (change === "location") directory = "/work-other"
+    else epoch = "epoch_new"
     await f.store.reloadMessages()
     await f.advance(10)
     expect(f.store.state().view?.sourceEpoch).toBe(epoch)
+    expect(f.store.state().selectedSessionInfo?.directory).toBe(directory)
     expect(replies).toHaveLength(2)
+    expect(full).toHaveLength(2)
     replies[1]!("dev:new")
     await f.advance(10)
+    expect(f.store.state().catalogs["session:ses_a"]).toMatchObject({ status: "loading", commandStatus: "ready", commands: [{ name: "dev:new" }] })
     replies[0]!("dev:old")
+    full[0]!("dev:stale")
     await f.advance(10)
     expect(f.store.state().catalogs["session:ses_a"]?.commands).toEqual([{ name: "dev:new" }])
+    full[1]!("dev:new")
+    await f.advance(10)
+    expect(f.store.state().catalogs["session:ses_a"]).toMatchObject({ status: "ready", commands: [{ name: "dev:new" }] })
   } finally { f.cleanup() }
 })

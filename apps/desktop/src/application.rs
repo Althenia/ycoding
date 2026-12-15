@@ -191,11 +191,55 @@ impl Application for DesktopApplication {
     }
 
     fn submit(&self, intent: Intent) -> Result<(), &'static str> {
-        lock(&self.commands)
-            .as_ref()
-            .ok_or("Desktop is closing.")?
-            .try_send(intent)
-            .map_err(|_| "Desktop could not accept the action. Try again.")
+        let commands = lock(&self.commands);
+        let commands = commands.as_ref().ok_or("Desktop is closing.")?;
+        let rejected = "Desktop could not accept the action. Try again.";
+        match &intent {
+            Intent::SwitchModel {
+                revision,
+                session_id,
+                choice,
+            } => {
+                let mut state = lock(&self.snapshot);
+                if state.connection.revision() != Some(*revision)
+                    || state.chat.selected_session.as_ref() != Some(session_id)
+                    || state
+                        .model_changes
+                        .get(session_id)
+                        .is_some_and(|change| change.failure.is_none())
+                {
+                    return Err(
+                        "Check the selected Session and wait for the current model change.",
+                    );
+                }
+                let entry = (
+                    session_id.clone(),
+                    ui::ModelChange {
+                        revision: *revision,
+                        choice: choice.clone(),
+                        failure: None,
+                    },
+                );
+                commands.try_send(intent).map_err(|_| rejected)?;
+                self.snapshot
+                    .edit(&mut state)
+                    .model_changes
+                    .insert(entry.0, entry.1);
+            }
+            Intent::Send(draft) => {
+                let mut state = lock(&self.snapshot);
+                let result = ui::SendResult {
+                    revision: draft.revision,
+                    attempt: draft.attempt,
+                    ids: draft.ids.clone(),
+                    outcome: ui::SendOutcome::Pending,
+                };
+                commands.try_send(intent).map_err(|_| rejected)?;
+                self.snapshot.edit(&mut state).send = Some(result);
+            }
+            _ => commands.try_send(intent).map_err(|_| rejected)?,
+        }
+        Ok(())
     }
 
     fn snapshot(&self) -> Arc<ui::State> {
@@ -279,6 +323,7 @@ fn update(snapshot: &Snapshot, update: impl FnOnce(&mut ui::State)) {
 }
 
 struct OutboxEntry {
+    held: bool,
     draft: ui::Draft,
     progress: workspace::DraftProgress,
     in_flight: Option<u64>,
@@ -2422,69 +2467,40 @@ async fn window_loop(
                         });
                     }
                     Intent::Answer(answer) => {
-                        let child = matches!(answer.decision, ui::Decision::ChildQuestion { .. });
                         let review = matches!(answer.decision, ui::Decision::Review(_));
-                        if child || review {
-                            view.child_answer_attempt = view.child_answer_attempt.wrapping_add(1);
-                        }
+                        view.child_answer_attempt = view.child_answer_attempt.wrapping_add(1);
                         let attempt = view.child_answer_attempt;
-                        if view.selected.as_deref() != Some(answer.selected_session_id.as_str())
-                            || workspace.revision() != Some(answer.revision)
-                        {
-                            let error = WorkspaceError::NotSent(
-                                "The selected Session or connection changed.",
-                            );
-                            if review || child {
-                                let result = ui::ChildAnswerResult {
-                                    attempt,
-                                    revision: answer.revision,
-                                    selected_session_id: answer.selected_session_id,
-                                    owner_session_id: answer.owner_session_id,
-                                    request_id: answer.request_id,
-                                    outcome: Err(error),
-                                };
-                                update(&snapshot, |state| {
-                                    if review {
-                                        state.review_answer_result = Some(result);
-                                    } else {
-                                        state.chat.child_answer_result = Some(result);
-                                    }
-                                });
-                            } else {
-                                update(&snapshot, |state| state.notice = Some(error.to_string()));
-                            }
-                            continue;
-                        }
-                        let selected_session_id = answer.selected_session_id;
+                        let current = view.selected.as_ref() == Some(&answer.selected_session_id)
+                            && workspace.revision() == Some(answer.revision);
                         let workspace = workspace.clone();
                         jobs.spawn(async move {
-                            let request = PendingAnswer {
-                                revision: answer.revision,
-                                selected_session_id: selected_session_id.clone(),
-                                owner_session_id: answer.owner_session_id.clone(),
-                                request_id: answer.request_id.clone(),
-                                decision: answer.decision,
-                            };
-                            let outcome = workspace.answer(request).await;
-                            if child || review {
-                                let result = ui::ChildAnswerResult {
-                                    attempt,
-                                    revision: answer.revision,
-                                    selected_session_id,
-                                    owner_session_id: answer.owner_session_id,
-                                    request_id: answer.request_id,
-                                    outcome,
-                                };
-                                if child {
-                                    Job::ChildAnswer(result)
-                                } else {
-                                    Job::ReviewAnswer(result)
-                                }
+                            let outcome = if current {
+                                workspace
+                                    .answer(PendingAnswer {
+                                        revision: answer.revision,
+                                        selected_session_id: answer.selected_session_id.clone(),
+                                        owner_session_id: answer.owner_session_id.clone(),
+                                        request_id: answer.request_id.clone(),
+                                        decision: answer.decision,
+                                    })
+                                    .await
                             } else {
-                                Job::Mutation {
-                                    revision: answer.revision,
-                                    outcome,
-                                }
+                                Err(WorkspaceError::NotSent(
+                                    "The selected Session or connection changed.",
+                                ))
+                            };
+                            let result = ui::ChildAnswerResult {
+                                attempt,
+                                revision: answer.revision,
+                                selected_session_id: answer.selected_session_id,
+                                owner_session_id: answer.owner_session_id,
+                                request_id: answer.request_id,
+                                outcome,
+                            };
+                            if review {
+                                Job::ReviewAnswer(result)
+                            } else {
+                                Job::ChildAnswer(result)
                             }
                         });
                     }
@@ -2526,14 +2542,30 @@ async fn window_loop(
                         }
                         view.composer_request = view.composer_request.wrapping_add(1);
                         let token = view.composer_request;
-                        update(&snapshot, |state| state.composer = ui::Read::Loading);
+                        update(&snapshot, |state| {
+                            state.composer_source = Some(source.clone());
+                            state.composer_generation = token;
+                            state.composer = ui::Read::Loading;
+                        });
+                        let partial = snapshot.clone();
                         let workspace = workspace.clone();
                         jobs.spawn(async move {
                             Job::Composer {
                                 token,
                                 revision,
                                 outcome: workspace
-                                    .composer_catalog(revision, native_source(source))
+                                    .discover_composer(revision, native_source(source), |catalog| {
+                                        let mut state = lock(&partial);
+                                        if state.composer_generation == token
+                                            && state.connection.revision() == Some(revision)
+                                        {
+                                            partial.edit(&mut state).composer =
+                                                ui::Read::Ready(ui::AtRevision {
+                                                    revision,
+                                                    value: catalog.clone(),
+                                                });
+                                        }
+                                    })
                                     .await,
                             }
                         });
@@ -2728,6 +2760,18 @@ async fn window_loop(
                             Job::Opened { revision, outcome }
                         });
                     }
+                    Intent::RetrySend(id) => {
+                        let current = lock(&snapshot).retry_send.as_ref() == Some(&id);
+                        if current
+                            && let Some(entry) = view
+                                .outbox
+                                .iter_mut()
+                                .find(|e| e.draft.ids.message_id == id && e.held)
+                        {
+                            entry.held = false;
+                            sync_chat_outbox(&view, &snapshot);
+                        }
+                    }
                     Intent::Send(mut draft) => {
                         if draft.text.trim().is_empty()
                             || view
@@ -2753,6 +2797,37 @@ async fn window_loop(
                         let mut progress = workspace::DraftProgress::default();
                         {
                             let state = lock(&snapshot);
+                            let source = match &draft.target {
+                                ui::DraftTarget::Existing => {
+                                    ui::ModelSource::Session(draft.ids.session_id.clone())
+                                }
+                                ui::DraftTarget::New { directory, .. } => {
+                                    ui::ModelSource::Directory(directory.clone())
+                                }
+                            };
+                            if let Some(catalog) = crate::view::scoped_catalog(&state, &source, "")
+                                && !catalog.commands_loading
+                                && catalog.command_error.is_none()
+                            {
+                                let expanded =
+                                    crate::paste::Expanded::new(&draft.text, &draft.pastes);
+                                if crate::slash::command_candidate(&expanded.text) {
+                                    let names: Vec<_> = catalog
+                                        .commands
+                                        .iter()
+                                        .map(|row| row.name.as_str())
+                                        .collect();
+                                    if let crate::slash::SlashAction::Backend { name, .. } =
+                                        crate::slash::composer_slash(&expanded.text, &names)
+                                    {
+                                        progress.listed_command = Some((
+                                            catalog.directory.clone(),
+                                            catalog.workspace.clone(),
+                                            name,
+                                        ));
+                                    }
+                                }
+                            }
                             progress.editor = state
                                 .editor_context
                                 .as_ref()
@@ -2767,6 +2842,7 @@ async fn window_loop(
                         });
                         set_send(&snapshot, &draft, ui::SendOutcome::Pending);
                         view.outbox.push(OutboxEntry {
+                            held: false,
                             draft,
                             progress,
                             in_flight: None,
@@ -3382,9 +3458,30 @@ async fn window_loop(
                     session_id,
                     outcome,
                 })) => {
-                    if let Err(error) = outcome {
-                        update(&snapshot, |state| state.notice = Some(error.to_string()));
-                    }
+                    update(&snapshot, |state| {
+                        if let Some(change) =
+                            state.model_changes.get_mut(&session_id).filter(|change| {
+                                change.revision == revision && change.failure.is_none()
+                            })
+                        {
+                            if state.connection.revision() != Some(revision) {
+                                change.failure = Some(WorkspaceError::NotConfirmed(
+                                    "The connection changed during model selection.",
+                                ));
+                            } else if let Err(error) = outcome {
+                                change.failure = Some(error);
+                            } else {
+                                if let ui::Read::Ready(models) = &mut state.models
+                                    && models.revision == revision
+                                    && models.value.source
+                                        == ui::ModelSource::Session(session_id.clone())
+                                {
+                                    models.value.current = Some(change.choice.clone());
+                                }
+                                state.model_changes.remove(&session_id);
+                            }
+                        }
+                    });
                     if workspace.revision() == Some(revision)
                         && view.selected.as_deref() == Some(session_id.as_str())
                     {
@@ -4196,7 +4293,22 @@ async fn window_loop(
                                     ..Reads::default()
                                 });
                             }
-                            Err(WorkspaceError::NotConfirmed(_)) => {
+                            Err(error @ WorkspaceError::NotSent(_))
+                                if !workspace.meeting_window =>
+                            {
+                                entry.held = true;
+                                set_send(
+                                    &snapshot,
+                                    &draft,
+                                    ui::SendOutcome::Unconfirmed(error.to_string()),
+                                );
+                            }
+                            Err(error @ WorkspaceError::NotConfirmed(_)) => {
+                                set_send(
+                                    &snapshot,
+                                    &draft,
+                                    ui::SendOutcome::Unconfirmed(error.to_string()),
+                                );
                                 entry.retry_at = workspace
                                     .revision()
                                     .map(|_| Instant::now() + retry_delay(entry.attempts));
@@ -5571,7 +5683,12 @@ fn start_models(
     revision: u64,
     source: ui::ModelSource,
 ) {
-    update(snapshot, |state| state.models = ui::Read::Loading);
+    update(snapshot, |state| {
+        if !matches!(&state.models,ui::Read::Ready(c) if c.revision==revision && c.value.source==source)
+        {
+            state.models = ui::Read::Loading;
+        }
+    });
     let workspace = workspace.clone();
     jobs.spawn(async move {
         let request = match &source {
@@ -5776,6 +5893,15 @@ fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
         state.remote_pending = None;
         state.usage_clear_confirm = None;
         state.usage_clear_pending = false;
+        for change in state
+            .model_changes
+            .values_mut()
+            .filter(|change| change.failure.is_none())
+        {
+            change.failure = Some(WorkspaceError::NotConfirmed(
+                "The connection changed during model selection.",
+            ));
+        }
         state.models = ui::Read::Unavailable;
         state.recent_models = None;
         state.composer = ui::Read::Unavailable;
@@ -6298,6 +6424,17 @@ async fn refresh_with_overlay(
         }
         .await;
         let apply_header = |state: &mut ui::State, session: workspace::SessionRecord| {
+            if state
+                .model_changes
+                .get(&session.item.id)
+                .is_some_and(|change| {
+                    matches!(change.failure, Some(WorkspaceError::NotConfirmed(_)))
+                        && session.model_choice.as_ref()
+                            == Some(&native_model(change.choice.clone()))
+                })
+            {
+                state.model_changes.remove(&session.item.id);
+            }
             state.chat.tool_session = Some(session_tools::Session::from(&session));
             if let ui::Read::Ready(catalog) = &mut state.models
                 && catalog.revision == request.revision
@@ -6457,6 +6594,12 @@ async fn refresh_with_overlay(
             if let ui::Read::Failed(error) = &state.chat.transcript {
                 state.chat.context = ui::Read::Failed(error.clone());
                 state.chat.context_transcript = ui::Read::Failed(error.clone());
+            } else if let ui::Read::Ready(rows) = &state.chat.transcript {
+                confirm_send_receipt(
+                    &mut state.send,
+                    id,
+                    rows.value.iter().map(|message| message.id.as_str()),
+                );
             }
         });
         if needs_header
@@ -6518,6 +6661,13 @@ async fn refresh_with_overlay(
             }
             state.chat.requests = to_read(pending, |pending| pending.data.into_rows());
             state.chat.pending_inputs = to_read(inputs, |inputs| inputs.data);
+            if let ui::Read::Ready(items) = &state.chat.pending_inputs {
+                confirm_send_receipt(
+                    &mut state.send,
+                    id,
+                    items.value.iter().map(|item| item.id.as_str()),
+                );
+            }
             state.chat.files = to_read(files, |files| files.data);
         });
     };
@@ -7125,8 +7275,19 @@ fn sync_chat_outbox(view: &View, snapshot: &Snapshot) {
         })
         .unwrap_or_default();
     let mut state = lock(snapshot);
-    if state.chat.outbox != projected {
-        snapshot.edit(&mut state).chat.outbox = projected;
+    let retry = projected
+        .iter()
+        .find(|item| item.status == ui::DeliveryStatus::Sending)
+        .and_then(|item| {
+            view.outbox
+                .iter()
+                .find(|entry| entry.draft.ids.message_id == item.id && entry.held)
+        })
+        .map(|entry| entry.draft.ids.message_id.clone());
+    if state.chat.outbox != projected || state.retry_send != retry {
+        let state = snapshot.edit(&mut state);
+        state.chat.outbox = projected;
+        state.retry_send = retry;
     }
 }
 
@@ -7163,6 +7324,37 @@ fn sync_dot_outbox(view: &View, snapshot: &Snapshot) {
     }
 }
 
+fn update_receipt(
+    snapshot: &Snapshot,
+    session: &str,
+    transcript: &HashSet<String>,
+    pending: &HashSet<String>,
+) {
+    let mut state = lock(snapshot);
+    if state.send.as_ref().is_some_and(|send| {
+        send.ids.session_id == session
+            && send.outcome != ui::SendOutcome::Confirmed
+            && (transcript.contains(&send.ids.message_id) || pending.contains(&send.ids.message_id))
+    }) && let Some(send) = &mut snapshot.edit(&mut state).send
+    {
+        send.outcome = ui::SendOutcome::Confirmed;
+    }
+}
+
+fn confirm_send_receipt<'a>(
+    send: &mut Option<ui::SendResult>,
+    session: &str,
+    mut ids: impl Iterator<Item = &'a str>,
+) {
+    if let Some(result) = send
+        && result.ids.session_id == session
+        && result.outcome != ui::SendOutcome::Confirmed
+        && ids.any(|id| id == result.ids.message_id)
+    {
+        result.outcome = ui::SendOutcome::Confirmed;
+    }
+}
+
 fn reconcile_outbox(view: &mut View, snapshot: &Snapshot) {
     let Some(session_id) = view.selected.as_deref() else {
         return;
@@ -7181,6 +7373,7 @@ fn reconcile_outbox(view: &mut View, snapshot: &Snapshot) {
     if transcript_ids.is_empty() && pending_ids.is_empty() {
         return;
     }
+    update_receipt(snapshot, session_id, &transcript_ids, &pending_ids);
     let mut changed = false;
     view.outbox.retain_mut(|entry| {
         if entry.draft.ids.session_id != session_id {
@@ -7301,6 +7494,21 @@ fn pump_outbox(
             continue;
         }
         if !seen_sessions.insert(entry.draft.ids.session_id.clone()) {
+            continue;
+        }
+        if entry.attempts > 0
+            && entry.draft.revision != revision
+            && view.selected.as_ref() == Some(&entry.draft.ids.session_id)
+            && !matches!(&lock(snapshot).chat.transcript, ui::Read::Ready(t) if t.revision == revision)
+        {
+            continue;
+        }
+        if entry.held
+            || lock(snapshot)
+                .model_changes
+                .contains_key(&entry.draft.ids.session_id)
+        {
+            entry.retry_at = None;
             continue;
         }
         if entry.in_flight.is_some() {
@@ -9449,6 +9657,50 @@ fn tab_list(value: &Value, id: &str) -> Result<Value, WorkspaceError> {
 mod workspace_page_tests {
     use super::*;
     use crate::preferences::Mode;
+
+    #[compio::test]
+    async fn command_publication_is_independent_of_unsettled_skills_and_failed_agents() {
+        use workspace_support::{operation, success};
+        let workspace = Workspace::default();
+        let (tx, rx) = async_channel::bounded(1);
+        let script = workspace_support::Script::new(move |request| {
+            let rx = rx.clone();
+            Box::pin(async move {
+                let data = match operation(&request).diagnostic_name.as_str() {
+                    "command.list" => json!([{"name":"dev:ready","template":"private"}]),
+                    "agent.list" => return Err(crate::client::ClientError::Unavailable),
+                    "skill.list" => {
+                        rx.recv().await.unwrap();
+                        json!([])
+                    }
+                    other => panic!("unexpected {other}"),
+                };
+                Ok(success(
+                    request,
+                    json!({"location":{"directory":"/work","project":{"id":"prj_1","directory":"/work"}},"data":data}),
+                ))
+            })
+        });
+        workspace.connect(1, script.clone()).unwrap();
+        let mut seen = false;
+        let read =
+            workspace.discover_composer(1, Source::Directory(Some("/work".into())), |catalog| {
+                if !seen && !catalog.commands_loading {
+                    assert!(catalog.skills_loading);
+                    assert_eq!(catalog.commands[0].name, "dev:ready");
+                    assert!(!format!("{catalog:?}").contains("private"));
+                    seen = true;
+                    tx.try_send(()).unwrap();
+                }
+            });
+        let settled = crate::runtime::timeout(Duration::from_secs(2), read)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(seen && settled.value.agent_error.is_some());
+        assert!(!settled.value.skills_loading);
+        assert_eq!(script.calls().len(), 3);
+    }
 
     #[test]
     fn stream_performance_versioned_fragments_do_not_request_canonical_reads() {
@@ -11904,7 +12156,10 @@ mod workspace_page_tests {
                 .collect::<Vec<_>>();
             let mut expected = vec![];
             if candidate {
-                expected.extend(["session.get", "command.list", "skill.list", "agent.list"]);
+                expected.extend(["session.get", "command.list"]);
+                if !backend {
+                    expected.push("skill.list");
+                }
             }
             if backend {
                 expected.push("session.command");
@@ -17526,6 +17781,8 @@ mod workspace_page_tests {
         const MSG_SECOND: &str = "msg_22222222-2222-4222-8222-222222222222";
         const MSG_THIRD: &str = "msg_33333333-3333-4333-8333-333333333333";
 
+        const MSG_COMMAND: &str = "msg_44444444-4444-4444-8444-444444444444";
+        let (release, hold) = async_channel::bounded(1);
         let prompt_log: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
         type AdmittedMessage = (String, String, Option<u64>);
         let admitted_ids: Arc<Mutex<Vec<AdmittedMessage>>> = Arc::new(Mutex::new(Vec::new()));
@@ -17538,6 +17795,7 @@ mod workspace_page_tests {
             let log_ref = log_ref.clone();
             let admitted_ref = admitted_ref.clone();
             let fail_ref = fail_ref.clone();
+            let hold = hold.clone();
             Box::pin(async move {
                 let op = workspace_support::operation(&request);
                 match op.diagnostic_name.as_str() {
@@ -17599,6 +17857,42 @@ mod workspace_page_tests {
                             json!({"data":[]})
                         },
                     )),
+                    "session.active" => Ok(workspace_support::success(request, json!({"data":{}}))),
+                    "model.list" | "model.default" | "command.list" => {
+                        let mut model = json!({"id":"code","modelID":"api-code","providerID":"fixture","name":"Code","capabilities":{"tools":true,"input":["text"],"output":["text"]},"variants":[{"id":"high"}],"time":{"released":1},"cost":[],"status":"active","enabled":true,"limit":{"context":4096,"output":96}});
+                        let data = match op.diagnostic_name.as_str() {
+                            "command.list" => json!([{"name":"dev:check","template":"private"}]),
+                            "model.list" => json!([model]),
+                            _ => {
+                                model["selection"] = json!({"id":"code","providerID":"fixture"});
+                                model
+                            }
+                        };
+                        Ok(workspace_support::success(
+                            request,
+                            json!({"location":{"directory":"/work","project":{"id":"prj_1","directory":"/work"}},"data":data}),
+                        ))
+                    }
+                    "session.switchModel" => {
+                        workspace_support::assert_request_data(
+                            &request,
+                            json!({"params":{"sessionID":"ses_example"},"payload":{"model":{"id":"code","providerID":"fixture","variant":"high"}}}),
+                        );
+                        hold.recv().await.unwrap();
+                        Ok(workspace_support::success(request, json!({"data":{}})))
+                    }
+                    "session.command" => {
+                        workspace_support::assert_request_data(
+                            &request,
+                            json!({"params":{"sessionID":"ses_example"},"payload":{"id":MSG_COMMAND,"command":"dev:check","arguments":"one two"}}),
+                        );
+                        admitted_ref.lock().unwrap().push((
+                            MSG_COMMAND.into(),
+                            "reviewed".into(),
+                            None,
+                        ));
+                        Err(ClientError::Unavailable)
+                    }
                     "session.prompt" => {
                         let input = workspace_support::request_data(&request);
                         let payload = workspace_support::get(&input, "payload");
@@ -17793,6 +18087,67 @@ mod workspace_page_tests {
         };
         assert_eq!(messages.value[2].id, MSG_THIRD);
         assert_eq!(messages.value[2].delivery, ui::DeliveryStatus::Sent);
+
+        let revision = after_reconnect.connection.revision().unwrap();
+        let choice = ui::ModelChoice {
+            identity: ui::ModelIdentity {
+                id: "code".into(),
+                provider_id: "fixture".into(),
+            },
+            profile: None,
+            variant: Some("high".into()),
+        };
+        let start = Instant::now();
+        app.submit(Intent::SwitchModel {
+            revision,
+            session_id: "ses_example".into(),
+            choice: choice.clone(),
+        })
+        .unwrap();
+        assert_eq!(app.snapshot().model_changes["ses_example"].choice, choice);
+        let model_feedback = start.elapsed();
+        let send = Instant::now();
+        app.submit(Intent::Send(make_draft(MSG_COMMAND, "/dev:check one two")))
+            .unwrap();
+        assert_eq!(
+            app.snapshot().send.as_ref().unwrap().outcome,
+            ui::SendOutcome::Pending
+        );
+        let send_feedback = send.elapsed();
+        let waiting = wait(
+            "queued behind model",
+            Box::new(|state| state.chat.outbox.iter().any(|item| item.id == MSG_COMMAND)),
+        )
+        .await;
+        assert!(waiting.model_changes["ses_example"].failure.is_none());
+        let count = |name: &str| {
+            script
+                .calls()
+                .iter()
+                .filter(|call| workspace_support::operation(call).diagnostic_name == name)
+                .count()
+        };
+        assert_eq!(count("session.command"), 0);
+        release.try_send(()).unwrap();
+        wait(
+            "lost command ack",
+            Box::new(|state| {
+                state.chat.outbox.is_empty()
+                    && state.send.as_ref().is_some_and(|r| {
+                        r.ids.message_id == MSG_COMMAND && r.outcome == ui::SendOutcome::Confirmed
+                    })
+            }),
+        )
+        .await;
+        eprintln!(
+            "model feedback {model_feedback:?}, command feedback {send_feedback:?}, release + delivery + lost ack reconciliation {:?}",
+            start.elapsed()
+        );
+        assert!(model_feedback < Duration::from_millis(50));
+        assert_eq!(count("session.switchModel"), 1);
+        assert_eq!(count("session.command"), 1);
+        assert_eq!(count("command.list"), 1);
+        assert_eq!(prompt_log.lock().unwrap().len(), 4);
 
         app.shutdown();
     }

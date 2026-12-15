@@ -23,7 +23,7 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-15T09:55:52Z'
+  at: '2026-12-15T14:57:02Z'
 verified: []
 ---
 
@@ -31,6 +31,8 @@ verified: []
 ## Durable Admission
 
 An explicit Meeting owner prompt uses ordinary Session admission, a stable input ID and a Location check. Mixed meeting speech does not authorize work. Leaving does not interrupt the private engineering Session.[^runtime-doc]
+
+A pending selection or submission is not an acknowledgment. Dependent sends wait for the model choice, and a lost reply calls for reconciliation against the originating Session rather than a new input.[^runtime-doc]
 
 YCoding admits a prompt in one store transaction that appends the durable event `session.input.admitted`, inserts the `session_pending` row and inserts a `session_admission_receipt` row before any model work starts.[^arch-doc] Reusing an input ID returns the first admission, and reuse across YCoding Sessions or input kinds is a conflict.[^arch-doc] A YCoding request that sets `resume: false` admits the input without waking execution.[^arch-doc]
 

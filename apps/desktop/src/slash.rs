@@ -137,6 +137,7 @@ pub enum DesktopSlash {
 pub enum SlashAction {
     Local { name: String, args: String },
     Backend { name: String, args: String },
+    Skill(String),
     Prompt,
 }
 
@@ -256,6 +257,15 @@ pub fn composer_slash(text: &str, backend: &[&str]) -> SlashAction {
     }
 }
 
+pub fn skill_match<'a>(text: &str, skills: &'a [CatalogSkill]) -> Option<&'a CatalogSkill> {
+    let (name, _) = split(text)?;
+    skills.iter().find(|skill| skill.slash && skill.id == name)
+}
+
+pub fn skill_action(text: &str, skills: &[CatalogSkill]) -> Option<SlashAction> {
+    skill_match(text, skills).map(|skill| SlashAction::Skill(skill.id.clone()))
+}
+
 pub fn composer_trigger(text: &str, caret: usize) -> Option<Trigger> {
     let mut at = caret.min(text.len());
     while !text.is_char_boundary(at) {
@@ -306,6 +316,7 @@ pub struct CatalogCommand {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CatalogSkill {
+    pub slash: bool,
     pub id: String,
     pub name: String,
     pub description: Option<String>,
@@ -428,6 +439,26 @@ pub fn composer_suggestions(
                                 format!("/{}", command.name),
                                 command.description.clone(),
                                 format!("/{} ", command.name),
+                            )
+                        }),
+                )
+                .chain(
+                    skills
+                        .iter()
+                        .filter(|skill| {
+                            skill.slash
+                                && !taken(&skill.id)
+                                && !commands
+                                    .iter()
+                                    .any(|command| command.name.eq_ignore_ascii_case(&skill.id))
+                                && matches_query(query, &skill.id, skill.description.as_deref())
+                        })
+                        .map(|skill| {
+                            suggestion(
+                                SuggestionKind::Skill,
+                                format!("/{}", skill.id),
+                                skill.description.clone(),
+                                format!("/{} ", skill.id),
                             )
                         }),
                 )
@@ -647,6 +678,11 @@ fn mention_value(mention: &Mention) -> serde_json::Value {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ComposerCatalog {
+    pub directory: String,
+    pub workspace: Option<String>,
+    pub commands_loading: bool,
+    pub skills_loading: bool,
+    pub agents_loading: bool,
     pub commands: Vec<CatalogCommand>,
     pub skills: Vec<CatalogSkill>,
     pub agents: Vec<CatalogAgent>,
@@ -796,25 +832,34 @@ fn catalog_rows<T>(
         .ok_or_else(|| format!("The backend returned an invalid {singular}. Refresh to retry."))
 }
 
-pub fn project_catalog(
+pub fn command_rows(
     commands: Result<serde_json::Value, ()>,
-    skills: Result<serde_json::Value, ()>,
     directory: &str,
     workspace: Option<&str>,
-) -> ComposerCatalog {
-    let commands = catalog_rows(
+    limit: usize,
+) -> Result<Vec<CatalogCommand>, String> {
+    catalog_rows(
         commands,
         directory,
         workspace,
         ("commands", "command", "Commands"),
-        200,
+        limit,
         |row| {
             Some(CatalogCommand {
                 name: catalog_text(row.get("name"), 128)?,
                 description: catalog_description(row.get("description")).ok()?,
             })
         },
-    );
+    )
+}
+
+pub fn project_catalog(
+    commands: Result<serde_json::Value, ()>,
+    skills: Result<serde_json::Value, ()>,
+    directory: &str,
+    workspace: Option<&str>,
+) -> ComposerCatalog {
+    let commands = command_rows(commands, directory, workspace, 200);
     let skills = catalog_rows(
         skills,
         directory,
@@ -823,6 +868,7 @@ pub fn project_catalog(
         200,
         |row| {
             Some(CatalogSkill {
+                slash: row.get("slash").and_then(serde_json::Value::as_bool) == Some(true),
                 id: catalog_text(row.get("id"), 128)?,
                 name: catalog_text(row.get("name"), 128)?,
                 description: catalog_description(row.get("description")).ok()?,
@@ -838,6 +884,8 @@ pub fn project_catalog(
         Err(error) => (Vec::new(), Some(error)),
     };
     ComposerCatalog {
+        directory: directory.into(),
+        workspace: workspace.map(str::to_owned),
         commands,
         skills,
         command_error,
@@ -862,10 +910,24 @@ pub fn completion_status(
     if items > 0 {
         return None;
     }
+    if trigger.kind == TriggerKind::Command {
+        return Some(match catalog {
+            CatalogRead::Loading => "Loading commands…",
+            CatalogRead::Ready(c) if c.commands_loading => "Loading commands…",
+            CatalogRead::Ready(c) if c.command_error.is_none() => "No matches",
+            _ => "Commands unavailable — retry before sending.",
+        });
+    }
     let unavailable = "Suggestions unavailable — plain text still sends.";
     let mention_failed = trigger.kind == TriggerKind::Mention && files_failed;
     match catalog {
         CatalogRead::Failed => Some(unavailable),
+        CatalogRead::Ready(c)
+            if (trigger.kind == TriggerKind::Skill && c.skills_loading)
+                || (trigger.kind == TriggerKind::Mention && c.agents_loading) =>
+        {
+            Some("Loading suggestions…")
+        }
         CatalogRead::Ready(catalog)
             if trigger.kind == TriggerKind::Skill && catalog.skill_error.is_some() =>
         {

@@ -747,7 +747,7 @@ message session_status_Result_lost {
 }
 
 message catalog_get_Request {
-
+  optional bool commandsOnly = 1;
 }
 
 message Connector_Catalog {

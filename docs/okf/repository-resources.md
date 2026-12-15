@@ -17,9 +17,10 @@ sources:
   resource: repo:///docs/configuration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-14T22:51:03Z'
+  at: '2026-12-15T14:57:02Z'
 verified: []
 ---
+
 
 ## Discovery Order
 
@@ -32,6 +33,8 @@ Startup creates `agents/`, `commands/`, `guardrails/`, `plugins/`, `prompts/` an
 
 YCoding reads agents from recursive `agent/**/*.md` and `agents/**/*.md` files, and the agent ID is the path below `agent` or `agents` without `.md`.[^repo-resources]
 For a Git Location, YCoding also reads agents from `<global config>/repos/<repo_id>/agents/**/*.md`, and any other definition with the same ID updates that one.[^repo-resources]
+Clients discover command names independently of models and skills. Remote `catalog.get` accepts `commandsOnly: true` in Session or workspace scope. The runtime evaluates templates through `session.command`.[^repo-resources]
+
 YCoding reads commands from recursive `command/**/*.md` and `commands/**/*.md` files, and the Markdown body is the command template.[^repo-resources]
 Custom guardrail rules come from direct-child `guardrails/*.md` files in the global config directory, its `.ycoding` subdirectory and every `.ycoding` directory, and symbolic links and nested directories are skipped.[^repo-resources]
 An invalid agent, command or skill file is skipped with an `invalid-frontmatter` diagnostic, while an invalid guardrail file stays in its layer and fails closed.[^repo-resources]

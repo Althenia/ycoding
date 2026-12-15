@@ -57,6 +57,7 @@ export function ComposerStatus(props: { readonly onCycleApproval: () => void }) 
   const execution = () => autonomy()?.effective?.execution ?? autonomy()?.execution ?? "sandboxed"
   const executionLabel = () => executionModeWord(execution())
   const executionSwitchTo = () => `Switch to ${executionModeWord(nextExecutionMode(execution()))}`
+  const approvalPending = () => remote.state().mutations.some(item => item.sessionID === view()?.id && item.kind === "autonomy" && item.state === "sending" && item.input.permissions !== undefined)
   const approval = () => approvalModeWord(modes())
   const details = () => {
     const current = modes()
@@ -163,7 +164,7 @@ export function ComposerStatus(props: { readonly onCycleApproval: () => void }) 
   </>
   return <div class="session-status" role="group" aria-label="Session status and autonomy" data-tooltip-group>
     <Show when={view()}>
-    <button type="button" class="session-status__autonomous-trigger" aria-label={details()} aria-description={switchTo()} data-tooltip={`${details()} · ${switchTo()}`} disabled={!autonomy() || !reachable()} onClick={() => props.onCycleApproval()}><span class="session-status__autonomous-icon"><Icon name="shield" size={16} /></span><span class="session-status__autonomous-label">{approval()}</span></button>
+    <button type="button" class="session-status__autonomous-trigger" aria-busy={approvalPending() || undefined} aria-label={details()} aria-description={approvalPending() ? "Updating approval…" : switchTo()} data-tooltip={`${details()} · ${switchTo()}`} disabled={!autonomy() || !reachable()} onClick={() => props.onCycleApproval()}><span class="session-status__autonomous-icon"><Icon name="shield" size={16} /></span><span class="session-status__autonomous-label">{approval()}</span><Show when={approvalPending()}><span aria-hidden="true">…</span></Show></button>
     </Show>
     <Show when={autonomy()}>
     <button type="button" class="session-status__execution-trigger" classList={{ "session-status__execution-trigger--full": execution() === "full_access" }} aria-label={`Execution: ${executionLabel()}`} aria-description={executionSwitchTo()} data-tooltip={`Execution: ${executionLabel()} · ${executionSwitchTo()}`} disabled={!reachable()} onClick={() => void remote.store.setExecution(nextExecutionMode(execution()))}><span class="session-status__execution-label">{executionLabel()}</span></button>

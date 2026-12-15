@@ -528,8 +528,13 @@ fn model_switch_keeps_the_exact_listed_profile_and_variant_even_while_running() 
         profile: Some("Work".into()),
         variant: Some("high".into()),
     };
+    let start = std::time::Instant::now();
+    let picked = view::switch_model(&state, 6, "ses_example", choice.clone());
+    let elapsed = start.elapsed();
+    eprintln!("cached selector to intent: {elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_millis(50));
     assert_eq!(
-        view::switch_model(&state, 6, "ses_example", choice.clone()),
+        picked,
         Some(Intent::SwitchModel {
             revision: 6,
             session_id: "ses_example".into(),
@@ -1218,6 +1223,7 @@ fn file_search_is_requested_once_per_query_and_mentions_use_the_matching_result(
     assert_eq!(request.next(&state, &source, "/work", "a\0b"), None);
     assert_eq!(request.next(&State::default(), &source, "/work", "x"), None);
 
+    state.composer_source = Some(source.clone());
     state.composer = Read::Ready(AtRevision {
         revision: 5,
         value: slash::project_catalog(Err(()), Err(()), "/work", None).with_agents(
@@ -1245,7 +1251,21 @@ fn file_search_is_requested_once_per_query_and_mentions_use_the_matching_result(
         [(SuggestionKind::File, "@src/lib.rs")]
     );
     let other = ui::ModelSource::Session("ses_b".into());
-    assert!(view::mention_items(&state, &other, "/elsewhere", "bu").0.is_empty());
+    assert!(
+        view::mention_items(&state, &other, "/work", "bu")
+            .0
+            .is_empty()
+    );
+    assert!(
+        view::mention_items(&state, &source, "/elsewhere", "bu")
+            .0
+            .is_empty()
+    );
+    assert!(
+        view::mention_items(&state, &other, "/elsewhere", "bu")
+            .0
+            .is_empty()
+    );
     let (stale, _) = view::mention_items(&state, &source, "/work", "bu");
     assert_eq!(
         stale
@@ -1703,4 +1723,49 @@ fn execution_mode_and_sandbox_command_parse_supported_values() {
             ui::Autonomy::Auto,
         ]))
     );
+}
+
+#[test]
+fn cold_command_keeps_compact_paste_and_unblocks_on_command_rows_alone() {
+    let mut state = open_session(1, "ses_example");
+    let source = ui::ModelSource::Session("ses_example".into());
+    state.composer_source = Some(source.clone());
+    state.composer = Read::Loading;
+    let mut draft = DraftEditor::default();
+    let pasted = format!("/dev:review {}", "x".repeat(180));
+    draft.paste_text(&pasted, 0, 0, true).unwrap();
+    assert!(draft.slash_wait(&state, &source, "/work").is_some());
+    state.composer = Read::Failed("unavailable".into());
+    assert!(draft.slash_wait(&state, &source, "/work").is_some());
+    assert_eq!(draft.pastes()[0].text, pasted);
+    let catalog = slash::ComposerCatalog {
+        commands: vec![slash::CatalogCommand {
+            name: "dev:review".into(),
+            description: None,
+        }],
+        directory: "/work".into(),
+        skills_loading: true,
+        agents_loading: true,
+        ..Default::default()
+    };
+    state.composer = Read::Ready(AtRevision {
+        revision: 1,
+        value: catalog,
+    });
+    assert_eq!(draft.slash_wait(&state, &source, "/work"), None);
+    assert!(
+        draft
+            .slash_wait(
+                &state,
+                &ui::ModelSource::Session("ses_other".into()),
+                "/work"
+            )
+            .is_some()
+    );
+    draft.edit("/unknown".into());
+    assert!(draft.slash_wait(&state, &source, "/work").is_some());
+    for local in ["/goal", "/goal finish", "//literal", "ordinary"] {
+        draft.edit(local.into());
+        assert_eq!(draft.slash_wait(&state, &source, "/work"), None);
+    }
 }

@@ -1055,6 +1055,8 @@ Agent fields:
 
 Commands may be inline or Markdown resources. See [`repository-resources.md`](./repository-resources.md#commands).
 
+A colon is part of a configured command name. For example, `/dev:xxxx build docs` selects `dev:xxxx` and supplies `build docs` as its arguments. If discovery fails, retry the catalog before submitting an unresolved command.
+
 ```jsonc
 {
   "commands": {

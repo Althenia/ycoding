@@ -193,6 +193,7 @@ pub(crate) struct App {
     model_dialog_return: Option<Box<Modal>>,
     pub providers: Vec<Value>,
     pub agents: Vec<Value>,
+    discovery: Discovery,
     pub commands: Vec<Value>,
     pub skill_catalog: Vec<Value>,
     pub branch: Option<String>,
@@ -943,6 +944,7 @@ enum Reply {
     VerifyKill(u64, u64, shell::Shell, io::Result<Value>),
     Write(u64, Mutation, Option<Location>, Result<Value, Settlement>),
     Chrome(u64, Chrome),
+    Discovered(u64, CatalogPart, io::Result<Vec<Value>>),
     Completion(
         Location,
         u64,
@@ -1027,12 +1029,164 @@ enum Reply {
 
 type InventoryPage = (Vec<crate::workspaces::Entry>, Option<String>);
 
+#[derive(Clone, Copy)]
+enum CatalogPart {
+    Commands,
+    Skills,
+}
+
+#[derive(Default)]
+enum DiscoveryState {
+    #[default]
+    Cold,
+    Reading,
+    Refresh,
+    Ready,
+    Failed(String),
+}
+
+#[derive(Default)]
+struct Discovery {
+    waiting: Option<(Option<String>, String)>,
+    commands: DiscoveryState,
+    skills: DiscoveryState,
+}
+
+impl Discovery {
+    fn invalidate(&mut self) {
+        for state in [&mut self.commands, &mut self.skills] {
+            *state = match state {
+                DiscoveryState::Reading | DiscoveryState::Refresh => DiscoveryState::Refresh,
+                _ => DiscoveryState::Cold,
+            };
+        }
+    }
+
+    fn start(
+        &mut self,
+        jobs: &mut JoinSet<Reply>,
+        client: &Client,
+        location: &Location,
+        generation: u64,
+    ) {
+        for (part, state, operation) in [
+            (CatalogPart::Commands, &mut self.commands, "command.list"),
+            (CatalogPart::Skills, &mut self.skills, "skill.list"),
+        ] {
+            if !matches!(state, DiscoveryState::Cold) {
+                continue;
+            }
+            *state = DiscoveryState::Reading;
+            let client = client.clone();
+            let location = location.clone();
+            jobs.spawn(async move {
+                let result = wire::read(
+                    &client,
+                    operation,
+                    Scope::Location(location),
+                    json!({"query":{}}),
+                )
+                .await
+                .and_then(|mut value| {
+                    value["data"]
+                        .as_array_mut()
+                        .map(std::mem::take)
+                        .ok_or_else(|| io::Error::other(format!("Invalid {operation} response")))
+                });
+                Reply::Discovered(generation, part, result)
+            });
+        }
+    }
+}
+
+impl App {
+    fn reset_discovery(&mut self) {
+        self.commands.clear();
+        self.skill_catalog.clear();
+        self.discovery = Discovery::default();
+    }
+
+    fn discovered(&mut self, part: CatalogPart, result: io::Result<Vec<Value>>) {
+        let selected = self.slash.filter(|index| *index != 0).and_then(|index| {
+            let entries = crate::slash::catalog(self);
+            let draft = self.draft.text();
+            let shown =
+                crate::slash::matches(&entries, crate::slash::search(&draft, self.draft.cursor()));
+            shown.get(index).map(|i| entries[*i].name.clone())
+        });
+        let (state, entries) = match part {
+            CatalogPart::Commands => (&mut self.discovery.commands, &mut self.commands),
+            CatalogPart::Skills => (&mut self.discovery.skills, &mut self.skill_catalog),
+        };
+        *state = match result {
+            _ if matches!(state, DiscoveryState::Refresh) => DiscoveryState::Cold,
+            Ok(rows) => {
+                *entries = rows;
+                DiscoveryState::Ready
+            }
+            Err(error) => DiscoveryState::Failed(error.to_string()),
+        };
+        if let Some(name) = selected {
+            let entries = crate::slash::catalog(self);
+            let draft = self.draft.text();
+            let shown =
+                crate::slash::matches(&entries, crate::slash::search(&draft, self.draft.cursor()));
+            self.slash = Some(
+                shown
+                    .iter()
+                    .position(|i| entries[*i].name == name)
+                    .unwrap_or_default(),
+            );
+        }
+    }
+
+    fn unresolved_command<'a>(&self, text: &'a str) -> Option<(&'a str, &DiscoveryState)> {
+        let rest = text.trim().strip_prefix('/')?;
+        let name = rest.split_whitespace().next()?;
+        if rest.starts_with(char::is_whitespace)
+            || !self.draft.permits_command(name)
+            || name == "goal" && self.draft.has_attachments()
+            || self
+                .commands
+                .iter()
+                .any(|row| wire::field(row, "name") == Some(name))
+        {
+            return None;
+        }
+        if !matches!(self.discovery.commands, DiscoveryState::Ready) {
+            return Some((name, &self.discovery.commands));
+        }
+        (!self.draft.pasted
+            && !self.draft.has_attachments()
+            && !matches!(self.discovery.skills, DiscoveryState::Ready))
+        .then_some((name, &self.discovery.skills))
+    }
+
+    pub(crate) fn discovery_notice(&self) -> Option<(String, bool)> {
+        let (session, command) = self.discovery.waiting.as_ref()?;
+        if self.id != *session
+            || self.slash.is_some()
+            || matches!(self.discovery.commands, DiscoveryState::Ready)
+                && matches!(self.discovery.skills, DiscoveryState::Ready)
+        {
+            return None;
+        }
+        let text = self.draft.text();
+        let (name, state) = self.unresolved_command(&text)?;
+        if name != command {
+            return None;
+        }
+        match state {
+            DiscoveryState::Failed(error) => Some((format!("Enter: Retry · {error}"), true)),
+            _ => Some(("Loading commands…".into(), false)),
+        }
+    }
+}
+
 struct Chrome {
     branch: Option<Option<String>>,
     agents: Option<Vec<Value>>,
     catalog: io::Result<crate::model::ProviderCatalog>,
-    commands: Option<Vec<Value>>,
-    skills: Option<Vec<Value>>,
     default: Option<Value>,
 }
 
@@ -1051,13 +1205,11 @@ async fn chrome(client: &Client, location: &Location) -> Chrome {
             .ok()
         }
     };
-    let (branch, agents, catalog, default, commands, skills) = futures_util::join!(
+    let (branch, agents, catalog, default) = futures_util::join!(
         list("vcs.branch"),
         list("agent.list"),
         crate::model::refresh_provider_catalog(client, location),
         list("model.default"),
-        list("command.list"),
-        list("skill.list"),
     );
     let items = |value: Option<Value>| {
         value.and_then(|mut value| value["data"].as_array_mut().map(std::mem::take))
@@ -1066,8 +1218,6 @@ async fn chrome(client: &Client, location: &Location) -> Chrome {
         branch: branch.map(|value| wire::field(&value["data"], "current").map(str::to_owned)),
         agents: items(agents),
         catalog,
-        commands: items(commands),
-        skills: items(skills),
         default: default.map(|mut value| value["data"]["selection"].take()),
     }
 }
@@ -1461,6 +1611,17 @@ impl App {
         &self.epoch
     }
 
+    pub(crate) fn approval_pending(&self) -> bool {
+        matches!(
+            &self.busy,
+            Some(Mutation::Control(Identity::AutonomyDefault(..), _))
+        ) || matches!(&self.busy, Some(Mutation::Control(Identity::Autonomy(id, _), _)) if self.id.as_ref() == Some(id))
+    }
+
+    pub(crate) fn answer_pending(&self) -> bool {
+        matches!(&self.busy, Some(Mutation::ChildAnswer {owner,..}) if self.current_child_answer(owner))
+    }
+
     pub(crate) fn child_answer_submitted(&self) -> bool {
         self.answer_question()
             .is_some_and(|question| self.child_answer_done(&question.target))
@@ -1654,6 +1815,9 @@ impl App {
         {
             return (self.inline_child_answer() && !matches!(key, Key::Click { .. }))
                 .then_some(Action::None);
+        }
+        if submit && self.answer_pending() {
+            return Some(Action::None);
         }
         if self.child_answer_submitted() && (submit || self.child_answer_owner.is_none()) {
             return Some(Action::None);
@@ -2396,6 +2560,7 @@ impl App {
             model_dialog_return: None,
             providers: Vec::new(),
             agents: Vec::new(),
+            discovery: Discovery::default(),
             commands: Vec::new(),
             skill_catalog: Vec::new(),
             branch: None,
@@ -2526,6 +2691,9 @@ impl App {
     }
 
     fn change_approval(&mut self, change: Value) -> Action {
+        if self.approval_pending() {
+            return Action::None;
+        }
         if let Some(id) = &self.id {
             let identity = Identity::Autonomy(id.clone(), change.to_string());
             return Action::Control(
@@ -2995,8 +3163,7 @@ impl App {
         self.agents.clear();
         self.models.clear();
         self.providers.clear();
-        self.commands.clear();
-        self.skill_catalog.clear();
+        self.reset_discovery();
         self.mcp.clear();
     }
 
@@ -5552,7 +5719,7 @@ impl App {
                                     let variant = value["variant"].as_str().map(str::to_owned);
                                     crate::cycle::select(self, &input, Some(variant));
                                 } else {
-                                    self.preferred_models.insert(self.id.clone(), value);
+                                    self.stage_model(value);
                                 }
                                 self.modal = Modal::None;
                                 self.status("Model selected for next prompt", false);
@@ -6454,6 +6621,12 @@ impl App {
             crate::slash::search(&self.draft.text(), self.draft.cursor()),
         );
         if shown.is_empty() {
+            if *command == "prompt.autocomplete.select"
+                && self.unresolved_command(&self.draft.text()).is_some()
+            {
+                self.slash = None;
+                return Some(self.submit_prompt(None));
+            }
             return Some(Action::None);
         }
         if *command == "prompt.autocomplete.prev" {
@@ -6488,6 +6661,9 @@ impl App {
     }
 
     fn sync_slash(&mut self, changed: bool) {
+        if changed {
+            self.discovery.waiting = None;
+        }
         let cursor = self.draft.cursor();
         if self.slash.is_none() && (changed || self.completion.is_some()) {
             let (text, cursor) = self.draft.visible_cursor();
@@ -6521,6 +6697,8 @@ impl App {
         let before = &self.draft.text()[..cursor];
         if self.slash.is_some() {
             if cursor == 0
+                || self.draft.pasted
+                || cursor != self.draft.text().len()
                 || before.contains(char::is_whitespace)
                 || crate::slash::hidden_text(&self.draft.text())
             {
@@ -6532,6 +6710,8 @@ impl App {
         }
         if changed
             && cursor > 0
+            && !self.draft.pasted
+            && cursor == self.draft.text().len()
             && self.draft.text().starts_with('/')
             && !before.contains(char::is_whitespace)
         {
@@ -8287,6 +8467,19 @@ impl App {
             self.status("This Session is archived", true);
             return Action::None;
         }
+        if let Some((name, state)) = self.unresolved_command(&self.draft.text()) {
+            let failed = matches!(state, DiscoveryState::Failed(_));
+            self.discovery.waiting = Some((self.id.clone(), name.to_owned()));
+            if failed {
+                for state in [&mut self.discovery.commands, &mut self.discovery.skills] {
+                    if matches!(state, DiscoveryState::Failed(_)) {
+                        *state = DiscoveryState::Cold;
+                    }
+                }
+            }
+            return Action::None;
+        }
+        self.discovery.waiting = None;
         let Some(prompt) =
             Prompt::from_draft(&self.draft, delivery, &self.commands, &self.skill_catalog)
         else {
@@ -8815,6 +9008,7 @@ impl App {
 
     pub(crate) fn bind_connection(&mut self, location: Location, epoch: &str) {
         if self.epoch != epoch {
+            self.reset_discovery();
             crate::meeting::reset(self);
             self.voice.reset();
             self.retire_location_forms();
@@ -8834,6 +9028,7 @@ impl App {
             }
         }
         self.bind_location(location);
+        self.discovery = Discovery::default();
         self.epoch = epoch.to_owned();
     }
 
@@ -9818,6 +10013,13 @@ impl App {
         (self.preferred_models.get(&self.id) == Some(model)).then_some(problem)
     }
 
+    pub(crate) fn stage_model(&mut self, value: Value) {
+        if let Some(id) = &self.id {
+            self.model_failures.remove(id);
+        }
+        self.preferred_models.insert(self.id.clone(), value);
+    }
+
     fn commit_model(&mut self, model: &Value) {
         crate::cycle::commit(self, model);
         if self.preferred_models.get(&self.id) == Some(model) {
@@ -9826,6 +10028,12 @@ impl App {
     }
 
     fn begin_model_switch(&mut self, session: &str) -> Option<Call> {
+        if self.switching_model.is_some()
+            || self.model_switch_problem().is_some()
+            || self.id.as_deref() != Some(session)
+        {
+            return None;
+        }
         let model = self.preferred_models.get(&self.id)?.clone();
         if self.transcript.info["model"] == model {
             self.commit_model(&model);
@@ -11175,6 +11383,8 @@ async fn connected(
             let session_gen = state.session_gen;
             jobs.spawn(async move { accounting(&client, session_gen, id, revision).await });
         }
+        app.discovery
+            .start(&mut jobs, client, &app.location, state.location_gen);
         if state.needs_chrome && !state.reading_chrome {
             let client = client.clone();
             let location = app.location.clone();
@@ -11555,6 +11765,7 @@ async fn connected(
                                 state.needs_forms = true;
                                 state.needs_mcp = true;
                                 state.needs_chrome = true;
+                                app.discovery.invalidate();
                                 app.attention.reconnect();
                                 app.shell_sync.invalidate();
                                 if let Some(swarm) = &mut app.rail_swarm {
@@ -11664,6 +11875,7 @@ async fn connected(
                                     )
                                 ) {
                                     state.needs_chrome = true;
+                                    app.discovery.invalidate();
                                 }
                                 if notice_kind.as_deref() == Some("INDEX_NOTICE_MCP_INVALIDATED")
                                     || matches!(
@@ -12219,6 +12431,9 @@ async fn connected(
                     Reply::Todos(session_gen,id,result)=>if session_gen==state.session_gen && app.id.as_deref()==Some(id.as_str()) && let Ok(mut value)=result && let Some(todos)=value["data"].as_array_mut() {
                         app.todos=std::mem::take(todos);
                     },
+                    Reply::Discovered(location_gen,part,result)=>{
+                        if location_gen == state.location_gen { app.discovered(part,result); }
+                    }
                     Reply::Chrome(location_gen,data)=>{
                         if location_gen != state.location_gen { continue; }
                         state.reading_chrome = false;
@@ -12226,8 +12441,6 @@ async fn connected(
                         app.catalog.settle(data.agents.is_some() && data.catalog.is_ok() && data.default.is_some(), data.default);
                         if let Some(agents) = data.agents { app.agents = agents; }
                         match data.catalog { Ok(catalog) => { app.providers = catalog.providers; app.models = catalog.models; }, Err(error) => app.status(format!("Model catalog unavailable: {error}"), true) }
-                        if let Some(commands) = data.commands { app.commands = commands; }
-                        if let Some(skills) = data.skills { app.skill_catalog = skills; }
                     }
                     Reply::Completion(location, serial, (result, references))=>app.completion_settled(location,serial,result,references),
                     Reply::ProjectBrief(read,result)=>if let Modal::Projects(projects)=&mut app.modal {
@@ -12528,7 +12741,7 @@ async fn connected(
                             &mut jobs, client, state.location_gen, &app.location, app.frontend_package_cache.as_deref(), &mut state.frontend_specs,
                         );
                     }
-                    Reply::System(outcome)=>state.needs_chrome|=crate::system::apply(app,outcome),
+                    Reply::System(outcome)=>if crate::system::apply(app,outcome) {state.needs_chrome=true; app.discovery.invalidate();},
                     Reply::RenderTelemetry => render_telemetry.pending = false,
                     Reply::Skills(location_gen,outcome)=>if location_gen==state.location_gen {crate::skills::apply(app,outcome);},
                     Reply::Switcher(location_gen,outcome)=>{
@@ -14941,6 +15154,12 @@ mod tests {
             revision,
             text: sent_text.clone(),
         });
+        let pending = image_frame(&app);
+        assert!(
+            pending.contains("Answer pending") && !pending.contains("Answer accepted"),
+            "{pending}"
+        );
+        assert!(matches!(app.edit(Key::Enter, (110, 30)), Action::None));
         assert!(matches!(app.edit(Key::Char('!'), (110, 30)), Action::None));
         assert!(matches!(app.edit(Key::Ctrl('-'), (110, 30)), Action::None));
         assert_ne!(app.child_answer_revision, revision);
@@ -16995,16 +17214,164 @@ mod tests {
 
     #[compio::test]
     async fn instant_commands_do_not_wait_for_chrome() {
-        let app = transcript_app("ses_test", vec![]);
+        let mut app = transcript_app("ses_test", vec![]);
         let (client, mut peer) = crate::testing::peer().await;
         let response = json!({"location":{"directory":"/synthetic","project":{"directory":"/synthetic","id":"prj_test"}},"data":[{"name":"dev:build","template":"runtime only"}]});
-        let (result, request) = futures_util::join!(
-            timeout(Duration::from_secs(1), chrome(&client, &app.location)),
-            timeout(Duration::from_secs(2), peer.answer_only("command.list", response))
-        );
+        let place = app.location.clone();
+        let delayed = client.clone();
+        let mut jobs = JoinSet::new();
+        app.discovery.start(&mut jobs, &client, &app.location, 1);
+        jobs.spawn(async move { Reply::Chrome(1, chrome(&delayed, &place).await) });
+        let request = timeout(
+            Duration::from_secs(2),
+            peer.answer_only("command.list", response),
+        )
+        .await;
+        let delivery = Instant::now();
+        let result = timeout(Duration::from_millis(250), jobs.join_next()).await;
+        eprintln!("command reply to publication {:?}", delivery.elapsed());
         client.shutdown().await.unwrap();
-        assert_eq!(request.unwrap(), ("command.list".into(), json!({"query":{}})));
-        assert!(result.is_ok(), "command.list answered but blocked behind unrelated reads");
+        assert_eq!(
+            request.unwrap(),
+            ("command.list".into(), json!({"query":{}}))
+        );
+        let Some(Ok(Reply::Discovered(1, CatalogPart::Commands, rows))) =
+            result.expect("command.list answered but blocked behind unrelated reads")
+        else {
+            panic!("command.list did not publish first")
+        };
+        assert!(
+            !jobs.is_empty(),
+            "command rows must not depend on failed unrelated reads"
+        );
+        app.discovered(CatalogPart::Commands, rows);
+        assert_eq!(
+            app.commands
+                .first()
+                .and_then(|row| wire::field(row, "name")),
+            Some("dev:build"),
+            "command.list must publish actual rows before chrome settles"
+        );
+        for key in terminal::decode_input(b"/dev:b") {
+            app.edit(key, (110, 30));
+        }
+        let begin = Instant::now();
+        let entries = crate::slash::catalog(&app);
+        let matches = crate::slash::matches(&entries, "dev:b");
+        let elapsed = begin.elapsed();
+        eprintln!("local filter {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(16));
+        assert_eq!(entries[matches[0]].name, "dev:build");
+        assert!(image_frame(&app).contains("/dev:build"));
+        app.edit(Key::Tab, (110, 30));
+        assert_eq!(app.draft.text(), "/dev:build ");
+        app.edit(Key::Paste("arg one".into()), (110, 30));
+        let Action::Send(prompt) = app.edit(Key::Enter, (110, 30)) else {
+            panic!("command unavailable while skills pending")
+        };
+        assert_eq!(prompt.command, Some(("dev:build".into(), "arg one".into())));
+        let frame = image_frame(&app);
+        assert!(
+            frame.contains("/dev:build arg one") && !frame.contains("runtime only"),
+            "{frame}"
+        );
+    }
+
+    #[compio::test]
+    async fn instant_commands_retry() {
+        let mut app = transcript_app("ses_test", vec![]);
+        let (client, mut peer) = crate::testing::peer().await;
+        let mut jobs = JoinSet::new();
+        app.discovered(
+            CatalogPart::Skills,
+            Ok(vec![json!({"id":"dev:build","slash":true})]),
+        );
+        app.discovery.start(&mut jobs, &client, &app.location, 0);
+        let size = (110, 30);
+        for key in terminal::decode_input(b"/goal") {
+            app.edit(key, size);
+        }
+        let frame = image_frame(&app);
+        assert!(
+            frame.contains("/ COMMANDS") && frame.matches("/goal").count() >= 2,
+            "{frame}"
+        );
+        for key in terminal::decode_input(b" objective") {
+            app.edit(key, size);
+        }
+        let Action::Act(op) = app.edit(Key::Enter, size) else {
+            panic!("local goal blocked")
+        };
+        assert_goal_request(&mut app, &op, "ses_test", "objective");
+        app.draft.clear();
+        for key in terminal::decode_input(b"/dev:build target\r") {
+            assert!(matches!(app.edit(key, size), Action::None));
+        }
+        assert!(!app.has_local_submissions());
+        let expected = ("command.list".to_string(), json!({"query":{}}));
+        assert_eq!(
+            peer.reject(
+                "ycoding.v5.InvalidRequestError",
+                json!({"_tag":"InvalidRequestError","message":"offline"})
+            )
+            .await,
+            expected
+        );
+        let Some(Ok(Reply::Discovered(0, CatalogPart::Commands, rows))) = jobs.join_next().await
+        else {
+            panic!("missing refusal")
+        };
+        assert!(rows.is_err());
+        app.discovered(CatalogPart::Commands, rows);
+        let frame = image_frame(&app);
+        assert!(frame.contains("Enter: Retry"), "{frame}");
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        app.discovery.start(&mut jobs, &client, &app.location, 0);
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        app.discovery.start(&mut jobs, &client, &app.location, 0);
+        assert_eq!(jobs.tasks.len(), 1);
+        assert!(image_frame(&app).contains("Loading commands"));
+        let response = json!({"location":{"directory":"/synthetic","project":{"directory":"/synthetic","id":"prj_test"}},"data":[{"name":"dev:build","template":"runtime only"}]});
+        assert_eq!(peer.answer(response).await, expected);
+        let Some(Ok(Reply::Discovered(0, CatalogPart::Commands, rows))) = jobs.join_next().await
+        else {
+            panic!("missing answer")
+        };
+        app.discovered(CatalogPart::Commands, rows);
+        assert_eq!(app.draft.text(), "/dev:build target");
+        assert!(!app.has_local_submissions());
+        let Action::Send(prompt) = app.edit(Key::Enter, size) else {
+            panic!("missing command")
+        };
+        assert!(prompt.skill.is_none());
+        assert_eq!(prompt.command, Some(("dev:build".into(), "target".into())));
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert_eq!(app.local_submissions().count(), 1);
+        client.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn instant_commands_unknown_after_discovery_and_location_change() {
+        let mut app = transcript_app("ses_test", vec![]);
+        app.discovered(CatalogPart::Commands, Ok(vec![json!({"name":"dev:old"})]));
+        app.discovered(
+            CatalogPart::Skills,
+            Ok(vec![json!({"id":"old","slash":true})]),
+        );
+        app.bind_location(Location {
+            directory: "/elsewhere".into(),
+            workspace_id: None,
+        });
+        assert!(app.commands.is_empty() && app.skill_catalog.is_empty());
+        app.draft.insert("/unknown argument");
+        app.discovered(CatalogPart::Commands, Ok(vec![]));
+        assert!(matches!(app.edit(Key::Enter, (110, 30)), Action::None));
+        app.discovered(CatalogPart::Skills, Ok(vec![]));
+        let Action::Send(prompt) = app.edit(Key::Enter, (110, 30)) else {
+            panic!("expected literal")
+        };
+        assert!(prompt.skill.is_none() && prompt.command.is_none());
+        assert_eq!(prompt.text, "/unknown argument");
     }
 
     #[test]
@@ -17015,7 +17382,10 @@ mod tests {
         }
         let action = app.edit(Key::Enter, (110, 30));
         let frame = image_frame(&app);
-        assert!(matches!(action, Action::None) && !app.has_local_submissions(), "{frame}");
+        assert!(
+            matches!(action, Action::None) && !app.has_local_submissions(),
+            "{frame}"
+        );
         assert_eq!(app.draft.text(), "/dev:build target");
         assert!(frame.contains("Loading commands"), "{frame}");
     }
@@ -17029,14 +17399,20 @@ mod tests {
         app.bind_connection(app.location.clone(), "epoch_b");
         let entries = crate::slash::catalog(&app);
         assert!(entries.iter().any(|e| e.name == "goal"));
-        assert!(!entries.iter().any(|e| matches!(e.name.as_str(), "dev:build" | "old")));
+        assert!(
+            !entries
+                .iter()
+                .any(|e| matches!(e.name.as_str(), "dev:build" | "old"))
+        );
     }
 
     #[test]
     fn instant_commands_picker_pending_before_delivery_and_refusal() {
         let mut app = transcript_app("ses_test", vec![]);
         app.transcript.info = json!({"id":"ses_test","model":{"providerID":"p","id":"old"}});
-        app.models = vec![json!({"providerID":"acme","id":"one","name":"One","enabled":true,"variants":[{"id":"fast"},{"id":"careful"}]})];
+        app.models = vec![
+            json!({"providerID":"acme","id":"one","name":"One","enabled":true,"variants":[{"id":"fast"},{"id":"careful"}]}),
+        ];
         app.actions.models = Some(crate::cycle::Preference {
             variant: serde_json::from_value(json!({"acme/one":"careful"})).unwrap(),
             ..Default::default()
@@ -17044,18 +17420,44 @@ mod tests {
         let start = Instant::now();
         app.open_models();
         assert!(image_frame(&app).contains("One"));
-        eprintln!("cached picker {:?}", start.elapsed());
+        let elapsed = start.elapsed();
+        eprintln!("cached picker {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(50));
         app.edit(Key::Enter, (110, 30));
         let frame = image_frame(&app);
-        assert!(frame.contains("Model pending") && frame.contains("careful"), "{frame}");
+        assert!(
+            frame.contains("Model pending") && frame.contains("careful"),
+            "{frame}"
+        );
         assert!(app.begin_model_switch("ses_test").is_some());
         app.edit(Key::Char('a'), (110, 30));
-        assert!(matches!(app.edit(Key::Enter, (110,30)), Action::Send(_)));
-        assert!(matches!(app.prepare_retry_head(Instant::now()), OutboxDispatch::None));
+        assert!(matches!(app.edit(Key::Enter, (110, 30)), Action::Send(_)));
+        assert!(matches!(
+            app.prepare_retry_head(Instant::now()),
+            OutboxDispatch::None
+        ));
         app.settle_model_switch(Err(Settlement::Rejected("offline".into())));
         assert_eq!(app.draft.text(), "a");
-        assert!(image_frame(&app).contains("Model switch refused: offline"));
-        assert!(matches!(app.prepare_retry_head(Instant::now()), OutboxDispatch::None));
+        let frame = image_frame(&app);
+        assert!(frame.contains("Model switch refused: offline"), "{frame}");
+        assert!(matches!(
+            app.prepare_retry_head(Instant::now()),
+            OutboxDispatch::None
+        ));
+        assert!(app.begin_model_switch("ses_test").is_none());
+        app.open_models();
+        app.edit(Key::Enter, (110, 30));
+        assert_eq!(app.draft.text(), "a");
+        assert!(matches!(app.edit(Key::Enter, (110, 30)), Action::Send(_)));
+        let switch = app.begin_model_switch("ses_test").unwrap();
+        assert_eq!(switch.request["payload"]["model"]["variant"], "careful");
+        assert!(app.begin_model_switch("ses_test").is_none());
+        app.settle_model_switch(Ok(json!({"data":{}})));
+        assert!(matches!(
+            app.prepare_retry_head(Instant::now()),
+            OutboxDispatch::AdmitHead(_)
+        ));
+        assert_eq!(app.local_submissions().count(), 1);
     }
 
     #[test]
@@ -17397,11 +17799,15 @@ mod tests {
         app.edit(Key::Down, size);
         assert!(matches!(app.edit(Key::Enter, size), Action::None));
         app.edit(Key::Tab, size);
-        let Action::Control(_, call, _) = app.edit(Key::Enter, size) else {
+        let Action::Control(identity, call, label) = app.edit(Key::Enter, size) else {
             panic!("question reply was not submitted")
         };
         assert_eq!(call.operation, "session.question.reply");
         assert_eq!(call.request["payload"]["answers"], json!([["Beta"]]));
+        app.busy = Some(Mutation::Control(identity, label));
+        let frame = image_frame(&app);
+        assert!(frame.contains("Submitting decision"), "{frame}");
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
     }
 
     #[test]
@@ -21050,6 +21456,33 @@ mod tests {
         app.edit(Key::Char('b'), size);
         assert!(matches!(app.modal, Modal::None));
         assert_eq!(app.shell_serial, serial + 1);
+    }
+
+    #[test]
+    fn instant_commands_approval_pending_keeps_confirmed_values() {
+        let mut app = transcript_app("ses_test", vec![]);
+        app.autonomy = json!({"permissions":"manual","guardrails":"manual","answers":"manual"});
+        let size = (110, 30);
+        app.open_approval();
+        let Action::Control(identity, call, label) = app.edit(Key::Right, size) else {
+            panic!("no approval change")
+        };
+        assert_eq!(call.operation, "session.autonomy.set");
+        assert_eq!(
+            call.request["payload"],
+            json!({"permissions":"approve_for_me"})
+        );
+        assert!(app.control_ready(&identity, &call));
+        app.busy = Some(Mutation::Control(identity, label));
+        let frame = image_frame(&app);
+        assert!(
+            frame.contains("Approval pending") && frame.contains("Manual"),
+            "{frame}"
+        );
+        assert!(matches!(app.edit(Key::Right, size), Action::None));
+        assert_eq!(app.approval()["permissions"], "manual");
+        app.edit(Key::Escape, size);
+        assert!(image_frame(&app).contains("Approval pending"));
     }
 
     #[test]

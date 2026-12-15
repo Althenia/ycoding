@@ -19,7 +19,7 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-15T09:22:06Z'
+  at: '2026-12-15T14:57:03Z'
 verified: []
 ---
 
@@ -50,6 +50,8 @@ Any invalid `guardrails` value becomes `{ "enabled": true }` with default limits
 With `ycoding-runtime serve --meeting`, each Location reads its own optional `participant.json` and private `attendee.token` beside tab-capture settings. Live voice uses an API-key profile in the credential service. These files are outside project configuration.[^config-doc]
 
 In terminal Focus and Timeline, `panel_sessions` (F6) toggles Sessions, `panel_evidence` (F7) toggles Changes or Inspector, and `panel_menu` (F8) toggles the Panels menu.[^config-doc]
+
+A configured slash name can include a colon. `/dev:xxxx build docs` passes `build docs` to `dev:xxxx`.[^config-doc]
 
 The `ycoding` executable accepts the interactive form plus `service`, `update`, `api`, `decision` and `mcp`, and it has no `run` command.[^config-doc]
 On installer-managed Apple silicon installations, `/update` checks or offers the exact version for confirmation. It leaves the running service alone. On macOS a same-version `ycoding update` without force or migration repairs missing Chrome host registrations without reinstalling or restarting. The current installer also supports standalone `--repair-chrome-host` for an older CLI. The global `autoupdate: false` setting and `YCODING_DISABLE_AUTOUPDATE` suppress only automatic TUI checks.[^config-doc]

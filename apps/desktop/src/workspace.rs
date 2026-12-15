@@ -307,6 +307,7 @@ pub struct DraftProgress {
     text_upload: Option<(std::time::Instant, String)>,
     image_admitted: Option<Value>,
     slash_action: Option<crate::slash::SlashAction>,
+    pub(crate) listed_command: Option<(String, Option<String>, String)>,
 }
 
 impl DraftProgress {
@@ -709,6 +710,21 @@ impl Workspace {
                     && error.type_name == "ycoding.v5.ConflictError" =>
             {
                 return Ok(json!({"data":{"outcome":"stale"}}));
+            }
+            Some(v5::result::Outcome::Error(error))
+                if matching
+                    && matches!(
+                        name,
+                        "session.command" | "session.prompt" | "session.switchModel"
+                    )
+                    && matches!(
+                        error.type_name.as_str(),
+                        "ycoding.v5.InvalidRequestError"
+                            | "ycoding.v5.ForbiddenError"
+                            | "ycoding.v5.CommandNotFoundError"
+                    ) =>
+            {
+                return Err(WorkspaceError::NotSent("The backend rejected the request."));
             }
             _ if project_read => return Err(WorkspaceError::ProjectFence(FAILED.into())),
             _ => return Err(after(FAILED)),
@@ -1734,7 +1750,7 @@ impl Workspace {
                 "The draft images or their text markers are invalid.",
             ));
         }
-        if draft.text.starts_with('/') && !images.is_empty() {
+        if expanded.text.starts_with('/') && !images.is_empty() {
             return Err(WorkspaceError::NotSent(
                 "Send clipboard images in a message so their text markers are preserved.",
             ));
@@ -1833,36 +1849,94 @@ impl Workspace {
                 }
             }
         }
-        if progress.slash_action.is_none() && crate::slash::command_candidate(&draft.text) {
-            let catalog = self
-                .composer_catalog(draft.revision, Source::Session(draft.session_id.clone()))
+        if progress.slash_action.is_none() && crate::slash::command_candidate(&expanded.text) {
+            let (directory, workspace) = self
+                .source_at(&lease, &Source::Session(draft.session_id.clone()))
                 .await?;
-            if catalog.value.command_error.is_some() {
-                return Err(WorkspaceError::NotSent(
-                    "The command catalog could not be read. Refresh before sending.",
-                ));
+            if let Some((origin, copy, name)) = &progress.listed_command {
+                if origin != &directory || copy != &workspace {
+                    return Err(WorkspaceError::NotSent(
+                        "The command Location changed. Review the Session before sending.",
+                    ));
+                }
+                progress.slash_action = Some(crate::slash::composer_slash(&expanded.text, &[name]));
+            } else {
+                let (scope, query) = location_request(&directory, workspace.as_deref());
+                let commands = self
+                    .read(
+                        &lease,
+                        "command.list",
+                        scope.clone(),
+                        json!({"query":query}),
+                    )
+                    .await;
+                let rows = crate::slash::command_rows(
+                    commands.map_err(|_| ()),
+                    &directory,
+                    workspace.as_deref(),
+                    usize::MAX,
+                )
+                .map_err(|_| {
+                    WorkspaceError::NotSent(
+                        "The command catalog could not be read. Refresh before sending.",
+                    )
+                })?;
+                let names: Vec<_> = rows.iter().map(|row| row.name.as_str()).collect();
+                let mut action = crate::slash::composer_slash(&expanded.text, &names);
+                if action == crate::slash::SlashAction::Prompt {
+                    let skills = self
+                        .read(&lease, "skill.list", scope, json!({"query":query}))
+                        .await;
+                    let catalog = crate::slash::project_catalog(
+                        Err(()),
+                        skills.map_err(|_| ()),
+                        &directory,
+                        workspace.as_deref(),
+                    );
+                    if catalog.skill_error.is_some() {
+                        return Err(WorkspaceError::NotSent(
+                            "Slash skills are unavailable. Retry discovery before sending.",
+                        ));
+                    }
+                    if let Some(skill) = crate::slash::skill_action(&expanded.text, &catalog.skills)
+                    {
+                        action = skill;
+                    }
+                }
+                progress.slash_action = Some(action);
             }
-            let names: Vec<&str> = catalog
-                .value
-                .commands
-                .iter()
-                .map(|entry| entry.name.as_str())
-                .collect();
-            progress.slash_action = Some(crate::slash::composer_slash(&draft.text, &names));
         }
         let (operation, mut payload) = match &progress.slash_action {
             Some(crate::slash::SlashAction::Backend { name, args }) => {
-                let expanded_command =
-                    crate::slash::composer_slash(&expanded.text, &[name.as_str()]);
-                let args = match &expanded_command {
-                    crate::slash::SlashAction::Backend { args, .. } => args,
-                    _ => args,
-                };
+                let trimmed = expanded.text.trim_end();
+                let prefix = trimmed.strip_suffix(args.as_str()).unwrap_or(trimmed);
+                let offset = prefix.encode_utf16().count() as u64;
+                for entry in files.iter_mut().chain(&mut agents) {
+                    for key in ["start", "end"] {
+                        let position = &mut entry["mention"][key];
+                        if let Some(original) = position.as_u64() {
+                            *position = json!(original.saturating_sub(offset));
+                        }
+                    }
+                }
                 let mut payload = json!({"id":draft.message_id,"command":name});
                 if !args.is_empty() {
                     payload["arguments"] = json!(args);
                 }
                 ("session.command", payload)
+            }
+            Some(crate::slash::SlashAction::Skill(id)) => {
+                if !files.is_empty() || !agents.is_empty() || !images.is_empty() {
+                    return Err(WorkspaceError::NotSent(
+                        "Send attachments in a message, not a skill invocation.",
+                    ));
+                }
+                ("session.skill", json!({"id":draft.message_id,"skill":id}))
+            }
+            Some(crate::slash::SlashAction::Local { .. }) => {
+                return Err(WorkspaceError::NotSent(
+                    "Use the local command in the composer.",
+                ));
             }
             _ => (
                 "session.prompt",
@@ -2022,6 +2096,9 @@ impl Workspace {
         }
         let result = result?;
         let data = field(&result, "data").map_err(not_confirmed)?;
+        if operation == "session.skill" && data.as_object().is_some_and(|data| data.is_empty()) {
+            return Ok(lease.at(draft.session_id.clone()));
+        }
         if text(data, "id").ok() != Some(draft.message_id.as_str())
             || text(data, "sessionID").ok() != Some(draft.session_id.as_str())
         {
@@ -2547,34 +2624,67 @@ impl Workspace {
         revision: Revision,
         source: Source,
     ) -> Result<AtRevision<crate::slash::ComposerCatalog>, WorkspaceError> {
+        self.discover_composer(revision, source, |_| {}).await
+    }
+
+    pub(crate) async fn discover_composer(
+        &self,
+        revision: Revision,
+        source: Source,
+        mut publish: impl FnMut(&crate::slash::ComposerCatalog),
+    ) -> Result<AtRevision<crate::slash::ComposerCatalog>, WorkspaceError> {
+        use futures_util::StreamExt;
         let lease = self.lease(Some(revision), false)?;
         let (directory, workspace) = self.source_at(&lease, &source).await?;
         let (scope, query) = location_request(&directory, workspace.as_deref());
-        let (commands, skills, agents) = futures_util::join!(
-            self.read(
-                &lease,
-                "command.list",
-                scope.clone(),
-                json!({"query":query.clone()})
-            ),
-            self.read(
-                &lease,
-                "skill.list",
-                scope.clone(),
-                json!({"query":query.clone()})
-            ),
-            self.read(&lease, "agent.list", scope, json!({"query":query}))
-        );
-        if self.revision() != Some(lease.revision) {
-            return Err(WorkspaceError::Read(CHANGED));
+        let mut catalog = crate::slash::ComposerCatalog {
+            directory: directory.clone(),
+            workspace: workspace.clone(),
+            commands_loading: true,
+            skills_loading: true,
+            agents_loading: true,
+            ..Default::default()
+        };
+        let mut reads = futures_util::stream::FuturesUnordered::new();
+        for name in ["command.list", "skill.list", "agent.list"] {
+            let read = self.read(&lease, name, scope.clone(), json!({"query":query}));
+            reads.push(async move { (name, read.await.map_err(|_| ())) });
         }
-        Ok(lease.at(crate::slash::project_catalog(
-            commands.map_err(|_| ()),
-            skills.map_err(|_| ()),
-            &directory,
-            workspace.as_deref(),
-        )
-        .with_agents(agents.map_err(|_| ()), &directory, workspace.as_deref())))
+        while let Some((name, result)) = reads.next().await {
+            if self.revision() != Some(revision) {
+                return Err(WorkspaceError::Read(CHANGED));
+            }
+            match name {
+                "command.list" => {
+                    let rows =
+                        crate::slash::command_rows(result, &directory, workspace.as_deref(), 200);
+                    match rows {
+                        Ok(rows) => catalog.commands = rows,
+                        Err(error) => catalog.command_error = Some(error),
+                    }
+                    catalog.commands_loading = false;
+                }
+                "skill.list" => {
+                    let skills = crate::slash::project_catalog(
+                        Err(()),
+                        result,
+                        &directory,
+                        workspace.as_deref(),
+                    );
+                    catalog.skills = skills.skills;
+                    catalog.skill_error = skills.skill_error;
+                    catalog.skills_loading = false;
+                }
+                _ => {
+                    catalog = catalog.with_agents(result, &directory, workspace.as_deref());
+                    catalog.agents_loading = false;
+                }
+            }
+            if !reads.is_empty() {
+                publish(&catalog);
+            }
+        }
+        Ok(lease.at(catalog))
     }
 
     pub async fn find_files(

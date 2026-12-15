@@ -189,6 +189,7 @@ export type PendingMutation = {
   readonly label: string
   readonly state: "sending" | "unknown" | "failed"
   readonly phase?: "preparing" | "admitting"
+  readonly requestedModel?: ModelRefView
   readonly detail?: string
   readonly sessionID: string
   readonly operation: RemoteOperation
@@ -727,6 +728,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   let catalogGeneration = 0
   let recoveries = 0
   const recoveryWaiters = new Set<{ readonly dashboard: boolean; readonly settle: (recovered: boolean) => void }>()
+  const catalogSources = new Map<string, { epoch?: string; location?: string }>()
   const catalogReads = new Map<string, Promise<void>>()
   const fileReads = new Map<string, Promise<FileFindResult>>()
   const fileTokens = new Map<string, number>()
@@ -790,6 +792,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   let stopOfflineWakeups: (() => void) | undefined
   const subscriptions = new Set<{ readonly unsubscribe: () => void }>()
 
+  const catalogLocation = (info?: SessionInfoView) => info?.directory === undefined ? undefined
+    : JSON.stringify([info.projectID, info.directory, info.workspaceID])
   const setState = (patch: Partial<RemoteStoreState>, confirmedHead?: HeadValidator) => {
     if (Object.hasOwn(patch, "view") && (patch.view === undefined || patch.view.id !== container.state.view?.id) ||
       Object.hasOwn(patch, "activeDeviceID") && patch.activeDeviceID !== container.state.activeDeviceID) {
@@ -800,6 +804,27 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (confirmedHead !== undefined ||
       Object.hasOwn(patch, "view") && (patch.view?.messages !== container.state.view?.messages || patch.view?.sourceEpoch !== container.state.view?.sourceEpoch) ||
       Object.hasOwn(patch, "history") && patch.history?.before !== container.state.history?.before) headValidator = confirmedHead
+    const sessionID = patch.selectedSessionInfo?.id ?? patch.view?.id
+    if (sessionID && catalogSources.size) {
+      const key = catalogKey({ sessionID })
+      const source = catalogSources.get(key)
+      if (source) {
+        const info = patch.selectedSessionInfo?.id === sessionID ? patch.selectedSessionInfo : undefined
+        const location = (info ? catalogLocation(info) : undefined) ?? source.location
+        const epoch = patch.view?.id === sessionID ? patch.view.sourceEpoch ?? source.epoch : source.epoch
+        catalogSources.set(key, { location, epoch })
+        if (source.location !== undefined && location !== source.location || source.epoch !== undefined && epoch !== source.epoch) {
+          catalogReads.delete(key)
+          catalogReads.delete(`commands:${key}`)
+          fileTokens.set(key, (fileTokens.get(key) ?? 0) + 1)
+          const catalogs = { ...container.state.catalogs }
+          delete catalogs[key]
+          container.setState(previous => ({ ...previous, ...patch, catalogs }))
+          void api.loadCatalog({ sessionID })
+          return
+        }
+      }
+    }
     container.setState((previous) => ({ ...previous, ...patch }))
   }
 
@@ -937,6 +962,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
 
   const clearCatalogs = () => {
     invalidateCatalogReads()
+    catalogSources.clear()
     setState({ catalogs: {} })
   }
 
@@ -2503,7 +2529,11 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       hydrated.messages === projected.messages && projected.messages.every((message) => historyRows.has(message.id) && message.kind !== "oversized")
       ? { token, deviceID, sessionID, sourceEpoch: snapshot.sourceEpoch, limit: historyPageSize, before: retainedBefore } : undefined
     const selected = container.state.selectedSessionInfo
-    const info = unchanged && typeof payload === "object" && payload !== null ? readSessionInfo(Reflect.get(payload, "session")) : undefined
+    const headInfo = typeof payload === "object" && payload !== null ? readSessionInfo(Reflect.get(payload, "session")) : undefined
+    const moved = headInfo?.id === sessionID && selected?.id === sessionID && selected.directory !== undefined && headInfo.directory !== undefined && catalogLocation(headInfo) !== catalogLocation(selected)
+    const info = unchanged ? headInfo : moved ? { ...selected, projectID: headInfo.projectID, directory: headInfo.directory, workspaceID: headInfo.workspaceID,
+      title: hydrated.title ?? selected.title, agent: hydrated.agent ?? selected.agent, model: hydrated.model ?? selected.model,
+      modelLabel: modelLabel(hydrated.model) ?? selected.modelLabel } : undefined
     const selectedSessionInfo = info?.id === sessionID && selected?.id === sessionID
       ? { ...info, running: selected.running, attention: selected.attention, failed: selected.failed, lost: selected.lost } : info
     if (!unchanged) rememberPages(payload, false)
@@ -4045,6 +4075,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
 
   const acceptSend = (mutation: PendingMutation, input: { readonly files?: readonly FileAttachmentInput[]; readonly agent?: string; readonly model?: ModelRefView; readonly forceModelSwitch?: boolean; readonly stagedText?: string }) => {
     if (placementStandalone(mutation.sessionID) || container.state.activeDeviceID === undefined) return false
+    if (input.model) mutation = { ...mutation, requestedModel: input.model }
     const view = container.state.view ?? createSessionView(mutation.sessionID)
     const progress: SendProgress = {
       mutation,
@@ -5112,48 +5143,62 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const owner = transport
       if (owner === undefined || container.state.transport.kind !== "open") return
       const key = catalogKey(target)
-      // A failed read is not a verdict: keeping it cached leaves the model and agent pickers
-      // disabled for the rest of the connection, so only a usable entry short-circuits.
       const cached = container.state.catalogs[key]
-      if (!options.refresh && cached !== undefined && cached.status !== "error") {
-        await catalogReads.get(key)
-        return
+      if (!options.refresh && cached && cached.status !== "error" && cached.commandStatus !== "error") return catalogReads.get(key)
+      if (!isCurrentConnection(owner)) return
+      if ("sessionID" in target && !catalogSources.has(key)) {
+        const selected = container.state.selectedSessionInfo
+        const view = container.state.view
+        catalogSources.set(key, { location: selected?.id === target.sessionID ? catalogLocation(selected) : undefined, epoch: view?.id === target.sessionID ? view.sourceEpoch : undefined })
       }
-      if (catalogReads.has(key)) {
-        await catalogReads.get(key)
-        return
-      }
-      if (!isCurrentConnection(owner) || container.state.transport.kind !== "open") return
-      const generation = catalogGeneration
-      const keepReady = cached?.status === "ready"
-      if (!keepReady) setState({ catalogs: { ...container.state.catalogs, [key]: { status: "loading", agents: [], models: [], commands: [], skills: [], references: [], resources: [] } } })
-      const read = (async () => {
-        const outcome = await owner.request("catalog.get",
-          "sessionID" in target ? { sessionID: target.sessionID } : { workspaceID: target.workspaceID })
-        if (generation !== catalogGeneration || !isCurrentConnection(owner)) return
-        // A read cut off by a connection loss says nothing about the catalog; the reopen refresh reads it again.
-        if (outcome.status !== "ok" && container.state.transport.kind !== "open") return
-        const value = outcome.status === "ok" ? readCatalog(outcome.value) : undefined
-        const previous = container.state.catalogs[key]
-        if (previous === undefined || (!keepReady && previous.status !== "loading")) return
-        if (value !== undefined) {
-          setState({ catalogs: { ...container.state.catalogs, [key]: value } })
-          return
-        }
-        if (keepReady && previous.status === "ready") {
-          if (outcome.status === "failed" && outcome.error.code === "unknown_operation") {
-            setState({ catalogs: { ...container.state.catalogs, [key]: { ...previous, status: "unsupported", message: describeOutcome(outcome, "Catalog") } } })
+      const commandKey = `commands:${key}`
+      const start = (commandsOnly: boolean) => {
+        const lane = commandsOnly ? commandKey : key
+        const pending = catalogReads.get(lane)
+        if (pending) return pending
+        const read = owner.request("catalog.get", { ...target, ...(commandsOnly ? { input: { commandsOnly: true } } : {}) }).then(outcome => {
+          if (catalogReads.get(lane) !== read || !isCurrentConnection(owner)) return
+          if (outcome.status !== "ok" && container.state.transport.kind !== "open") return
+          const value = outcome.status === "ok" ? readCatalog(outcome.value) : undefined
+          const previous = container.state.catalogs[key]
+          if (!previous) return
+          const publish = (next: CatalogView) => setState({ catalogs: { ...container.state.catalogs, [key]: next } })
+          if (commandsOnly) {
+            if (value) publish({ ...previous, commandStatus: "ready", commands: value.commands })
+            else if (previous.status !== "ready" && previous.commandStatus !== "ready") publish({ ...previous, commandStatus: "error" })
+            return
           }
-          return
-        }
-        setState({ catalogs: { ...container.state.catalogs, [key]: { ...previous,
-          status: outcome.status === "failed" && outcome.error.code === "unknown_operation" ? "unsupported" : "error",
-          message: outcome.status === "ok" ? "The device returned an unreadable catalog." : describeOutcome(outcome, "Catalog"),
-        } } })
-      })()
-      catalogReads.set(key, read)
-      await read
-      if (catalogReads.get(key) === read) catalogReads.delete(key)
+          if (value) {
+            catalogReads.delete(commandKey)
+            publish(value)
+            return
+          }
+          const unsupported = outcome.status === "failed" && outcome.error.code === "unknown_operation"
+          if (previous.status === "ready" && !unsupported) return
+          publish({ ...previous, status: unsupported ? "unsupported" : "error",
+            message: outcome.status === "ok" ? "The device returned an unreadable catalog." : describeOutcome(outcome, "Catalog"),
+          })
+        }).finally(() => {
+          if (catalogReads.get(lane) === read) catalogReads.delete(lane)
+        })
+        catalogReads.set(lane, read)
+        return read
+      }
+      const loading = catalogReads.get(key)
+      if (loading) {
+        if (cached?.commandStatus !== "error") return loading
+        const retry = start(true)
+        setState({ catalogs: { ...container.state.catalogs, [key]: { ...cached, commandStatus: undefined } } })
+        return retry
+      }
+      void start(true)
+      const full = start(false)
+      if (cached?.status !== "ready") {
+        const partial: CatalogView = { status: "loading", agents: [], models: [], commands: [], skills: [], references: [], resources: [],
+          ...(cached?.commandStatus === "ready" ? { commandStatus: "ready", commands: cached.commands } : {}) }
+        setState({ catalogs: { ...container.state.catalogs, [key]: partial } })
+      }
+      return full
     },
     findFiles: async (target, query, limit) => {
       if (!query.trim()) return { status: "failed", message: "Enter a file search query." }
@@ -5852,6 +5897,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
    * that event is in flight.
    */
   const ownsPendingForm = (formID: string, sessionID: string) => {
+    if (container.state.mutations.some(entry => entry.kind === "form" && entry.sessionID === sessionID && entry.input.formID === formID && entry.state !== "failed")) return false
     if (container.state.view?.id === sessionID && container.state.view.requests.some((request) => request.kind === "form" && request.id === formID && request.form.sessionID === sessionID)) return true
     setState({ notice: "This form is no longer pending or belongs to another session." })
     return false

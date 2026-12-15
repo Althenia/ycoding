@@ -390,7 +390,7 @@ pub(crate) fn select(app: &mut App, input: &Value, variant: Option<Option<String
     if app.id.is_none() {
         commit(app, &value);
     }
-    app.preferred_models.insert(app.id.clone(), value);
+    app.stage_model(value);
 }
 
 pub(crate) fn cycle(app: &mut App, forward: bool) {

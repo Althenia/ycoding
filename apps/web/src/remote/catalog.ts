@@ -60,10 +60,15 @@ export type CatalogView = {
   readonly agents: readonly AgentOption[]
   readonly models: readonly ModelOption[]
   readonly defaultModel?: ModelRefView
+  readonly commandStatus?: "ready" | "error"
   readonly commands: readonly CommandOption[]
   readonly skills: readonly SkillOption[]
   readonly references: readonly ResourceOption[]
   readonly resources: readonly ResourceOption[]
+}
+
+export function availableCommands(catalog: CatalogView | undefined) {
+  return catalog?.status === "ready" || catalog?.commandStatus === "ready" ? catalog.commands : []
 }
 
 export type FileFindResult =

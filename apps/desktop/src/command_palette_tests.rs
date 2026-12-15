@@ -483,11 +483,13 @@ fn composer_suggestions_merge_commands_and_skills_without_duplicates() {
     ];
     let skills = [
         CatalogSkill {
+            slash: false,
             id: "garm".into(),
             name: "Garm".into(),
             description: Some("Guard".into()),
         },
         CatalogSkill {
+            slash: false,
             id: "lint".into(),
             name: "lint".into(),
             description: Some("Lint the code".into()),

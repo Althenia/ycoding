@@ -3,9 +3,10 @@ mod slash;
 
 use serde_json::json;
 use slash::{
-    BUILT_IN_SLASH_COMMANDS, CatalogRead, Completion, DesktopSlash, Keyed, SlashAction, Trigger,
-    TriggerKind, byte_offset, completion_status, composer_slash, composer_trigger,
-    desktop_slash_command, insert_completion, project_catalog, slash_action, utf16_offset,
+    BUILT_IN_SLASH_COMMANDS, CatalogRead, Completion, ComposerCatalog, DesktopSlash, Keyed,
+    SlashAction, Trigger, TriggerKind, byte_offset, completion_status, composer_slash,
+    composer_suggestions, composer_trigger, desktop_slash_command, insert_completion,
+    project_catalog, slash_action, utf16_offset,
 };
 
 fn built_in(name: &'static str) -> Option<DesktopSlash> {
@@ -877,4 +878,68 @@ fn prompt_mentions_use_the_bun_parts_and_reject_invalid_picks() {
         prompt_mentions(&"@build ".repeat(21), &many),
         Err("Invalid message.")
     );
+}
+
+#[test]
+fn local_filter_is_immediate_with_a_full_command_catalog() {
+    let rows: Vec<_> = (0..200)
+        .map(|i| json!({"name":format!("dev:{i}"),"template":"hidden"}))
+        .collect();
+    let catalog = project_catalog(
+        Ok(json!({"location":{"directory":"/work"},"data":rows})),
+        Err(()),
+        "/work",
+        None,
+    );
+    let start = std::time::Instant::now();
+    let goal = composer_suggestions(&composer_trigger("/goa", 4).unwrap(), &[], &[]);
+    let matches = composer_suggestions(
+        &composer_trigger("/dev:199", 8).unwrap(),
+        &catalog.commands,
+        &[],
+    );
+    let elapsed = start.elapsed();
+    eprintln!("local + cached command filter: {elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_millis(16));
+    assert!(goal.iter().any(|item| item.label == "/goal"));
+    assert_eq!(matches[0].label, "/dev:199");
+    assert_eq!(
+        completion_status(
+            &composer_trigger("/zz", 3).unwrap(),
+            0,
+            CatalogRead::Ready(&ComposerCatalog {
+                command_error: Some("failed".into()),
+                ..Default::default()
+            }),
+            false
+        ),
+        Some("Commands unavailable — retry before sending.")
+    );
+}
+
+#[test]
+fn slash_skill_completion_defers_to_configured_commands() {
+    let skills = vec![slash::CatalogSkill {
+        id: "dev:lint".into(),
+        name: "lint".into(),
+        description: None,
+        slash: true,
+    }];
+    let trigger = composer_trigger("/dev:lint", 9).unwrap();
+    assert!(slash::skill_match("/dev:lint", &skills).is_some());
+    assert_eq!(
+        slash::skill_action("/dev:lint", &skills),
+        Some(SlashAction::Skill("dev:lint".into()))
+    );
+    assert_eq!(
+        composer_suggestions(&trigger, &[], &skills)[0].kind,
+        slash::SuggestionKind::Skill
+    );
+    let commands = vec![slash::CatalogCommand {
+        name: "dev:lint".into(),
+        description: None,
+    }];
+    let matches = composer_suggestions(&trigger, &commands, &skills);
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].kind, slash::SuggestionKind::Backend);
 }

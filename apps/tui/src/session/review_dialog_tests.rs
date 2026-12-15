@@ -829,6 +829,7 @@ fn pending_model_switch_allows_one_correlated_decision() {
     assert!(!app.can_write());
     assert!(app.control_ready(&id, &call));
     app.busy = Some(Mutation::Control(id.clone(), label));
+    assert!(screen(&app, size).contains("Submitting decision"));
     assert!(!app.control_ready(&id, &call));
     assert!(matches!(app.edit(Key::Enter, size), Action::None));
     assert_eq!(app.receipt.as_ref().unwrap().state, SendState::Queued);

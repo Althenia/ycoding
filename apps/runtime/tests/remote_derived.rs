@@ -176,7 +176,7 @@ fn requests(fixture: &Fixture) -> Vec<(&'static str, v5::Scope, Vec<u8>)> {
         (
             NAMES[7],
             scope.clone(),
-            v5::CatalogGetRequest {}.encode_to_vec(),
+            v5::CatalogGetRequest::default().encode_to_vec(),
         ),
         (
             NAMES[8],
@@ -394,6 +394,56 @@ fn no_private(bytes: &[u8]) {
 }
 
 #[compio::test]
+async fn command_projection_is_scoped_and_independent_of_discovery() {
+    use ycoding_core::resources::{command, config::Entry, domain_state::DomainState};
+    let mut fixture = Fixture::new().await;
+    fixture.catalogs.commands = DomainState::new(command::Service::from_documents(&[
+        Entry::Document {
+            path: None,
+            info: parse_json(r#"{"commands":{"dev:xxxx":{"description":"Build","template":"private-template $ARGUMENTS"}}}"#).unwrap(),
+        },
+    ]).unwrap());
+    fixture.catalogs.ready = Arc::new(|| Box::pin(async { Err("offline".into()) }));
+    let _skills = fixture.catalogs.skills.lock().await;
+    let mut harness = Harness::new(fixture.environment(true)).await;
+    let scope = session_scope(&fixture.root);
+    let request = v5::CatalogGetRequest {
+        commands_only: Some(true),
+    };
+    let projection: v5::CatalogGetResult = harness.ask(NAMES[7], scope.clone(), request).await;
+    assert_eq!(
+        projection.data,
+        v5::ConnectorCatalog {
+            commands: v5::ConnectorCatalogCommands {
+                items: vec![v5::ConnectorCatalogCommandsItem {
+                    name: text("dev:xxxx"),
+                    description: Some(text("Build")),
+                }]
+            },
+            ..Default::default()
+        }
+    );
+    harness
+        .refuse(NAMES[7], workspace(&fixture.directory), request, 1)
+        .await;
+    harness
+        .refuse(
+            NAMES[7],
+            scope.clone(),
+            v5::CatalogGetRequest::default(),
+            v5::ConnectorErrorCode::InternalError as i32,
+        )
+        .await;
+    let mut many = command::Service::default();
+    for index in 0..201 {
+        many.update(format!("cmd{index}").as_str().into(), |_| {});
+    }
+    fixture.catalogs.commands.publish(many);
+    harness.refuse(NAMES[7], scope, request, 2).await;
+    harness.close().await;
+}
+
+#[compio::test]
 async fn all_16_successes_cross_real_connector_and_reject_expired_owner_authority() {
     let fixture = Fixture::new().await;
     let mut harness = Harness::new(fixture.environment(true)).await;
@@ -539,7 +589,7 @@ async fn all_16_successes_cross_real_connector_and_reject_expired_owner_authorit
         .ask(
             NAMES[7],
             session_scope(&fixture.root),
-            v5::CatalogGetRequest {},
+            v5::CatalogGetRequest::default(),
         )
         .await;
     assert_eq!(catalog.data.models.items.len(), 1);
@@ -559,10 +609,21 @@ async fn all_16_successes_cross_real_connector_and_reject_expired_owner_authorit
         .ask(
             NAMES[7],
             workspace(&units(&entry.id)),
-            v5::CatalogGetRequest {},
+            v5::CatalogGetRequest::default(),
         )
         .await;
     assert_eq!(by_workspace, catalog);
+    let projected: v5::CatalogGetResult = harness
+        .ask(
+            NAMES[7],
+            workspace(&units(&entry.id)),
+            v5::CatalogGetRequest {
+                commands_only: Some(true),
+            },
+        )
+        .await;
+    assert_eq!(projected.data.commands, catalog.data.commands);
+    assert!(projected.data.models.items.is_empty());
     let _: v5::SessionStatusResult = harness
         .ask(NAMES[8], machine(), v5::SessionStatusRequest {})
         .await;
@@ -941,7 +1002,7 @@ async fn advertised_workspaces_are_backend_derived_and_revalidated_before_catalo
         .refuse(
             NAMES[7],
             workspace(&fixture.directory),
-            v5::CatalogGetRequest {},
+            v5::CatalogGetRequest::default(),
             1,
         )
         .await;
@@ -994,7 +1055,12 @@ async fn advertised_workspaces_are_backend_derived_and_revalidated_before_catalo
     );
     std::fs::rename(&fixture.path, fixture.path.with_extension("moved")).unwrap();
     harness
-        .refuse(NAMES[7], workspace(&expected), v5::CatalogGetRequest {}, 1)
+        .refuse(
+            NAMES[7],
+            workspace(&expected),
+            v5::CatalogGetRequest::default(),
+            1,
+        )
         .await;
     harness
         .refuse(

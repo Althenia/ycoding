@@ -428,7 +428,9 @@ async fn namespaced_command_does_not_wait_for_skills_or_agents() {
                 "command.list" => {
                     json!({"location":location,"data":[{"name":"dev:check","template":"Review"}]})
                 }
-                "skill.list" | "agent.list" => panic!("a delayed skill or agent listing must not block dispatch"),
+                "skill.list" | "agent.list" => {
+                    panic!("a delayed skill or agent listing must not block dispatch")
+                }
                 "session.command" => {
                     json!({"data":{"admittedSeq":1,"id":MESSAGE,"sessionID":SESSION,"timeCreated":1,"type":"user","delivery":"queue"}})
                 }
@@ -1745,4 +1747,46 @@ async fn sessions_exclude_background_and_parse_session_origin() {
         get(get(&list_body, "query"), "background"),
         &json_domain(json!("exclude"))
     );
+}
+
+#[compio::test]
+async fn slash_skill_requires_a_verified_command_miss_and_preserves_the_input_id() {
+    const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+    const MESSAGE: &str = "msg_22345678-1234-4abc-8def-123456789abc";
+    let client = Script::new(move |request| {
+        Box::pin(async move {
+            let location =
+                json!({"directory":"/work","project":{"id":"prj_1","directory":"/work"}});
+            let response = match operation(&request).diagnostic_name.as_str() {
+                "session.get" => {
+                    json!({"data":{"id":SESSION,"projectID":"prj_1","scope":"bound","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1,"updated":1},"title":"Fixture","location":{"directory":"/work"}}})
+                }
+                "command.list" => json!({"location":location,"data":[]}),
+                "skill.list" => {
+                    json!({"location":location,"data":[{"id":"audit","name":"Audit","slash":true,"autoinvoke":false,"location":"/work/.ycoding/skills/audit","content":"private"}]})
+                }
+                "session.skill" => {
+                    workspace_support::assert_request_data(
+                        &request,
+                        json!({"params":{"sessionID":SESSION},"payload":{"id":MESSAGE,"skill":"audit"}}),
+                    );
+                    json!({"data":{}})
+                }
+                other => panic!("unexpected {other}"),
+            };
+            Ok(success(request, response))
+        })
+    });
+    let workspace = Workspace::default();
+    workspace.connect(1, client.clone()).unwrap();
+    let draft = Draft {
+        revision: 1,
+        session_id: SESSION.into(),
+        message_id: MESSAGE.into(),
+        target: DraftTarget::Existing,
+        text: "/audit".into(),
+        picks: vec![],
+    };
+    assert_eq!(workspace.send(&draft).await.unwrap().value, SESSION);
+    assert_eq!(client.calls().len(), 4);
 }

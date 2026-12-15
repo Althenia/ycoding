@@ -7,7 +7,7 @@ use crate::{
 use ycoding_core::ycoding_schema::DomainEncode;
 use ycoding_protocol::v5;
 
-pub async fn services(
+fn resolve(
     invocation: &Invocation,
     location: &ycoding_core::ycoding_schema::location::Info,
 ) -> Result<CatalogServices, Failure> {
@@ -16,28 +16,59 @@ pub async fn services(
         .catalogs
         .as_ref()
         .ok_or_else(|| target::error(10, "Location catalog services are not composed"))?;
-    let services =
-        resolver(location).map_err(|_| target::error(10, "Location catalog unavailable"))?;
+    resolver(location).map_err(|_| target::error(10, "Location catalog unavailable"))
+}
+
+pub async fn services(
+    invocation: &Invocation,
+    location: &ycoding_core::ycoding_schema::location::Info,
+) -> Result<CatalogServices, Failure> {
+    let services = resolve(invocation, location)?;
     ycoding_core::exec::timeout(std::time::Duration::from_secs(5), (services.ready)())
         .await
         .map_err(|_| target::error(10, "Catalog initialization timed out"))?
         .map_err(|_| target::error(10, "Catalog initialization failed"))?;
-    let services =
-        resolver(location).map_err(|_| target::error(10, "Location catalog unavailable"))?;
+    let services = resolve(invocation, location)?;
     if !std::sync::Arc::ptr_eq(&services.models, &services.generate.models) {
         return Err(target::error(10, "Location model services disagree"));
     }
     Ok(services)
 }
 
+fn commands(services: &CatalogServices) -> Result<v5::ConnectorCatalogCommands, Failure> {
+    let snapshot = services.commands.snapshot();
+    let commands = snapshot.list();
+    if commands.len() > 200 {
+        return Err(target::error(2, "Catalog exceeds the bounded list size"));
+    }
+    Ok(v5::ConnectorCatalogCommands {
+        items: commands
+            .iter()
+            .map(|command| v5::ConnectorCatalogCommandsItem {
+                name: convert::wire(&command.name),
+                description: command.description.as_ref().map(convert::wire),
+            })
+            .collect(),
+    })
+}
+
 pub async fn get(
     invocation: Invocation,
-    _: v5::CatalogGetRequest,
+    request: v5::CatalogGetRequest,
 ) -> Result<v5::CatalogGetResult, Failure> {
     let location = target::scoped_async(&invocation).await?;
+    if request.commands_only == Some(true) {
+        let services = resolve(&invocation, &location.info)?;
+        return Ok(v5::CatalogGetResult {
+            data: v5::ConnectorCatalog {
+                commands: commands(&services)?,
+                ..Default::default()
+            },
+        });
+    }
     let services = services(&invocation, &location.info).await?;
     let agent_snapshot = services.agents.snapshot();
-    let command_snapshot = services.commands.snapshot();
+    let commands = commands(&services)?;
     let reference_snapshot = services.references.snapshot();
     let skills = services
         .skills
@@ -60,11 +91,9 @@ pub async fn get(
         .map_err(|_| target::error(10, "MCP catalog unavailable"))?
         .resources;
     let agents = agent_snapshot.list();
-    let commands = command_snapshot.list();
     let references = reference_snapshot.list();
     if [
         (agents.len(), 100),
-        (commands.len(), 200),
         (skills.len(), 200),
         (references.len(), 200),
         (resources.len(), 200),
@@ -155,15 +184,7 @@ pub async fn get(
                         .map_err(|_| target::error(10, "Default selection is unrepresentable"))
                 })
                 .transpose()?,
-            commands: v5::ConnectorCatalogCommands {
-                items: commands
-                    .iter()
-                    .map(|command| v5::ConnectorCatalogCommandsItem {
-                        name: convert::wire(&command.name),
-                        description: command.description.as_ref().map(convert::wire),
-                    })
-                    .collect(),
-            },
+            commands,
             skills: v5::ConnectorCatalogSkills {
                 items: skills
                     .iter()

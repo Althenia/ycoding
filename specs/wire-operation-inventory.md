@@ -32,6 +32,12 @@ These responses still use the existing inline-or-typed-bulk channel, credits, by
 
 When the agent connection ends while a response transfer is already streaming to a browser, the relay settles that request with a `BulkEnd` whose error is a `Connector_Error` (`outcome_unknown` for a mutation, otherwise `agent_unavailable`) at the byte count already delivered. It does so on a negotiated leg, or on any leg when the operation already declares `Connector_Error`. The browser settles only that request, discards the partial bytes and never replays it; other requests, transfers and subscriptions on the same connection continue. On any other leg the relay keeps the `1012` `EPOCH:agent-lost-transfer` close of that browser connection.
 
+### Scoped command discovery
+
+`catalog.get` (5043) accepts the optional `commandsOnly` flag in [the connector request](../protocol/ycoding/v5/connector.proto). When true, the runtime returns the current command names and descriptions (at most 200) without awaiting model initialization, credential or provider discovery, skills or MCP resources. Other lists are empty and the default model is absent. A client merges only commands from that reply. Omission or false requests the full catalog. Older runtimes can ignore the flag and return the full result.
+
+Both forms require the same Session or advertised workspace scope and runtime placement checks. Neither accepts a Location nor returns a command template. `command.list` (2019) remains local-only. Catalog reads have no execution effect.
+
 ### Model speed metadata
 
 `Model_Info` and `Connector_Catalog_modelsItem` carry the optional `Model_Speed` field `speed` (`base`: the base model's ID, `tier`: `fast` or `ultrafast`). It is additive: peers that predate it ignore it, and a peer that does not receive it treats every entry as an ordinary model and never infers a speed from a model ID. Both `model.list` and `catalog.get` set it for derived catalog entries whose provider body carries a typed speed, including Anthropic Fast. The selected catalog ID remains distinct from the group’s base ID.

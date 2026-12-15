@@ -1069,3 +1069,40 @@ describe("remote Session nonblocking sends", () => {
     } finally { upload.resolve("default"); await context.stop() }
   })
 })
+
+test("delayed command selection shows intent immediately and admits once after the switch; answer clicks are single flight", async () => {
+  const model = { id: "next", providerID: "synthetic", variant: "high" }
+  const switching = gate()
+  const answering = gate()
+  const context = await harness(request => request.operation === "session.switchModel" ? switching.promise : request.operation === "session.form.reply" ? answering.promise : "default")
+  const { store, relay } = context
+  try {
+    relay.pushEvent("ses_a", { type: "form.created", data: { form: { id: "frm_one", sessionID: "ses_a", title: "Question", fields: [{ key: "q", type: "string", title: "Name" }] } } })
+    await waitFor(() => store.state().view?.requests.some(item => item.id === "frm_one") === true)
+    const start = performance.now()
+    const accepted = store.runCommand({ command: "dev:xxxx", arguments: "ship now", delivery: "queue", model })
+    const feedback = performance.now() - start
+    expect(store.state().mutations).toMatchObject([{ kind: "command", state: "sending", requestedModel: model, phase: "preparing" }])
+    expect(await accepted).toBe(true)
+    expect(await store.sendPrompt({ text: "next", delivery: "steer", model })).toBe(true)
+    store.setDraft("ses_a", "new typing")
+    const answer = store.replyForm("frm_one", { q: "once" })
+    expect(store.state().mutations.some(item => item.kind === "form" && item.state === "sending")).toBe(true)
+    await store.replyForm("frm_one", { q: "twice" })
+    await store.cancelForm("frm_one")
+    await waitFor(() => relay.requests.some(item => item.operation === "session.form.reply") && relay.requests.some(item => item.operation === "session.switchModel"))
+    const admissions = () => relay.requests.filter(item => item.operation === "session.command" || item.operation === "session.prompt")
+    expect(admissions()).toEqual([])
+    answering.resolve("default")
+    await answer
+    expect(relay.requests.filter(item => item.operation === "session.form.reply" || item.operation === "session.form.cancel").map(item => item.input)).toEqual([{ formID: "frm_one", answer: { q: "once" } }])
+    switching.resolve("default")
+    await waitFor(() => store.state().mutations.length === 0)
+    const delivery = performance.now() - start
+    expect(delivery).toBeGreaterThan(feedback)
+    console.info(`Command feedback (store) ${feedback.toFixed(2)} ms; gated delivery ${delivery.toFixed(2)} ms`)
+    expect(relay.requests.filter(item => item.operation === "session.switchModel").map(item => item.input)).toEqual([{ model }])
+    expect(admissions().map(item => item.input)).toEqual([{ id: "msg_send_1", command: "dev:xxxx", arguments: "ship now", delivery: "queue" }, { id: "msg_send_2", text: "next", delivery: "steer" }])
+    expect(store.state().drafts.ses_a).toBe("new typing")
+  } finally { switching.resolve("default"); answering.resolve("default"); await context.stop() }
+})

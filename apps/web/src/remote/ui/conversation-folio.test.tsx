@@ -335,3 +335,19 @@ test("a recall message renders as one collapsed disclosure from the recorded ent
   expect(html).toContain('aria-expanded="false"')
   expect(html).toContain('data-outcome="restored"')
 })
+
+test("pending command, model effort, approval and answer render before acknowledgement without a success label", () => {
+  const form: PendingRequestView = { kind: "form", id: "frm_read", askedAt: 1, form: { id: "frm_read", sessionID: "ses_a", title: "Question", fields: [{ key: "q", type: "string", title: "Notes" }] } }
+  const mutations: PendingMutation[] = [
+    { id: "msg_one", kind: "command", label: "/dev:xxxx", operation: "session.command", sessionID: "ses_a", state: "sending", phase: "preparing", requestedModel: { providerID: "test", id: "fast", variant: "high" }, input: { command: "dev:xxxx" } },
+    { id: "answer", kind: "form", label: "Answer", operation: "session.form.reply", sessionID: "ses_a", state: "sending", input: { formID: form.id } },
+    { id: "mode", kind: "autonomy", label: "Autonomous", operation: "session.autonomy.set", sessionID: "ses_a", state: "sending", input: { permissions: "auto" } },
+  ]
+  const html = render(() => <><MiniComposer target={{ sessionID: "ses_a" }} text="Next draft" onText={() => {}} onCycleApproval={() => {}} onSubmit={() => {}} /><RequestCard request={() => form} activeSessionID="ses_a" /></>, false, mutations)
+  expect(html).toContain("Preparing test/Fast · high")
+  expect(html).toContain("/dev:xxxx")
+  expect(html).toContain("Sending answer…")
+  expect(html).toContain("Updating approval…")
+  expect(html).toContain("Next draft")
+  expect(html).not.toContain('aria-label="Sent"')
+})

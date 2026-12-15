@@ -1,4 +1,4 @@
-import { catalogKey, modelDisplayLabel, modelDisplayName, type AgentAttachmentInput, type CatalogTarget, type CatalogView, type FileAttachmentInput, type FileOption, type ModelOption } from "../catalog"
+import { availableCommands, catalogKey, modelDisplayLabel, modelDisplayName, type AgentAttachmentInput, type CatalogTarget, type CatalogView, type FileAttachmentInput, type FileOption, type ModelOption } from "../catalog"
 import type { ModelRefView } from "../projection"
 
 export type Trigger = "/" | "@" | "$" | "#"
@@ -228,10 +228,9 @@ export function autocompleteBound(availableAbove: number, viewportHeight: number
 
 const canonical = (value: string) => value.toLocaleLowerCase().replace(/[:/._]+/g, "-")
 
-function fuzzy(value: string, query: string): number {
-  if (!query) return 1
+function fuzzy(value: string, search: string): number {
+  if (!search) return 1
   const target = canonical(value)
-  const search = canonical(query)
   const at = target.indexOf(search)
   if (at >= 0) return 100 - at
   let offset = 0
@@ -257,10 +256,11 @@ export function optionsForTrigger(trigger: Trigger, query: string, source: Catal
   const resources: ComposerOption[] = [...catalog.references, ...catalog.resources]
     .map((resource) => ({ label: `@${resource.name}`, description: resource.description, kind: "file", value: resource.name, uri: resource.uri }))
   const candidates: ComposerOption[] = trigger === "/"
-    ? [...(sessionActions ? [{ label: "/compact", description: "Compact this Session's context", kind: "command" as const, value: "compact" }, { label: "/goal", description: "Set an autonomous goal", kind: "command" as const, value: "goal" }, { label: "/suggest", description: "Suggest your next message", kind: "command" as const, value: "suggest" }, ...Object.entries({ ...autonomyActions, ...approvalActions }).map(([name, action]) => ({ label: `/${name}`, description: action.description, kind: "command" as const, value: name }))] : []), { label: "/prompt", description: "Generate a prompt from a rough intent", kind: "command" as const, value: "prompt" }, ...catalog.commands.filter((command) => !unsupportedSlashActions.has(command.name) && command.name !== "compact" && command.name !== "prompt" && (!sessionActions || !localSessionActions.has(command.name))).map((command) => ({ label: `/${command.name}`, description: command.description, kind: "command" as const, value: command.name })), ...(sessionActions ? skills.filter((skill) => catalog.skills.find((entry) => entry.id === skill.value)?.slash).map((skill) => ({ ...skill, label: `/${skill.value}` })) : [])]
+    ? [...(sessionActions ? [{ label: "/compact", description: "Compact this Session's context", kind: "command" as const, value: "compact" }, { label: "/goal", description: "Set an autonomous goal", kind: "command" as const, value: "goal" }, { label: "/suggest", description: "Suggest your next message", kind: "command" as const, value: "suggest" }, ...Object.entries({ ...autonomyActions, ...approvalActions }).map(([name, action]) => ({ label: `/${name}`, description: action.description, kind: "command" as const, value: name }))] : []), { label: "/prompt", description: "Generate a prompt from a rough intent", kind: "command" as const, value: "prompt" }, ...availableCommands(source).filter((command) => !unsupportedSlashActions.has(command.name) && command.name !== "compact" && command.name !== "prompt" && (!sessionActions || !localSessionActions.has(command.name))).map((command) => ({ label: `/${command.name}`, description: command.description, kind: "command" as const, value: command.name })), ...(sessionActions ? skills.filter((_, index) => catalog.skills[index]?.slash).map((skill) => ({ ...skill, label: `/${skill.value}` })) : [])]
     : trigger === "@" ? [...catalog.references.map((resource) => resources.find((item) => item.uri === resource.uri)!), ...agents, ...catalog.resources.map((resource) => resources.find((item) => item.uri === resource.uri)!), ...files.map((file) => ({ label: `@${file.path}`, kind: "file" as const, value: file.path, uri: file.uri }))]
       : trigger === "$" ? skills : [...skills.map((skill) => ({ ...skill, label: catalog.skills.find((item) => item.id === skill.value)?.name ?? skill.label })), ...agents.map((agent) => ({ ...agent, label: catalog.agents.find((item) => item.id === agent.value)?.name ?? agent.label }))]
-  return candidates.map((option) => ({ option, score: Math.max(fuzzy(option.value, query), fuzzy(option.description ?? "", query) - 20) }))
+  const search = canonical(query)
+  return candidates.map((option) => ({ option, score: Math.max(fuzzy(option.value, search), fuzzy(option.description ?? "", search) - 20) }))
     .filter((entry) => entry.score > -Infinity)
     .sort((a, b) => b.score - a.score || a.option.label.localeCompare(b.option.label))
     .map((entry) => entry.option)
@@ -327,8 +327,11 @@ export function submission(text: string, parts: readonly MentionPart[], catalog:
   const agents: AgentAttachmentInput[] = parts.filter((part): part is Extract<MentionPart, { kind: "agent" }> => part.kind === "agent")
     .map((part) => ({ name: part.name, mention: part.mention }))
   const base = { delivery, ...(files.length ? { files } : {}), ...(agents.length ? { agents } : {}), ...(agent ? { agent } : {}), ...(model ? { model } : {}), ...(forceModelSwitch ? { forceModelSwitch: true } : {}) }
-  if (command && catalog?.commands.some((item) => item.name === command[1])) return { kind: "command" as const, input: { command: command[1]!, ...(command[2] ? { arguments: command[2] } : {}), ...base } }
-  if (command && catalog?.skills.some((skill) => skill.id === command[1] && skill.slash)) return { kind: "skill" as const, input: { skill: command[1]! } }
+  if (command && availableCommands(catalog).some((item) => item.name === command[1])) return { kind: "command" as const, input: { command: command[1]!, ...(command[2] ? { arguments: command[2] } : {}), ...base } }
+  if (command && catalog?.status !== "ready" && !command[1]!.includes("/")) return { kind: "invalid" as const, unresolved: true, message: catalog?.status === "loading" && catalog.commandStatus !== "error"
+    ? "Checking slash commands. Send again when the catalog is ready."
+    : "Slash command not verified. Retry the catalog before sending." }
+  if (command && catalog?.status === "ready" && catalog.skills.some((skill) => skill.id === command[1] && skill.slash)) return { kind: "skill" as const, input: { skill: command[1]! } }
   const skills = [...new Set([...parts.filter((part): part is Extract<MentionPart, { kind: "skill" }> => part.kind === "skill").map((part) => part.id), ...(catalog?.skills ?? []).filter((skill) => new RegExp(`(^|\\s)\\$${skill.id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=[\\s.,!?;:)\\]'"\x60]|$)`).test(trimmed)).map((skill) => skill.id)])]
   return { kind: "prompt" as const, input: { text: trimmed, ...base, ...(skills.length ? { skills } : {}) } }
 }

@@ -202,7 +202,8 @@ describe("remote request budget integration", () => {
       expect(fixture.requests.length).toBeGreaterThan(WireLimit.CLIENT_RATE)
       expect(peakClientRate(fixture.core.clientFrames)).toBeLessThanOrEqual(WireLimit.CLIENT_RATE)
       expect(count(fixture.requests, "session.status")).toBe(1)
-      expect(count(fixture.requests, "catalog.get")).toBe(2)
+      expect(count(fixture.requests, "catalog.get")).toBe(4)
+      expect(fixture.requests.filter(request => request.operation === "catalog.get" && request.input?.commandsOnly === true)).toHaveLength(2)
       expect(count(fixture.requests, "fs.find")).toBe(123)
       expect(store.state().connection.kind).toBe("connected")
     } finally { store.dispose(); await fixture.core.stop() }

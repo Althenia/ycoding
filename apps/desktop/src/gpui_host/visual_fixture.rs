@@ -1387,6 +1387,58 @@ impl Fixture {
 
 impl Application for Fixture {
     fn submit(&self, intent: Intent) -> Result<(), &'static str> {
+        if let Intent::ReadComposer { revision, source } = &intent
+            && matches!(
+                self.state.borrow().composer,
+                Read::Loading | Read::Failed(_)
+            )
+        {
+            let mut snapshot = self.state.borrow_mut();
+            let state = Arc::make_mut(&mut snapshot);
+            assert_eq!(*revision, 1);
+            assert_eq!(source, &ui::ModelSource::Directory(None));
+            state.composer_source = Some(source.clone());
+            state.composer_generation += 1;
+            state.composer = match state.composer_generation {
+                1 => Read::Failed("Synthetic command discovery failure".into()),
+                2 => Read::Ready(ui::AtRevision {
+                    revision: *revision,
+                    value: slash::ComposerCatalog {
+                        directory: "/work".into(),
+                        commands: vec![slash::CatalogCommand {
+                            name: "dev:check".into(),
+                            description: None,
+                        }],
+                        ..Default::default()
+                    },
+                }),
+                _ => panic!("discovery replayed"),
+            };
+        }
+        if let Intent::SwitchModel {
+            revision,
+            session_id,
+            choice,
+        } = &intent
+        {
+            let mut snapshot = self.state.borrow_mut();
+            let state = Arc::make_mut(&mut snapshot);
+            assert_eq!(*revision, 1);
+            assert_eq!(session_id, SESSION_ID);
+            assert!(
+                state
+                    .model_changes
+                    .insert(
+                        session_id.clone(),
+                        ui::ModelChange {
+                            revision: *revision,
+                            choice: choice.clone(),
+                            failure: None
+                        }
+                    )
+                    .is_none()
+            );
+        }
         if matches!(&intent, Intent::Send(draft) if draft.text == "rejected 🦀 draft") {
             return Err("Synthetic rejection");
         }
@@ -3449,9 +3501,11 @@ pub fn landing_slash_journey(viewport: Option<&str>) -> Result<(), String> {
     };
     let mut phase = 0;
     let mut dock = None;
+    let mut initial = Scene::AtelierSlashHome.state();
+    initial.composer = Read::Loading;
     run_click_journey(
         viewport,
-        Scene::AtelierSlashHome.state(),
+        initial,
         "Landing slash keeps the active row visible, scrolls, dismisses and inserts.",
         |desktop| {
             MIRROR_COMPOSER.set(false);
@@ -3466,7 +3520,7 @@ pub fn landing_slash_journey(viewport: Option<&str>) -> Result<(), String> {
                 return None;
             }
             let draft = probe("composer-dock")?;
-            if *dock.get_or_insert(draft) != draft {
+            if phase < 6 && *dock.get_or_insert(draft) != draft {
                 return Some(Err("The composer moved while navigating suggestions".into()));
             }
             if phase == 3 {
@@ -3485,13 +3539,71 @@ pub fn landing_slash_journey(viewport: Option<&str>) -> Result<(), String> {
                 return None;
             }
             if phase == 6 {
-                return Some(if desktop.composer.text() == "rejected 🦀 draft"
-                    && desktop.composer.selection() == (9, 2)
-                    && desktop.notice() == Some("Synthetic rejection") {
-                    Ok(())
-                } else {
-                    Err("Rejected input must retain the native draft, selection and error".into())
-                });
+                if desktop.composer.text() != "rejected 🦀 draft"
+                    || desktop.composer.selection() != (9, 2)
+                    || desktop.notice() != Some("Synthetic rejection")
+                {
+                    return Some(Err(
+                        "Rejected input must retain the native draft, selection and error".into(),
+                    ));
+                }
+                desktop.composer.set_text("/dev:ch");
+                desktop.composer.set_selection(7, 0);
+                desktop.read_composer();
+                desktop.update_inputs();
+                phase += 1;
+                return None;
+            }
+            if phase == 7 {
+                let [x, y, w, h] = probe("retry-composer")?;
+                if desktop.state.composer_generation != 1 || !desktop.catalog_failed() {
+                    return Some(Err("Expected a failed discovery before retry".into()));
+                }
+                click_at(window, cx, x + w / 2., y + h / 2.);
+                phase += 1;
+                return None;
+            }
+            if phase == 8 {
+                let [x, y, w, h] = probe("suggestion-0")?;
+                if desktop.state.composer_generation != 2 || desktop.composer.text() != "/dev:ch" {
+                    return Some(Err(
+                        "Retry must preserve the draft and discover commands once".into(),
+                    ));
+                }
+                click_at(window, cx, x + w / 2., y + h / 2.);
+                phase += 1;
+                return None;
+            }
+            if phase == 9 {
+                if desktop.composer.text() != "/dev:check " {
+                    return Some(Err("Retry did not insert the scoped command".into()));
+                }
+                desktop.composer.set_text("/goal");
+                desktop.composer.set_selection(5, 0);
+                desktop.read_composer();
+                desktop.update_inputs();
+                let native = desktop.composer.native_window().cast::<AnyObject>();
+                let handled: Bool = unsafe {
+                    let editor: *mut AnyObject = msg_send![native, firstResponder];
+                    let delegate: *mut AnyObject = msg_send![editor, delegate];
+                    msg_send![delegate,textView:editor,doCommandBySelector:sel!(insertNewline:)]
+                };
+                if !handled.as_bool() {
+                    return Some(Err("Enter was not consumed".into()));
+                }
+                phase += 1;
+                return None;
+            }
+            if phase == 10 {
+                return Some(
+                    if desktop.notice() == Some(ui::NEEDS_SESSION)
+                        && desktop.composer.text() == "/goal"
+                    {
+                        Ok(())
+                    } else {
+                        Err("Enter must run Goal directly and keep its text on landing".into())
+                    },
+                );
             }
             if phase == 5 {
                 if desktop.composer.text() == "/status " && probe("composer-completion").is_none() {
@@ -3671,8 +3783,57 @@ pub fn model_apply(viewport: Option<&str>) -> Result<(), String> {
             }
             (desktop.pane == Pane::Transcript
                 && desktop.composer.is_native_first_responder()
-                && probe("atelier-desk").is_some())
+                && probe("atelier-desk").is_some()
+                && desktop
+                    .footer_facts()
+                    .model
+                    .is_some_and(|model| model.starts_with("Applying:"))
+                && probe("composer-model").is_some())
             .then_some(Ok(()))
+        },
+    )
+}
+
+pub fn decision_feedback(viewport: Option<&str>) -> Result<(), String> {
+    let mut sent = false;
+    run_click_journey(
+        viewport,
+        gates_state(),
+        "Pending decision suppresses repeated activation.",
+        |desktop| desktop.atelier_view = crate::atelier::View::Focus,
+        move |desktop, window, cx| {
+            if !sent {
+                let [x, y, w, h] = probe("Deny")?;
+                let [_, bottom, _, _] = probe("composer-dock")?;
+                if y + h > bottom {
+                    desktop.transcript_ui.scroll().scroll_to_bottom();
+                    window.refresh();
+                    return None;
+                }
+                sent = true;
+                for _ in 0..2 {
+                    click_at(window, cx, x + w / 2., y + h / 2.);
+                }
+                return None;
+            }
+            probe("decision-feedback")?;
+            Some(
+                if desktop
+                    .request
+                    .as_ref()
+                    .and_then(|request| request.review_status.as_deref())
+                    == Some("Submitting decision…")
+                    && desktop.sent_child_answers.len() == 1
+                    && probe("Deny").is_none()
+                {
+                    Ok(())
+                } else {
+                    Err(
+                        "Expected one pending decision without an acceptance or a second action"
+                            .into(),
+                    )
+                },
+            )
         },
     )
 }

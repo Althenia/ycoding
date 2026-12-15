@@ -517,7 +517,7 @@ describe("remote data", () => {
       failing = false
       await test.store.loadCatalog(target)
       expect(test.store.state().catalogs["session:ses_a"]).toMatchObject({ status: "ready" })
-      expect(test.relay.requests.filter((request) => request.operation === "catalog.get")).toHaveLength(2)
+      expect(test.relay.requests.filter(request => request.operation === "catalog.get").map(request => request.input?.commandsOnly)).toEqual([true, undefined, true, undefined])
     } finally { await test.stop() }
   })
   test("keeps a read catalog when a heartbeat round trip is sampled", async () => {
@@ -533,7 +533,7 @@ describe("remote data", () => {
         return transport.kind === "open" && transport.rttMs !== undefined
       })
       expect(test.store.state().catalogs["session:ses_a"]).toMatchObject({ status: "ready" })
-      expect(test.relay.requests.filter((request) => request.operation === "catalog.get")).toHaveLength(1)
+      expect(test.relay.requests.filter(request => request.operation === "catalog.get").map(request => request.input?.commandsOnly)).toEqual([true, undefined])
     } finally { await test.stop() }
   })
   test("keeps the status dots and carousel when a heartbeat round trip is sampled, and rebuilds them on reopen without flashing empty or loading", async () => {
@@ -589,6 +589,7 @@ describe("remote data", () => {
     let reads = 0
     const test = await setup((request) => {
       if (request.operation !== "catalog.get") return "default"
+      if (request.input?.commandsOnly) return { ok: true, value: { agents: [], models: [], commands: [], skills: [], references: [], resources: [] } }
       reads += 1
       return { ok: true, value: { agents: [{ id: reads === 1 ? "build" : "plan", name: reads === 1 ? "Build" : "Plan", mode: "primary", hidden: false }], models: [], commands: [], skills: [], references: [], resources: [] } }
     })
@@ -606,6 +607,7 @@ describe("remote data", () => {
       } finally { unsubscribe() }
       expect(observed.every((status) => status === "ready")).toBe(true)
       expect(reads).toBe(2)
+      expect(test.relay.requests.filter(item => item.operation === "catalog.get" && item.input?.commandsOnly === true)).toHaveLength(2)
     } finally { await test.stop() }
   })
   test("caches catalogs per target and connection, refreshes explicitly, and reads bounded file matches", async () => {
@@ -626,9 +628,9 @@ describe("remote data", () => {
       await test.store.loadCatalog(target)
       await test.store.loadCatalog(target)
       expect(test.store.state().catalogs["session:ses_a"]).toMatchObject({ status: "ready" })
-      expect(test.relay.requests.filter((request) => request.operation === "catalog.get")).toHaveLength(1)
+      expect(test.relay.requests.filter(request => request.operation === "catalog.get").map(request => request.input?.commandsOnly)).toEqual([true, undefined])
       await test.store.loadCatalog(target, { refresh: true })
-      expect(test.relay.requests.filter((request) => request.operation === "catalog.get")).toHaveLength(2)
+      expect(test.relay.requests.filter(request => request.operation === "catalog.get").map(request => request.input?.commandsOnly)).toEqual([true, undefined, true, undefined])
       expect(await test.store.findFiles(target, "a", 12)).toEqual({ status: "ok", files: [{ path: "src/a.ts", uri: "file:///work/src/a.ts", kind: "file" }] })
       expect(test.relay.requests.find((request) => request.operation === "fs.find")?.input).toEqual({ query: "a", limit: 12 })
       test.store.disconnect()
@@ -669,4 +671,44 @@ describe("remote data", () => {
       expect(test.relay.requests.find((request) => request.operation === "session.list")?.input).toMatchObject({ order: "active", limit: 25, parentID: null })
     } finally { await test.stop() }
   })
+})
+
+test("command-only Retry works while full discovery is blocked and stale replies cannot overwrite a newer result", async () => {
+  const full = Promise.withResolvers<void>()
+  const fast = Promise.withResolvers<void>()
+  let starts = 0
+  const test = await setup(async request => {
+    if (request.operation !== "catalog.get") return "default"
+    if (request.sessionID !== "ses_a") throw new Error("Unexpected catalog scope")
+    const commandsOnly = request.input?.commandsOnly === true
+    if (commandsOnly) {
+      if (++starts === 1) return { ok: false, code: "internal_error", message: "Commands unavailable" }
+      if (starts === 3) await fast.promise
+    } else await full.promise
+    return { ok: true, value: { agents: [], models: [], skills: [], commands: [{ name: commandsOnly ? "dev:quick" : "dev:full" }], resources: [], references: [] } }
+  })
+  try {
+    await test.store.load()
+    await waitFor(() => test.store.state().sessions.length === 2)
+    const target = { sessionID: "ses_a" }
+    await test.store.selectSession(target.sessionID)
+    const current = () => test.store.state().catalogs["session:ses_a"]
+    const initial = test.store.loadCatalog(target)
+    await waitFor(() => current()?.commandStatus === "error")
+    expect(current()?.status).toBe("loading")
+    const retries = [1, 2, 3].map(() => test.store.loadCatalog(target, { refresh: true }))
+    await retries[0]
+    expect(current()?.commandStatus).toBe("ready")
+    expect(current()).toMatchObject({ status: "loading", commands: [{ name: "dev:quick" }] })
+    expect(test.relay.requests.filter(item => item.operation === "catalog.get").map(item => item.input)).toEqual([{ commandsOnly: true }, undefined, { commandsOnly: true }])
+    full.resolve()
+    await Promise.all([initial, ...retries])
+    await test.store.loadCatalog(target, { refresh: true })
+    expect(starts).toBe(3)
+    fast.resolve()
+    await test.store.reloadMessages()
+    expect(current()).toMatchObject({ status: "ready", commands: [{ name: "dev:full" }] })
+    expect(test.relay.requests.filter(item => item.operation === "catalog.get")).toHaveLength(5)
+    expect(test.relay.requests.filter(item => item.operation === "session.prompt" || item.operation === "session.command")).toEqual([])
+  } finally { full.resolve(); fast.resolve(); await test.stop() }
 })

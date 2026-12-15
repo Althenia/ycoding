@@ -213,6 +213,8 @@ The default agent is the configured `default_agent` when it is selectable, else 
 
 Commands can be declared in JSON or Markdown files.
 
+Native clients read `command.list` for the active Location. Remote clients request `catalog.get` with `commandsOnly: true` for a Session or advertised workspace. This projection contains names and descriptions, not templates. A result belongs to the requesting source and Location, not to a later selection. Clients pass a selected name and its argument text to `session.command`; only the runtime evaluates the template.
+
 ### Markdown location and name
 
 ```text

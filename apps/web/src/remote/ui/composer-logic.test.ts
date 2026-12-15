@@ -396,3 +396,40 @@ test("instant slash routes keep unresolved commands out of prompts", () => {
   }
   expect(submission("/missing now", [], catalog, "queue").kind).toBe("prompt")
 })
+
+test("partial command discovery is independent of skills and preserves argument bytes and selection", () => {
+  const partial: CatalogView = { ...catalog, status: "loading", commandStatus: "ready", commands: [{ name: "dev:xxxx" }] }
+  const model = { providerID: "fixture", id: "fast", variant: "high" }
+  const file = { kind: "file", uri: "file:///spec", name: "spec", mention: { start: 10, end: 15, text: "@spec" } } as const
+  for (const status of ["loading", "error"] as const) {
+    const view = { ...partial, status }
+    expect(optionsForTrigger("/", "dev:", view, []).map(item => item.value)).toEqual(["dev:xxxx"])
+    expect(submission("/dev:xxxx @spec  ship\nnext", [file], view, "queue", "builder", model)).toEqual({ kind: "command", input: {
+      command: "dev:xxxx", arguments: "@spec  ship\nnext", files: [{ uri: file.uri, name: file.name, mention: file.mention }], delivery: "queue", agent: "builder", model,
+    } })
+    expect(submission("/research", [], view, "queue").kind).toBe("invalid")
+    expect(submission("/goal fix", [], view, "queue").kind).toBe("goal")
+    expect(submission("//dev:xxxx", [], view, "queue").kind).toBe("prompt")
+  }
+  expect(submission("/research", [], catalog, "queue").kind).toBe("skill")
+  expect(submission("/research", [], { ...catalog, commands: [{ name: "research" }] }, "queue").kind).toBe("command")
+})
+
+test("instant slash filtering and cached selector ranking fit their local budgets", () => {
+  const commands = Array.from({ length: 1000 }, (_, index) => ({ name: `dev:task-${index}`, description: `Inspect task ${index}` }))
+  const skills = Array.from({ length: 1000 }, (_, index) => ({ id: `review-${index}`, name: `Reviewer ${index}`, slash: true }))
+  const models = Array.from({ length: 1000 }, (_, index) => ({ providerID: `source-${index % 10}`, id: `m-${index}`, name: `Model ${index}`, variants: ["low", "high"] }))
+  const source = { ...catalog, commands, skills, models }
+  const sample = (read: () => number, size: number) => Array.from({ length: 21 }, () => {
+    const started = performance.now()
+    const count = read()
+    const elapsed = performance.now() - started
+    expect(count).toBe(size)
+    return elapsed
+  }).sort((a, b) => a - b)[19]!
+  const filter = sample(() => optionsForTrigger("/", "dev:task-999", source, []).length, 1)
+  const selector = sample(() => orderedModelOptions(models, [models[5]!], models[0]).length, models.length)
+  console.info(`Local p95: slash ${filter.toFixed(2)} ms; cached selector ${selector.toFixed(2)} ms`)
+  expect(filter).toBeLessThan(16)
+  expect(selector).toBeLessThan(50)
+})

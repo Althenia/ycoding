@@ -19,20 +19,19 @@ export function FormRequest(props: {
   const [draft, setDraft] = createSignal<FormDraft>({})
   const [activeField, setActiveField] = createSignal(0)
   const inputs = createMemo(() => formInputState(props.form(), draft()))
+  const reply = createMemo(() => props.review ? undefined : remote.state().mutations.findLast(mutation => mutation.kind === "form"
+    && mutation.sessionID === props.form().sessionID && mutation.input.formID === props.form().id))
   const disabled = () => props.review !== undefined
     ? props.review.busy || remote.state().connection.kind !== "connected"
-    : props.activeSessionID !== props.form().sessionID
-    || remote.state().connection.kind !== "connected"
-    || remote.state().mutations.some(mutation => mutation.kind === "form"
-      && mutation.sessionID === props.form().sessionID
-      && mutation.input?.formID === props.form().id && mutation.state !== "failed")
+    : props.activeSessionID !== props.form().sessionID || remote.state().connection.kind !== "connected"
+    || reply()?.state === "sending" || reply()?.state === "unknown"
   const headerText = () => {
     const base = formHeader(props.form(), activeField())
     return props.position === undefined ? base : withQueuePosition(base, props.position.index, props.position.total)
   }
 
   return (
-    <form noValidate onSubmit={(event) => {
+    <form aria-busy={reply()?.state === "sending" || undefined} noValidate onSubmit={(event) => {
       event.preventDefault()
       if (disabled() || !inputs().valid) return
       if (props.review) { props.review.submit(inputs().answer); return }
@@ -60,6 +59,7 @@ export function FormRequest(props: {
             update={value => setDraft(current => ({...current, [key]: value}))} />
         </fieldset>
       )}}</For>
+      <Show when={reply()}>{item => <p class="request__note" role="status">{item().state === "sending" ? item().operation === "session.form.cancel" ? "Cancelling…" : "Sending answer…" : item().detail}</p>}</Show>
       <Show when={!inputs().valid}><p class="request__note">Complete the required fields and check the input constraints before sending.</p></Show>
       <div class="request__footer"><div class="request__actions">
         <button type="submit" class="button button--ghost button--small" disabled={disabled() || !inputs().valid}>{props.review ? "Submit" : "Send answer"}</button>

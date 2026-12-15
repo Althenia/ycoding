@@ -31,10 +31,12 @@ pub(crate) fn catalog(app: &crate::session::App) -> Vec<Entry> {
             command: Some(command),
         })
         .collect::<Vec<_>>();
+    let mut names = std::collections::HashSet::with_capacity(app.commands.len());
     for command in &app.commands {
         let Some(name) = crate::wire::field(command, "name") else {
             continue;
         };
+        names.insert(name);
         result.push(Entry {
             name: name.into(),
             description: crate::wire::field(command, "description")
@@ -48,12 +50,7 @@ pub(crate) fn catalog(app: &crate::session::App) -> Vec<Entry> {
         let Some(name) = crate::wire::field(skill, "id") else {
             continue;
         };
-        if skill["slash"] != true
-            || app
-                .commands
-                .iter()
-                .any(|command| crate::wire::field(command, "name") == Some(name))
-        {
+        if skill["slash"] != true || names.contains(name) {
             continue;
         }
         result.push(Entry {

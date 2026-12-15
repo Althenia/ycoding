@@ -4,7 +4,7 @@ import { Icon } from "../../ui/icon"
 import { visualViewportFrame, watchVisualViewport } from "../../ui/visual-viewport"
 import { Modal } from "../../ui/modal"
 import { useTheme } from "../../theme/theme-store"
-import { catalogKey, type CatalogTarget, type ModelOption } from "../catalog"
+import { availableCommands, catalogKey, type CatalogTarget, type ModelOption } from "../catalog"
 import type { ModelRefView } from "../projection"
 import { useRemote } from "../context"
 import type { AtelierView } from "./atelier-view"
@@ -117,7 +117,7 @@ export function CommandPalette(props: {
           ? { deferred: state.view.autonomy.effective?.deferred ?? state.view.autonomy.defer !== undefined } : {}),
         canRefreshInteraction: state.interaction?.status === "error",
       },
-      commands: ready?.commands ?? [],
+      commands: availableCommands(catalog),
       skills: ready?.skills.map((skill) => ({ id: skill.id, name: skill.name, description: skill.description })) ?? [],
       sessions: state.sessions
         .filter((session) => session.parentID === undefined)

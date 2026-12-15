@@ -70,7 +70,7 @@ pub(super) struct Panel {
     guardrail_details: Vec<usize>,
     goal_baseline: Option<(String, String)>,
     goal_revision: Option<u64>,
-    pending_goal: Option<(Owner, String)>,
+    pub(super) pending_goal: Option<(Owner, String)>,
     context_scroll: ScrollHandle,
     autonomy_draft: Option<(ui::AutonomyModes, ui::AutonomyModes)>,
     pub preview: Option<(crate::interaction::Owner, crate::interaction::Generation)>,

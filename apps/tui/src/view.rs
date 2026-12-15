@@ -1770,7 +1770,12 @@ fn approval_dialog(
     .into_iter()
     .filter(|line| !line.is_empty())
     .collect::<Vec<_>>();
-    crate::dialog::compact_panel("Autonomous", &options, selected, "", &footer, size)
+    let title = if app.approval_pending() {
+        "Autonomous · Approval pending"
+    } else {
+        "Autonomous"
+    };
+    crate::dialog::compact_panel(title, &options, selected, "", &footer, size)
 }
 
 fn help_options(app: &App, cols: usize) -> Vec<crate::dialog::CompactOption> {
@@ -3083,6 +3088,29 @@ pub(crate) fn top_status(app: &App, tick: usize) -> chrome::Status {
             spinner: None,
         };
     }
+    if app.answer_pending() || app.approval_pending() {
+        return chrome::Status {
+            label: if app.approval_pending() {
+                "Approval pending"
+            } else {
+                "Answer pending"
+            }
+            .into(),
+            color: chrome::INFO,
+            spinner: None,
+        };
+    }
+    if let Some((message, failed)) = app.discovery_notice() {
+        return chrome::Status {
+            label: terminal::safe(&message),
+            color: if failed {
+                chrome::WARNING
+            } else {
+                chrome::INFO
+            },
+            spinner: None,
+        };
+    }
     if app.danger && app.online && (app.id.is_none() || app.fresh) {
         return chrome::Status {
             label: terminal::safe(&app.notice),
@@ -3166,6 +3194,13 @@ pub(crate) fn session_status(app: &App, tick: usize) -> chrome::Status {
         return chrome::Status {
             label: terminal::safe(problem),
             color: WARNING,
+            spinner: None,
+        };
+    }
+    if app.preferred_models.contains_key(&app.id) && app.id.is_some() {
+        return chrome::Status {
+            label: "Model pending".into(),
+            color: chrome::INFO,
             spinner: None,
         };
     }

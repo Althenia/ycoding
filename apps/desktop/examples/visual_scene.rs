@@ -102,6 +102,7 @@ fn main() -> Result<(), String> {
             | "--view-keys"
             | "--needs-you"
             | "--floating"
+            | "--decision-feedback"
             | "--first-send"
             | "--model-apply"
             | "--composer-paste"
@@ -127,6 +128,9 @@ fn main() -> Result<(), String> {
             "--usage-journey" => usage_journey(viewport.as_deref()),
             "--view-keys" => view_keys(viewport.as_deref()),
             "--needs-you" => needs_you_journey(viewport.as_deref()),
+            "--decision-feedback" => {
+                ycoding_desktop::gpui_host::visual_fixture::decision_feedback(viewport.as_deref())
+            }
             "--first-send" => first_send(viewport.as_deref()),
             "--model-apply" => model_apply(viewport.as_deref()),
             "--composer-paste" => composer_paste(viewport.as_deref()),

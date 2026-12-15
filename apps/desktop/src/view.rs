@@ -325,6 +325,63 @@ impl DraftEditor {
         }
     }
 
+    pub(crate) fn slash_wait(
+        &self,
+        state: &State,
+        source: &ModelSource,
+        directory: &str,
+    ) -> Option<&'static str> {
+        let expanded = crate::paste::Expanded::new(&self.text, &self.pastes);
+        if !crate::slash::command_candidate(&expanded.text)
+            || matches!(
+                composer_slash(&expanded.text, &[]),
+                SlashAction::Local { .. }
+            )
+        {
+            return None;
+        }
+        let waiting = Some("Checking slash commands. Send again when the catalog is ready.");
+        let failed = Some("Slash command not verified. Retry discovery before sending.");
+        let Some(catalog) = scoped_catalog(state, source, directory) else {
+            return if state.composer_source.as_ref() == Some(source)
+                && matches!(state.composer, Read::Failed(_))
+            {
+                failed
+            } else {
+                waiting
+            };
+        };
+        if catalog.commands_loading {
+            return waiting;
+        }
+        if catalog.command_error.is_some() {
+            return failed;
+        }
+        let names: Vec<_> = catalog
+            .commands
+            .iter()
+            .map(|command| command.name.as_str())
+            .collect();
+        if matches!(
+            composer_slash(&expanded.text, &names),
+            SlashAction::Backend { .. }
+        ) {
+            return None;
+        }
+        if catalog.skills_loading {
+            return waiting;
+        }
+        if catalog.skill_error.is_some() {
+            return failed;
+        }
+        if crate::slash::skill_match(&expanded.text, &catalog.skills).is_some()
+            && (!self.picks.is_empty() || !self.images.is_empty())
+        {
+            return Some("Send attachments in a message, not a skill invocation.");
+        }
+        None
+    }
+
     pub(crate) fn goal(&self) -> Option<String> {
         let expanded = crate::paste::Expanded::new(&self.text, &self.pastes);
         match composer_slash(&expanded.text, &[]) {
@@ -350,6 +407,13 @@ impl DraftEditor {
             self.awaiting = None;
             self.restored = None;
         }
+    }
+
+    pub fn command_pending(&self, state: &State) -> bool {
+        self.awaiting.as_ref().is_some_and(|(text, ticket)| {
+            text == self.text()
+                && (state.session_action.started != *ticket || state.session_action.busy)
+        })
     }
 
     pub fn await_command(&mut self, state: &State) {
@@ -603,6 +667,30 @@ impl FileSearchRequest {
     }
 }
 
+pub fn scoped_catalog<'a>(
+    state: &'a State,
+    source: &ModelSource,
+    directory: &str,
+) -> Option<&'a crate::slash::ComposerCatalog> {
+    visible(&state.composer, state.connection.revision()).filter(|catalog| {
+        state.composer_source.as_ref() == Some(source)
+            && (directory.is_empty() || catalog.directory == directory)
+            && match source {
+                ModelSource::Session(id) => {
+                    state.chat.tool_session.as_ref().is_none_or(|session| {
+                        session.id == *id
+                            && session.directory == catalog.directory
+                            && session.workspace_id == catalog.workspace
+                    })
+                }
+                ModelSource::Directory(path) => {
+                    path.as_ref().is_none_or(|path| path == &catalog.directory)
+                        && catalog.workspace.is_none()
+                }
+            }
+    })
+}
+
 pub fn mention_items(
     state: &State,
     source: &ModelSource,
@@ -621,7 +709,8 @@ pub fn mention_items(
         Some(Read::Failed(_)) => (&[][..], true),
         _ => (&[][..], false),
     };
-    let agents = visible(&state.composer, revision).map_or(&[][..], |catalog| &catalog.agents);
+    let agents =
+        scoped_catalog(state, source, directory).map_or(&[][..], |catalog| &catalog.agents);
     (
         crate::slash::mention_suggestions(query, directory, entries, agents),
         failed,

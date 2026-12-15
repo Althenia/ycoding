@@ -388,8 +388,8 @@ impl Desktop {
         &mut self,
         key: RequestKey,
         decision: Decision,
-        window: &mut Window,
-        cx: &mut App,
+        _window: &mut Window,
+        _cx: &mut App,
     ) {
         if self.sent_requests.contains(&key)
             || self.sent_child_answers.contains(&key)
@@ -442,17 +442,14 @@ impl Desktop {
                 }
                 return;
             }
-            if child {
-                self.sent_child_answers.push(key);
-                if let Some(editor) = &mut self.request {
-                    editor.child_failure = None;
+            self.sent_child_answers.push(key);
+            if let Some(editor) = &mut self.request {
+                editor.child_failure = None;
+                if !child {
+                    editor.review_status = Some("Submitting decision…".into());
+                    editor.review_sent = true;
                 }
-                return;
             }
-            self.sent_requests.push(key);
-            self.notice =
-                Some("Decision submitted. Refresh requests if the result is not confirmed.".into());
-            self.collapse_or_dismiss_request(window, cx, false);
         }
     }
 
@@ -630,7 +627,13 @@ impl Desktop {
                 }
                 Err(error) => {
                     if let Some(editor) = &mut self.request {
-                        editor.child_failure = Some(error.to_string());
+                        if matches!(editor.item.kind, RequestKind::ChildQuestion { .. }) {
+                            editor.child_failure = Some(error.to_string());
+                        } else {
+                            editor.review_status = Some(error.to_string());
+                            editor.review_sent =
+                                !matches!(error, crate::workspace::WorkspaceError::NotSent(_));
+                        }
                     }
                 }
             }
@@ -1079,7 +1082,13 @@ impl Desktop {
             );
         }
         if let Some(status) = &editor.review_status {
-            panel = panel.child(view::safe_text(status));
+            panel = panel.child(
+                div()
+                    .id("decision-feedback")
+                    .role(Role::Status)
+                    .scene_probe("decision-feedback")
+                    .child(view::safe_text(status)),
+            );
             if editor.review_sent {
                 return panel;
             }

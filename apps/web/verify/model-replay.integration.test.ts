@@ -899,13 +899,15 @@ test("recent models with matching names identify their providers", async () => {
 test("instant slash holds the draft through a failed catalog and Retry, then sends one command", async () => {
   const release = Promise.withResolvers<void>()
   let reads = 0
+  let fullReads = 0
   const relay = await startRelayDouble({ advertisedSessions: ["ses_a"], handler: async request => {
     if (request.operation !== "catalog.get" || request.sessionID !== "ses_a") return "default"
-    if (++reads === 1) {
+    const count = request.input?.commandsOnly === true ? ++reads : ++fullReads
+    if (count === 1) {
       await release.promise
       return { ok: false, code: "internal_error", message: "Catalog unavailable" }
     }
-    return { ok: true, value: { models: [], agents: [], commands: [{ name: "dev:xxxx" }], skills: [], resources: [], references: [] } }
+    return { ok: true, value: { models: request.input?.commandsOnly ? [] : [{ providerID: "openai", id: "gpt-5", name: "Fixture model", variants: [] }], agents: [], commands: [{ name: "dev:xxxx" }], skills: [], resources: [], references: [] } }
   } })
   const page = await browser!.openPage()
   try {
@@ -919,6 +921,8 @@ test("instant slash holds the draft through a failed catalog and Retry, then sen
     await page.pressKey("Enter", "Enter", 13, "\r")
     const draft = () => page.evaluate(`new Promise(resolve=>requestAnimationFrame(()=>resolve(${field}.value)))`)
     expect(await draft()).toBe("/dev:xxxx ship now")
+    expect(await page.evaluate(`document.querySelector('.composer').textContent.includes('Draft not sent')`)).toBe(true)
+    expect(relay.requests.some(item => item.operation === "session.prompt" || item.operation === "session.command")).toBe(false)
     release.resolve()
     await wait(page, `document.querySelector('[aria-label="Retry agent and model catalog"]')`)
     await page.pressKey("Enter", "Enter", 13, "\r")
@@ -930,6 +934,97 @@ test("instant slash holds the draft through a failed catalog and Retry, then sen
     await waitForOperation(relay, "session.command")
     expect(await draft()).toBe("")
     expect(reads).toBe(2)
+    expect(fullReads).toBe(2)
     expect(relay.requests.filter(item => ["session.prompt", "session.command"].includes(item.operation))).toEqual([expect.objectContaining({ sessionID: "ses_a", operation: "session.command", input: expect.objectContaining({ command: "dev:xxxx", arguments: "ship now" }) })])
   } finally { release.resolve(); await page.close(); await relay.stop() }
+}, 15000)
+
+test("instant slash keyboard and pasted goal work while full discovery waits", async () => {
+  const full = Promise.withResolvers<void>()
+  const fast = Promise.withResolvers<void>()
+  const goal = Promise.withResolvers<void>()
+  const relay = await startRelayDouble({ advertisedSessions: ["ses_a"], handler: async request => {
+    if (request.sessionID !== "ses_a") return "default"
+    if (request.operation === "session.autonomy.set" && request.input?.goal) await goal.promise
+    if (request.operation !== "catalog.get") return "default"
+    await (request.input?.commandsOnly ? fast : full).promise
+    return { ok: true, value: { agents: [], models: [], commands: [{ name: "dev:xxxx" }], skills: [], references: [], resources: [] } }
+  } })
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/model-replay-fixture.html?relay=${encodeURIComponent(relay.wsURL("dev_1"))}`)
+    await wait(page, `window.modelReplayStore?.state().transport.kind === 'open' && window.modelReplayStore.state().sessions.length > 0`)
+    await page.evaluate(`window.modelReplayStore.selectSession('ses_a')`)
+    await waitForOperation(relay, "catalog.get")
+    const field = `document.querySelector('.composer__input')`
+    const frame = (expression: string) => page.evaluate(`new Promise(resolve => requestAnimationFrame(() => resolve(${expression})))`)
+    await page.evaluate(`${field}.focus();document.execCommand('insertText',false,'/go')`)
+    expect(await frame(`document.querySelector('.mini-composer__autocomplete [aria-selected=true] span')?.textContent`)).toBe("/goal")
+    await page.pressKey("Tab", "Tab", 9)
+    expect(await frame(`${field}.value`)).toBe("/goal ")
+    await page.evaluate(`(() => {
+      const field = ${field}
+      field.select()
+      const data = new DataTransfer()
+      data.setData('text/plain', '/goal ship now')
+      field.closest('.composer__body').dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }))
+    })()`)
+    expect(await frame(`${field}.value`)).toBe("/goal ship now")
+    expect(relay.requests.some(request => request.operation === "session.autonomy.set")).toBe(false)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    expect(await frame(`document.querySelector('.session-status__goal-trigger')?.getAttribute('aria-busy')`)).toBe("true")
+    await waitForOperation(relay, "session.autonomy.set")
+    expect(relay.requests.filter(item => item.operation === "session.autonomy.set").map(item => item.input?.goal)).toEqual(["ship now"])
+    goal.resolve()
+    await page.evaluate(`document.execCommand('insertText',false,'/dev:')`)
+    fast.resolve()
+    await wait(page, `document.querySelector('.mini-composer__autocomplete [aria-selected=true] span')?.textContent==='/dev:xxxx'`)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    expect(await frame(`${field}.value`)).toBe("/dev:xxxx ")
+    await page.evaluate(`document.execCommand('insertText',false,'ship now')`)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    await waitForOperation(relay, "session.command")
+    expect(relay.requests.filter(item => ["session.prompt", "session.command"].includes(item.operation))).toEqual([expect.objectContaining({ operation: "session.command", input: expect.objectContaining({ command: "dev:xxxx", arguments: "ship now" }) })])
+    expect(await frame(`window.modelReplayStore.state().catalogs['session:ses_a'].status`)).toBe("loading")
+  } finally { full.resolve(); fast.resolve(); goal.resolve(); await page.close(); await relay.stop() }
+}, 15000)
+
+test("instant slash Retry targets only failed command discovery and keeps an attached goal and skill draft intact", async () => {
+  const full = Promise.withResolvers<void>()
+  let quick = 0
+  const relay = await startRelayDouble({ advertisedSessions: ["ses_a"], handler: async request => {
+    if (request.operation !== "catalog.get" || request.sessionID !== "ses_a") return "default"
+    const commandsOnly = request.input?.commandsOnly === true
+    if (!commandsOnly) await full.promise
+    else if (++quick === 1) return { ok: false, code: "internal_error", message: "Temporarily unavailable" }
+    return { ok: true, value: { agents: [], models: commandsOnly ? [] : [{ providerID: "openai", id: "gpt-5", name: "Fixture", variants: [] }], commands: [{ name: "dev:xxxx" }], skills: commandsOnly ? [] : [{ id: "inspect", name: "Inspect", slash: true }], references: [], resources: [] } }
+  } })
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/model-replay-fixture.html?relay=${encodeURIComponent(relay.wsURL("dev_1"))}`)
+    await wait(page, `window.modelReplayStore?.state().transport.kind === 'open' && window.modelReplayStore.state().sessions.length > 0`)
+    await page.evaluate(`window.modelReplayStore.selectSession('ses_a')`)
+    const retry = `document.querySelector('[aria-label="Retry agent and model catalog"]')`
+    await wait(page, retry)
+    await page.evaluate(`${retry}.click()`)
+    await wait(page, `window.modelReplayStore.state().catalogs['session:ses_a'].commandStatus === 'ready'`)
+    expect(relay.requests.filter(request => request.operation === "catalog.get").map(request => request.input?.commandsOnly)).toEqual([true, undefined, true])
+    await page.evaluate(`(() => {
+      const data = new DataTransfer()
+      data.items.add(new File(['test'], 'doc.txt', { type: 'text/plain' }))
+      document.querySelector('textarea').dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }))
+    })()`)
+    await wait(page, `document.querySelector('[aria-label="Remove doc.txt"]')`)
+    for (const draft of ["/goal ship now", "/inspect"]) {
+      if (draft === "/inspect") {
+        full.resolve()
+        await wait(page, `window.modelReplayStore.state().catalogs['session:ses_a'].status === 'ready'`)
+      }
+      await send(page, draft)
+      expect(await page.evaluate(`document.querySelector('textarea').value`)).toBe(draft)
+      expect(await page.evaluate(`document.querySelector('.composer__attachment-error')?.textContent`)).toContain("Remove attachments")
+      expect(await page.evaluate(`document.querySelector('.composer__attachment-name')?.textContent`)).toBe("doc.txt")
+    }
+    expect(relay.requests.filter(request => ["session.autonomy.set", "session.skill", "session.prompt", "session.command", "session.attachment.upload"].includes(request.operation))).toEqual([])
+  } finally { full.resolve(); await page.close(); await relay.stop() }
 }, 15000)

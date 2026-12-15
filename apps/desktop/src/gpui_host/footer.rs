@@ -336,7 +336,10 @@ impl Desktop {
                 profile: None,
                 variant: report.variant.clone(),
             });
-        let choice = if selected.is_some() {
+        let change = selected.and_then(|id| state.model_changes.get(id));
+        let choice = if let Some(change) = change {
+            Some(&change.choice)
+        } else if selected.is_some() {
             catalog
                 .and_then(|catalog| catalog.current.as_ref())
                 .or(reported.as_ref())
@@ -370,6 +373,19 @@ impl Desktop {
                     view::safe_text(&format!("{provider}/{}", choice.identity.id))
                 })
             });
+        let model = match (change, model) {
+            (Some(change), Some(name)) => {
+                let label = match change.failure {
+                    None => "Applying",
+                    Some(crate::workspace::WorkspaceError::NotConfirmed(_)) => {
+                        "Unconfirmed · Review"
+                    }
+                    Some(_) => "Not applied · Retry",
+                };
+                Some(format!("{label}: {name}"))
+            }
+            (_, name) => name,
+        };
         let speed =
             selected_model.and_then(|(_, item)| item.speed.as_ref().map(|speed| speed.tier));
         let agent = view::displayable(&state.chat.transcript, &state.connection)
@@ -420,6 +436,8 @@ impl Desktop {
         let context = Action::Companion(companion::Action::Show(crate::companion::Tab::Context));
         Some(match id {
             "composer-agent" => Action::System(management::Tab::AgentsSkills),
+            "retry-catalog" => Action::RetryComposer,
+            "retry-send" => Action::Intent(Intent::RetrySend(self.state.retry_send.clone()?)),
             "composer-model" => Action::Pane(Pane::Models),
             "composer-approval" if !session => Action::Autonomy(match self.draft.autonomy {
                 None => Some(ui::Autonomy::Manual),
@@ -547,7 +565,85 @@ impl Desktop {
     }
 
     pub(super) fn status_footer(&self, palette: ShellPalette, width: f32) -> Stateful<Div> {
-        let (left, right) = items(&self.footer_facts());
+        let (mut left, right) = items(&self.footer_facts());
+        if self.state.page == Page::Chat && self.state.dot_thread.is_none() {
+            let current = self.state.chat.selected_session.as_ref();
+            let changing = current.is_some_and(|id| self.state.model_changes.contains_key(id));
+            if changing
+                && let Some(index) = left.iter().position(|item| item.id == "composer-model")
+            {
+                left.swap(0, index);
+            }
+            let sending = self
+                .state
+                .chat
+                .outbox
+                .iter()
+                .any(|entry| entry.status == ui::DeliveryStatus::Sending)
+                || self.state.send.as_ref().is_some_and(|result| {
+                    matches!(result.outcome, ui::SendOutcome::Pending)
+                        && current.is_none_or(|id| id == &result.ids.session_id)
+                });
+            let feedback = if (self.catalog_failed()
+                || view::scoped_catalog(
+                    &self.state,
+                    &self.model_source(),
+                    self.mention_directory(),
+                )
+                .is_some_and(|catalog| catalog.skill_error.is_some()))
+                && self
+                    .draft
+                    .slash_wait(&self.state, &self.model_source(), self.mention_directory())
+                    .is_some()
+            {
+                Some(Item::new(
+                    "retry-catalog",
+                    None,
+                    "Retry discovery",
+                    Tone::Caution,
+                ))
+            } else if self.state.retry_send.is_some() {
+                Some(Item::new(
+                    "retry-send",
+                    None,
+                    "Not sent · Retry",
+                    Tone::Caution,
+                ))
+            } else if self.companion.pending_goal.is_some()
+                || self.draft.command_pending(&self.state)
+                || self.state.session_action.busy
+            {
+                Some(Item::new(
+                    "pending-command",
+                    None,
+                    "Submitting command…",
+                    Tone::Plain,
+                ))
+            } else if sending {
+                Some(Item::new(
+                    "pending-send",
+                    None,
+                    if changing {
+                        "Queued"
+                    } else if self
+                        .state
+                        .send
+                        .as_ref()
+                        .is_some_and(|s| matches!(s.outcome, ui::SendOutcome::Unconfirmed(_)))
+                    {
+                        "Checking delivery…"
+                    } else {
+                        "Sending…"
+                    },
+                    Tone::Plain,
+                ))
+            } else {
+                None
+            };
+            if let Some(item) = feedback {
+                left.insert(usize::from(changing).min(left.len()), item);
+            }
+        }
         let left = fit(left, &right, width);
         div()
             .id("status-footer")

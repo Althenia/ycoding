@@ -97,6 +97,8 @@ Use the [browser recovery driver](../../infra/cloudflare/AGENTS.md) for the othe
 
 ## Location catalog services
 
+Remote `catalog.get` resolves a Session or advertised workspace before reading the Location's catalog. The [command projection](../../specs/wire-operation-inventory.md#scoped-command-discovery) reads the composed command snapshot independently of other discovery. `tests/remote_derived.rs` checks this boundary through the connector.
+
 `Core.catalogs` resolves `CatalogServices` from the canonical, backend-resolved `Location.Info`. Requests must have Location scope, and an explicit request directory must agree with that scope. The resolver supplies the same `Arc<model::Resolver>` and `Arc<agent::Service>` as the Location runner, the discovered command/reference/skill services, configuration diagnostics, and active built-in/process-extension IDs. It does not build a catalog during a request.
 
 The standard dispatcher registers `provider.get`, `provider.integrations`, `provider.list`, `provider.refresh`, `model.default`, `model.list`, `agent.list`, `command.list`, `config.diagnostics`, `plugin.list`, `reference.list`, `skill.list`, and `generate.text` for the existing LOCAL_CLIENT descriptors. An absent resolver or an unavailable Location returns a declared typed failure.

@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "63b0048044de2fad099a077fd2cd94e23e0ca8273674f6adcfa03843eacdfa1d"
+export const CONTRACT_DIGEST = "72fe43ec9b7030b7598c9f6abecc177ce4a931aa60b83b08908b759a74d08373"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -50771,7 +50771,16 @@ export const messages = {
   },
   "ycoding.v5.catalog_get_Request": {
     oneofs: 0,
-    fields: [],
+    fields: [
+      {
+        tag: 1,
+        name: "commandsOnly",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+    ],
   },
   "ycoding.v5.Connector_Catalog": {
     oneofs: 0,

@@ -2366,3 +2366,28 @@ fn meeting_controls_preserve_the_private_session_through_leave() {
         "retained private input",
     );
 }
+
+#[test]
+fn instant_composer_offscreen_keyboard_retry_selection_and_model_feedback() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for journey in [
+        "--landing-slash",
+        "--model-apply",
+        "--first-send",
+        "--decision-feedback",
+    ] {
+        let result = Command::new(fixture())
+            .arg("--offscreen")
+            .args([journey, "1440x900"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{journey}: {} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}

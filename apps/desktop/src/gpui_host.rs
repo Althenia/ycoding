@@ -190,6 +190,7 @@ enum Action {
     Compose,
     Input(InputEvent),
     Traverse(bool),
+    RetryComposer,
     Suggest(usize),
     ScrollSuggestions(f32),
     Changed(String),
@@ -566,7 +567,20 @@ impl Desktop {
                     .update_in(cx, |root, window, cx| {
                         if let Some(root) = &mut root.0 {
                             root.refresh(window, cx);
+                            let committing = matches!(
+                                &action,
+                                Action::ApplyModel
+                                    | Action::Compose
+                                    | Action::Input(InputEvent::Command {
+                                        command: InputCommand::Enter,
+                                        ..
+                                    })
+                                    | Action::RetryComposer
+                            );
                             root.handle(action, window, cx);
+                            if committing {
+                                root.refresh(window, cx);
+                            }
                             root.sync_voice_scope(window, cx);
                             root.page_find();
                             root.update_inputs();
@@ -981,6 +995,21 @@ impl Desktop {
         if revision_changed {
             self.find_page = None;
         }
+        if self
+            .state
+            .chat
+            .tool_session
+            .as_ref()
+            .map(|session| (&session.id, &session.directory, &session.workspace_id))
+            != snapshot
+                .chat
+                .tool_session
+                .as_ref()
+                .map(|session| (&session.id, &session.directory, &session.workspace_id))
+            && self.state.chat.tool_session.is_some()
+        {
+            self.requested_composer = None;
+        }
         if session_changed {
             self.model = None;
             self.model_cursor = None;
@@ -1283,10 +1312,15 @@ impl Desktop {
     }
 
     fn model_source(&self) -> ui::ModelSource {
-        self.state.chat.session.as_ref().map_or_else(
-            || ui::ModelSource::Directory(self.draft.directory.clone()),
-            |s| ui::ModelSource::Session(s.id.clone()),
-        )
+        self.state
+            .chat
+            .selected_session
+            .as_ref()
+            .or_else(|| self.state.chat.session.as_ref().map(|s| &s.id))
+            .map_or_else(
+                || ui::ModelSource::Directory(self.draft.directory.clone()),
+                |id| ui::ModelSource::Session(id.clone()),
+            )
     }
 
     fn system_source(&self) -> ui::ModelSource {
@@ -1465,6 +1499,14 @@ impl Desktop {
             .unwrap_or_default()
     }
 
+    fn catalog_failed(&self) -> bool {
+        let source = self.model_source();
+        self.state.composer_source.as_ref() == Some(&source)
+            && (matches!(self.state.composer, ui::Read::Failed(_))
+                || view::scoped_catalog(&self.state, &source, self.mention_directory())
+                    .is_some_and(|c| c.command_error.is_some()))
+    }
+
     fn completion_items(&self) -> (Option<slash::Trigger>, Vec<slash::Suggestion>) {
         if !composer_on_page(&self.state)
             || self.draft.locked()
@@ -1487,11 +1529,17 @@ impl Desktop {
             );
             return (Some(trigger), items);
         }
-        let catalog = view::visible(&self.state.composer, self.state.connection.revision());
+        let catalog =
+            view::scoped_catalog(&self.state, &self.model_source(), self.mention_directory());
         let items = slash::composer_suggestions(
             &trigger,
             catalog.map_or(&[], |catalog| &catalog.commands[..]),
-            catalog.map_or(&[], |catalog| &catalog.skills[..]),
+            catalog
+                .filter(|c| {
+                    trigger.kind != slash::TriggerKind::Command
+                        || (!c.commands_loading && c.command_error.is_none())
+                })
+                .map_or(&[], |catalog| &catalog.skills[..]),
         );
         (Some(trigger), items)
     }
@@ -1540,7 +1588,28 @@ impl Desktop {
             InputCommand::End => "End",
         };
         let (trigger, items) = self.completion_items();
-        if key == "Enter" && self.draft.text().eq_ignore_ascii_case("/goal") {
+        if key == "Enter"
+            && items.is_empty()
+            && trigger
+                .as_ref()
+                .is_some_and(|trigger| trigger.kind == slash::TriggerKind::Command)
+            && self.catalog_failed()
+        {
+            return true;
+        }
+        if key == "Enter"
+            && (self.draft.goal().is_some()
+                || (trigger
+                    .as_ref()
+                    .is_some_and(|t| t.kind == slash::TriggerKind::Command)
+                    && (items.is_empty()
+                        || items.get(self.completion.active).is_some_and(|item| {
+                            matches!(
+                                item.kind,
+                                slash::SuggestionKind::Backend | slash::SuggestionKind::Skill
+                            ) && item.label.eq_ignore_ascii_case(self.draft.text())
+                        }))))
+        {
             self.completion.chosen(trigger.as_ref());
             return false;
         }
@@ -2278,6 +2347,20 @@ impl Desktop {
                     window.focus_next(cx);
                 }
             }
+            Action::RetryComposer => {
+                if let Some(revision) = self.state.connection.revision() {
+                    let source = self.model_source();
+                    if self.catalog_failed()
+                        || view::scoped_catalog(&self.state, &source, self.mention_directory())
+                            .is_some_and(|catalog| {
+                                catalog.skill_error.is_some() || catalog.agent_error.is_some()
+                            })
+                    {
+                        self.write(Intent::ReadComposer { revision, source });
+                    }
+                    window.focus(&self.composer.focus_handle(cx), cx);
+                }
+            }
             Action::Suggest(index) => self.suggest(index, window, cx),
             Action::ScrollSuggestions(delta) => {
                 let (trigger, items) = self.completion_items();
@@ -2754,6 +2837,9 @@ impl Desktop {
             self.notice = Some(error.into());
             return;
         }
+        if self.draft.command_pending(&self.state) {
+            return;
+        }
         if let Some(objective) = self.draft.goal() {
             self.effect(palette::Effect::Goal(objective), window, cx);
             return;
@@ -2780,6 +2866,13 @@ impl Desktop {
             } else {
                 self.effect(effect, window, cx);
             }
+            return;
+        }
+        if let Some(reason) =
+            self.draft
+                .slash_wait(&self.state, &self.model_source(), self.mention_directory())
+        {
+            self.notice = Some(reason.into());
             return;
         }
         if self.state.chat.session.is_some()
@@ -2934,26 +3027,27 @@ impl Desktop {
                 Some("Draft kept. Verify the private Meeting Session before sending.".into());
             return;
         }
-        let prior = (!self.draft.evidence.is_empty()).then(|| self.draft.clone());
-        if let Some(intent) = self.draft.send(&self.state, revert, || ui::DraftIds {
+        let mut next = self.draft.clone();
+        if let Some(intent) = next.send(&self.state, revert, || ui::DraftIds {
             session_id: appkit::uuid("ses_"),
             message_id: appkit::uuid("msg_"),
         }) {
-            self.draft_sync = true;
-            self.caret = 0;
-            self.selection = 0;
-            self.scroll.scroll_to_bottom();
             let follow = match &intent {
-                Intent::Send(draft) if prior.is_some() => Some(draft.ids.message_id.clone()),
+                Intent::Send(draft) if !self.draft.evidence.is_empty() => {
+                    Some(draft.ids.message_id.clone())
+                }
                 _ => None,
             };
             let new_chat = matches!(&intent, Intent::Send(draft) if matches!(draft.target, ui::DraftTarget::New { .. }));
             if !self.write(intent) {
-                if let Some(prior) = prior {
-                    self.draft = prior;
-                    self.caret = self.draft.text().encode_utf16().count();
-                }
-            } else if new_chat || follow.is_some() {
+                return;
+            }
+            self.draft = next;
+            self.draft_sync = true;
+            self.caret = 0;
+            self.selection = 0;
+            self.scroll.scroll_to_bottom();
+            if new_chat || follow.is_some() {
                 self.evidence = evidence::Workbench::default();
                 self.evidence.following = follow;
                 self.reading.follow_latest();
@@ -4605,6 +4699,25 @@ impl Desktop {
     ) -> Option<AnyElement> {
         let (trigger, suggestions) = self.completion_items();
         let trigger = trigger.filter(|trigger| self.completion.is_open(Some(trigger)))?;
+        let source = self.model_source();
+        let catalog = match view::scoped_catalog(&self.state, &source, self.mention_directory()) {
+            Some(catalog) => slash::CatalogRead::Ready(catalog),
+            None if self.state.composer_source.as_ref() == Some(&source)
+                && matches!(self.state.composer, ui::Read::Failed(_)) =>
+            {
+                slash::CatalogRead::Failed
+            }
+            _ => slash::CatalogRead::Loading,
+        };
+        let files_failed = trigger.kind == slash::TriggerKind::Mention
+            && view::mention_items(
+                &self.state,
+                &source,
+                self.mention_directory(),
+                &trigger.query,
+            )
+            .1;
+        let status = slash::completion_status(&trigger, suggestions.len(), catalog, files_failed);
         let active = self
             .completion
             .active
@@ -4638,6 +4751,7 @@ impl Desktop {
                     let mut menu = Self::completion_menu(
                         &trigger,
                         &suggestions,
+                        status,
                         palette,
                         sender,
                         active,
@@ -4867,6 +4981,7 @@ impl Desktop {
     fn completion_menu(
         trigger: &slash::Trigger,
         suggestions: &[slash::Suggestion],
+        status: Option<&'static str>,
         palette: presentation::ShellPalette,
         sender: Sender<Action>,
         active: usize,
@@ -5004,7 +5119,7 @@ impl Desktop {
                         header.child(caps(format!("{} of {}", active + 1, suggestions.len())))
                     }),
             )
-            .when(suggestions.is_empty(), |menu| {
+            .when_some(status, |menu, status| {
                 menu.child(
                     div()
                         .px_3()
@@ -5013,7 +5128,19 @@ impl Desktop {
                         .items_center()
                         .text_size(px(13.))
                         .text_color(rgb(palette.secondary_ink))
-                        .child("No matching suggestions."),
+                        .child(status)
+                        .when(status.contains("unavailable"), |row| {
+                            let sender = sender.clone();
+                            row.justify_between().child(gpui_view::action_button(
+                                "retry-composer".into(),
+                                "Retry".into(),
+                                "Retry".into(),
+                                None,
+                                Rc::new(move || {
+                                    let _ = sender.try_send(Action::RetryComposer);
+                                }),
+                            ))
+                        }),
                 )
             })
             .children(rows)
