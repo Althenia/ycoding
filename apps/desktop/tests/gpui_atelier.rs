@@ -2318,6 +2318,8 @@ fn meeting_window_separates_private_focus_from_live_speech_and_preserves_geometr
     for id in [
         "meeting-phase",
         "meeting-private",
+        "meeting-work",
+        "meeting-details",
         "meeting-room",
         "meeting-leave",
         "composer-input",
@@ -2335,6 +2337,9 @@ fn meeting_window_separates_private_focus_from_live_speech_and_preserves_geometr
         let private = scene.rect("meeting-private");
         let room = scene.rect("meeting-room");
         assert!(right(private) <= left(room) + 1.);
+        assert_inside(scene.rect("meeting-work"), private, "private work");
+        assert_inside(scene.rect("meeting-review"), private, "private review");
+        assert_inside(scene.rect("meeting-details"), room, "participant health");
         assert_inside(scene.rect("composer-input"), private, "private composer");
         assert_inside(
             scene.rect("meeting-transcript-scroll"),
@@ -2345,4 +2350,19 @@ fn meeting_window_separates_private_focus_from_live_speech_and_preserves_geometr
         assert!(!scene.has("meeting-speech") && !scene.has("meeting-speak"));
         assert_eq!(scene.animating, 0);
     }
+}
+
+#[test]
+fn meeting_controls_preserve_the_private_session_through_leave() {
+    let left = capture("meeting-journey", (1000, 600));
+    assert!(left.has("meeting-another"));
+    assert!(left.has("meeting-transcript-scroll"));
+    assert!(
+        !left.has("meeting-speak") && !left.has("meeting-voice-tab") && !left.has("meeting-leave")
+    );
+    assert_inside(
+        left.rect("composer-input"),
+        left.rect("meeting-private"),
+        "retained private input",
+    );
 }

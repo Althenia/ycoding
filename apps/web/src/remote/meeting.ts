@@ -24,14 +24,16 @@ export const canSpeak = (snapshot: MeetingSnapshot) => phaseOf(snapshot) === "li
 
 export type Join = { meet: string; mode: string; speaking_enabled: boolean }
 export const validMeet = (value: string) => /^(?:https:\/\/meet\.google\.com\/)?[a-z]{3}-[a-z]{4}-[a-z]{3}$/.test(value)
+const validMode = (mode: string) => participation.some(entry => entry.value === mode)
 export function validJoin(join: Join) {
-  return validMeet(join.meet) && participation.some(entry => entry.value === join.mode)
+  return validMeet(join.meet) && validMode(join.mode)
 }
 
-export type MeetingSetup = { live_provider?: string; live_model?: string; live_profile?: string; voice?: string; engineering_model?: ModelRefView }
+export type MeetingSetup = { title?: string; live_provider?: string; live_model?: string; live_profile?: string; voice?: string; engineering_model?: ModelRefView }
 export const validLabel = (value: string) => !/[@/:=\r\n]|(?:^|\s)(?:sk-|AIza)|\b(?:bearer|basic)[ \t]+\S/i.test(value)
 export const labelIssue = "Use only a saved profile name, live model name and voice. Keys and URLs aren't accepted."
-type Action = { operation: "meeting.join"; input: Join } |
+type Work = { text: string; include_transcript: boolean }
+type Action = { operation: "meeting.prompt"; input: Work } | { operation: "meeting.join"; input: Join } |
   { operation: "meeting.control"; input: { action: "mute" | "unmute" | "interrupt" | "enable-speaking" | "disable-speaking" } | { action: "mode"; mode: string } } |
   { operation: "meeting.speak"; input: { text: string; reviewed: true } } | { operation: "meeting.leave"; input?: undefined }
 
@@ -46,6 +48,13 @@ type Room = {
 
 const same = (scope: QueryScope, current?: QueryScope) => current?.deviceID === scope.deviceID && current.generation === scope.generation
 const message = (cause: unknown) => cause instanceof Error ? cause.message : "Meeting request failed."
+class RequestFailure extends Error {
+  readonly definitive: boolean
+  constructor(text: string, definitive: boolean) {
+    super(text)
+    this.definitive = definitive
+  }
+}
 type AgentHold = Pick<Room, "workspaceID" | "meetingID" | "sessionID"> & { deviceID: string; agent: string }
 type RoomRead = { scope: QueryScope; revision: number; notes: boolean; abort: AbortController; result: Promise<void> }
 
@@ -56,7 +65,13 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request">, connec
   const [readError, setReadError] = createSignal("")
   const [holds, setHolds] = createSignal<readonly AgentHold[]>([])
   const heldAgent = (scope: QueryScope, workspaceID: string) => holds().find(item => item.deviceID === scope.deviceID && item.workspaceID === workspaceID)
-  let uncertain: { operation: string; id: string; body: string } | undefined
+  const uncertain = new Map<string, { id: string; body: string }>()
+  const [heldWork, setHeldWork] = createSignal<Work>()
+  const discardWork = () => {
+    if (pending()) return
+    uncertain.delete("meeting.prompt")
+    setHeldWork(undefined)
+  }
   let reading: RoomRead | undefined
   let revision = 0
 
@@ -64,7 +79,7 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request">, connec
     if (!same(scope, connection())) throw new Error("Reconnect to check the meeting.")
     const result = await link.request(scope, operation, { workspaceID, input, signal })
     if (!same(scope, connection())) throw new Error("Connection changed. Check meeting status before trying again.")
-    if (result.status !== "ok") throw new Error(describeOutcome(result, operation) + (result.status === "unknown" ? " Outcome unknown. Nothing was resent." : ""))
+    if (result.status !== "ok") throw new RequestFailure(describeOutcome(result, operation) + (result.status === "unknown" ? " Outcome unknown. Nothing was resent." : ""), result.status === "failed")
     return result.value
   }
   const capabilities = async (scope: QueryScope, workspaceID: string) =>
@@ -76,10 +91,11 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request">, connec
   }
   const mutate = async (scope: QueryScope, workspaceID: string, operation: string, input: Record<string, unknown>) => {
     const body = JSON.stringify([scope.deviceID, workspaceID, input])
-    const id = uncertain?.operation === operation && uncertain.body === body ? uncertain.id : crypto.randomUUID()
-    uncertain = { operation, id, body }
+    const previous = uncertain.get(operation)
+    const id = previous?.body === body ? previous.id : crypto.randomUUID()
+    uncertain.set(operation, { id, body })
     const snapshot = writeWireMessage(MeetingSnapshotSchema, await request(scope, workspaceID, operation, { ...input, request_id: id }))
-    uncertain = undefined
+    if (operation !== "meeting.prompt") uncertain.delete(operation)
     return snapshot
   }
   const identify = (scope: QueryScope, workspaceID: string, snapshot: MeetingSnapshot) => {
@@ -95,6 +111,10 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request">, connec
   }
   const bind = (target: Room) => {
     if (heldAgent(target.scope, target.workspaceID)) throw new Error("Retry the selected agent before opening this meeting.")
+    if (room()?.scope.deviceID !== target.scope.deviceID || room()?.meetingID !== target.meetingID || room()?.sessionID !== target.sessionID || room()?.workspaceID !== target.workspaceID) {
+      uncertain.clear()
+      setHeldWork(undefined)
+    }
     revision++
     cancelRead()
     setRoom(target)
@@ -104,6 +124,7 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request">, connec
   const busy = async (run: () => Promise<void>) => {
     if (pending()) return false
     const owner = revision
+    cancelRead()
     batch(() => { setPending(true); setError("") })
     return run().then(() => true, cause => {
       if (revision === owner || room()) setError(message(cause))
@@ -124,10 +145,33 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request">, connec
   const perform = async (action: Action) => {
     const owner = room()
     if (!owner || !same(owner.scope, connection())) throw new Error("Refresh the meeting before continuing.")
-    if (action.operation === "meeting.join" && !validJoin(action.input)) throw new Error("Check the Google Meet link or code and participation mode.")
-    if (action.operation === "meeting.speak" && (readError() || !canSpeak(owner.snapshot) || !action.input.reviewed || !action.input.text.trim())) throw new Error("Review the speech and check the participant audio.")
-    const snapshot = await mutate(owner.scope, owner.workspaceID, action.operation, { meeting_id: owner.meetingID, ...action.input })
+    const phase = phaseOf(owner.snapshot)
+    if (readError() && action.operation !== "meeting.leave") throw new Error("Refresh the meeting before continuing.")
+    if (action.operation === "meeting.control" && (!inCall(phase) || action.input.action === "mode" && !validMode(action.input.mode))) throw new Error("Check the participant and mode before changing audio.")
+    if (action.operation === "meeting.prompt") {
+      const held = heldWork()
+      if (!action.input.text.trim() || action.input.text.length > 16384) throw new Error("Enter a private request of up to 16,384 characters.")
+      if (held && (held.text !== action.input.text || held.include_transcript !== action.input.include_transcript)) throw new Error("Check the private Session and retry or discard the previous request first.")
+      setHeldWork({ ...action.input })
+    }
+    if (action.operation === "meeting.join" && (phase !== "ready" || !validJoin(action.input))) throw new Error("Check the Google Meet link or code and participation mode.")
+    if (action.operation === "meeting.speak" && (action.input.text.length > 2000 || !canSpeak(owner.snapshot) || !action.input.reviewed || !action.input.text.trim())) throw new Error("Review the speech and check the participant audio.")
+    const input = action.operation === "meeting.prompt" ? { text: action.input.text, include_transcript: action.input.include_transcript } : action.input
+    let snapshot: MeetingSnapshot
+    try {
+      snapshot = await mutate(owner.scope, owner.workspaceID, action.operation, { meeting_id: owner.meetingID, ...input })
+    } catch (cause) {
+      if (action.operation === "meeting.prompt" && cause instanceof RequestFailure && cause.definitive) {
+        uncertain.delete("meeting.prompt")
+        setHeldWork(undefined)
+      }
+      throw cause
+    }
     update(owner, owner.scope, snapshot)
+    if (action.operation === "meeting.prompt") {
+      uncertain.delete(action.operation)
+      setHeldWork(undefined)
+    }
   }
   const switchAgent = async (target: Room, hold: AgentHold) => {
     if (hold.meetingID !== target.meetingID || hold.sessionID !== target.sessionID) throw new Error("Meeting changed. Check the current Session before continuing.")
@@ -146,7 +190,7 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request">, connec
   })
   const start = (scope: QueryScope, workspaceID: string, setup: MeetingSetup, agent: string, join: Join | undefined, open: (id: string) => void) => busy(async () => {
     if (heldAgent(scope, workspaceID)) throw new Error("Retry the selected agent on the existing private Session.")
-    if (![setup.live_model, setup.live_profile, setup.voice].every(value => value === undefined || validLabel(value))) throw new Error(labelIssue)
+    if (![setup.live_provider, setup.live_model, setup.live_profile, setup.voice].every(value => value === undefined || validLabel(value))) throw new Error(labelIssue)
     if (join && !validJoin(join)) throw new Error("Check the Google Meet link or code and participation mode.")
     const snapshot = await mutate(scope, workspaceID, "meeting.start", setup)
     const target = identify(scope, workspaceID, snapshot)
@@ -187,11 +231,11 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request">, connec
     return read.result
   }
   return {
-    room, capabilities, inspect, start, pending, error, readError, refresh, heldAgent, retryAgent,
+    room, heldWork, discardWork, capabilities, inspect, start, pending, error, readError, refresh, heldAgent, retryAgent,
     resume: (scope: QueryScope, workspaceID: string, snapshot: MeetingSnapshot, open: (id: string) => void) => busy(async () => { open(bind(identify(scope, workspaceID, snapshot))) }),
     act: (action: Action) => busy(() => perform(action)),
     verified: () => !!room() && same(room()!.scope, connection()) && !readError(),
-    clear: () => { revision++; cancelRead(); uncertain = undefined; setRoom(undefined); setHolds([]); setError(""); setReadError("") },
+    clear: () => { revision++; cancelRead(); uncertain.clear(); setHeldWork(undefined); setRoom(undefined); setHolds([]); setError(""); setReadError("") },
   }
 }
 

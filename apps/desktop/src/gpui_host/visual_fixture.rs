@@ -7,6 +7,7 @@ pub(crate) use usage_journey::UsageControls;
 pub use usage_journey::usage_journey;
 mod voice_journey;
 pub use voice_journey::voice_journey;
+mod meeting_journey;
 
 mod plugins;
 pub use plugins::plugins_recovery;
@@ -156,6 +157,7 @@ enum Scene {
     AtelierProcessingBoard,
     AtelierCompanionWindow,
     MeetingSetup,
+    MeetingJourney,
     MeetingReady,
     MeetingReview,
     MeetingLive,
@@ -314,6 +316,7 @@ impl Scene {
             "atelier-processing" => Ok(Self::AtelierProcessing),
             "atelier-processing-board" => Ok(Self::AtelierProcessingBoard),
             "meeting-setup" => Ok(Self::MeetingSetup),
+            "meeting-journey" => Ok(Self::MeetingJourney),
             "meeting-ready" => Ok(Self::MeetingReady),
             "meeting-review" => Ok(Self::MeetingReview),
             "meeting-live" => Ok(Self::MeetingLive),
@@ -367,6 +370,7 @@ impl Scene {
 
     fn state(self) -> State {
         match self {
+            Self::MeetingJourney => return Self::MeetingSetup.state(),
             Self::FirstProject => return evidence::project(),
             Self::Composition => return evidence::composition(),
             Self::EvidenceBoard
@@ -425,7 +429,10 @@ impl Scene {
                         mode: "when-addressed".into(),
                         live_provider: Some("google".into()),
                         voice: Some("Kore".into()),
-                        speaking_enabled: joined,
+                        latency_ms: live.then_some(180),
+                        dropped_audio_ms: if live { 40 } else { 0 },
+                        partial_transcript: live.then(|| "The cursor should…".into()),
+                        speaking_enabled: live,
                         ..Default::default()
                     });
                     state.meeting.notes = Some(Arc::new(Notes {
@@ -436,6 +443,19 @@ impl Scene {
                                 text: "Can we check the pagination boundary before the review?"
                                     .into(),
                                 start_ms: Some(32000),
+                                source: Some("remote".into()),
+                            }]
+                        } else {
+                            vec![]
+                        },
+                        summary: live
+                            .then(|| "The team is reviewing pagination before release.".into()),
+                        plan: live.then(|| "Check forward and reverse sorting.".into()),
+                        findings: if live {
+                            vec![crate::meeting::Finding {
+                                text: "The cursor boundary needs verification.".into(),
+                                status: "Unconfirmed".into(),
+                                segment_ids: vec!["first".into()],
                             }]
                         } else {
                             vec![]
@@ -1371,13 +1391,14 @@ impl Application for Fixture {
             return Err("Synthetic rejection");
         }
         if matches!(
-            intent,
+            &intent,
             Intent::Send(_)
                 | Intent::ManageSession { .. }
                 | Intent::Stop { .. }
                 | Intent::Answer(_)
                 | Intent::RecoverGuardrail { .. }
-        ) {
+        ) || matches!(&intent, Intent::Meeting(request) if request.command.writes())
+        {
             self.admissions.borrow_mut().push(intent);
         }
         Ok(())
@@ -1481,12 +1502,13 @@ pub fn capture_frames(
     offscreen::run(outcome.clone(), move |cx| {
         GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
         MIRROR_COMPOSER.set(true);
-        if reduced {
+        if reduced || scene == Scene::MeetingJourney {
             cx.set_reduce_motion(true);
         }
         shell::fix_clock(HOME_HOUR, HOME_NOW);
         cx.set_quit_mode(QuitMode::Explicit);
         let app = Rc::new(Fixture::new(scene.state()));
+        let source = app.clone();
         let bounds = Bounds::centered(None, window_size, cx);
         let layout = output.join("fixture-preferences").join("layout.json");
         let init = result.clone();
@@ -1518,7 +1540,10 @@ pub fn capture_frames(
                             desktop.companion.state.open = false;
                             desktop.companion.owner = model::Owner::current(&desktop.state);
                             desktop.apply_theme(cx);
-                            if matches!(scene, Scene::MeetingSetup | Scene::MeetingReady) {
+                            if matches!(
+                                scene,
+                                Scene::MeetingSetup | Scene::MeetingReady | Scene::MeetingJourney
+                            ) {
                                 desktop.field(
                                     "meeting-url",
                                     "Google Meet link or code",
@@ -1528,7 +1553,8 @@ pub fn capture_frames(
                                     cx,
                                 );
                                 desktop.inputs["meeting-url"].set_text(
-                                    if scene == Scene::MeetingSetup {
+                                    if matches!(scene, Scene::MeetingSetup | Scene::MeetingJourney)
+                                    {
                                         "abc-defg-hij"
                                     } else {
                                         "https://meet.google.com/abc-defg-hij"
@@ -1679,6 +1705,13 @@ pub fn capture_frames(
             cx.background_executor()
                 .timer(Duration::from_millis(750))
                 .await;
+            if scene == Scene::MeetingJourney
+                && let Err(error) = meeting_journey::run(cx, window, source, &output).await
+            {
+                *result.borrow_mut() = Err(error);
+                cx.update(|cx| cx.quit());
+                return;
+            }
             let companion = if scene == Scene::AtelierCompanionWindow {
                 let _ = window.update(cx, |root, window, cx| {
                     if let Some(desktop) = root.0.as_mut() {

@@ -30,7 +30,7 @@ For Activity counts and compact footer continuity, run `bun test --cwd apps/web 
 
 ### Meeting
 
-`src/remote/meeting.ts` sends workspace-scoped participant operations. Never pass a Location, key or connector URL. Use the returned Session for private work. Reconnect reads snapshots, never replays a participant action. Check `bun test --cwd apps/web src/remote/wire.test.ts src/remote/ui/meeting.test.tsx` and the named `New Meeting` cases in `verify/new-session.integration.test.ts` with the browser below.
+`src/remote/meeting.ts` sends workspace-scoped participant operations. Never pass a Location, key or connector URL. Use the returned Session for private work. Reconnect reads snapshots, never replays a participant action. Keep `meeting.prompt` private and its optional transcript evidence off by default. An unconfirmed admission requires checking the Session and an explicit same-ID retry or discard, not automatic resubmission. Only `meeting.speak` carries the separately reviewed statement. The Meeting bar reads activity from the selected Session; participant snapshots never imply work completion. Check `bun test --cwd apps/web src/remote/wire.test.ts src/remote/ui/meeting.test.tsx` and the named `New Meeting` cases in `verify/new-session.integration.test.ts` with the browser below.
 
 `src/remote/decision-dock.ts` selects automatic cards for Board, Focus and Timeline, not the Review inventory. Check `bun test --cwd apps/web ./src/remote/decision-dock.test.ts` and the local `Defer preserves` cases in `verify/reading-room.integration.test.ts` for explicit Review, composer focus and reconnect.
 

@@ -717,7 +717,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
             </>}
           />
           <Show when={sessionStatusShown() && meeting.room()?.sessionID === state().activeSessionID && meeting.room()?.scope.deviceID === state().activeDeviceID}>
-            <MeetingBar meeting={meeting} connected={canCreateSession()} generation={state().generation} />
+            <MeetingBar meeting={meeting} activity={state().view?.id === meeting.room()?.sessionID ? activity()?.word : undefined} connected={canCreateSession()} generation={state().generation} />
           </Show>
         </>} workspaceClass={projectContext() ? "workspace workspace--project" : "workspace"} workspaceAside={<Show when={projectContext() && projectDocked() ? projectContext() : undefined}>{(context) => <aside ref={projectContextPanel} id="project-context-panel" class="project-desktop" tabindex="-1" hidden={projectCollapsed()} inert={projectCollapsed()} aria-label="Project context" onKeyDown={dismissProjectContext}>
           <div class="project-topbar"><For each={[state().activeSessionID]}>{() => {

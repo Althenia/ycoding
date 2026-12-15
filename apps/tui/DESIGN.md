@@ -559,6 +559,10 @@ Keep selection on the same control while the host updates. Use one scrolling col
 
 Until the selected engineering agent is confirmed, replace Private chat with `Retry agent` on that room's existing Session and withhold Join. A refresh never confirms an agent. Treat live model, profile and voice as labels, not credentials or URLs; show a field error without echoing an invalid value.
 
+Choose the private model from the engineering catalog independently of the live provider. Show the visible participant’s name before Join and the host’s reported admission status, and explain that mute stops playback, not capture. On the room sheet, Activity shows the reported connection, audio and private Session state; never borrow work or reviews from another Session. Private chat opens Focus. Show recorded source IDs with findings and proposed actions. Return from each reader to its originating row. A failed read keeps resident content and offers a read-only refresh; a later host denial takes precedence over a lost-request warning. Never replay admission or disclosure.
+
+Keep the keyboard selection and page controls visible on the compact sheet. Below 28×10 cells require enlargement before submitting a control. Review public text in order; End cannot skip unread pages and resizing must not skip content. Keep private work out of the public editor. Use existing role inks, no new animation. Verify `meeting::tests::workspace_` cases at 80×24 and compact sizes plus `session::oracle::meeting_private_composer_reconciles_a_lost_wake_without_replay_or_cross_session_send`.
+
 ### Meeting extension pages
 
 Meeting extension page behavior (S24): use an info-colored plan heading with its stored status. Show rejected plans with warning ink and an instruction to reconfirm findings and regenerate; never regenerate during rendering. Label plans proposed and repository feasibility uninspected. Verify with `extensions/meeting/test/tui.test.tsx`.

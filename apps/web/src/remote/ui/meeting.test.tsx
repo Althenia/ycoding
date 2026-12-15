@@ -272,3 +272,109 @@ test("meeting setup refuses URL and key-like labels before dispatch", async () =
   expect(await desk.start(scope, workspaceID, { live_profile: "Team Blue", live_model: "live-example", voice: "River" }, "", undefined, () => {})).toBe(true)
   expect(calls).toEqual(["meeting.start"])
 })
+
+test("lost private work admission survives mute and reconnect; only an explicit retry reuses its v5 ID", async () => {
+  const calls: string[] = []
+  const ids: unknown[] = []
+  let current = scope
+  let state = live
+  const f = transportFixture({ handler(request, dispatch, peer) {
+    const op = request.operation
+    calls.push(op)
+    expect(request.workspaceID).toBe(workspaceID)
+    expect(request.input?.meeting_id).toBe(snapshot.meeting_id)
+    if (op === "meeting.prompt") {
+      expect(request.input).toEqual({ meeting_id: snapshot.meeting_id, request_id: expect.any(String), text: "Check the build", include_transcript: true })
+      ids.push(request.input?.request_id)
+      if (ids.length === 1) return
+    } else if (op === "meeting.control") {
+      expect(request.input?.action).toBe("mute")
+      state = { ...live, muted: true, revision: 3 }
+    } else if (op !== "meeting.snapshot") throw new Error(op)
+    peer.result(dispatch, state)
+  } })
+  const desk = createMeetingWorkspace({ request: (_, operation, request) => f.transport.request(operation, request) }, () => current)
+  try {
+    await desk.resume(current, workspaceID, writeWireMessage(MeetingSnapshotSchema, live), () => {})
+    const send = () => desk.act({ operation: "meeting.prompt", input: { text: "Check the build", include_transcript: true } })
+    const pending = send()
+    f.sockets[0]!.drop()
+    expect(await pending).toBe(false)
+    expect(desk.error()).toContain("Outcome unknown")
+    f.advance(2)
+    f.sockets[1]!.open()
+    expect(f.sockets[1]!.requests()).toEqual([])
+    current = { ...scope, generation: 2 }
+    await desk.refresh()
+    expect(await desk.act({ operation: "meeting.control", input: { action: "mute" } })).toBe(true)
+    expect(await desk.act({ operation: "meeting.speak", input: { reviewed: true, text: "Not allowed" } })).toBe(false)
+    expect(calls).toEqual(["meeting.prompt", "meeting.snapshot", "meeting.control"])
+    expect(await send()).toBe(true)
+    expect(ids).toEqual([expect.any(String), ids[0]])
+    expect(await send()).toBe(true)
+    expect(ids[2]).not.toBe(ids[0])
+  } finally { f.transport.close() }
+})
+
+test("denied admission leaves private work available but rejects a second join and room controls", async () => {
+  const calls: string[] = []
+  const desk = createMeetingWorkspace({ request: async (_, operation) => {
+    calls.push(operation)
+    return { status: "ok", value: { ...live, phase: "denied", reason: "Host declined" } }
+  } }, () => scope)
+  await desk.resume(scope, workspaceID, writeWireMessage(MeetingSnapshotSchema, snapshot), () => {})
+  await desk.act({ operation: "meeting.join", input: join })
+  expect(phaseOf(desk.room()!.snapshot)).toBe("denied")
+  expect(await desk.act({ operation: "meeting.join", input: join })).toBe(false)
+  expect(await desk.act({ operation: "meeting.control", input: { action: "unmute" } })).toBe(false)
+  expect(await desk.act({ operation: "meeting.prompt", input: { text: "Private", include_transcript: false } })).toBe(true)
+  expect(calls).toEqual(["meeting.join", "meeting.prompt"])
+})
+
+test("intelligence shows evidence references, timing, plan and unavailable source IDs as inert text", () => {
+  const desk = createMeetingWorkspace({ request: async (_, operation) => ({ status: "ok", value: operation === "meeting.snapshot" ? live : { ...notes, plan: "<button>Check</button>", segments: [{ ...notes.segments[0], start_ms: 0, end_ms: 1200 }], proposals: [{ ...notes.proposals[0], segment_ids: ["missing"] }] } }) }, () => scope)
+  return desk.resume(scope, workspaceID, writeWireMessage(MeetingSnapshotSchema, live), () => {}).then(() => desk.refresh(true)).then(() => {
+    const html = renderToString(() => <MeetingNotes notes={desk.room()?.notes} />)
+    for (const detail of ["0–1200 ms", "Evidence: seg1", "missing (unavailable)", "&lt;button"]) expect(html).toContain(detail)
+    expect(html).not.toContain("<button")
+  })
+})
+
+test("an unconfirmed private request cannot follow matching workspace, meeting and Session IDs onto a different device", async () => {
+  let owner = scope
+  const ids: unknown[] = []
+  const desk = createMeetingWorkspace({ request: async (current, operation, request) => {
+    expect(operation).toBe("meeting.prompt")
+    ids.push(request?.input?.request_id)
+    if (current.deviceID === scope.deviceID) return { status: "unknown", error: { code: "outcome_unknown", message: "Lost admission" } }
+    return { status: "ok", value: live }
+  } }, () => owner)
+  const resume = () => desk.resume(owner, workspaceID, writeWireMessage(MeetingSnapshotSchema, live), () => {})
+  const send = () => desk.act({ operation: "meeting.prompt", input: { text: "Private", include_transcript: false } })
+  await resume()
+  expect(await send()).toBe(false)
+  expect(desk.heldWork()?.text).toBe("Private")
+  owner = { deviceID: "different", generation: 1 }
+  await resume()
+  expect(desk.heldWork()).toBeUndefined()
+  expect(await send()).toBe(true)
+  expect(ids).toHaveLength(2)
+  expect(ids[0]).not.toBe(ids[1])
+})
+
+test("definitive refusal on private work releases heldWork and issues a fresh request_id next time", async () => {
+  const ids: unknown[] = []
+  const desk = createMeetingWorkspace({ request: async (_, operation, request) => {
+    expect(operation).toBe("meeting.prompt")
+    ids.push(request?.input?.request_id)
+    if (ids.length === 1) return { status: "failed", error: { code: "invalid_message", message: "Prompt refused" } }
+    return { status: "ok", value: live }
+  } }, () => scope)
+  await desk.resume(scope, workspaceID, writeWireMessage(MeetingSnapshotSchema, live), () => {})
+  expect(await desk.act({ operation: "meeting.prompt", input: { text: "Private", include_transcript: false } })).toBe(false)
+  expect(desk.heldWork()).toBeUndefined()
+  expect(desk.error()).toContain("Prompt refused")
+  expect(await desk.act({ operation: "meeting.prompt", input: { text: "Private edited", include_transcript: false } })).toBe(true)
+  expect(ids).toHaveLength(2)
+  expect(ids[0]).not.toBe(ids[1])
+})

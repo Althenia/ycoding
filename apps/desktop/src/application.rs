@@ -3224,11 +3224,17 @@ async fn window_loop(
                     if visible && let Some(join) = settled.join {
                         start_meeting(&workspace, &snapshot, &mut jobs, &mut attempts, join);
                     }
-                    if let Some(target) = settled
-                        .session
-                        .filter(|id| Some(id) != view.selected.as_ref())
-                    {
-                        open_session(&mut view, &snapshot, &mut pending_reads, target);
+                    if let Some(target) = settled.session {
+                        if Some(&target) != view.selected.as_ref() {
+                            open_session(&mut view, &snapshot, &mut pending_reads, target);
+                        }
+                    } else if let Some(previous) = view.selected.take() {
+                        view.cancel_refresh(&mut pending_reads);
+                        lock(&view.live_overlay).clear_session(&previous);
+                        update(&snapshot, |state| {
+                            clear_chat(state);
+                            clear_session_action(state);
+                        });
                     }
                 }
                 Some(Ok(Job::Companion(token, request, data))) => {
@@ -4600,6 +4606,14 @@ fn start_meeting(
     let (prior, id) = {
         let mut state = lock(snapshot);
         if state.connection.revision() != Some(request.revision) {
+            return;
+        }
+        if matches!(request.command, crate::meeting::Command::Speak(_))
+            && !state.meeting.speech_ready(
+                Some(request.revision),
+                state.chat.selected_session.as_deref(),
+            )
+        {
             return;
         }
         let model = &mut snapshot.edit(&mut state).meeting;
@@ -7247,9 +7261,10 @@ fn reconcile_dot_outbox(view: &mut View, snapshot: &Snapshot, thread_id: &str) {
 fn meeting_draft_current(state: &ui::State, revision: Option<u64>, draft: &ui::Draft) -> bool {
     revision == Some(draft.revision)
         && state.connection.revision() == revision
-        && state.meeting.current(revision)
         && matches!(draft.target, ui::DraftTarget::Existing)
-        && state.meeting.session() == Some(draft.ids.session_id.as_str())
+        && state
+            .meeting
+            .private_ready(revision, Some(&draft.ids.session_id))
         && state.chat.selected_session.as_deref() == Some(draft.ids.session_id.as_str())
 }
 
@@ -9456,6 +9471,83 @@ mod workspace_page_tests {
         }
         let boundary = json!({"type":"session.step.ended.1","data":{"sessionID":"ses_live"}});
         assert!(invalidation(Some(&boundary), Some("ses_live")).chat);
+    }
+
+    #[test]
+    fn meeting_private_admission_is_independent_of_controls_and_reconciles_without_rebinding() {
+        let snapshot = Snapshot::default();
+        let session = "ses_private";
+        let draft = ui::Draft {
+            revision: 5,
+            attempt: 1,
+            ids: ui::DraftIds {
+                session_id: session.into(),
+                message_id: "msg_private".into(),
+            },
+            target: ui::DraftTarget::Existing,
+            text: "Check the failing test".into(),
+            picks: vec![],
+            images: Arc::default(),
+            pastes: Arc::default(),
+            restored: None,
+            editor: None,
+            revert: None,
+        };
+        let connected = |revision| ui::ConnectionPhase::Ready {
+            revision,
+            version: "fixture".into(),
+            pid: 1,
+        };
+        update(&snapshot, |state| {
+            state.connection.phase = connected(5);
+            state.meeting.connection = Some(5);
+            state.meeting.busy = true;
+            state.meeting.room = Some(crate::meeting::Room {
+                meeting_id: Some("meet_example".into()),
+                session_id: Some(session.into()),
+                phase: "listening".into(),
+                ..Default::default()
+            });
+            state.chat.selected_session = Some(session.into());
+        });
+        assert!(
+            meeting_draft_current(&lock(&snapshot), Some(5), &draft),
+            "a pending mute must not drop private work"
+        );
+        update(&snapshot, |state| {
+            state.meeting.disconnected();
+            state.connection.phase = connected(6);
+            state.meeting.connection = Some(6);
+        });
+        assert!(!meeting_draft_current(&lock(&snapshot), Some(6), &draft));
+        let mut view = View {
+            selected: Some(session.into()),
+            outbox: vec![OutboxEntry {
+                draft,
+                progress: Default::default(),
+                in_flight: None,
+                admitted: false,
+                attempts: 1,
+                retry_at: None,
+            }],
+            ..Default::default()
+        };
+        for (id, admitted) in [("msg_other", false), ("msg_private", true)] {
+            update(&snapshot, |state| {
+                state.chat.pending_inputs = ui::Read::Ready(ui::AtRevision {
+                    revision: 6,
+                    value: vec![ui::PendingInput {
+                        id: id.into(),
+                        text: "Check the failing test".into(),
+                        delivery: ui::PendingDelivery::Queue,
+                    }],
+                })
+            });
+            reconcile_outbox(&mut view, &snapshot);
+            assert_eq!(view.outbox[0].admitted, admitted);
+            assert_eq!(view.outbox[0].draft.revision, 5);
+            assert_eq!(view.outbox[0].attempts, 1);
+        }
     }
 
     #[test]

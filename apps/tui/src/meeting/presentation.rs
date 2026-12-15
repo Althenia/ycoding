@@ -12,7 +12,18 @@ pub(super) fn items(state: &State) -> Vec<Item> {
     use Item::*;
     if state.screen == Screen::Setup {
         return vec![
-            Link, Workspace, Agent, Provider, Model, Profile, Voice, Mode, Enable, Start, Join,
+            Link,
+            Workspace,
+            Agent,
+            Provider,
+            Model,
+            Profile,
+            Voice,
+            Mode,
+            Enable,
+            Engineering,
+            Start,
+            Join,
             Refresh,
         ];
     }
@@ -38,8 +49,41 @@ pub(super) fn items(state: &State) -> Vec<Item> {
     } else {
         rows.push(New);
     }
-    rows.push(Refresh);
+    rows.extend([Activity, Refresh]);
     rows
+}
+
+pub(super) fn usable(size: (usize, usize)) -> bool {
+    size.0 >= 28 && size.1 >= 10
+}
+
+fn model_name(model: &serde_json::Value) -> Option<String> {
+    let mut text = format!("{}/{}", field(model, "providerID")?, field(model, "id")?);
+    for key in ["profile", "variant"] {
+        if let Some(name) = field(model, key).filter(|s| label(s)) {
+            text.push_str(" · ");
+            text.push_str(name);
+        }
+    }
+    Some(text)
+}
+
+fn work(app: &App) -> &'static str {
+    if !super::attached(app) {
+        "Open Session"
+    } else if !app.online || !app.fresh {
+        "Sync pending"
+    } else if app
+        .decisions
+        .iter()
+        .any(|p| Some(&p.session) == app.id.as_ref())
+    {
+        "Review pending"
+    } else if app.transcript.running {
+        "Working"
+    } else {
+        "Open Session"
+    }
 }
 
 fn entry(app: &App, item: Item, width: usize) -> CompactOption {
@@ -77,6 +121,20 @@ fn entry(app: &App, item: Item, width: usize) -> CompactOption {
             form.agent
                 .clone()
                 .unwrap_or_else(|| "Session default".into()),
+            TEXT,
+        ),
+        Item::Engineering => (
+            if width < 42 {
+                "Private model"
+            } else {
+                "Engineering model"
+            },
+            form.engineering
+                .clone()
+                .or_else(|| crate::target::model(app))
+                .as_ref()
+                .and_then(model_name)
+                .unwrap_or_else(|| "Host default".into()),
             TEXT,
         ),
         Item::Provider => (
@@ -125,7 +183,8 @@ fn entry(app: &App, item: Item, width: usize) -> CompactOption {
                 ("Speak enabled", "Off".into(), SUBDUED)
             }
         }
-        Item::Chat => ("Private chat", "Open Session".into(), INFO),
+        Item::Chat => ("Private chat", work(app).into(), INFO),
+        Item::Activity => ("Activity", "Details".into(), INFO),
         Item::RetryAgent => (
             "Retry agent",
             state.pending_agent.clone().unwrap_or_default(),
@@ -133,6 +192,7 @@ fn entry(app: &App, item: Item, width: usize) -> CompactOption {
         ),
         Item::Transcript => ("Transcript", "Read".into(), INFO),
         Item::Notes => ("Summary & actions", "Read".into(), INFO),
+        Item::Start if width < 42 => ("Start private", "No audio".into(), INFO),
         Item::Start => ("Start private Session", "No audio".into(), INFO),
         Item::Join => ("Join Google Meet", "Visible".into(), WARNING),
         Item::Mute if room["muted"] == true => ("Unmute", "Muted".into(), WARNING),
@@ -146,7 +206,8 @@ fn entry(app: &App, item: Item, width: usize) -> CompactOption {
             },
             WARNING,
         ),
-        Item::Speak => ("Speak…", "Review first".into(), WARNING),
+        Item::Speak if state.can_speak() => ("Speak…", "Review first".into(), WARNING),
+        Item::Speak => ("Speak…", "Unavailable".into(), SUBDUED),
         Item::Leave => ("Leave meeting", "Keep chat".into(), ERROR),
         Item::Refresh => ("Refresh", String::new(), SUBDUED),
         Item::New => ("New Meeting", String::new(), INFO),
@@ -169,7 +230,7 @@ fn hint(app: &App, name: &str) -> String {
     app.keymap.label(name, false).unwrap_or_else(|| "—".into())
 }
 
-fn notice(app: &App) -> String {
+fn notice(app: &App, compact: bool, item: Item) -> String {
     let state = &app.meeting;
     if !app.online {
         return "Offline · controls unavailable".into();
@@ -185,6 +246,9 @@ fn notice(app: &App) -> String {
         }
         .into();
     }
+    if let Some(error) = &state.read_error {
+        return format!("Refresh · {error}");
+    }
     if let Some(error) = &state.feedback {
         return error.clone();
     }
@@ -197,6 +261,8 @@ fn notice(app: &App) -> String {
             caps if caps["configured"] != true => field(caps, "setup_issue")
                 .unwrap_or("Set up the host participant before joining")
                 .into(),
+            _ if compact && item == Item::Join => "Live provider receives audio".into(),
+            _ if compact => "Visible bot · private chat".into(),
             _ => "Visible self-hosted participant · chat stays private".into(),
         };
     }
@@ -231,7 +297,15 @@ pub(crate) fn panel(app: &App, size: (usize, usize)) -> Panel {
 
 pub(super) fn layout(app: &App, size: (usize, usize)) -> CompactPanel {
     let state = &app.meeting;
-    if state.reading() || matches!(state.screen, Screen::Speech | Screen::Review) {
+    if !usable(size) {
+        return dialog::compact_panel("Enlarge to 28×10", &[], 0, "Esc back", &[], size);
+    }
+    if state.reading()
+        || matches!(
+            state.screen,
+            Screen::Speech | Screen::Review | Screen::Activity
+        )
+    {
         return document(app, size);
     }
     let setup = state.screen == Screen::Setup;
@@ -248,7 +322,11 @@ pub(super) fn layout(app: &App, size: (usize, usize)) -> CompactPanel {
         .map(|item| entry(app, *item, width))
         .collect::<Vec<_>>();
     let submit = hint(app, "dialog.select.submit");
-    let model = crate::target::model(app);
+    let model = state
+        .setup
+        .engineering
+        .clone()
+        .or_else(|| crate::target::model(app));
     let engineering = model.as_ref().and_then(|model| {
         Some(format!(
             "Private Session · {}/{}",
@@ -260,33 +338,52 @@ pub(super) fn layout(app: &App, size: (usize, usize)) -> CompactPanel {
         item if state.setup.invalid_labels.contains(&item) => "Invalid label · Backspace to clear",
         Item::Workspace => "Switch workspace, then open New Meeting there",
         Item::Provider | Item::Agent => "Select to cycle",
+        Item::Engineering => "Cycle private models · live voice stays separate",
+        Item::Activity => "Connection, playback and private work",
+        Item::Mute => "Mute stops playback, not capture · leave to stop capture",
+        Item::Interrupt => "Stop playback · private work continues",
         Item::Mode => "Select to cycle · Listen and Private never speak",
         Item::Link => "Paste the link · visible self-hosted participant",
         Item::Profile => "Stored profile name only · never paste a key",
         Item::Model | Item::Voice => "Type to override the host default",
         Item::Enable => "Toggle speech · review public text separately",
-        Item::Join => "Request admission as a visible participant",
+        Item::Join => "Join as YCoding AI (bot) · live provider receives audio",
         Item::Chat => "Private engineering Session · work continues after leaving",
         Item::RetryAgent => "Agent not confirmed · retry on the existing Session",
         Item::Notes => "Summary, decisions and proposed actions · read only",
         Item::Start => engineering
             .as_deref()
             .unwrap_or("Private Session · host model default"),
-        _ => "Only reviewed speech goes to the room",
+        Item::Speak => "Review public text · never include secrets",
+        _ => "Private work stays in the Session",
     };
     let arrows = format!(
         "{}{}",
         hint(app, "dialog.select.prev"),
         hint(app, "dialog.select.next")
     );
+    let notice = notice(app, width < 42, controls[selected]);
+    let help = if width < 42 {
+        match controls[selected] {
+            Item::Join => "Join as YCoding AI (bot)",
+            Item::Mute => "Playback only · not capture",
+            Item::Mode => "Listen & Private stay silent",
+            Item::Engineering => "Cycle private models",
+            Item::Start => "No request to join",
+            _ => help,
+        }
+    } else {
+        help
+    };
+    let footer_width = width.saturating_sub(10);
     let footer = [
         if width < 42 {
             format!("{arrows} · {submit} · esc")
         } else {
             format!("{arrows} move · {submit} select · esc back")
         },
-        notice(app),
-        help.into(),
+        trim_cells(&safe(&notice), footer_width),
+        trim_cells(&safe(help), footer_width),
     ];
     let mut output = dialog::compact_panel(&title, &options, selected, "", &footer, size);
     let form = &state.setup;
@@ -334,7 +431,27 @@ pub(super) fn layout(app: &App, size: (usize, usize)) -> CompactPanel {
     output
 }
 
-fn body(state: &State, width: usize) -> Vec<(String, Color, bool)> {
+pub(super) fn segment_meta(segment: &serde_json::Value) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(id) = field(segment, "id") {
+        parts.push(id.to_owned());
+    }
+    if let Some(ms) = segment["start_ms"].as_u64() {
+        parts.push(format!("{}:{:02}", ms / 60_000, ms / 1_000 % 60));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+pub(super) fn segment_lines(segment: &serde_json::Value, width: usize) -> usize {
+    let Some(text) = field(segment, "text") else {
+        return 0;
+    };
+    let meta = segment_meta(segment).map_or(0, |meta| terminal::wrap(&meta, width).len());
+    meta + terminal::wrap(text, width).len()
+}
+
+fn body(app: &App, width: usize) -> Vec<(String, Color, bool)> {
+    let state = &app.meeting;
     let mut lines = Vec::new();
     let mut add = |text: &str, ink: Color, bold: bool| {
         for piece in terminal::wrap(text, width.saturating_sub(6)) {
@@ -343,11 +460,90 @@ fn body(state: &State, width: usize) -> Vec<(String, Color, bool)> {
     };
     if state.screen == Screen::Review {
         add(&state.speech.text(), TEXT, false);
+    } else if state.screen == Screen::Activity {
+        let room = &state.room;
+        add("PRIVATE SESSION", INFO, true);
+        if let Some(title) = field(room, "title") {
+            add(title, TEXT, true);
+        }
+        if let Some(id) = field(room, "session_id") {
+            add(id, SUBDUED, false);
+        }
+        add(work(app), TEXT, false);
+        if super::attached(app) && app.fresh && app.online {
+            if let Some(agent) = field(&app.transcript.info, "agent") {
+                add(&format!("Agent · {agent}"), TEXT, false);
+            }
+            if let Some(model) = model_name(&app.transcript.info["model"]) {
+                add(&format!("Model · {model}"), TEXT, false);
+            }
+            if app.subagents > 0 {
+                add(
+                    &format!("Active subagents · {}", app.subagents),
+                    TEXT,
+                    false,
+                );
+            }
+        }
+        if let Some(model) = model_name(&room["engineering_model"]) {
+            add(&format!("At start · {model}"), SUBDUED, false);
+        }
+        add("GOOGLE MEET", INFO, true);
+        add(
+            &format!(
+                "{} · {}",
+                state.phase(),
+                field(room, "mode").unwrap_or("Unknown")
+            ),
+            TEXT,
+            true,
+        );
+        if let Some(reason) = field(room, "reason") {
+            add(reason, WARNING, false);
+        }
+        for (name, key) in [
+            ("Provider", "live_provider"),
+            ("Live model", "live_model"),
+            ("Profile", "live_profile"),
+            ("Voice", "voice"),
+        ] {
+            if let Some(value) = field(room, key).filter(|v| label(v)) {
+                add(&format!("{name} · {value}"), TEXT, false);
+            }
+        }
+        if let Some(ms) = room["latency_ms"].as_u64() {
+            add(&format!("Latency · {ms} ms"), TEXT, false);
+        }
+        if let Some(ms) = room["dropped_audio_ms"].as_u64() {
+            add(&format!("Dropped audio · {ms} ms"), TEXT, false);
+        }
+        add(
+            if room["muted"] == true {
+                "Playback muted"
+            } else if room["speaking"] == true {
+                "Speaking"
+            } else {
+                "Not speaking"
+            },
+            TEXT,
+            false,
+        );
     } else if state.notes.is_null() {
-        add("Loading meeting evidence…", SUBDUED, false);
+        add(
+            if state.read_error.is_some() {
+                "Evidence unavailable"
+            } else {
+                "Loading meeting evidence…"
+            },
+            SUBDUED,
+            false,
+        );
     } else if state.screen == Screen::Transcript {
         for segment in state.notes["segments"].as_array().into_iter().flatten() {
             if let Some(text) = field(segment, "text") {
+                if let Some(meta) = segment_meta(segment) {
+                    add(&meta, SUBDUED, false);
+                }
                 add(text, TEXT, false);
             }
         }
@@ -379,6 +575,15 @@ fn body(state: &State, width: usize) -> Vec<(String, Color, bool)> {
                         TEXT,
                         false,
                     );
+                    let sources = item["segment_ids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|id| id.as_str())
+                        .collect::<Vec<_>>();
+                    if !sources.is_empty() {
+                        add(&format!("Sources · {}", sources.join(", ")), SUBDUED, false);
+                    }
                 }
             }
         }
@@ -389,12 +594,13 @@ fn body(state: &State, width: usize) -> Vec<(String, Color, bool)> {
     lines
 }
 
-pub(super) fn range(state: &State, size: (usize, usize)) -> (usize, usize) {
+pub(super) fn range(app: &App, size: (usize, usize)) -> (usize, usize) {
+    let state = &app.meeting;
     let (_, _, width, height) = dialog::compact_geometry(size);
     let page = height
         .saturating_sub(if state.screen == Screen::Review { 6 } else { 4 })
         .max(1);
-    (page, body(state, width).len().saturating_sub(page))
+    (page, body(app, width).len().saturating_sub(page))
 }
 
 fn document(app: &App, size: (usize, usize)) -> CompactPanel {
@@ -403,6 +609,7 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
     let review = state.screen == Screen::Review;
     let page = height.saturating_sub(if review { 6 } else { 4 }).max(1);
     let title = match state.screen {
+        Screen::Activity => "Activity",
         Screen::Transcript => "Meet transcript",
         Screen::Notes => "Summary & actions",
         Screen::Speech => "Public speech · type a draft",
@@ -445,7 +652,7 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
         lines.extend(visible.iter().map(|text| line(text, TEXT, false)));
         format!("{submit} review · esc cancel")
     } else {
-        let body = body(state, width);
+        let body = body(app, width);
         let max = body.len().saturating_sub(page);
         let top = state.scroll.unwrap_or(max).min(max);
         lines.extend(
@@ -459,12 +666,24 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
             hint(app, "dialog.select.prev"),
             hint(app, "dialog.select.next")
         );
-        if review {
+        if review && width < 54 && max > 0 {
+            format!(
+                "{arrows} choose · {submit} confirm · {}/{}",
+                top + 1,
+                max + 1
+            )
+        } else if review && width < 54 {
+            format!("{arrows} choose · {submit} confirm")
+        } else if review {
             format!(
                 "{arrows} choose · {submit} confirm · {}/{} read",
                 hint(app, "dialog.select.page_up"),
                 hint(app, "dialog.select.page_down")
             )
+        } else if max == 0 {
+            "esc back".into()
+        } else if width < 54 {
+            format!("{arrows} scroll · {}/{}", top + 1, max + 1)
         } else {
             format!(
                 "{arrows} scroll · {} latest · esc back   {top}/{max}",
@@ -484,10 +703,10 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
             ));
         }
     }
-    if let Some(error) = &state.feedback {
+    if !app.online {
+        lines.push(line("Offline · last known state", WARNING, false));
+    } else if let Some(error) = state.read_error.as_ref().or(state.feedback.as_ref()) {
         lines.push(line(error, ERROR, false));
-    } else if review && (width < 26 || height < 8) {
-        lines.push(line("Enlarge to speak", WARNING, false));
     } else {
         lines.push(line("", SUBDUED, false));
     }

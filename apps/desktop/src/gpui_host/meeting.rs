@@ -40,6 +40,9 @@ pub(super) struct Panel {
     speaking: bool,
     tab: Tab,
     pub review: Option<Box<Request>>,
+    cancel_focus: Option<FocusHandle>,
+    details: ScrollHandle,
+    voice: ScrollHandle,
     loaded: Option<(String, u64)>,
     poll: Instant,
     transcript: ScrollHandle,
@@ -56,6 +59,9 @@ impl Panel {
             speaking: false,
             tab: Tab::Transcript,
             review: None,
+            cancel_focus: None,
+            details: ScrollHandle::new(),
+            voice: ScrollHandle::new(),
             loaded: None,
             poll: Instant::now(),
             transcript: ScrollHandle::new(),
@@ -69,9 +75,9 @@ fn request(state: &State, directory: &str, command: Command) -> Request {
     Request {
         revision: state.connection.revision().unwrap_or_default(),
         directory: directory.into(),
-        id: view
-            .id()
-            .filter(|_| directory == view.directory)
+        id: (!matches!(command, Command::Reload))
+            .then(|| view.id().filter(|_| directory == view.directory))
+            .flatten()
             .map(String::from),
         epoch: view.epoch,
         command,
@@ -96,7 +102,12 @@ fn caption(text: impl Into<gpui::SharedString>, palette: ShellPalette) -> Div {
         .child(text.into())
 }
 
-fn status(room: Option<&Room>, current: bool, palette: ShellPalette, motion: bool) -> Div {
+fn status(
+    room: Option<&Room>,
+    current: bool,
+    palette: ShellPalette,
+    motion: bool,
+) -> Stateful<Div> {
     let (text, ink, active) = match room {
         Some(_) if !current => ("Last known · verifying", palette.warning_ink, false),
         Some(r) if r.phase == "listening" && r.speaking => ("Speaking", palette.current_ink, true),
@@ -114,9 +125,17 @@ fn status(room: Option<&Room>, current: bool, palette: ShellPalette, motion: boo
         },
         None => ("Not joined", palette.secondary_ink, false),
     };
-    row()
+    div()
+        .flex()
+        .flex_none()
+        .min_w_0()
+        .items_center()
+        .whitespace_nowrap()
+        .id("meeting-phase")
+        .role(Role::Status)
+        .aria_label(format!("Google Meet: {text}"))
         .scene_probe("meeting-phase")
-        .w(px(190.))
+        .min_w(px(190.))
         .gap_2()
         .text_color(rgb(ink))
         .child(shell::status_dot_colored(ink, motion && active))
@@ -183,12 +202,19 @@ impl Controls<'_> {
         self.button(id, text, Action::Submit(Box::new(request)), enabled, None)
     }
 
-    fn modes(&self, current: &str, enabled: bool) -> Div {
+    fn modes(&self, current: &str, enabled: bool, live: Option<&State>) -> Div {
         row().children(Participation::ALL.map(|mode| {
+            let action = live.map_or(Action::Mode(mode), |state| {
+                Action::Submit(Box::new(request(
+                    state,
+                    &state.meeting.directory,
+                    Command::Control(Control::Mode(mode)),
+                )))
+            });
             self.button(
                 mode.wire(),
                 mode.label(),
-                Action::Mode(mode),
+                action,
                 enabled,
                 Some(current == mode.wire()),
             )
@@ -233,7 +259,7 @@ impl Controls<'_> {
 
     fn participation(&self, panel: &Panel, enabled: bool) -> Div {
         row()
-            .child(self.modes(panel.mode.wire(), enabled))
+            .child(self.modes(panel.mode.wire(), enabled, None))
             .child(self.toggle(
                 "speaking",
                 "Enable speaking in Meet",
@@ -378,15 +404,17 @@ impl Desktop {
             panel.notes = ScrollHandle::new();
             self.atelier_view = crate::atelier::View::Focus;
         }
+        if view.room.as_ref().is_some_and(Room::terminal)
+            && !previous.room.as_ref().is_some_and(Room::terminal)
+        {
+            self.inputs.remove("meeting-speech");
+            if panel.tab == Tab::Voice {
+                panel.tab = Tab::Transcript;
+            }
+        }
         if previous.room.is_some() && view.room.is_none() {
             self.focus_field("meeting-url", window, cx);
             return;
-        }
-        if view.session().is_some()
-            && self.state.chat.selected_session != next.chat.selected_session
-            && view.session() == next.chat.selected_session.as_deref()
-        {
-            window.focus(&self.composer.focus_handle(cx), cx);
         }
         if view
             .room
@@ -395,7 +423,11 @@ impl Desktop {
         {
             self.inputs.remove("meeting-url");
         }
-        if view.busy || !view.room.as_ref().is_some_and(Room::can_speak) {
+        if !view.speech_ready(
+            next.connection.revision(),
+            next.chat.selected_session.as_deref(),
+        ) || view.epoch != previous.epoch
+        {
             panel.review = None;
         }
         anchor_transcript(&panel.transcript, previous, view);
@@ -477,17 +509,7 @@ impl Desktop {
                 }
             }
             Action::Speaking => panel.speaking = !panel.speaking,
-            Action::Mode(mode) => {
-                if view.room.as_ref().is_some_and(Room::active) {
-                    self.write(Intent::Meeting(Box::new(request(
-                        &state,
-                        &view.directory,
-                        Command::Control(Control::Mode(mode)),
-                    ))));
-                } else {
-                    panel.mode = mode;
-                }
-            }
+            Action::Mode(mode) => panel.mode = mode,
             Action::Transcript => {
                 panel.tab = Tab::Transcript;
                 panel.review = None;
@@ -496,10 +518,24 @@ impl Desktop {
                 panel.tab = Tab::Notes;
                 panel.review = None;
             }
-            Action::Voice => panel.tab = Tab::Voice,
+            Action::Voice => {
+                if view.room.as_ref().is_some_and(Room::active) {
+                    panel.tab = Tab::Voice;
+                }
+            }
             Action::Review => {
                 let text = self.field_text("meeting-speech");
-                if reviewable(&text) && view.room.as_ref().is_some_and(Room::can_speak) {
+                if panel.tab == Tab::Voice
+                    && reviewable(&text)
+                    && view.speech_ready(
+                        state.connection.revision(),
+                        state.chat.selected_session.as_deref(),
+                    )
+                {
+                    let cancel = panel
+                        .cancel_focus
+                        .get_or_insert_with(|| cx.focus_handle().tab_stop(true));
+                    window.focus(cancel, cx);
                     panel.review = Some(Box::new(request(
                         &state,
                         &view.directory,
@@ -513,7 +549,14 @@ impl Desktop {
             }
             Action::Submit(req) => {
                 let speech = matches!(req.command, Command::Speak(_));
-                if speech && panel.review.as_ref() != Some(&req) {
+                if speech
+                    && (panel.review.as_ref() != Some(&req)
+                        || req.epoch != view.epoch
+                        || !view.speech_ready(
+                            state.connection.revision(),
+                            state.chat.selected_session.as_deref(),
+                        ))
+                {
                     self.meeting = Some(panel);
                     return;
                 }
@@ -564,7 +607,13 @@ impl Desktop {
             .border_color(rgb(p.divider))
             .child(shell::wordmark(p))
             .child(title("Meeting"))
-            .child(status(room, view.connection.is_some(), p, animate))
+            .child(status(
+                room,
+                state.connection.revision().is_some()
+                    && view.connection == state.connection.revision(),
+                p,
+                animate,
+            ))
             .child(div().flex_1().min_w_0().truncate().child(if view.busy {
                 "Sending…"
             } else {
@@ -572,12 +621,16 @@ impl Desktop {
             }));
         if let Some(room) = room.filter(|r| r.active()) {
             header = header
-                .child(controls.submit(
-                    "mute",
-                    if room.muted { "Unmute" } else { "Mute" },
-                    req(Command::Control(Control::Mute(!room.muted))),
-                    current && room.phase != "leaving",
-                ))
+                .child(
+                    controls
+                        .submit(
+                            "mute",
+                            if room.muted { "Unmute" } else { "Mute" },
+                            req(Command::Control(Control::Mute(!room.muted))),
+                            current && room.phase != "leaving",
+                        )
+                        .w(px(80.)),
+                )
                 .child(controls.submit(
                     "interrupt",
                     "Interrupt",
@@ -610,7 +663,7 @@ impl Desktop {
         header.child(controls.submit(
             "refresh",
             "Refresh",
-            req(Command::Load),
+            req(Command::Reload),
             !view.busy && !view.reading && !dir.is_empty() && state.connection.revision().is_some(),
         ))
     }
@@ -667,6 +720,9 @@ impl Desktop {
         }
         let room = view.room.as_ref().unwrap();
         let mut private = column()
+            .id("meeting-private-workspace")
+            .role(Role::Group)
+            .aria_label("Private engineering Session")
             .scene_probe("meeting-private")
             .flex_1()
             .min_h_0()
@@ -682,6 +738,18 @@ impl Desktop {
                             .truncate()
                             .child("Only your messages can request work."),
                     )
+                    .child(shell::text_action(
+                        self.button(
+                            "meeting-work",
+                            "Work",
+                            None,
+                            super::Action::Companion(companion::Action::Show(
+                                crate::companion::Tab::Activity,
+                            )),
+                        )
+                        .aria_label("Private work activity"),
+                        p,
+                    ))
                     .child(shell::text_action(
                         self.button(
                             "meeting-review",
@@ -718,6 +786,9 @@ impl Desktop {
             private = private.child("Opening private Session…");
         }
         let mut side = column()
+            .id("meeting-activity")
+            .role(Role::Group)
+            .aria_label("Google Meet activity and participant controls")
             .scene_probe("meeting-room")
             .w(px(self.meeting_width(window)))
             .flex_none()
@@ -726,8 +797,15 @@ impl Desktop {
             .border_l_1()
             .border_color(rgb(p.divider))
             .p_3()
-            .child(caption("VISIBLE PARTICIPANT · GOOGLE MEET", p))
-            .child(notices(view, p));
+            .child(caption("YCODING AI  /  GOOGLE MEET", p))
+            .child(reading_region(
+                scroll_panel("meeting-details", notices(view, p))
+                    .flex_none()
+                    .h(px(44.)),
+                &self.meeting.as_ref().unwrap().details,
+                "Participant status and audio health",
+                p,
+            ));
         if room.phase == "ready" {
             side = side.child(self.join_panel(window, cx, p));
         } else {
@@ -752,13 +830,15 @@ impl Desktop {
                         true,
                         Some(panel.tab == Tab::Notes),
                     ))
-                    .child(controls.button(
-                        "voice-tab",
-                        "Voice",
-                        Action::Voice,
-                        true,
-                        Some(panel.tab == Tab::Voice),
-                    )),
+                    .when(room.active(), |tabs| {
+                        tabs.child(controls.button(
+                            "voice-tab",
+                            "Voice",
+                            Action::Voice,
+                            true,
+                            Some(panel.tab == Tab::Voice),
+                        ))
+                    }),
             );
             side = match panel.tab {
                 Tab::Transcript => side.child(transcript(view, &panel.transcript, p)),
@@ -1025,6 +1105,8 @@ impl Desktop {
             .child(row().child(join).child(start))
             .child(div().flex().min_w_0().gap_5().child(session).child(route));
         scroll_panel("meeting-setup", div().p_4().child(sheet))
+            .role(Role::Group)
+            .aria_label("New Meeting setup")
     }
 
     fn join_panel(&mut self, window: &mut Window, cx: &mut App, p: ShellPalette) -> Stateful<Div> {
@@ -1071,7 +1153,7 @@ impl Desktop {
         let mut body = column()
             .gap_3()
             .child(caption("PARTICIPATION", p))
-            .child(controls.modes(&room.mode, current))
+            .child(controls.modes(&room.mode, current, Some(&state)))
             .child(controls.submit(
                 "toggle-speaking",
                 if room.speaking_enabled {
@@ -1106,24 +1188,30 @@ impl Desktop {
                 )
                 .child(
                     row()
-                        .child(controls.button(
-                            "cancel-review",
-                            "Cancel",
-                            Action::Cancel,
-                            true,
-                            None,
-                        ))
+                        .child(
+                            controls
+                                .button("cancel-review", "Cancel", Action::Cancel, true, None)
+                                .when_some(
+                                    self.meeting
+                                        .as_ref()
+                                        .and_then(|panel| panel.cancel_focus.as_ref()),
+                                    |button, focus| button.track_focus(focus),
+                                ),
+                        )
                         .child(controls.button(
                             "speak",
                             "Speak in Meet",
                             Action::Submit(review.clone()),
-                            current && room.can_speak(),
+                            view.speech_ready(
+                                state.connection.revision(),
+                                state.chat.selected_session.as_deref(),
+                            ) && review.epoch == view.epoch,
                             None,
                         )),
                 );
         } else {
             body = body
-                .child("Private replies are never shared. Review the exact words before speaking.")
+                .child("Only this draft goes to Meet. Mute stops playback, not capture.")
                 .child(self.meeting_field(
                     "meeting-speech",
                     "Public speech draft",
@@ -1143,11 +1231,19 @@ impl Desktop {
                 "review-speech",
                 "Review speech",
                 Action::Review,
-                current && room.can_speak() && reviewable(&text),
+                view.speech_ready(
+                    state.connection.revision(),
+                    state.chat.selected_session.as_deref(),
+                ) && reviewable(&text),
                 None,
             ));
         }
-        scroll_panel("meeting-voice-panel", body)
+        reading_region(
+            scroll_panel("meeting-voice-panel", body),
+            &self.meeting.as_ref().unwrap().voice,
+            "Google Meet voice controls and public speech review",
+            p,
+        )
     }
 }
 
@@ -1155,6 +1251,8 @@ fn controls_label(room: &Room, p: ShellPalette) -> Div {
     caption(
         if room.muted {
             "MUTED"
+        } else if matches!(room.mode.as_str(), "private" | "listen") {
+            "PLAYBACK OFF"
         } else if room.speaking_enabled {
             "SPEAKING ENABLED"
         } else {
@@ -1166,6 +1264,19 @@ fn controls_label(room: &Room, p: ShellPalette) -> Div {
 
 fn notices(view: &View, p: ShellPalette) -> Div {
     let mut body = column().gap_1();
+    for (i, error) in [view.read_issue.as_ref(), view.notice.as_ref()]
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        body = body.child(
+            div()
+                .id(("meeting-alert", i))
+                .role(Role::Alert)
+                .text_color(rgb(p.danger_ink))
+                .child(error.clone()),
+        );
+    }
     if let Some(caps) = &view.capabilities {
         if !caps.enabled {
             body = body.child("Start the local runtime with serve --meeting.");
@@ -1179,6 +1290,21 @@ fn notices(view: &View, p: ShellPalette) -> Div {
         }
     }
     if let Some(room) = &view.room {
+        if let Some(reason) = &room.reason {
+            body = body.child(reason.clone());
+        }
+        let mode = Participation::ALL
+            .into_iter()
+            .find(|m| m.wire() == room.mode)
+            .map_or("Unknown mode", Participation::label);
+        let mut health = vec![mode.to_owned()];
+        if let Some(ms) = room.latency_ms {
+            health.push(format!("Latency {ms} ms"));
+        }
+        if room.dropped_audio_ms > 0 {
+            health.push(format!("Gap {} ms", room.dropped_audio_ms));
+        }
+        body = body.child(caption(health.join(" · "), p));
         let route = [
             room.live_provider.as_deref(),
             room.live_model.as_deref(),
@@ -1193,27 +1319,44 @@ fn notices(view: &View, p: ShellPalette) -> Div {
         if !route.is_empty() {
             body = body.child(caption(route, p));
         }
-        if let Some(reason) = &room.reason {
-            body = body.child(reason.clone());
-        }
-        if room.dropped_audio_ms > 0 {
-            body = body.child(format!("Audio gap: {} ms", room.dropped_audio_ms));
-        }
-    }
-    for (i, error) in [view.read_issue.as_ref(), view.notice.as_ref()]
-        .into_iter()
-        .flatten()
-        .enumerate()
-    {
-        body = body.child(
-            div()
-                .id(("meeting-alert", i))
-                .role(Role::Alert)
-                .text_color(rgb(p.danger_ink))
-                .child(error.clone()),
-        );
     }
     body
+}
+
+fn reading_region(
+    region: Stateful<Div>,
+    scroll: &ScrollHandle,
+    label: &'static str,
+    p: ShellPalette,
+) -> Stateful<Div> {
+    let handle = scroll.clone();
+    region
+        .track_scroll(scroll)
+        .tab_stop(true)
+        .focusable()
+        .role(Role::Group)
+        .aria_label(label)
+        .focus_visible(move |style| style.shadow(shell::glow(p)))
+        .on_key_down(move |event, window, cx| {
+            if event.keystroke.modifiers.modified() {
+                return;
+            }
+            let mut offset = handle.offset();
+            let page = (handle.bounds().size.height - px(20.)).max(px(20.));
+            match event.keystroke.key.as_str() {
+                "up" => offset.y += px(20.),
+                "down" => offset.y -= px(20.),
+                "pageup" => offset.y += page,
+                "pagedown" => offset.y -= page,
+                "home" => offset.y = px(0.),
+                "end" => offset.y = -handle.max_offset().y,
+                _ => return,
+            }
+            offset.y = offset.y.clamp(-handle.max_offset().y, px(0.));
+            handle.set_offset(offset);
+            window.refresh();
+            cx.stop_propagation();
+        })
 }
 
 fn anchor_transcript(scroll: &ScrollHandle, previous: &View, view: &View) {
@@ -1265,12 +1408,15 @@ fn transcript(view: &View, scroll: &ScrollHandle, p: ShellPalette) -> Stateful<D
             .flex_none()
             .id(format!("meeting-line-{}", segment.id))
             .gap_1();
+        let mut evidence = Vec::new();
         if let Some(time) = segment.start_ms {
-            line = line.child(caption(
-                format!("{}:{:02}", time / 60000, time / 1000 % 60),
-                p,
-            ));
+            evidence.push(format!("{}:{:02}", time / 60000, time / 1000 % 60));
         }
+        if let Some(source) = &segment.source {
+            evidence.push(format!("Source: {source}"));
+        }
+        evidence.push(view::safe_text(&segment.id));
+        line = line.child(caption(evidence.join(" · "), p));
         body = body.child(
             line.child(
                 div()
@@ -1287,16 +1433,16 @@ fn transcript(view: &View, scroll: &ScrollHandle, p: ShellPalette) -> Stateful<D
     {
         body = body.child(caption("IN PROGRESS", p)).child(partial.clone());
     }
-    body.id("meeting-transcript-scroll")
-        .scene_probe("meeting-transcript-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .track_scroll(scroll)
-        .tab_stop(true)
-        .focusable()
-        .role(Role::Group)
-        .aria_label("Meeting transcript, read only")
+    reading_region(
+        body.id("meeting-transcript-scroll")
+            .scene_probe("meeting-transcript-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll(),
+        scroll,
+        "Meeting transcript, read only",
+        p,
+    )
 }
 
 fn notes(view: &View, scroll: &ScrollHandle, p: ShellPalette) -> Stateful<Div> {
@@ -1335,12 +1481,12 @@ fn notes(view: &View, scroll: &ScrollHandle, p: ShellPalette) -> Stateful<Div> {
     } else {
         body = body.child("No meeting notes available.");
     }
-    scroll_panel("meeting-notes-scroll", body)
-        .track_scroll(scroll)
-        .tab_stop(true)
-        .focusable()
-        .role(Role::Group)
-        .aria_label("Meeting notes, read only")
+    reading_region(
+        scroll_panel("meeting-notes-scroll", body),
+        scroll,
+        "Meeting notes, read only",
+        p,
+    )
 }
 
 #[cfg(test)]
@@ -1439,6 +1585,58 @@ mod tests {
     }
 
     #[gpui::test]
+    fn meeting_read_only_transcript_follows_keyboard_not_background_updates(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (tx, rx) = async_channel::unbounded();
+        let scroll = ScrollHandle::new();
+        let initial = View {
+            notes: Some(Arc::new(crate::meeting::Notes {
+                segments: (0..100)
+                    .map(|i| crate::meeting::Segment {
+                        id: i.to_string(),
+                        text: format!("Segment {i}"),
+                        start_ms: None,
+                        source: None,
+                    })
+                    .collect(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let (scene, cx) = cx.add_window_view(|_, _| Scene(tx, scroll.clone(), initial));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.focus_prev(cx));
+        let focus = cx.update(|window, cx| window.focused(cx).unwrap());
+        cx.simulate_keystrokes("pagedown");
+        cx.run_until_parked();
+        let offset = scroll.offset();
+        assert!(
+            offset.y < px(0.),
+            "Page Down must scroll the focused transcript"
+        );
+        scene.update(cx, |scene, cx| {
+            let next = View {
+                room: Some(Room {
+                    partial_transcript: Some("live words".into()),
+                    ..Default::default()
+                }),
+                ..scene.2.clone()
+            };
+            anchor_transcript(&scene.1, &scene.2, &next);
+            scene.2 = next;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| focus.is_focused(window)));
+        assert_eq!(scroll.offset(), offset);
+        cx.simulate_keystrokes("home");
+        cx.run_until_parked();
+        assert_eq!(scroll.offset().y, px(0.));
+        assert!(rx.is_empty());
+    }
+
+    #[gpui::test]
     fn meeting_transcript_anchor_survives_a_rolling_window(cx: &mut gpui::TestAppContext) {
         let (tx, _) = async_channel::unbounded();
         let scroll = ScrollHandle::new();
@@ -1447,6 +1645,7 @@ mod tests {
                 .map(|n| crate::meeting::Segment {
                     id: n.to_string(),
                     text: format!("Transcript line {n}"),
+                    source: Some("remote".into()),
                     start_ms: Some(n * 1000),
                 })
                 .collect(),

@@ -597,3 +597,353 @@ fn changing_rooms_cannot_transfer_join_settings_or_a_public_draft() {
     assert!(due(&mut app, Instant::now()).is_none());
     assert_eq!(app.draft.text(), "private code review");
 }
+
+#[test]
+fn workspace_returns_to_evidence_and_shows_recorded_sources() {
+    let mut app = live();
+    press(&mut app, Item::Notes);
+    let read = take(&mut app, "meeting.intelligence");
+    reply(
+        &mut app,
+        read,
+        json!({"meeting_id":"meet_1","findings":[{"id":"decision","text":"Ship Friday","status":"confirmed","segment_ids":["turn-3"]}]}),
+    );
+    assert!(capture(&app, "notes", SIZE).contains("turn-3"));
+    app.press(Key::Escape, SIZE);
+    assert!(presentation::items(&app.meeting)[app.meeting.selected] == Item::Notes);
+    assert_eq!(app.draft.text(), "private code review");
+}
+
+#[test]
+fn workspace_restoring_speech_does_not_restore_review_consent() {
+    let mut app = live();
+    press(&mut app, Item::Speak);
+    app.press(Key::Paste("Please repeat that".into()), SIZE);
+    app.press(Key::Enter, SIZE);
+    app.press(Key::Down, SIZE);
+    for (revision, muted) in [(2, true), (3, false)] {
+        let now = refresh_at(&app).unwrap();
+        let job = due(&mut app, now).unwrap();
+        assert_eq!(job.call.operation, "meeting.snapshot");
+        let mut current = room("listening", revision);
+        current["muted"] = json!(muted);
+        reply(&mut app, job, current);
+    }
+    app.press(Key::Enter, SIZE);
+    assert!(
+        due(&mut app, Instant::now()).is_none(),
+        "Old consent must expire at mute"
+    );
+    assert!(frame(&app).contains("▌ Cancel"));
+    assert_eq!(app.draft.text(), "private code review");
+}
+
+#[test]
+fn workspace_finalized_segments_can_be_matched_to_notes() {
+    let mut app = live();
+    press(&mut app, Item::Transcript);
+    let job = take(&mut app, "meeting.intelligence");
+    reply(
+        &mut app,
+        job,
+        json!({"meeting_id":"meet_1", "segments":[{"id":"turn-3", "start_ms":32000, "text":"Ready for review", "source":"remote"}]}),
+    );
+    let text = capture(&app, "cited-transcript", (40, 14));
+    assert!(text.contains("turn-3") && text.contains("0:32") && text.contains("Ready for review"));
+    assert!(due(&mut app, Instant::now()).is_none());
+}
+
+#[test]
+fn workspace_review_cannot_skip_unseen_pages() {
+    let mut app = live();
+    press(&mut app, Item::Speak);
+    app.press(Key::Paste("report\n".repeat(80)), SIZE);
+    app.press(Key::Enter, SIZE);
+    app.press(Key::End, SIZE);
+    app.press(Key::Down, SIZE);
+    app.press(Key::Enter, SIZE);
+    assert!(due(&mut app, Instant::now()).is_none());
+    assert!(frame(&app).contains("Review the rest"));
+}
+
+#[test]
+fn workspace_mode_change_between_speaking_modes_expires_review() {
+    let mut app = live();
+    press(&mut app, Item::Speak);
+    app.press(Key::Paste("Please repeat that".into()), SIZE);
+    app.press(Key::Enter, SIZE);
+    app.press(Key::Down, SIZE);
+    let now = refresh_at(&app).unwrap();
+    let job = due(&mut app, now).unwrap();
+    assert_eq!(job.call.operation, "meeting.snapshot");
+    let mut switched = room("listening", 2);
+    switched["mode"] = json!("active");
+    reply(&mut app, job, switched);
+    assert_eq!(app.meeting.screen, Screen::Speech);
+    assert_eq!(app.meeting.selected, 0);
+    app.press(Key::Enter, SIZE);
+    assert!(
+        due(&mut app, Instant::now()).is_none(),
+        "Mode change must invalidate armed review consent"
+    );
+    assert!(frame(&app).contains("▌ Cancel"));
+}
+
+#[test]
+fn workspace_snapshot_failure_and_room_mismatch_expire_review() {
+    let mut app = live();
+    press(&mut app, Item::Speak);
+    app.press(Key::Paste("Please repeat that".into()), SIZE);
+    app.press(Key::Enter, SIZE);
+    app.press(Key::Down, SIZE);
+    let now = refresh_at(&app).unwrap();
+    let job = due(&mut app, now).unwrap();
+    assert!(
+        apply(
+            &mut app,
+            Outcome {
+                serial: job.serial,
+                result: Err("snapshot read timed out".into()),
+            },
+        )
+        .is_none()
+    );
+    assert_eq!(app.meeting.screen, Screen::Speech);
+    assert_eq!(app.meeting.selected, 0);
+    let at = refresh_at(&app).unwrap();
+    let recover = due(&mut app, at).unwrap();
+    reply(&mut app, recover, room("listening", 2));
+    app.press(Key::Enter, SIZE);
+    assert!(due(&mut app, Instant::now()).is_none());
+    assert!(frame(&app).contains("▌ Cancel"));
+
+    app.press(Key::Down, SIZE);
+    let at = refresh_at(&app).unwrap();
+    let mismatch_job = due(&mut app, at).unwrap();
+    let mut changed = room("listening", 3);
+    changed["session_id"] = json!("ses_other");
+    reply(&mut app, mismatch_job, changed);
+    assert_eq!(app.meeting.screen, Screen::Speech);
+    assert_eq!(app.meeting.selected, 0);
+}
+
+fn location_query() -> Value {
+    json!({"location":{"directory":"/repo","workspace":"work"}})
+}
+
+#[compio::test]
+async fn workspace_reconciles_lost_admission_then_displays_denial_without_replay() {
+    compio::time::timeout(Duration::from_secs(10), lost_admission())
+        .await
+        .unwrap();
+}
+
+async fn lost_admission() {
+    let mut app = setup();
+    press(&mut app, Item::Join);
+    let start = take(&mut app, "meeting.start");
+    reply(&mut app, start, room("ready", 1));
+    let agent = take(&mut app, "session.switchAgent");
+    reply(&mut app, agent, json!({"data":{}}));
+    let lost = take(&mut app, "meeting.join");
+    let (client, mut peer) = testing::peer().await;
+    let (late, (name, body)) = futures_util::join!(lost.perform(&client), async {
+        let request = peer.ignore().await;
+        client.shutdown().await.unwrap();
+        request
+    });
+    assert!(late.result.is_err());
+    assert_eq!(name, "meeting.join");
+    assert_eq!(
+        body,
+        json!({"query":location_query(),"meeting_id":"meet_1","request_id":body["request_id"],"mode":"when-addressed","meet":"https://meet.google.com/abc-defg-hij","speaking_enabled":false})
+    );
+    app.meeting.disconnected();
+    let (client, mut peer) = testing::peer().await;
+    let mut denied = room("denied", 3);
+    denied["reason"] = json!("Host declined admission");
+    for response in [room("waiting", 2), denied] {
+        let at = refresh_at(&app).unwrap();
+        let read = due(&mut app, at).unwrap();
+        let (result, (name, body)) =
+            futures_util::join!(read.perform(&client), peer.answer(response));
+        assert_eq!(name, "meeting.snapshot");
+        assert_eq!(
+            body,
+            json!({"query":location_query(),"meeting_id":"meet_1"})
+        );
+        apply(&mut app, result);
+        if refresh_at(&app).is_some() {
+            assert!(capture(&app, "waiting", SIZE).contains("waiting"));
+        }
+    }
+    apply(&mut app, late);
+    assert!(capture(&app, "denial", SIZE).contains("Host declined admission"));
+    assert!(due(&mut app, Instant::now() + Duration::from_secs(60)).is_none());
+    assert!(!presentation::items(&app.meeting).contains(&Item::Join));
+    client.shutdown().await.unwrap();
+}
+
+fn capture(app: &App, scene: &str, size: (usize, usize)) -> String {
+    let canvas = view::frame(app, size);
+    let rows = testing::grid(&canvas).rows().join("\n");
+    println!("FRAME {scene} {}x{}\n{rows}\nEND FRAME", size.0, size.1);
+    rows
+}
+
+#[test]
+fn workspace_setup_selects_only_the_private_route() {
+    let mut app = setup();
+    app.models = vec![
+        json!({"providerID":"old","id":"unavailable","enabled":true,"status":"deprecated"}),
+        json!({"providerID":"test","id":"engine","profiles":[{"name":"work"}]}),
+    ];
+    press(&mut app, Item::Engineering);
+    let text = capture(&app, "setup", SIZE);
+    assert!(text.contains("test/engine · work") && text.contains("openai"));
+    assert!(crate::target::model(&app).is_none());
+    app.press(Key::Down, SIZE);
+    app.press(Key::Down, SIZE);
+    let compact = capture(&app, "join", (40, 14));
+    assert!(
+        compact
+            .lines()
+            .any(|line| line.contains("Join Google Meet") && line.contains('▌'))
+    );
+    app.press(Key::Enter, (27, 10));
+    assert!(due(&mut app, Instant::now()).is_none());
+    app.press(Key::Up, SIZE);
+    app.press(Key::Enter, SIZE);
+    let start = take(&mut app, "meeting.start");
+    assert_eq!(
+        start.call.request,
+        json!({"query":{},"request_id":start.call.request["request_id"],"engineering_model":{"providerID":"test","id":"engine","profile":"work"},"live_provider":"openai"})
+    );
+}
+
+#[test]
+fn workspace_activity_matches_session_and_reader_recovers_after_loss() {
+    let mut app = live();
+    app.transcript.running = true;
+    app.transcript.info =
+        json!({"agent":"build","model":{"providerID":"test","id":"private-model"}});
+    let at = refresh_at(&app).unwrap();
+    let read = due(&mut app, at).unwrap();
+    let mut snapshot = room("listening", 2);
+    snapshot["latency_ms"] = json!(83);
+    snapshot["dropped_audio_ms"] = json!(12);
+    snapshot["live_model"] = json!("audio-model");
+    reply(&mut app, read, snapshot);
+    press(&mut app, Item::Activity);
+    let text = capture(&app, "activity", SIZE);
+    for expected in ["Working", "private-model", "audio-model", "83 ms", "12 ms"] {
+        assert!(text.contains(expected), "{text}");
+    }
+    app.id = Some("other".into());
+    assert!(!frame(&app).contains("private-model") && !frame(&app).contains("Working"));
+    app.id = Some("ses_room".into());
+    app.press(Key::Escape, SIZE);
+    assert!(presentation::items(&app.meeting)[app.meeting.selected] == Item::Activity);
+    press(&mut app, Item::Transcript);
+    let read = take(&mut app, "meeting.intelligence");
+    apply(
+        &mut app,
+        Outcome {
+            serial: read.serial,
+            result: Err("Evidence read failed".into()),
+        },
+    );
+    assert!(capture(&app, "read-error", (40, 14)).contains("Evidence read failed"));
+    let at = refresh_at(&app).unwrap();
+    let read = due(&mut app, at).unwrap();
+    assert_eq!(read.call.operation, "meeting.snapshot");
+    reply(&mut app, read, room("listening", 3));
+    let read = take(&mut app, "meeting.intelligence");
+    reply(
+        &mut app,
+        read,
+        json!({"meeting_id":"meet_1","segments":[{"id":"turn-3","text":"Ready for review"}]}),
+    );
+    let text = capture(&app, "transcript", (40, 14));
+    assert!(text.contains("Ready for review") && !text.contains("Evidence read failed"));
+    app.press(Key::Escape, SIZE);
+    app.sheets.view = crate::sheet::View::Board;
+    app.switch("ses_room".into());
+    assert!(app.sheets.view == crate::sheet::View::Focus);
+    assert!(capture(&app, "private", (110, 50)).contains("private code review"));
+}
+
+#[compio::test]
+async fn workspace_v5_mute_modes_and_exact_review() {
+    compio::time::timeout(Duration::from_secs(10), mute_modes_and_review())
+        .await
+        .unwrap();
+}
+
+async fn mute_modes_and_review() {
+    let (client, mut peer) = testing::peer().await;
+    let mut app = live();
+    let mut ids = std::collections::HashSet::new();
+    for (index, (item, action, mode, muted)) in [
+        (Item::Mute, "mute", "when-addressed", true),
+        (Item::Mode, "mode", "active", true),
+        (Item::Mute, "unmute", "active", false),
+        (Item::Mode, "mode", "listen", false),
+        (Item::Mode, "mode", "private", false),
+        (Item::Mode, "mode", "when-addressed", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        press(&mut app, item);
+        let job = take(&mut app, "meeting.control");
+        let mut snapshot = room("listening", index as u64 + 2);
+        snapshot["mode"] = json!(mode);
+        snapshot["muted"] = json!(muted);
+        let (outcome, (name, body)) =
+            futures_util::join!(job.perform(&client), peer.answer(snapshot));
+        assert_eq!(name, "meeting.control");
+        assert!(ids.insert(body["request_id"].as_str().unwrap().to_owned()));
+        let mut expected = json!({"query":location_query(),"meeting_id":"meet_1","request_id":body["request_id"],"action":action});
+        if action == "mode" {
+            expected["mode"] = json!(mode);
+        }
+        assert_eq!(body, expected);
+        apply(&mut app, outcome);
+        assert!(presentation::items(&app.meeting)[app.meeting.selected] == item);
+        if muted || matches!(mode, "listen" | "private") {
+            press(&mut app, Item::Speak);
+            assert!(app.meeting.screen == Screen::Room);
+            assert!(due(&mut app, Instant::now()).is_none());
+        }
+    }
+    press(&mut app, Item::Speak);
+    let text = "Ship  Friday.\nApproved for review.";
+    let size = (40, 14);
+    app.press(Key::Paste(text.into()), size);
+    app.press(Key::Enter, size);
+    let review = capture(&app, "review", size);
+    assert!(
+        review.contains("▌ Cancel")
+            && review.contains("Ship  Friday.")
+            && !review.contains("private code review")
+    );
+    app.press(Key::Down, size);
+    app.press(Key::Enter, SIZE);
+    assert!(due(&mut app, Instant::now()).is_none());
+    assert!(frame(&app).contains("▌ Cancel"));
+    app.press(Key::Down, SIZE);
+    app.press(Key::Enter, SIZE);
+    let job = take(&mut app, "meeting.speak");
+    let (outcome, (name, body)) =
+        futures_util::join!(job.perform(&client), peer.answer(room("listening", 8)));
+    assert_eq!(name, "meeting.speak");
+    assert_eq!(
+        body,
+        json!({"meeting_id":"meet_1","request_id":body["request_id"],"query":location_query(),"text":text,"reviewed":true})
+    );
+    apply(&mut app, outcome);
+    assert!(due(&mut app, Instant::now()).is_none());
+    assert_eq!(app.draft.text(), "private code review");
+    client.shutdown().await.unwrap();
+}

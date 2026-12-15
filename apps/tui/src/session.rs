@@ -2895,7 +2895,8 @@ impl App {
     }
 
     fn open_session(&mut self, id: String, created: bool) {
-        let conversation = matches!(&self.modal, Modal::Projects(projects)
+        let conversation = matches!(self.modal, Modal::Meeting)
+            || matches!(&self.modal, Modal::Projects(projects)
             if projects.view == crate::project_views::View::Home
                 && projects.project_ref().is_some_and(|project| project.master.session == id));
         self.dot_thread = None;
@@ -10665,6 +10666,9 @@ async fn apply_transition(
     match transition {
         Transition::Switch(id) | Transition::Created(id) => {
             if app.id.as_ref() == Some(&id) {
+                if matches!(app.modal, Modal::Meeting) {
+                    app.switch_view(crate::sheet::View::Focus);
+                }
                 app.dot_thread = None;
                 app.modal = Modal::None;
                 return Ok(None);

@@ -2924,6 +2924,16 @@ impl Desktop {
     }
 
     fn send_draft(&mut self, revert: Option<String>) {
+        if self.meeting.is_some()
+            && !self.state.meeting.private_ready(
+                self.state.connection.revision(),
+                self.state.chat.selected_session.as_deref(),
+            )
+        {
+            self.notice =
+                Some("Draft kept. Verify the private Meeting Session before sending.".into());
+            return;
+        }
         let prior = (!self.draft.evidence.is_empty()).then(|| self.draft.clone());
         if let Some(intent) = self.draft.send(&self.state, revert, || ui::DraftIds {
             session_id: appkit::uuid("ses_"),

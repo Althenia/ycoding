@@ -276,6 +276,7 @@ async fn meeting_private_composer_reconciles_a_lost_wake_without_replay_or_cross
         app.edit(Key::Enter, SIZE);
         app.edit(Key::Down, SIZE);
         app.edit(Key::Down, SIZE);
+        app.edit(Key::Down, SIZE);
         assert!(meeting::due(&mut app, Instant::now()).is_none());
         app.edit(Key::Enter, SIZE);
         for (expected, response) in [

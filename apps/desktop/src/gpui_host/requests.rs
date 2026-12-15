@@ -550,7 +550,11 @@ impl Desktop {
         }
         let next = next_dockable_key(&self.state, &self.sent_requests, &self.sent_child_answers);
         if let Some(key) = next {
+            let retained = self.meeting.as_ref().and_then(|_| window.focused(cx));
             self.open_request(key, window, cx);
+            if let Some(focus) = retained {
+                window.focus(&focus, cx);
+            }
         }
     }
 

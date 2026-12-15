@@ -21,13 +21,14 @@ const MODES: [(&str, &str); 4] = [
     ("private", "Private"),
 ];
 
-#[derive(Default, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 enum Screen {
     Setup,
     #[default]
     Room,
     Transcript,
     Notes,
+    Activity,
     Speech,
     Review,
 }
@@ -37,6 +38,7 @@ enum Item {
     Link,
     Workspace,
     Agent,
+    Engineering,
     Provider,
     Model,
     Profile,
@@ -49,6 +51,7 @@ enum Item {
     RetryAgent,
     Transcript,
     Notes,
+    Activity,
     Mute,
     Interrupt,
     Speak,
@@ -61,6 +64,7 @@ enum Item {
 struct Setup {
     link: Editor,
     agent: Option<String>,
+    engineering: Option<Value>,
     provider: Option<String>,
     model: Editor,
     profile: Editor,
@@ -101,7 +105,11 @@ impl Setup {
             return None;
         }
         let mut body = json!({});
-        if let Some(model) = crate::target::model(app) {
+        if let Some(model) = self
+            .engineering
+            .clone()
+            .or_else(|| crate::target::model(app))
+        {
             body["engineering_model"] = model;
         }
         if let Some(provider) = &self.provider {
@@ -141,6 +149,8 @@ pub(crate) struct State {
     speech: Editor,
     scroll: Option<usize>,
     scroll_width: usize,
+    review_size: (usize, usize),
+    read_error: Option<String>,
     feedback: Option<String>,
     fresh: bool,
     serial: u64,
@@ -148,6 +158,7 @@ pub(crate) struct State {
     queued: Option<Call>,
     refresh: Option<Instant>,
     joining: bool,
+    admission_unknown: bool,
     prefixed: bool,
 }
 
@@ -239,6 +250,15 @@ impl State {
             && matches!(field(&self.room, "mode"), Some("when-addressed" | "active"))
     }
 
+    fn return_to_room(&mut self, item: Item) {
+        self.screen = Screen::Room;
+        self.selected = presentation::items(self)
+            .iter()
+            .position(|&i| i == item)
+            .unwrap_or_default();
+        self.speech.clear();
+    }
+
     fn writing(&self) -> bool {
         self.pending.is_some_and(Op::writes)
     }
@@ -295,6 +315,7 @@ impl State {
 
     pub(crate) fn disconnected(&mut self) {
         if self.writing() {
+            self.admission_unknown = self.pending == Some(Op::Join);
             if self.pending == Some(Op::Start) {
                 self.forget_room();
             }
@@ -314,6 +335,8 @@ impl State {
 
     fn forget_room(&mut self) {
         self.room = Value::Null;
+        self.admission_unknown = false;
+        self.read_error = None;
         self.pending_agent = None;
         self.notes = Value::Null;
         self.setup = Setup::default();
@@ -345,6 +368,7 @@ pub(crate) fn open(app: &mut App, new: bool) {
     }
     state.selected = 0;
     state.prefixed = false;
+    state.read_error = None;
     state.speech.clear();
     state.fresh = false;
     if new
@@ -429,9 +453,21 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
     }
     let op = state.pending.take()?;
     let value = match outcome.result {
-        Ok(value) => value,
+        Ok(value) => {
+            if !op.writes() && (op == Op::Intelligence || !state.reading()) {
+                state.read_error = None;
+            }
+            value
+        }
         Err(error) => {
-            state.feedback = Some(error);
+            if op.writes() {
+                state.feedback = Some(error);
+            } else {
+                state.read_error = Some(error);
+                if state.active() && matches!(op, Op::Snapshot | Op::Intelligence) {
+                    state.refresh = Some(Instant::now() + Duration::from_secs(2));
+                }
+            }
             state.joining = false;
             if op == Op::Agent || op == Op::Join || op == Op::Speak {
                 state.screen = Screen::Room;
@@ -439,6 +475,13 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
             }
             if op.writes() || matches!(op, Op::Snapshot | Op::Current) {
                 state.fresh = false;
+                if state.screen == Screen::Review {
+                    state.screen = Screen::Speech;
+                    state.selected = 0;
+                    if state.feedback.is_none() {
+                        state.feedback = Some("Room changed · speech was not sent".into());
+                    }
+                }
                 if op == Op::Start {
                     state.forget_room();
                 }
@@ -465,7 +508,9 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
         return None;
     }
     if op == Op::Intelligence {
-        if value["meeting_id"] == state.room["meeting_id"] {
+        if value["meeting_id"] != state.room["meeting_id"] {
+            state.read_error = Some("Evidence belongs to a different meeting".into());
+        } else {
             if state.screen == Screen::Transcript
                 && let Some(top) = state.scroll.as_mut()
                 && let Some(first) = field(&value["segments"][0], "id")
@@ -478,15 +523,20 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
                     if *top == 0 {
                         break;
                     }
-                    if let Some(text) = field(segment, "text") {
-                        *top = top.saturating_sub(terminal::wrap(text, state.scroll_width).len());
+                    let lines = presentation::segment_lines(segment, state.scroll_width);
+                    if lines > 0 {
+                        *top = top.saturating_sub(lines);
                     }
                 }
             }
             state.notes = value;
         }
     } else if op != Op::Agent {
-        if op == Op::Current && value["meeting_id"] != state.room["meeting_id"] {
+        if op == Op::Current
+            && (value["meeting_id"] != state.room["meeting_id"]
+                || value["session_id"] != state.room["session_id"]
+                || state.room["revision"].as_u64() > value["revision"].as_u64())
+        {
             state.forget_room();
             state.feedback = None;
         }
@@ -498,16 +548,35 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
         {
             state.feedback = Some("Room changed · refresh Meetings".into());
             state.fresh = false;
+            if state.screen == Screen::Review {
+                state.screen = Screen::Speech;
+                state.selected = 0;
+            }
             return None;
         }
         let selected = presentation::items(state).get(state.selected).copied();
+        let previous_mode = field(&state.room, "mode").map(str::to_owned);
         state.room = value;
+        if (state.admission_unknown && state.active())
+            || matches!(state.phase(), "denied" | "failed" | "left")
+        {
+            state.admission_unknown = false;
+            state.feedback = None;
+            state.setup = Setup::default();
+        }
         if state.screen == Screen::Room {
             state.selected = selected
                 .and_then(|id| presentation::items(state).iter().position(|&i| i == id))
                 .unwrap_or_default();
         }
         state.fresh = true;
+        if state.screen == Screen::Review
+            && (!state.can_speak() || previous_mode.as_deref() != field(&state.room, "mode"))
+        {
+            state.screen = Screen::Speech;
+            state.selected = 0;
+            state.feedback = Some("Room changed · speech was not sent".into());
+        }
     }
     if op == Op::Start {
         state.notes = Value::Null;
@@ -557,7 +626,7 @@ pub(crate) enum Next {
     Workspaces,
 }
 
-fn next(values: impl Iterator<Item = String>, current: &Option<String>) -> Option<String> {
+fn next<T: PartialEq + Clone>(values: impl Iterator<Item = T>, current: &Option<T>) -> Option<T> {
     let values = values.collect::<Vec<_>>();
     let index = values
         .iter()
@@ -579,6 +648,21 @@ fn activate(app: &mut App, item: Item) -> Next {
                 .filter_map(|a| field(a, "id").map(str::to_owned)),
             &app.meeting.setup.agent,
         );
+        return Next::None;
+    }
+    if item == Item::Engineering {
+        let current = app
+            .meeting
+            .setup
+            .engineering
+            .clone()
+            .or_else(|| crate::target::model(app));
+        if let Some(route) = next(crate::model::engineering_routes(&app.models), &current) {
+            app.meeting.setup.engineering = Some(route);
+            app.meeting.feedback = None;
+        } else {
+            app.meeting.feedback = Some("No alternate engineering model available".into());
+        }
         return Next::None;
     }
     let state = &mut app.meeting;
@@ -623,6 +707,10 @@ fn activate(app: &mut App, item: Item) -> Next {
             if let Some(id) = field(&state.room, "session_id") {
                 return Next::Chat(id.to_owned());
             }
+        }
+        Item::Activity => {
+            state.screen = Screen::Activity;
+            state.scroll = Some(0);
         }
         Item::Transcript | Item::Notes => {
             state.screen = if item == Item::Transcript {
@@ -746,11 +834,10 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     if back {
         match state.screen {
             Screen::Review => state.screen = Screen::Speech,
-            Screen::Transcript | Screen::Notes | Screen::Speech => {
-                state.screen = Screen::Room;
-                state.selected = 0;
-                state.speech.clear();
-            }
+            Screen::Transcript => state.return_to_room(Item::Transcript),
+            Screen::Notes => state.return_to_room(Item::Notes),
+            Screen::Activity => state.return_to_room(Item::Activity),
+            Screen::Speech => state.return_to_room(Item::Speak),
             _ => {
                 if state.screen == Screen::Setup {
                     state.setup = Setup::default();
@@ -764,10 +851,15 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         }
         return Next::None;
     }
+    if !presentation::usable(size) {
+        return Next::None;
+    }
     if state.screen == Screen::Speech {
         if matches!(action, Some(Submit)) {
             let text = state.speech.text();
-            if text.trim().is_empty()
+            if !app.online || !state.can_speak() {
+                state.feedback = Some("Room changed · speech was not sent".into());
+            } else if text.trim().is_empty()
                 || text.encode_utf16().count() > 2000
                 || crate::terminal_text::needs_escape(&text.replace('\n', ""))
             {
@@ -775,6 +867,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             } else {
                 state.feedback = None;
                 state.screen = Screen::Review;
+                state.review_size = size;
                 state.selected = 0;
                 state.scroll = Some(0);
             }
@@ -783,11 +876,19 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         }
         return Next::None;
     }
-    if state.reading() || state.screen == Screen::Review {
+    if state.reading() || matches!(state.screen, Screen::Review | Screen::Activity) {
         let review = state.screen == Screen::Review;
+        if review && state.review_size != size {
+            state.review_size = size;
+            state.selected = 0;
+            state.scroll = Some(0);
+            state.feedback = Some("Size changed · review from the start".into());
+            return Next::None;
+        }
         state.scroll_width =
             crate::dialog::bounded_width(size.0, crate::dialog::PANEL_WIDTH).saturating_sub(6);
-        let (page, max) = presentation::range(state, size);
+        let (page, max) = presentation::range(app, size);
+        let state = &mut app.meeting;
         let top = state.scroll.unwrap_or(max).min(max);
         match action {
             Some(Previous) if review => state.selected = 0,
@@ -799,22 +900,24 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                     state.feedback = Some("Review the rest of the message first".into());
                     state.scroll = Some((top + page).min(max));
                     state.selected = 0;
-                } else if app.online && state.can_speak() && size.0 >= 28 && size.1 >= 10 {
+                } else if app.online && state.can_speak() && state.pending.is_none() {
                     let text = state.speech.text();
                     state.request(
                         &app.location,
                         Op::Speak,
                         json!({"text":text,"reviewed":true}),
                     );
-                    state.speech.clear();
-                    state.screen = Screen::Room;
-                    state.selected = 0;
+                    state.return_to_room(Item::Speak);
                 } else {
                     state.feedback = Some("Room changed · speech was not sent".into());
                     state.screen = Screen::Speech;
                 }
             }
             Some(Home) => state.scroll = Some(0),
+            Some(End) if review && top < max => {
+                state.feedback = Some("Review the rest of the message first".into());
+                state.selected = 0;
+            }
             Some(End) => state.scroll = None,
             Some(PageUp | Previous) => {
                 state.scroll = Some(top.saturating_sub(if matches!(action, Some(PageUp)) {
@@ -824,6 +927,10 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                 }))
             }
             Some(PageDown | Down) => {
+                if review {
+                    state.feedback = None;
+                    state.selected = 0;
+                }
                 state.scroll = Some(
                     (top + if matches!(action, Some(PageDown)) {
                         page
@@ -870,7 +977,10 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                 } else if !matches!(key, Key::Newline) {
                     editor.edit(key);
                 }
-                if item != Item::Link && !label(&editor.text()) {
+                let limit = if item == Item::Model { 256 } else { 128 };
+                if item != Item::Link
+                    && (!label(&editor.text()) || editor.text().encode_utf16().count() > limit)
+                {
                     editor.clear();
                     state.setup.invalid_labels.push(item);
                 }

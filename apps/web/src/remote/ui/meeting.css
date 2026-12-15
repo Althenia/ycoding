@@ -1,20 +1,28 @@
 .meeting-new { margin-inline-start:auto; flex:none; }
-.meeting-body, .meeting-grid, .meeting-notes, .meeting-speech { display:grid; grid-template-columns:minmax(0, 1fr); gap:var(--yc-space-3); min-inline-size:0; }
+.meeting-body, .meeting-grid, .meeting-notes, .meeting-speech:not([hidden]), .meeting-work { display:grid; grid-template-columns:minmax(0, 1fr); gap:var(--yc-space-3); min-inline-size:0; }
 .meeting-body { padding:var(--yc-space-4); font:var(--yc-size-sm)/var(--yc-leading-sm) var(--yc-font-sans); overflow-wrap:anywhere; }
 .meeting-body p { margin:0; }
 .meeting-body :is(.field, .input, .select, .textarea) { min-inline-size:0; }
-.meeting-body .select { appearance:base-select; background-image:none; padding-inline-end:var(--yc-space-3); }
+@supports (appearance:base-select) {
+  .meeting-body .select { appearance:base-select; }
+  .meeting-body .select::picker-icon { display:none; }
+}
 .meeting-body option { white-space:normal; overflow-wrap:anywhere; }
 .meeting-body .switch { inline-size:100%; min-block-size:var(--yc-hit-min); }
 .meeting-body .switch input { flex:none; }
-.meeting-actions, .meeting-bar { display:flex; align-items:center; gap:var(--yc-space-2); flex-wrap:wrap; }
+.meeting-controls, .meeting-actions, .meeting-bar { display:flex; align-items:center; gap:var(--yc-space-2); flex-wrap:wrap; }
 .meeting-actions { justify-content:flex-end; }
 .meeting-body .button { white-space:normal; block-size:auto; min-block-size:var(--yc-hit-min); padding-block:var(--yc-space-2); }
 .meeting-bar { min-inline-size:0; padding:var(--yc-space-1) var(--yc-gutter); background:var(--yc-plane-chrome); border-block-end:var(--yc-border-width) solid var(--yc-line-divider); font:var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans); }
 .meeting-bar > strong { margin-inline-end:auto; }
 .meeting-phase { inline-size:14ch; max-inline-size:100%; overflow-wrap:anywhere; text-transform:capitalize; color:var(--yc-accent-ink); font:var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); }
 .meeting-bar .meeting-problem { color:var(--yc-danger-ink); }
-.meeting-notes h3 { margin:0; text-transform:uppercase; color:var(--yc-ink-secondary); letter-spacing:var(--yc-tracking-wide); font:var(--yc-weight-medium) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); }
+.meeting-body h3 { margin:0; text-transform:uppercase; color:var(--yc-ink-secondary); letter-spacing:var(--yc-tracking-wide); font:var(--yc-weight-medium) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); }
+.meeting-work, .meeting-speech:not([hidden]), .meeting-notes { border-block-start:var(--yc-border-width) solid var(--yc-line-divider); padding-block-start:var(--yc-space-3); }
+.meeting-meta { display:block; color:var(--yc-ink-secondary); font:var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); font-variant-numeric:tabular-nums; }
+.meeting-bar .button[aria-disabled="true"] { color:var(--yc-ink-tertiary); background:var(--yc-plane-chrome); }
+.meeting-controls { min-block-size:var(--yc-control-h); }
+.meeting-controls .button:first-child { min-inline-size:9ch; }
 .meeting-scroll, .meeting-review { padding:var(--yc-space-3); border-radius:var(--yc-radius-control); background:var(--yc-plane-recess); }
 .meeting-review, .meeting-notes p { white-space:pre-wrap; }
 .meeting-scroll { block-size:min(15rem, 34dvh); overflow-y:auto; overscroll-behavior:contain; scrollbar-gutter:stable; }
@@ -25,9 +33,11 @@
 }
 @media (max-width:767px), (pointer:coarse) {
   .meeting-body :is(.input, .select, .textarea) { font-size:var(--yc-size-md); min-block-size:var(--yc-hit-min); }
-  .meeting-bar .button, .meeting-new { min-block-size:var(--yc-hit-min); }
+  .meeting-controls, .meeting-bar .button, .meeting-new { min-block-size:var(--yc-hit-min); }
 }
 @media (max-width:479px) {
+  .meeting-controls { flex-basis:100%; }
+  .meeting-controls .button { flex:auto; padding-inline:var(--yc-space-2); white-space:normal; }
   .landing .new-session-composer__repository { flex-wrap:wrap; }
   .landing .new-session-composer__repository > :is(.mini-picker, .loading-placeholder--repository) { flex:1 1 45%; }
   .meeting-new { margin-inline-start:0; }
