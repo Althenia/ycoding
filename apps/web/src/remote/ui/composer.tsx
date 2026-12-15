@@ -11,7 +11,7 @@ import { useRemote } from "../context"
 import { defaultComposerModel, readPreferredModel, readRecentModels, rememberRecentModel, writePreferredModel } from "../preferences"
 import { contextWindowDisplay, generationSpeedDisplay } from "../projection"
 import { processingGlowActive } from "./status-footer-model"
-import { nextMessagePrediction, acceptNextMessagePrediction, heldModelSwitch, recordedPrompt } from "../view-model"
+import { nextMessagePrediction, acceptNextMessagePrediction, heldModelSwitch, heldSend, recordedPrompt } from "../view-model"
 import type { ModelRefView } from "../projection"
 import { applyMention, autocompleteBound, effortLabel, footerModelName, modelSelection, modelSelectionKey, modelSpeeds, needsCatalogRead, optionsForTrigger, promptGenerateModes, queuedDraftDelivery, queuedPromptIndicator, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, type MentionPart, type PromptGenerateMode } from "./composer-logic"
 import { ComposerPicker } from "./composer-picker"
@@ -165,7 +165,7 @@ export function MiniComposer(props: {
   const heldSwitches = createMemo(() => {
     const target = props.target
     if (!target || !("sessionID" in target)) return []
-    return remote.state().mutations.filter(item => item.sessionID === target.sessionID && (item.kind === "prompt" || item.kind === "command") && heldModelSwitch(item))
+    return remote.state().mutations.filter(item => item.sessionID === target.sessionID && (item.kind === "prompt" || item.kind === "command") && heldSend(item))
   })
   const collapsed = () => dockCollapsed() && sessionTarget()
   const predictionView = () => props.target && "sessionID" in props.target && remote.state().view?.id === props.target.sessionID ? remote.state().view : undefined
@@ -793,7 +793,7 @@ export function MiniComposer(props: {
         <For each={heldSwitches()}>{(item) => <div class="composer__held-switch">
           <p class="field__hint" role="status">{item.label} not sent. {item.detail}</p>
           <span class="composer__held-preview">{typeof item.input.text === "string" && recordedPrompt(item.input.text).text || (typeof item.input.arguments === "string" ? item.input.arguments : item.label)}</span>
-          <button type="button" class="button button--secondary button--small" disabled={props.disabled || remote.state().transport.kind !== "open" || remote.state().connection.kind !== "connected"} onClick={() => void remote.store.retryMutation(item.id)}>Retry model switch and send</button>
+          <button type="button" class="button button--secondary button--small" disabled={props.disabled || remote.state().transport.kind !== "open" || remote.state().connection.kind !== "connected"} onClick={() => void remote.store.retryMutation(item.id)}>{heldModelSwitch(item) ? "Retry model switch and send" : `Retry ${item.label.toLowerCase()}`}</button>
           <button type="button" class="button button--ghost button--small" onClick={() => remote.store.dismissMutation(item.id)}>Discard unsent {item.label}</button>
         </div>}</For>
       </div></Show>

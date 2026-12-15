@@ -48,8 +48,9 @@ async function harness(initial: ModelRefView | null = { providerID: "openai", id
   let current: ModelRefView | undefined = initial ?? undefined
   let catalogModels: readonly ModelOption[] = models
   let refused = false
-  let promptRejected = false
+  let promptRejection: { readonly code: string; readonly message: string } | undefined
   let sessionRevision = 2
+  const admitted: Array<{ readonly id: unknown; readonly text: unknown; readonly delivery: unknown; readonly model: ModelRefView | undefined }> = []
   const session = () => ({ id: "ses_a", title: "Model replay", agent: "god", model: current === undefined ? undefined : { ...current }, time: { created: 1, updated: sessionRevision++ } })
   const relay = await startRelayDouble({
     advertisedSessions: ["ses_a"],
@@ -58,9 +59,21 @@ async function harness(initial: ModelRefView | null = { providerID: "openai", id
       if (request.operation === "catalog.get") return { ok: true, value: { defaultModel, agents: [{ id: "god", name: "God", mode: "primary", hidden: false }], models: catalogModels, commands: [{ name: "plan", description: "Plan" }], skills: [], references: [], resources: [] } }
       if (request.operation === "session.list") return { ok: true, value: { data: [session()], cursor: {} } }
       if (request.operation === "session.get") return { ok: true, value: { data: session() } }
-      if (request.operation === "session.prompt" && promptRejected) {
-        promptRejected = false
-        return { ok: false, code: "internal_error", message: "Prompt admission was rejected" }
+      if (request.operation === "session.prompt") {
+        if (promptRejection) {
+          const failure = promptRejection
+          promptRejection = undefined
+          return { ok: false, code: failure.code, message: failure.message }
+        }
+        admitted.push({ id: request.input?.id, text: request.input?.text, delivery: request.input?.delivery, model: current === undefined ? undefined : { ...current } })
+        relay.pushEvent("ses_a", {
+          type: "session.input.admitted",
+          data: {
+            inputID: String(request.input?.id ?? ""),
+            input: { type: "user", delivery: request.input?.delivery === "queue" ? "queue" : "steer", data: { text: String(request.input?.text ?? "") } },
+          },
+        })
+        return "default"
       }
       if (request.operation !== "session.switchModel") return "default"
       if (refused) return { ok: false, code: "forbidden", message: "Switch refused" }
@@ -80,7 +93,16 @@ async function harness(initial: ModelRefView | null = { providerID: "openai", id
   await wait(page, `window.modelReplayStore?.state().transport.kind === 'open' && window.modelReplayStore.state().sessions.length > 0`)
   await page.evaluate(`window.modelReplayStore.selectSession('ses_a')`)
   await wait(page, `document.querySelector('.model-control__trigger')?.disabled === false`)
-  return { page, relay, current: () => current, refuse: () => { refused = true }, rejectNextPrompt: () => { promptRejected = true }, refreshSessionInfo: () => relay.pushSessions(["ses_a"]), setCatalogModels: (next: readonly ModelOption[]) => { catalogModels = next }, external: (model: ModelRefView) => { current = model; relay.pushEvent("ses_a", { type: "session.model.selected", data: { sessionID: "ses_a", model } }) }, close: async () => { await page.close(); await relay.stop() } }
+  return {
+    page, relay, admitted, current: () => current,
+    refuse: () => { refused = true },
+    rejectNextPrompt: (code = "forbidden", message = "Prompt admission was rejected") => { promptRejection = { code, message } },
+    rejectNextPromptTransient: (message = "Temporary admission outage") => { promptRejection = { code: "internal_error", message } },
+    refreshSessionInfo: () => relay.pushSessions(["ses_a"]),
+    setCatalogModels: (next: readonly ModelOption[]) => { catalogModels = next },
+    external: (model: ModelRefView) => { current = model; relay.pushEvent("ses_a", { type: "session.model.selected", data: { sessionID: "ses_a", model } }) },
+    close: async () => { await page.close(); await relay.stop() },
+  }
 }
 async function choose(page: Page, name: string) {
   await openModelList(page)
@@ -557,40 +579,157 @@ test("reselecting the current named profile forces one confirmed rebind before p
   } finally { await refused.close() }
 })
 
-test("a confirmed same-profile rebind is not repeated when retrying rejected prompt admission", async () => {
+test("a confirmed same-profile rebind is not repeated when retrying a rejected prompt admission through the Retry control", async () => {
   const h = await harness({ providerID: "openai", id: "model-a", profile: "profileA" })
   try {
-    h.rejectNextPrompt()
+    h.rejectNextPrompt("forbidden", "Prompt admission was rejected")
     await openModelSettings(h.page)
     await h.page.evaluate(`document.querySelector('[aria-label="Profile"]').click()`)
     await h.page.evaluate(`[...document.querySelectorAll('[role="option"]')].find(option=>option.textContent.includes('profileA')).click()`)
     await send(h.page, "Retry admission only")
-    await waitForOperation(h.relay, "session.prompt")
-    for (let attempt = 0; attempt < 100 && h.relay.requests.filter((request) => request.operation === "session.prompt").length < 2; attempt++) await Bun.sleep(30)
-    await wait(h.page, `window.modelReplayStore.state().mutations.length === 0`)
-    expect(h.relay.requests.filter((request) => request.operation === "session.switchModel")).toHaveLength(1)
-    expect(h.relay.requests.filter((request) => request.operation === "session.prompt")).toHaveLength(2)
+    await wait(h.page, `document.querySelector('.composer__held-switch .field__hint')?.textContent?.includes('Prompt admission was rejected') === true`)
+    await Bun.sleep(350)
+    const initialSwitches = h.relay.requests.filter((request) => request.operation === "session.switchModel")
+    const initialPrompts = h.relay.requests.filter((request) => request.operation === "session.prompt")
+    expect(initialSwitches).toHaveLength(1)
+    expect(initialSwitches[0]?.input?.model).toEqual({ providerID: "openai", id: "model-a", profile: "profileA" })
+    expect(initialPrompts).toHaveLength(1)
+    const promptID = initialPrompts[0]?.input?.id
+    expect(typeof promptID).toBe("string")
+    expect(initialPrompts[0]?.input).toMatchObject({ id: promptID, text: "Retry admission only", delivery: "steer" })
+    expect(h.admitted).toEqual([])
+    expect(await h.page.evaluate(`({ hint: document.querySelector('.composer__held-switch .field__hint')?.textContent, preview: document.querySelector('.composer__held-switch .composer__held-preview')?.textContent, buttons: [...document.querySelectorAll('.composer__held-switch button')].map(button => button.textContent?.trim()), toasts: document.querySelectorAll('.mutation-toast').length })`)).toEqual({
+      hint: "Prompt not sent. Prompt admission was rejected",
+      preview: "Retry admission only",
+      buttons: ["Retry prompt", "Discard unsent Prompt"],
+      toasts: 0,
+    })
+    expect(await h.page.evaluate(`window.modelReplayStore.state().mutations.map(item => ({ id: item.id, kind: item.kind, state: item.state, phase: item.phase, detail: item.detail }))`)).toEqual([
+      { id: promptID, kind: "prompt", state: "failed", phase: "admitting", detail: "Prompt admission was rejected" },
+    ])
+    await h.page.evaluate(`(() => { const field=document.querySelector('.mini-composer__mount textarea'); field.value='Keep newer draft during retry'; field.dispatchEvent(new Event('input',{bubbles:true})); })()`)
+    await h.page.evaluate(`[...document.querySelectorAll('.composer__held-switch button')].find(button => button.textContent?.trim() === 'Retry prompt').click()`)
+    await wait(h.page, `document.querySelector('.composer__held-switch') === null && window.modelReplayStore.state().mutations.length === 0`)
+    const switches = h.relay.requests.filter((request) => request.operation === "session.switchModel")
+    const prompts = h.relay.requests.filter((request) => request.operation === "session.prompt")
+    expect(switches).toHaveLength(1)
+    expect(switches[0]?.input?.model).toEqual({ providerID: "openai", id: "model-a", profile: "profileA" })
+    expect(prompts).toHaveLength(2)
+    expect(prompts.map((request) => request.input)).toEqual([
+      { id: promptID, text: "Retry admission only", delivery: "steer" },
+      { id: promptID, text: "Retry admission only", delivery: "steer" },
+    ])
+    expect(h.admitted).toEqual([{ id: promptID, text: "Retry admission only", delivery: "steer", model: { providerID: "openai", id: "model-a", profile: "profileA" } }])
+    expect(h.current()).toEqual({ providerID: "openai", id: "model-a", profile: "profileA" })
+    expect(await h.page.evaluate(`({ model: window.modelReplayStore.state().selectedSessionInfo.model, draft: document.querySelector('.mini-composer__mount textarea').value, admitted: window.modelReplayStore.state().view.messages.filter(item => item.id === ${JSON.stringify(promptID)}).map(item => ({ id: item.id, text: item.text, delivery: item.delivery })), held: document.querySelector('.composer__held-switch') !== null })`)).toEqual({
+      model: { providerID: "openai", id: "model-a", profile: "profileA" },
+      draft: "Keep newer draft during retry",
+      admitted: [{ id: promptID, text: "Retry admission only", delivery: "steer" }],
+      held: false,
+    })
   } finally { await h.close() }
 })
 
-test("a retry fails closed if another client changes the model after the confirmed rebind", async () => {
+test("clicking Retry fails closed without wrong-profile replay if another client changes the model after the confirmed rebind", async () => {
   const h = await harness({ providerID: "openai", id: "model-a", profile: "profileA" })
   try {
-    h.rejectNextPrompt()
+    h.rejectNextPrompt("forbidden", "Prompt admission was rejected")
     await openModelSettings(h.page)
     await h.page.evaluate(`document.querySelector('[aria-label="Profile"]').click()`)
     await h.page.evaluate(`[...document.querySelectorAll('[role="option"]')].find(option=>option.textContent.includes('profileA')).click()`)
     await send(h.page, "Do not retry under a different profile")
-    await waitForOperation(h.relay, "session.prompt")
-    h.external({ providerID: "openai", id: "model-a", profile: "profileB" })
-    await wait(h.page, `window.modelReplayStore.state().selectedSessionInfo.model.profile === 'profileB'`)
-    await wait(h.page, `window.modelReplayStore.state().mutations.some(item=>item.state==='failed')`)
-    const mutationID = await h.page.evaluate(`window.modelReplayStore.state().mutations.find(item=>item.state==='failed').id`)
-    await h.page.evaluate(`window.modelReplayStore.retryMutation(${JSON.stringify(mutationID)})`)
+    await wait(h.page, `document.querySelector('.composer__held-switch .field__hint')?.textContent?.includes('Prompt admission was rejected') === true`)
+    await Bun.sleep(350)
+    const firstPrompts = h.relay.requests.filter((request) => request.operation === "session.prompt")
     expect(h.relay.requests.filter((request) => request.operation === "session.switchModel")).toHaveLength(1)
-    expect(h.relay.requests.filter((request) => request.operation === "session.prompt")).toHaveLength(1)
-    expect(await h.page.evaluate(`window.modelReplayStore.state().mutations.filter(item=>item.id===${JSON.stringify(mutationID)}).map(item=>item.state)`)).toEqual(["failed"])
+    expect(firstPrompts).toHaveLength(1)
+    const promptID = firstPrompts[0]?.input?.id
+    expect(firstPrompts[0]?.input).toEqual({ id: promptID, text: "Do not retry under a different profile", delivery: "steer" })
+    await h.page.evaluate(`(() => { const field=document.querySelector('.mini-composer__mount textarea'); field.value='Keep draft on fail-closed retry'; field.dispatchEvent(new Event('input',{bubbles:true})); })()`)
+    h.external({ providerID: "openai", id: "model-a", profile: "profileB" })
+    await wait(h.page, `window.modelReplayStore.state().selectedSessionInfo.model.profile === 'profileB' && document.querySelector('.model-control__trigger')?.textContent?.includes('profileB') === true`)
+    await h.page.evaluate(`[...document.querySelectorAll('.composer__held-switch button')].find(button => button.textContent?.trim() === 'Retry prompt').click()`)
+    await wait(h.page, `document.querySelector('.composer__held-switch .field__hint')?.textContent?.includes('Another client changed the Session model') === true`)
+    await h.page.evaluate(`[...document.querySelectorAll('.composer__held-switch button')].find(button => button.textContent?.trim() === 'Retry model switch and send').click()`)
+    await Bun.sleep(250)
+    expect(h.relay.requests.filter((request) => request.operation === "session.switchModel").map((request) => request.input?.model)).toEqual([
+      { providerID: "openai", id: "model-a", profile: "profileA" },
+    ])
+    expect(h.relay.requests.filter((request) => request.operation === "session.prompt").map((request) => request.input)).toEqual([
+      { id: promptID, text: "Do not retry under a different profile", delivery: "steer" },
+    ])
+    expect(h.admitted).toEqual([])
+    expect(h.current()).toEqual({ providerID: "openai", id: "model-a", profile: "profileB" })
+    expect(await h.page.evaluate(`({ hint: document.querySelector('.composer__held-switch .field__hint')?.textContent, preview: document.querySelector('.composer__held-switch .composer__held-preview')?.textContent, retryLabel: [...document.querySelectorAll('.composer__held-switch button')][0]?.textContent?.trim(), trigger: document.querySelector('.model-control__trigger')?.textContent, draft: document.querySelector('.mini-composer__mount textarea').value, model: window.modelReplayStore.state().selectedSessionInfo.model, mutations: window.modelReplayStore.state().mutations.map(item => ({ id: item.id, state: item.state, phase: item.phase })) })`)).toEqual({
+      hint: "Prompt not sent. Model switch refused. Another client changed the Session model before this input was admitted.",
+      preview: "Do not retry under a different profile",
+      retryLabel: "Retry model switch and send",
+      trigger: expect.stringContaining("profileB"),
+      draft: "Keep draft on fail-closed retry",
+      model: { providerID: "openai", id: "model-a", profile: "profileB" },
+      mutations: [{ id: promptID, state: "failed", phase: "preparing" }],
+    })
   } finally { await h.close() }
+})
+
+test("automatic transient retry recovers a confirmed same-profile rebind without manual Retry and fails closed on external drift", async () => {
+  const recovered = await harness({ providerID: "openai", id: "model-a", profile: "profileA" })
+  try {
+    recovered.rejectNextPromptTransient("Temporary admission outage")
+    await openModelSettings(recovered.page)
+    await recovered.page.evaluate(`document.querySelector('[aria-label="Profile"]').click()`)
+    await recovered.page.evaluate(`[...document.querySelectorAll('[role="option"]')].find(option=>option.textContent.includes('profileA')).click()`)
+    await send(recovered.page, "Transient retry admission")
+    await waitForOperation(recovered.relay, "session.prompt")
+    await recovered.page.evaluate(`(() => { const field=document.querySelector('.mini-composer__mount textarea'); field.value='Draft during transient retry'; field.dispatchEvent(new Event('input',{bubbles:true})); })()`)
+    expect(await recovered.page.evaluate(`({ held: document.querySelector('.composer__held-switch') !== null, toasts: document.querySelectorAll('.mutation-toast').length })`)).toEqual({ held: false, toasts: 0 })
+    await wait(recovered.page, `window.modelReplayStore.state().mutations.length === 0`)
+    const switches = recovered.relay.requests.filter((request) => request.operation === "session.switchModel")
+    const prompts = recovered.relay.requests.filter((request) => request.operation === "session.prompt")
+    const promptID = prompts[0]?.input?.id
+    expect(switches).toHaveLength(1)
+    expect(switches[0]?.input?.model).toEqual({ providerID: "openai", id: "model-a", profile: "profileA" })
+    expect(prompts).toHaveLength(2)
+    expect(prompts.map((request) => request.input)).toEqual([
+      { id: promptID, text: "Transient retry admission", delivery: "steer" },
+      { id: promptID, text: "Transient retry admission", delivery: "steer" },
+    ])
+    expect(recovered.admitted).toEqual([{ id: promptID, text: "Transient retry admission", delivery: "steer", model: { providerID: "openai", id: "model-a", profile: "profileA" } }])
+    expect(await recovered.page.evaluate(`({ draft: document.querySelector('.mini-composer__mount textarea').value, model: window.modelReplayStore.state().selectedSessionInfo.model, held: document.querySelector('.composer__held-switch') !== null })`)).toEqual({
+      draft: "Draft during transient retry",
+      model: { providerID: "openai", id: "model-a", profile: "profileA" },
+      held: false,
+    })
+  } finally { await recovered.close() }
+
+  const drifted = await harness({ providerID: "openai", id: "model-a", profile: "profileA" })
+  try {
+    drifted.rejectNextPromptTransient("Temporary admission outage")
+    await openModelSettings(drifted.page)
+    await drifted.page.evaluate(`document.querySelector('[aria-label="Profile"]').click()`)
+    await drifted.page.evaluate(`[...document.querySelectorAll('[role="option"]')].find(option=>option.textContent.includes('profileA')).click()`)
+    await send(drifted.page, "Stop transient retry on drift")
+    await waitForOperation(drifted.relay, "session.prompt")
+    await drifted.page.evaluate(`(() => { const field=document.querySelector('.mini-composer__mount textarea'); field.value='Draft during transient drift'; field.dispatchEvent(new Event('input',{bubbles:true})); })()`)
+    drifted.external({ providerID: "openai", id: "model-a", profile: "profileB" })
+    await wait(drifted.page, `document.querySelector('.composer__held-switch .field__hint')?.textContent?.includes('Another client changed the Session model') === true`)
+    await Bun.sleep(350)
+    const prompts = drifted.relay.requests.filter((request) => request.operation === "session.prompt")
+    const promptID = prompts[0]?.input?.id
+    expect(drifted.relay.requests.filter((request) => request.operation === "session.switchModel").map((request) => request.input?.model)).toEqual([
+      { providerID: "openai", id: "model-a", profile: "profileA" },
+    ])
+    expect(prompts.map((request) => request.input)).toEqual([
+      { id: promptID, text: "Stop transient retry on drift", delivery: "steer" },
+    ])
+    expect(drifted.admitted).toEqual([])
+    expect(drifted.current()).toEqual({ providerID: "openai", id: "model-a", profile: "profileB" })
+    expect(await drifted.page.evaluate(`({ draft: document.querySelector('.mini-composer__mount textarea').value, model: window.modelReplayStore.state().selectedSessionInfo.model, mutations: window.modelReplayStore.state().mutations.map(item => ({ id: item.id, state: item.state, phase: item.phase })) })`)).toEqual({
+      draft: "Draft during transient drift",
+      model: { providerID: "openai", id: "model-a", profile: "profileB" },
+      mutations: [{ id: promptID, state: "failed", phase: "preparing" }],
+    })
+  } finally { await drifted.close() }
 })
 
 test("a refreshed equal Session Model.Ref cannot clear an unsubmitted profile rebind", async () => {

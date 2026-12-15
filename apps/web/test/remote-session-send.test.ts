@@ -608,6 +608,53 @@ describe("remote Session nonblocking sends", () => {
     } finally { upload.resolve("default"); model.resolve("default"); admission.resolve("default"); await context.stop() }
   })
 
+  test("non-transient rejected prompt admission stops after one attempt across reconnect until explicit retry", async () => {
+    let reject = true
+    let model: Record<string, unknown> | undefined
+    const session = () => ({ id: "ses_a", title: "ses_a", ...(model ? { model } : {}), time: { created: 1, updated: 1 } })
+    const context = await harness((request) => {
+      if (request.operation === "session.switchModel") {
+        model = request.input?.model as Record<string, unknown> | undefined
+        return { ok: true, value: { data: session() } }
+      }
+      if (request.operation === "session.snapshot" && request.sessionID === "ses_a") {
+        return { ok: true, value: { sourceEpoch: "epoch_1", session: session(), messages: [], watermark: { type: "log.synced", aggregateID: "ses_a", seq: 0 } } }
+      }
+      if (request.operation === "session.list") {
+        return { ok: true, value: { data: [session(), { id: "ses_b", title: "ses_b", time: { created: 1, updated: 1 } }], cursor: {} } }
+      }
+      if (request.operation === "session.get" && request.sessionID === "ses_a") {
+        return { ok: true, value: { data: session() } }
+      }
+      if (request.operation === "session.prompt" && reject) {
+        return { ok: false, code: "forbidden", message: "Prompt admission was rejected" }
+      }
+      return "default"
+    })
+    try {
+      expect(await context.store.sendPrompt({ text: "Rejected once", delivery: "steer", model: { providerID: "openai", id: "model-a", profile: "profileA" }, forceModelSwitch: true })).toBe(true)
+      const id = context.store.state().mutations[0]!.id
+      context.store.setDraft("ses_a", "Preserved draft")
+      await waitFor(() => context.store.state().mutations.some((entry) => entry.id === id && entry.state === "failed"))
+      expect(context.store.state().mutations).toMatchObject([{ id, state: "failed", phase: "admitting", detail: "Prompt admission was rejected" }])
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
+      expect(context.relay.requests.filter((request) => request.operation === "session.switchModel")).toHaveLength(1)
+      expect(context.relay.requests.filter((request) => request.operation === "session.prompt")).toHaveLength(1)
+      context.relay.dropConnections(1012, "offline")
+      await waitFor(() => context.relay.connections >= 2 && context.store.state().transport.kind === "open" && context.store.state().live?.verified === true)
+      expect(context.relay.requests.filter((request) => request.operation === "session.prompt")).toHaveLength(1)
+      reject = false
+      await context.store.retryMutation(id)
+      await waitFor(() => context.store.state().mutations.length === 0)
+      expect(context.relay.requests.filter((request) => request.operation === "session.switchModel")).toHaveLength(1)
+      expect(context.relay.requests.filter((request) => request.operation === "session.prompt").map((request) => request.input)).toEqual([
+        { id, text: "Rejected once", delivery: "steer" },
+        { id, text: "Rejected once", delivery: "steer" },
+      ])
+      expect(context.store.state().drafts.ses_a).toBe("Preserved draft")
+    } finally { await context.stop() }
+  })
+
   test("automatically retries a transient admission failure with stable IDs and selected skills without error toasts while preserving a newer draft", async () => {
     let attempts = 0
     const context = await harness((request) => {

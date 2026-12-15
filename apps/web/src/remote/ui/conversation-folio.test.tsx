@@ -77,6 +77,19 @@ for (const state of ["unknown", "failed"] as const) test(`${state} model switch 
   expect(html).toContain("Newer draft")
 })
 
+test("rejected prompt admission shows its held receipt and manual Retry control without changing the editor", () => {
+  const pending = { ...user, state: "pending" } as const
+  const mutation: PendingMutation = { id: pending.id, sessionID: "ses_a", operation: "session.prompt", kind: "prompt", label: "Prompt",
+    state: "failed", phase: "admitting", detail: "Prompt admission was rejected", input: { text: pending.text } }
+  const html = render(() => <><MessageRow message={() => pending} /><MiniComposer target={{ sessionID: "ses_a" }} text="Newer draft" onText={() => {}} onSubmit={() => {}} /></>, false, [mutation])
+  expect(html).toContain('aria-label="Send failed"')
+  expect(html).toContain("Prompt not sent. Prompt admission was rejected")
+  expect(html).not.toContain("delivery-status__dots")
+  expect(html).toContain("Retry prompt")
+  expect(html).toContain("Discard unsent Prompt")
+  expect(html).toContain("Newer draft")
+})
+
 test("transient activity renders a polite Working live state and no markup at idle", () => {
   const active = render(() => <TranscriptActivityRow />, true)
   expect(active).toContain('class="transcript-activity" role="status" aria-live="polite" aria-atomic="true"')

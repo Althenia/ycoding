@@ -1850,7 +1850,7 @@ test("phone sheets follow a shrunken visual viewport so the search field and lis
     expect(keyboard.listBottom).toBeLessThanOrEqual(keyboard.bottom + 1)
     expect(keyboard.listScrolls).toBe(true)
     expect(keyboard.row).toBeGreaterThan(0)
-    expect(keyboard.row).toBeLessThanOrEqual(59)
+    expect(keyboard.row).toBeLessThanOrEqual(56)
     await page.evaluate(`document.querySelector('.model-control__surface .mini-picker__list').scrollTop = 200`)
     await moveViewport(page, 300, 0)
     await wait(page, `Math.abs(document.querySelector('.model-control__surface').closest('dialog').querySelector('.overlay__surface').getBoundingClientRect().bottom - 300) <= 2`)

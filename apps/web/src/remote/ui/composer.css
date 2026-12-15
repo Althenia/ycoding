@@ -222,7 +222,7 @@
 @media (hover:hover) { .model-control__profile button:hover { background:var(--yc-plane-hover); color:var(--yc-ink); } }
 .model-control__surface button:focus-visible { outline:2px solid var(--yc-focus); outline-offset:-2px; }
 .model-control__surface > .model-control__choices { flex:0 1 auto; padding:var(--yc-space-2); }
-.model-control__surface .mini-picker__option { overflow-wrap:anywhere; border-radius:var(--yc-radius-control); gap:var(--yc-space-1); justify-content:center; padding:var(--yc-space-2) var(--yc-space-3); }
+.model-control__surface .mini-picker__option { overflow-wrap:anywhere; border-radius:var(--yc-radius-control); justify-content:center; padding:var(--yc-space-2) var(--yc-space-3); }
 .model-control__surface .mini-picker__option small { font:var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-sans); }
 .model-control__surface [aria-selected="true"] { background:var(--yc-accent-tonal); color:var(--yc-accent-ink); font-weight:var(--yc-weight-semibold); }
 .model-control__surface .mini-picker__option--active { box-shadow:inset 3px 0 var(--yc-accent-graphic); }

@@ -90,7 +90,7 @@ import type {
   RemoteTransportStatus,
 } from "./transport"
 import { createLatencyDiagnostics, outcomeCause } from "./latency"
-import { boundPlacement, childQuestionBlocked, hasWaitingSession, heldModelSwitch, liveCauseText, relayCloseText, sessionActivityGroup, sessionListRefreshNotice, standalonePlacement, type RemoteConnectionState } from "./view-model"
+import { boundPlacement, childQuestionBlocked, hasWaitingSession, heldSend, liveCauseText, relayCloseText, sessionActivityGroup, sessionListRefreshNotice, standalonePlacement, type RemoteConnectionState } from "./view-model"
 import { createInteractionControl, interactionEventGeneration, readInteractionStatus, type InteractionView } from "./interaction-control"
 import type { QueryClient } from "@tanstack/solid-query"
 import { Store, batch } from "@tanstack/solid-store"
@@ -2391,13 +2391,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     return outcome
   }
 
-  const finishMutation = (id: string, mutationState: PendingMutation["state"], detail: string) => {
+  const finishMutation = (id: string, mutationState: PendingMutation["state"], detail: string, phase?: PendingMutation["phase"]) => {
     const progress = sends.get(id)
     const mutation = container.state.mutations.find((entry) => entry.id === id) ?? progress?.mutation
     if (mutation === undefined) return
-    if (progress !== undefined) progress.mutation = { ...mutation, state: mutationState, detail }
+    const next = { ...mutation, state: mutationState, detail, ...(phase === undefined ? {} : { phase }) }
+    if (progress !== undefined) progress.mutation = next
     if (progress !== undefined && progress.deviceID !== container.state.activeDeviceID) return
-    const mutations = container.state.mutations.map((entry) => entry.id === id ? { ...entry, state: mutationState, detail } : entry)
+    const mutations = container.state.mutations.map((entry) => entry.id === id ? next : entry)
     if (progress !== undefined) {
       setState({ mutations })
       return
@@ -3971,7 +3972,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
 
   const progressSend = (progress: SendProgress, manual = false): Promise<void> => {
     if (progress.running) return progress.running
-    if (!manual && heldModelSwitch(progress.mutation)) return Promise.resolve()
+    if (!manual && heldSend(progress.mutation)) return Promise.resolve()
     const sessionID = progress.mutation.sessionID
     const token = selectionToken
     const key = JSON.stringify([progress.deviceID, sessionID])
@@ -4013,7 +4014,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
                 model.variant !== knownModel.variant || model.profile !== knownModel.profile
               if (modelChanged) {
                 if (prerequisite.force) {
-                  if (sends.get(progress.mutation.id) === progress) finishMutation(progress.mutation.id, "failed", "Model switch refused. Another client changed the Session model before this input was admitted.")
+                  if (sends.get(progress.mutation.id) === progress) finishMutation(progress.mutation.id, "failed", "Model switch refused. Another client changed the Session model before this input was admitted.", "preparing")
                   return
                 }
                 prerequisite.completed = false
@@ -4061,8 +4062,12 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           if (progress.mutation.kind === "prompt") latency.recordClient("prompt.admit", monotonicNow() - progress.admittedFrom)
           return
         }
-        if (admission.status === "failed" && admission.error.code === "invalid_message" && progress.files?.some((file) => file.uri.startsWith("data:"))) {
+        const refreshUploads = admission.status === "failed" && admission.error.code === "invalid_message" && progress.files?.some((file) => file.uri.startsWith("data:")) === true
+        if (refreshUploads) {
           progress.uploadsReady = false
+        } else if ((progress.mutation.kind === "prompt" || progress.mutation.kind === "command") && admission.status === "failed" && !transientModelSwitchFailures.has(admission.error.code)) {
+          if (sends.get(progress.mutation.id) === progress) finishMutation(progress.mutation.id, "failed", admission.error.message, "admitting")
+          return
         }
         if (owns()) scheduleSendRetry(progress)
       } catch {

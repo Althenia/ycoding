@@ -151,10 +151,18 @@ export function heldModelSwitch(mutation: Pick<PendingMutation, "state" | "phase
   return mutation.phase === "preparing" && mutation.state !== "sending"
 }
 
+export function heldSend(mutation: Pick<PendingMutation, "state" | "phase">) {
+  return (mutation.phase === "preparing" || mutation.phase === "admitting") && mutation.state !== "sending"
+}
+
 export function promptReceipt(state: "pending" | "promoted" | "consumed" | undefined, delivery: "steer" | "queue" | undefined, mutation?: Pick<PendingMutation, "state" | "phase" | "detail">, processing = false): PromptReceipt {
   if (state === "consumed") return promptReceiptOf("read")
   if (mutation && heldModelSwitch(mutation)) {
     const label = mutation.state === "unknown" ? "Model switch unconfirmed" : "Model switch refused"
+    return { state: mutation.state, label, detail: mutation.detail ?? label }
+  }
+  if (mutation && heldSend(mutation)) {
+    const label = mutation.state === "unknown" ? receiptLabels.unknown : receiptLabels.failed
     return { state: mutation.state, label, detail: mutation.detail ?? label }
   }
   if (mutation !== undefined) return promptReceiptOf("sending")
