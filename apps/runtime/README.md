@@ -185,6 +185,8 @@ cargo test --locked -p ycoding-runtime --test config_ops
 
 `coordination.memberExecution` accepts a local operator request for the current Master and a revisioned Project roster. Core reports each root’s effective mode, change and error without sending input. The operation is absent from MCP and remote control. See [Project coordination](../../specs/coordination.md) and `tests/coordination_wire.rs`.
 
+`coordination.detach` uses the same non-destructive [removal checks](../../specs/coordination.md#master-tool-project) as `project remove`. The Dots `project_member_delete` operation permanently deletes the Session, so it refuses removal while restart-loss notices remain undelivered.
+
 ## Project work reviews
 
 `coordination.continuity` (6009) reads a single Project, including while it is paused. It uses the same private machine-scoped local and authorized remote dispatch as `coordination.board`, without accepting a caller-selected Location or adding an MCP tool. A missing or different `sinceRevision` returns the current bounded snapshot; the same revision returns metadata and empty outcome, worker and decision lists. `tests/coordination_wire.rs` covers both outcomes and the dispatch boundary.

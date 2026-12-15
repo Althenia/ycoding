@@ -785,7 +785,8 @@ describe("Projects", () => {
       expect(sessionCreates).toHaveLength(2)
       expect(sessionCreates[1]?.input).not.toHaveProperty("title")
 
-      await page.evaluate(`document.querySelector('.project-heading .text-link').click()`)
+      await until(page, `!!${button("Project home")}`)
+      await click(page, "Project home")
       await until(page, `[...document.querySelectorAll('.project-card')].some(e=>e.textContent.includes('Fresh project'))`)
       expect(await page.evaluate(`[...document.querySelectorAll('.project-card')].find(e=>e.textContent.includes('Fresh project')).querySelector('.project-meta').textContent`)).toBe("0 running · 3 Sessions")
     } finally { await page.close() }
@@ -845,6 +846,7 @@ describe("Projects", () => {
       await click(page, "Details for Triage flaky tests")
       await click(page, "Remove Triage flaky tests from project")
       await until(page, `window.remoteMutationReport().filter(x=>x.operation==='coordination.detach').length===1`)
+      await until(page, `document.body.innerText.includes('Triage flaky tests removed. The Session keeps its history. Removal does not wake it.')`)
       expect((await mutations(page, "coordination.detach"))[0]?.input).toEqual({ groupID: "cgrp_release", sessionID: "ses_available" })
       expect(await mutations(page, "coordination.update")).toHaveLength(0)
       await click(page, "Details for Audit dashboards")

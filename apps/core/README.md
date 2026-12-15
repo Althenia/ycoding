@@ -1676,6 +1676,14 @@ calls it. Enrollment never copies execution: new roots start sandboxed, and
 existing roots retain their mode. Ordinary enrollment copies only permissions,
 guardrails and answers; attaching a Session preserves those settings too.
 
+### Project member removal
+
+Direct and Code Mode calls to `project remove` use the same Master-only
+[detachment gate](../../specs/coordination.md#master-tool-project). For a failed
+member, Core matches each retained loss against the restart-loss event and the
+current lost child task. The notice remains outstanding for status, completion
+and deletion. Only the membership changes; no input is admitted or replayed.
+
 ### Tracked Project work
 
 `src/coordination/runtime/work.rs` handles the Master-only actions in the

@@ -190,7 +190,7 @@ impl Runtime {
                 title: session.title.clone(),
                 state: if index.activity.running.contains(id.as_lossless()) {
                     c::BoardNodeState::Running
-                } else if self.last_failed(id)? {
+                } else if Self::last_failed(&snapshot, id)? {
                     c::BoardNodeState::Failed
                 } else {
                     c::BoardNodeState::Idle
@@ -872,6 +872,12 @@ impl Boards {
 }
 
 impl BoardView {
+    pub(super) fn has_nonterminal_task(&self, id: &session::Id) -> bool {
+        self.tasks
+            .values()
+            .any(|(task, _)| task.session_id == *id && !terminal(task.state))
+    }
+
     pub(super) fn worker_task(&self, id: &session::Id) -> Option<(&c::BoardTask, bool)> {
         let worker = self.workers.get(id)?;
         let position = worker.pending.first().unwrap_or(&worker.latest);
@@ -990,6 +996,16 @@ impl BoardView {
         self.last = Some(event.seq);
         Ok(())
     }
+}
+
+pub(super) fn has_nonterminal_task(
+    snapshot: &Snapshot,
+    group: &c::GroupId,
+    id: &session::Id,
+) -> Result<bool, Error> {
+    let mut view = BoardView::default();
+    view.load(snapshot, group.as_lossless(), |_| Ok(()))?;
+    Ok(view.has_nonterminal_task(id))
 }
 
 fn journal(snapshot: &Snapshot, group: &c::GroupId) -> Result<Journal, Error> {

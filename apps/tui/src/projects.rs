@@ -2122,6 +2122,14 @@ mod tests {
             let projects = state(Some(Ok(ready())), input);
             let (confirm, _) = projects.confirm.as_ref().unwrap();
             let frame = projects.render(size, NOW, "", 0);
+            if input == "down m down x" {
+                for message in [
+                    "The Session keeps its history.",
+                    "Removal does not wake it.",
+                ] {
+                    assert!(frame.lines.iter().any(|line| line.text.contains(message)));
+                }
+            }
             let heading = frame
                 .lines
                 .iter()

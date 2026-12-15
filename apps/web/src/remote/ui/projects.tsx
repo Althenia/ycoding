@@ -271,7 +271,7 @@ function ProjectDetails(props: {
     data.setDialog({ kind, project: project(), trigger: props.onManage?.() ?? trigger, session })
   }
   const removeFromDetail = async (project: ProjectDetail, entry: ParticipantView) => {
-    if (await data.run("coordination.detach", removeMemberInput(project, entry.sessionID), `${entry.title} removed. The Session keeps running and keeps its history.`)) setRemoved(entry)
+    if (await data.run("coordination.detach", removeMemberInput(project, entry.sessionID), `${entry.title} removed. The Session keeps its history. Removal does not wake it.`)) setRemoved(entry)
   }
   return <article class="projects-detail" aria-label={`Project ${project().name}`}>
     <header class="projects-detail__header">
@@ -575,7 +575,7 @@ export function ProjectPanel(props: { readonly data: ProjectsData; readonly proj
     const returnFocus = props.onManage?.() ?? trigger
     data.setDialog({ kind, project, trigger: returnFocus, session })
   }
-  const remove = async (entry: ParticipantView) => { if (await data.run("coordination.detach", removeMemberInput(props.project, entry.sessionID), `${entry.title} removed. The Session keeps running and keeps its history.`)) setRemoved(entry) }
+  const remove = async (entry: ParticipantView) => { if (await data.run("coordination.detach", removeMemberInput(props.project, entry.sessionID), `${entry.title} removed. The Session keeps its history. Removal does not wake it.`)) setRemoved(entry) }
   return <><section class="project-panel" aria-label="Project panel"><div class="project-panel__body"><Feedback data={data} />
     <div class="project-phone project-actions"><ProjectStatus project={props.project} data={data} /><button type="button" class="button button--ghost button--icon" aria-label="Refresh project" data-tooltip="Refresh project" disabled={data.query().isFetching} onClick={data.refresh}><Icon name="refresh" size={16} /></button></div>
     <button type="button" class="button button--secondary button--small project-panel__coordination" aria-label="Expand project coordination" onClick={(event) => setExpanded({ trigger: event.currentTarget })}><Icon name="team" size={16} />Project coordination</button>

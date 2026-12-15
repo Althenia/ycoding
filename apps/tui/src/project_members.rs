@@ -271,7 +271,7 @@ impl Pane {
                         Confirm::new(
                             format!("Remove {} from {}?", member.title, project.name),
                             "Remove",
-                            "The Session keeps running and keeps its history.",
+                            "The Session keeps its history. Removal does not wake it.",
                         ),
                         Write::Detach {
                             project: project.id.clone(),

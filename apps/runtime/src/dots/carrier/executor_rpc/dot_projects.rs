@@ -724,12 +724,12 @@ impl DotProjects {
                 })?;
             let group = runtime.get(&group_id).await.map_err(coordination_failure)?;
             runtime
-                .remove(
+                .remove_before_delete(
                     &group.master.session_id,
                     MemberInput {
                         session_id: session_id.clone(),
                     },
-                    Some(&group_id),
+                    &group_id,
                 )
                 .await
                 .map_err(coordination_failure)?;
