@@ -262,7 +262,7 @@ impl<I: Index> Projection<I> {
 
     fn apply(&self, mut changes: Arc<Changes>) -> Result<(), Error> {
         let client = self.client.upgrade().ok_or(Error::Closed)?;
-        let snapshot = client.projection_snapshot()?;
+        let snapshot = client.background_projection_snapshot()?;
         if !changes.reload {
             if let Some(position) = snapshot.projection_position()
                 && self.slot.observed.load(Ordering::Acquire) < position

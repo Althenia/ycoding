@@ -1975,7 +1975,7 @@ impl SessionIndex {
         {
             return Ok(snapshot);
         }
-        let snapshot = Arc::new(client.projection_snapshot()?);
+        let snapshot = Arc::new(client.background_projection_snapshot()?);
         *read = Arc::downgrade(&snapshot);
         Ok(snapshot)
     }

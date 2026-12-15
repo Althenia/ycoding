@@ -1479,6 +1479,81 @@ mod tests {
         assert!(matches!(pipeline.sync().await, Err(Error::Closed)));
     }
 
+    #[test]
+    fn observer_retirement_fences_staging_snapshots_even_after_the_last_service_drops() {
+        use std::sync::mpsc;
+
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("ycoding-staging-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("core.redb");
+        let catalog = native::catalog(native::DatabaseKind::Core);
+        let mut store =
+            Store::initialize(&path, Options::core(), catalog, Metadata::new([74; 16], 1)).unwrap();
+        seed(&store);
+        let id = session::Id::new("ses_one").unwrap();
+        for stall in [true, false] {
+            let client = store.client();
+            let service = Service::new(client.clone());
+            runtime.block_on(service.pipeline.sync()).unwrap();
+            runtime.block_on(service.skills_async(&id, &[])).unwrap();
+            let state = service.pipeline.state.clone();
+            let (started, entered) = mpsc::channel();
+            let (release, held) = mpsc::channel();
+            *state.after_snapshot.lock().unwrap() = Some(Box::new(move || {
+                started.send(()).unwrap();
+                held.recv_timeout(Duration::from_secs(10)).unwrap();
+            }));
+            let change = if stall {
+                crate::session::lifecycle::Change::Pin
+            } else {
+                crate::session::lifecycle::Change::Unpin
+            };
+            assert!(runtime.block_on(service.change(&id, change)).unwrap());
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(client.active_snapshots(), 1);
+            if stall {
+                drop(service);
+                let result = store.shutdown();
+                release.send(()).unwrap();
+                assert!(
+                    matches!(
+                        result,
+                        Err(Error::Domain {
+                            kind: "projection_shutdown_timeout",
+                            ..
+                        })
+                    ),
+                    "shutdown with a pinned staging snapshot: {result:?}"
+                );
+                runtime.block_on(async {
+                    crate::exec::timeout(Duration::from_secs(2), state.retired.wait())
+                        .await
+                        .unwrap()
+                        .unwrap_err();
+                });
+            } else {
+                let _release = client.observe_shutdown(move || release.send(()).unwrap());
+                store.shutdown().unwrap();
+                assert!(matches!(
+                    runtime.block_on(service.pipeline.sync()),
+                    Err(Error::Closed)
+                ));
+            }
+            assert_eq!(client.active_snapshots(), 0);
+            store = Store::open(&path, Options::core(), catalog).unwrap();
+            let row = store
+                .snapshot()
+                .unwrap()
+                .get::<SessionTable>(&super::super::key(id.as_lossless()))
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.time_pinned.is_some(), stall);
+        }
+        store.shutdown().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[compio::test]
     async fn fair_warming_resumes_across_budgeted_passes_without_starving_later_sessions() {
         let store = store();
@@ -1763,6 +1838,8 @@ struct State {
     retired: WaitQueue,
     #[cfg(test)]
     before_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    after_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     ready_wait: WaitQueue,
     committed_gen: AtomicU64,
     index: Arc<SessionIndex>,
@@ -2196,7 +2273,7 @@ impl<T: Send + Sync + 'static> Cache<T> {
             let outcome = entry
                 .value
                 .get_or_try_init(|| async {
-                    let snapshot = statement.client().snapshot()?;
+                    let snapshot = statement.client().background_projection_snapshot()?;
                     if !collection.warmable(&snapshot, id.as_lossless(), MAX_WARM_BYTES)? {
                         return Err(Error::Domain {
                             kind: "warm_skipped",
@@ -2395,6 +2472,8 @@ impl ReadPipeline {
             retired: WaitQueue::new(),
             #[cfg(test)]
             before_read: Mutex::default(),
+            #[cfg(test)]
+            after_snapshot: Mutex::default(),
             ready_wait: WaitQueue::new(),
             committed_gen: AtomicU64::new(1),
             workspace_gen: AtomicU64::new(1),
@@ -2835,7 +2914,7 @@ impl State {
         let read = if recovery.is_some() {
             self.index.recovery_snapshot(&client)
         } else {
-            client.snapshot().map(Arc::new)
+            client.background_projection_snapshot().map(Arc::new)
         };
         let snapshot = match read {
             Ok(snapshot) => snapshot,
@@ -2851,6 +2930,10 @@ impl State {
                 return WarmPass::default();
             }
         };
+        #[cfg(test)]
+        if let Some(hook) = self.after_snapshot.lock().unwrap().take() {
+            hook();
+        }
         if let Some(workspaces) = self.stage(&snapshot, changes, generation) {
             self.workspaces.store(Some(Arc::new(workspaces)));
         }

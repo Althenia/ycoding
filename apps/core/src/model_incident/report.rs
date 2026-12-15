@@ -270,7 +270,7 @@ impl Index {
             rows
         } else {
             let client = client.upgrade().ok_or(Error::Closed)?;
-            let snapshot = client.projection_snapshot()?;
+            let snapshot = client.background_projection_snapshot()?;
             if self
                 .versions
                 .as_ref()

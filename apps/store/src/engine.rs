@@ -636,6 +636,7 @@ struct Shared {
     closed: AtomicBool,
     write: Arc<WriteState>,
     snapshots: Arc<AtomicUsize>,
+    projection_reads: Arc<ProjectionReads>,
     options: Options,
     metadata: Metadata,
 }
@@ -839,6 +840,7 @@ impl Store {
                     closed: AtomicBool::new(false),
                     write,
                     snapshots: Arc::new(AtomicUsize::new(0)),
+                    projection_reads: Arc::default(),
                     options,
                     metadata,
                 }),
@@ -911,6 +913,7 @@ impl Store {
         let Some(writer) = self.writer.take() else {
             return Ok(());
         };
+        let deadline = Instant::now() + Duration::from_secs(5);
         let activity = &self.client.0.activity;
         let state = activity
             .retirement
@@ -918,9 +921,11 @@ impl Store {
             .unwrap_or_else(|e| e.into_inner());
         let (mut state, _) = activity
             .finished
-            .wait_timeout_while(state, Duration::from_secs(5), |s| {
-                matches!(s, WriterRetirement::Running)
-            })
+            .wait_timeout_while(
+                state,
+                deadline.saturating_duration_since(Instant::now()),
+                |s| matches!(s, WriterRetirement::Running),
+            )
             .unwrap_or_else(|e| e.into_inner());
         if matches!(*state, WriterRetirement::Running) {
             *state = WriterRetirement::Late(self.client.clone());
@@ -934,7 +939,26 @@ impl Store {
         writer.join().map_err(|_| {
             let _ = self.client.close_database();
             Error::WriterPanicked
-        })
+        })?;
+        let reads = &self.client.0.projection_reads;
+        let active = reads.active.lock().unwrap_or_else(|e| e.into_inner());
+        let (active, _) = reads
+            .drained
+            .wait_timeout_while(
+                active,
+                deadline.saturating_duration_since(Instant::now()),
+                |count| *count != 0,
+            )
+            .unwrap_or_else(|e| e.into_inner());
+        if *active != 0 {
+            drop(active);
+            self.client.close_database()?;
+            return Err(Error::Domain {
+                kind: "projection_shutdown_timeout",
+                message: "background projection snapshots are still retiring",
+            });
+        }
+        Ok(())
     }
 
     fn join(&mut self) -> Result<(), Error> {
@@ -1179,6 +1203,7 @@ impl Client {
                         usage_validated,
                         _permit: permit,
                         _database: Arc::clone(database),
+                        projection: None,
                         catalog: state.catalog,
                         view,
                         reads: Mutex::default(),
@@ -1548,6 +1573,18 @@ impl Client {
         self.read_snapshot(true)
     }
 
+    pub fn background_projection_snapshot(&self) -> Result<Snapshot, Error> {
+        let reads = &self.0.projection_reads;
+        let mut active = reads.active.lock().unwrap_or_else(|e| e.into_inner());
+        self.0.ensure_open()?;
+        *active += 1;
+        drop(active);
+        let permit = ProjectionPermit(reads.clone());
+        let mut snapshot = self.projection_snapshot()?;
+        snapshot.projection = Some(permit);
+        Ok(snapshot)
+    }
+
     fn read_snapshot(&self, committed: bool) -> Result<Snapshot, Error> {
         let start = Instant::now();
         let max = self.0.options.max_snapshots;
@@ -1628,6 +1665,7 @@ impl Client {
             usage_validated,
             _permit: permit,
             _database: Arc::clone(database),
+            projection: None,
             catalog: self.0.write.catalog,
             view,
             reads: Mutex::default(),
@@ -1863,6 +1901,7 @@ enum PublishedRead {
 struct Deleting {
     position: u64,
     tables: Vec<&'static str>,
+    versions: Vec<u64>,
 }
 
 struct Changes {
@@ -2083,6 +2122,7 @@ impl WriteState {
                         PublishedRead::Deleting(Arc::new(Deleting {
                             position: self.stamp.projection_position.load(Ordering::SeqCst),
                             tables: changes.tables.clone(),
+                            versions: self.stamp.tables.capture(),
                         }))
                     };
                     *self
@@ -2646,6 +2686,24 @@ fn decode_record<T: TableSpec>(key: &[u8], bytes: &[u8]) -> Result<T::Record, Er
     Ok(record)
 }
 
+#[derive(Default)]
+struct ProjectionReads {
+    active: Mutex<usize>,
+    drained: Condvar,
+}
+
+struct ProjectionPermit(Arc<ProjectionReads>);
+
+impl Drop for ProjectionPermit {
+    fn drop(&mut self) {
+        let mut active = self.0.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active -= 1;
+        if *active == 0 {
+            self.0.drained.notify_one();
+        }
+    }
+}
+
 struct SnapshotPermit(Arc<AtomicUsize>);
 impl Drop for SnapshotPermit {
     fn drop(&mut self) {
@@ -2725,6 +2783,7 @@ pub struct Snapshot {
     pub(crate) read: Arc<ReadTransaction>,
     _permit: SnapshotPermit,
     _database: Arc<Database>,
+    projection: Option<ProjectionPermit>,
     catalog: Catalog,
     view: Option<SnapshotView>,
     reads: Mutex<BTreeSet<&'static str>>,
@@ -2783,11 +2842,20 @@ impl Snapshot {
     }
 
     pub fn table_version<T: TableSpec>(&self) -> Option<u64> {
-        let view = self.view.as_ref()?;
-        view.stamp
-            .tables
-            .index(T::NAME)
-            .map(|index| view.versions[index])
+        if let Some(view) = &self.view {
+            return view
+                .stamp
+                .tables
+                .index(T::NAME)
+                .map(|index| view.versions[index]);
+        }
+        let change = self.deleting.as_ref()?;
+        self.projection_position_for(&[T::NAME])?;
+        self.catalog
+            .tables()
+            .iter()
+            .position(|table| table.name == T::NAME)
+            .map(|index| change.versions[index])
     }
 
     pub fn projection_position_for(&self, tables: &[&str]) -> Option<u64> {
@@ -4973,6 +5041,11 @@ mod tests {
         assert_eq!(visible, None);
         let after = store.snapshot().unwrap().view().unwrap().clone();
         assert!(!before.same(&after));
+        let unchanged = store
+            .projection_snapshot()
+            .unwrap()
+            .table_version::<Other>()
+            .unwrap();
         let state = &store.client.0.write;
         let database = store.client.0.database.read().unwrap();
         let (_, changes) = state
@@ -4984,6 +5057,7 @@ mod tests {
             )
             .unwrap();
         let projected = store.client().projection_snapshot().unwrap();
+        let background = store.background_projection_snapshot().unwrap();
         assert!(state.bump(&mut changes.unwrap()));
         state.stabilize();
         drop(database);
@@ -4993,7 +5067,23 @@ mod tests {
             Some(after.projection_position)
         );
         assert_eq!(projected.projection_position_for(&[Stamp::NAME]), None);
-        drop(projected);
+        store
+            .submit(|tx| tx.put::<Other>(&2))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(
+            store
+                .projection_snapshot()
+                .unwrap()
+                .table_version::<Other>(),
+            Some(unchanged + 1)
+        );
+        for snapshot in [background, projected] {
+            assert!(snapshot.view().is_none());
+            assert_eq!(snapshot.table_version::<Stamp>(), None);
+            assert_eq!(snapshot.table_version::<Other>(), Some(unchanged));
+        }
         store.shutdown().unwrap();
         std::fs::remove_file(path).unwrap();
     }

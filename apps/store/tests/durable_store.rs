@@ -2219,9 +2219,20 @@ fn clients_cannot_retain_admission_after_owner_shutdown_or_self_join() {
         .wait()
         .unwrap();
     let snapshot = client.snapshot().unwrap();
+    let projected = client.projection_snapshot().unwrap();
+    assert!(matches!(
+        client.background_projection_snapshot(),
+        Err(Error::SnapshotLimit)
+    ));
     store.shutdown().unwrap();
     assert!(matches!(client.submit(|_| Ok(())), Err(Error::Closed)));
     assert!(matches!(client.snapshot(), Err(Error::Closed)));
+    assert!(matches!(
+        client.background_projection_snapshot(),
+        Err(Error::Closed)
+    ));
+    assert_eq!(projected.get::<Ledger>(&key(1)).unwrap(), Some(1));
+    drop(projected);
     assert_eq!(snapshot.get::<Ledger>(&key(1)).unwrap(), Some(1));
     assert!(Store::open(root.file(), options(), CATALOG).is_err());
     drop(snapshot);
