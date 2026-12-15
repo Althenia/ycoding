@@ -415,6 +415,52 @@ async fn pending_messages_refuse_rows_owned_by_another_session() {
 }
 
 #[compio::test]
+async fn namespaced_command_does_not_wait_for_skills_or_agents() {
+    const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+    const MESSAGE: &str = "msg_22345678-1234-4abc-8def-123456789abc";
+    let client = Script::new(|request| {
+        Box::pin(async move {
+            let location = json!({"directory":"/synthetic","project":{"id":"prj_example","directory":"/synthetic"}});
+            let data = match operation(&request).diagnostic_name.as_str() {
+                "session.get" => {
+                    json!({"data":{"id":SESSION,"projectID":"prj_example","scope":"bound","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1,"updated":1},"title":"Test","location":{"directory":"/synthetic"}}})
+                }
+                "command.list" => {
+                    json!({"location":location,"data":[{"name":"dev:check","template":"Review"}]})
+                }
+                "skill.list" | "agent.list" => panic!("a delayed skill or agent listing must not block dispatch"),
+                "session.command" => {
+                    json!({"data":{"admittedSeq":1,"id":MESSAGE,"sessionID":SESSION,"timeCreated":1,"type":"user","delivery":"queue"}})
+                }
+                other => panic!("unexpected {other}"),
+            };
+            Ok(success(request, data))
+        })
+    });
+    let workspace = Workspace::default();
+    workspace.connect(1, client.clone()).unwrap();
+    let draft = Draft {
+        revision: 1,
+        session_id: SESSION.into(),
+        message_id: MESSAGE.into(),
+        target: DraftTarget::Existing,
+        text: "/dev:check changes".into(),
+        picks: Vec::new(),
+    };
+    assert_eq!(workspace.send(&draft).await.unwrap().value, SESSION);
+    let calls = client.calls();
+    let call = calls
+        .iter()
+        .find(|call| operation(call).diagnostic_name == "session.command")
+        .unwrap();
+    let body = request_data(call);
+    let payload = get(&body, "payload");
+    assert_eq!(text_of(get(payload, "id")), MESSAGE);
+    assert_eq!(text_of(get(payload, "command")), "dev:check");
+    assert_eq!(text_of(get(payload, "arguments")), "changes");
+}
+
+#[compio::test]
 async fn listed_backend_command_is_admitted_as_a_command_not_a_prompt() {
     const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
     const MESSAGE: &str = "msg_22345678-1234-4abc-8def-123456789abc";

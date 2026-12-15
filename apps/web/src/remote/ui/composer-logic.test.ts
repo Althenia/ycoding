@@ -385,3 +385,14 @@ test("catalog loading never suppresses local slash suggestions or independent wo
   const files = [{ path: "src/main.ts", uri: "file:///main", kind: "file" }] as const
   expect(optionsForTrigger("@", "main", undefined, files).map(option => option.label)).toEqual(["@src/main.ts"])
 })
+
+test("instant slash routes keep unresolved commands out of prompts", () => {
+  for (const source of [undefined, { ...catalog, status: "loading" as const }, { ...catalog, status: "error" as const }]) {
+    expect(optionsForTrigger("/", "goal", source, [])[0]?.value).toBe("goal")
+    expect(submission("/goal ship\nnow", [], source, "queue")).toEqual({ kind: "goal", input: { goal: "ship\nnow" } })
+    expect(submission("/tmp/a.txt", [], source, "queue").kind).toBe("prompt")
+    expect(submission("/dev:xxxx ship now", [], source, "queue").kind).toBe("invalid")
+    expect(submission("/plan now", [], source, "queue").kind).toBe("invalid")
+  }
+  expect(submission("/missing now", [], catalog, "queue").kind).toBe("prompt")
+})

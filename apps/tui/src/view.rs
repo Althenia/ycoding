@@ -31,7 +31,7 @@ struct TranscriptBlock<'a> {
 
 enum RowSource<'a> {
     Cached(Arc<Value>),
-    Uncached(Cow<'a, Value>),
+    Uncached(&'a Value),
 }
 
 struct DeferredRows<'a> {
@@ -67,7 +67,7 @@ impl TranscriptBlock<'_> {
                     }
                     (value.as_ref(), entry.is_some())
                 }
-                RowSource::Uncached(value) => (value.as_ref(), false),
+                RowSource::Uncached(value) => (*value, false),
             };
             let lines: Arc<[Line]> = message_lines(
                 rows.app,
@@ -425,15 +425,9 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
             }),
     };
     let end = (start + WINDOW).min(count);
-    let base = (0..=start)
-        .rev()
-        .find(|&i| i < end && message(i)["type"] == "user")
-        .unwrap_or(0);
-    let messages = (base..end).map(message).collect::<Vec<_>>();
-    let first = start - base;
-    let last = messages.len();
+    let messages = (start..end).map(message).collect::<Vec<_>>();
     let latest_todo = std::cell::OnceCell::new();
-    let replaced_activations = messages[first..last]
+    let replaced_activations = messages
         .iter()
         .filter(|message| message["type"] == "recall")
         .flat_map(|entry| crate::recall::activation_ids(entry))
@@ -485,7 +479,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
         first: start,
         at_end: end == count,
         len: 0,
-        blocks: Vec::with_capacity(last - first + 1),
+        blocks: Vec::with_capacity(messages.len() + 1),
     };
     let history = if app.paging {
         Some("Loading older history…")
@@ -511,50 +505,10 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
             captured.entry(id).or_default().push(group);
         }
     }
-    let plan = crate::sheet::plan(
-        &messages,
-        &app.expanded_changes,
-        app.sheets.details,
-        app.transcript.running,
-    );
-    let mut disclosures = plan.disclosures.iter().peekable();
-    for (index, (&original, shown)) in messages.iter().zip(plan.shown).enumerate().skip(first) {
-        let Some(id) = field(original, "id") else {
+    for &message in &messages {
+        let Some(id) = field(message, "id") else {
             continue;
         };
-        let mut after = Vec::new();
-        while disclosures.next_if(|item| item.after < index).is_some() {}
-        if let Some(disclosure) = disclosures.next_if(|item| item.after == index) {
-            after.push(Line::new("", Ink::Normal));
-            after.push(
-                Line::new(
-                    format!(
-                        "   {}  Details · {} {} · {} hidden",
-                        if disclosure.expanded { "-" } else { "+" },
-                        disclosure.steps,
-                        if disclosure.steps == 1 {
-                            "step"
-                        } else {
-                            "steps"
-                        },
-                        disclosure.hidden
-                    ),
-                    Ink::Subdued,
-                )
-                .action(crate::sheet::details_hit(&disclosure.unit)),
-            );
-        }
-        let source = match shown {
-            crate::sheet::Shown::Hidden => {
-                let mut changes = captured_lines(app, &captured, id, width);
-                changes.extend(after);
-                result.push(id, Arc::new([]), changes);
-                continue;
-            }
-            crate::sheet::Shown::Filtered(filtered) => Cow::Owned(filtered),
-            crate::sheet::Shown::Whole => Cow::Borrowed(original),
-        };
-        let message = source.as_ref();
         if message["type"] == "skill" && replaced_activations.contains(id) {
             continue;
         }
@@ -626,7 +580,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                     && (cache.bytes + key_bytes + line_bytes + markdown_bytes > cache.limit
                         || cache.messages.len() >= WINDOW * 2)
                 {
-                    cache.prune(&messages[first..]);
+                    cache.prune(&messages);
                     pruned = true;
                 }
                 if !cache.make_room(key_bytes + line_bytes) {
@@ -679,7 +633,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                         measured_bytes += rendered_bytes;
                         measured.push_back((result.blocks.len(), lines, rendered_bytes));
                     }
-                    RowSource::Uncached(source)
+                    RowSource::Uncached(message)
                 }
             };
             while cache.bytes + measured_bytes > cache.limit {
@@ -688,8 +642,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
             }
             (height, source)
         };
-        let mut changes = captured_lines(app, &captured, id, width);
-        changes.extend(after);
+        let changes = captured_lines(app, &captured, id, width);
         result.push_block(TranscriptBlock {
             id,
             start: result.len,
@@ -2621,8 +2574,8 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             rows.push(format!(
                 "{label:23} {}",
                 summary
-                    .and_then(|value| value["cost"].as_f64())
-                    .map_or("—".into(), crate::rail::money)
+                    .and_then(crate::usage::session_cost)
+                    .unwrap_or_else(|| "—".into())
             ));
             for (label, key) in [
                 ("Created (Unix ms)", "created"),
@@ -4858,7 +4811,6 @@ mod tests {
     #[test]
     fn automatic_skill_recall_replaces_only_its_activation_row() {
         let mut app = crate::browse::sample();
-        app.sheets.details = true;
         app.transcript.messages = vec![
             json!({"id":"prompt","type":"user","text":"hello","time":{"created":1,"consumed":1}}),
             json!({"id":"auto","type":"skill","skill":"review","name":"Review from recall","text":"Instructions","time":{"created":2}}),
@@ -4995,7 +4947,6 @@ mod tests {
     #[test]
     fn recall_and_neighboring_tool_share_activity_spacing() {
         let mut app = crate::browse::sample();
-        app.sheets.details = true;
         app.transcript.messages = vec![
             json!({"id":"prompt","type":"user","text":"hello","time":{"created":1,"consumed":1}}),
             json!({"id":"tool","type":"assistant","time":{"created":3},"content":[{"type":"tool","id":"t","name":"skill","state":{"status":"completed","input":{"id":"rust-developer"}}}]}),
@@ -5227,7 +5178,6 @@ mod tests {
             },
             crate::launch::Selection::Exact("ses_test".into()),
         );
-        app.sheets.details = true;
         app.online = true;
         app.fresh = true;
         app.transcript.running = true;
@@ -5537,7 +5487,6 @@ mod tests {
             crate::launch::Selection::Exact("ses_test".into()),
         );
         app.rail.open = true;
-        app.sheets.details = true;
         let size = (144, 40);
         let cols = crate::rail::columns(crate::rail::Placement::Docked, size.0);
         let main = size.0 - cols;
@@ -5624,7 +5573,6 @@ mod tests {
             crate::launch::Selection::Exact("ses_test".into()),
         );
         app.rail.open = true;
-        app.sheets.details = true;
         let size = (192, 34);
         let cols = crate::rail::columns(crate::rail::Placement::Docked, size.0);
         let main = size.0 - cols;
@@ -5758,7 +5706,6 @@ mod tests {
     #[test]
     fn endurance_layout_unfit_key_cannot_displace_warm_tail() {
         let mut app = crate::browse::sample();
-        app.sheets.details = true;
         app.transcript.running = true;
         let payload = "x".repeat(64 * 1024);
         let message = |id: &str| json!({"id":id,"type":"assistant","metadata":{"payload":payload},"content":[{"type":"text","text":id}]});
@@ -5812,7 +5759,6 @@ mod tests {
     #[test]
     fn endurance_layout_unfit_restore_preserves_visible_rows() {
         let mut app = crate::browse::sample();
-        app.sheets.details = true;
         app.transcript.running = true;
         app.transcript.messages = vec![
             json!({"id":"old","type":"assistant","content":[{"type":"text","text":"Old formatted paragraph.\n\n".repeat(48)}]}),
@@ -5852,7 +5798,6 @@ mod tests {
     #[test]
     fn endurance_layout_cold_blocks_release_evicted_lines_before_first_paint() {
         let mut app = crate::browse::sample();
-        app.sheets.details = true;
         app.transcript.running = true;
         app.transcript.messages.clear();
         transcript(&app, 100);
@@ -5986,7 +5931,6 @@ mod tests {
 
     fn shared_table_app() -> App {
         let mut app = crate::browse::sample();
-        app.sheets.details = true;
         app.transcript.running = true;
         app.transcript.messages.clear();
         transcript(&app, 36);
@@ -6066,7 +6010,6 @@ mod tests {
     #[test]
     fn review_layout_bytes_bounds_cached_payloads_and_markdown_without_redrawing_the_tail() {
         let mut app = crate::browse::sample();
-        app.sheets.details = true;
         app.transcript.clock = Some(10_000);
         for n in 0..30 {
             app.transcript.messages = vec![json!({"id":format!("old-{n}"), "type":"assistant",
@@ -6119,7 +6062,6 @@ mod tests {
     #[test]
     fn review_layout_bytes_overflow_does_not_evict_a_warm_tail_or_hide_uncached_rows() {
         let mut app = crate::browse::sample();
-        app.sheets.details = true;
         app.transcript.clock = Some(10_000);
         app.transcript.messages = vec![
             json!({"id":"tail", "type":"assistant", "content":[{"type":"text", "text":"stable"}]}),
@@ -6151,7 +6093,6 @@ mod tests {
             },
             crate::launch::Selection::Exact("ses_test".into()),
         );
-        app.sheets.details = true;
         app.transcript.running = true;
         app.presentation_time = Some(10_000);
         app.transcript.clock = Some(10_000);
@@ -6181,7 +6122,6 @@ mod tests {
             },
             crate::launch::Selection::Exact("ses_test".into()),
         );
-        app.sheets.details = true;
         app.presentation_time = Some(2_100);
         app.transcript.clock = Some(2_100);
         app.transcript.running = true;
@@ -6209,7 +6149,6 @@ mod tests {
             },
             crate::launch::Selection::Exact("ses_test".into()),
         );
-        app.sheets.details = true;
         app.transcript.running = true;
         app.transcript.still = true;
         app.transcript.clock = Some(10_000);
@@ -6237,7 +6176,6 @@ mod tests {
             },
             crate::launch::Selection::Exact("ses_test".into()),
         );
-        app.sheets.details = true;
         app.transcript.running = true;
         app.presentation_time = Some(10_000);
         app.transcript.clock = Some(10_000);
@@ -6297,7 +6235,6 @@ mod tests {
             },
             crate::launch::Selection::Exact("ses_test".into()),
         );
-        app.sheets.details = true;
         app.transcript.clock = Some(10_000);
         app.transcript.still = true;
         app.transcript.messages = (0..40).map(|i| json!({"id":format!("msg_{i}"),"type":"assistant","content":[{"type":"text","text":format!("message {i}")}],"time":{"created":1,"completed":2}})).collect();
@@ -6329,7 +6266,6 @@ mod tests {
             },
             crate::launch::Selection::Exact("ses_test".into()),
         );
-        app.sheets.details = true;
         app.presentation_time = Some(10_000);
         app.transcript.clock = Some(10_000);
         app.transcript.running = true;
@@ -6393,7 +6329,6 @@ mod tests {
             },
             crate::launch::Selection::Exact("ses_test".into()),
         );
-        app.sheets.details = true;
         app.fresh = true;
         app.transcript.running = true;
         app.presentation_time = Some(10_000);
@@ -6447,7 +6382,6 @@ mod tests {
                 },
                 crate::launch::Selection::Exact("ses_test".into()),
             );
-            app.sheets.details = true;
             app.fresh = true;
             app.transcript.running = true;
             app.transcript.clock = Some(1000);
@@ -6563,7 +6497,6 @@ mod tests {
             },
             crate::launch::Selection::Exact("ses_test".into()),
         );
-        app.sheets.details = true;
         app.transcript.clock = Some(1000);
         app.transcript.messages=(0..400).map(|i|json!({"id":format!("m{i}"),"type":"assistant","content":[{"type":"text","text":format!("message {i}")}]})).collect();
         frame(&app, (110, 40));
@@ -6713,7 +6646,6 @@ mod tests {
             },
             crate::launch::Selection::Exact("ses_root".into()),
         );
-        app.sheets.details = true;
         app.online = true;
         app.agents = vec![
             json!({"id": "god", "name": "God", "mode": "primary", "hidden": false}),

@@ -2,7 +2,6 @@ View	Board		⌃x 1	/board
 View	Focus Sheet		⌃x 2	/focus
 View	Timeline		⌃x 3	/units
 View	Toggle Board and Focus Sheet		⌃x f	
-View	Toggle details		⌃x shift+d	/details
 Session	Switch session		⌃x l	/sessions /resume /continue
 Session	Projects			/projects
 Session	New session		⌃x n	/new /clear

@@ -895,3 +895,41 @@ test("recent models with matching names identify their providers", async () => {
       .toEqual(["Model B · OpenRouter · model-b", "Model B · OpenAI · model-b"])
   } finally { await h.close() }
 })
+
+test("instant slash holds the draft through a failed catalog and Retry, then sends one command", async () => {
+  const release = Promise.withResolvers<void>()
+  let reads = 0
+  const relay = await startRelayDouble({ advertisedSessions: ["ses_a"], handler: async request => {
+    if (request.operation !== "catalog.get" || request.sessionID !== "ses_a") return "default"
+    if (++reads === 1) {
+      await release.promise
+      return { ok: false, code: "internal_error", message: "Catalog unavailable" }
+    }
+    return { ok: true, value: { models: [], agents: [], commands: [{ name: "dev:xxxx" }], skills: [], resources: [], references: [] } }
+  } })
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/model-replay-fixture.html?relay=${encodeURIComponent(relay.wsURL("dev_1"))}`)
+    await wait(page, `window.modelReplayStore?.state().transport.kind === 'open' && window.modelReplayStore.state().sessions.length > 0`)
+    await page.evaluate(`window.modelReplayStore.selectSession('ses_a')`)
+    await waitForOperation(relay, "catalog.get")
+    const field = `document.querySelector('.composer__input')`
+    await page.evaluate(`(${field}).focus()`)
+    await page.evaluate(`document.execCommand('insertText',false,'/dev:xxxx ship now')`)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    const draft = () => page.evaluate(`new Promise(resolve=>requestAnimationFrame(()=>resolve(${field}.value)))`)
+    expect(await draft()).toBe("/dev:xxxx ship now")
+    release.resolve()
+    await wait(page, `document.querySelector('[aria-label="Retry agent and model catalog"]')`)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    expect(await draft()).toBe("/dev:xxxx ship now")
+    await page.evaluate(`document.querySelector('[aria-label="Retry agent and model catalog"]').click()`)
+    await wait(page, `window.modelReplayStore.state().catalogs['session:ses_a'].status==='ready'`)
+    expect(await draft()).toBe("/dev:xxxx ship now")
+    await page.evaluate(`document.querySelector('[aria-label="Send prompt"]').click()`)
+    await waitForOperation(relay, "session.command")
+    expect(await draft()).toBe("")
+    expect(reads).toBe(2)
+    expect(relay.requests.filter(item => ["session.prompt", "session.command"].includes(item.operation))).toEqual([expect.objectContaining({ sessionID: "ses_a", operation: "session.command", input: expect.objectContaining({ command: "dev:xxxx", arguments: "ship now" }) })])
+  } finally { release.resolve(); await page.close(); await relay.stop() }
+}, 15000)

@@ -7221,7 +7221,6 @@ width boundary|t14
             "model": {"providerID": "test", "id": "test-model"},
         });
         app.transcript.messages = messages.as_array().cloned().unwrap_or_default();
-        app.sheets.details = true;
         app.models = vec![json!({"providerID": "test", "id": "test-model", "name": "Test Model"})];
         app.agents =
             vec![json!({"id": "build", "name": "Build", "mode": "primary", "hidden": false})];
@@ -7877,6 +7876,29 @@ width boundary|t14
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn transcript_keeps_all_sixteen_intermediate_parts_across_twelve_steps() {
+        let mut messages = vec![json!({"id":"u", "type":"user", "text":"Check the parser"})];
+        for step in 1..=12 {
+            let mut parts = Vec::new();
+            if step <= 5 {
+                parts.push(json!({"type":"reasoning", "text":format!("Check {step}.")}));
+            }
+            parts.push(json!({"type":"text", "text":format!("Result {step}.")}));
+            messages.push(json!({"id":format!("a{step}"), "type":"assistant", "content":parts}));
+        }
+        let app = app(Value::Array(messages));
+        let frame = view::session_frame(&app, (110, 120), "local", None, 0);
+        let text = crate::testing::grid(&frame).rows().join("\n");
+        assert!(!text.contains("Details ·"), "{text}");
+        for step in 1..=12 {
+            assert!(text.contains(&format!("Result {step}.")), "{text}");
+            if step <= 5 {
+                assert!(text.contains(&format!("Check {step}.")), "{text}");
+            }
+        }
     }
 
     #[test]

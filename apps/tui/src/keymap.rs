@@ -221,7 +221,6 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("view_next", "<leader>tab"),
     ("view_previous", "<leader>shift+tab"),
     ("view_toggle", "<leader>f"),
-    ("details_toggle", "<leader>D"),
     ("board_left", "h,left"),
     ("board_down", "j,down"),
     ("board_up", "k,up"),
@@ -231,7 +230,6 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("board_open", "return"),
     ("board_back", "escape"),
     ("board_follow", "f"),
-    ("board_details", "d"),
     ("board_compose", "i"),
     ("gate_allow_once", "y"),
     ("gate_allow_session", "a"),
@@ -252,7 +250,6 @@ const COMMANDS: &[(&str, Command)] = &[
     ("session_child_first", Command::Subagents),
     ("swarm_board", Command::Swarm),
     ("view_toggle", Command::BoardToggle),
-    ("details_toggle", Command::Details),
     ("project_members", Command::ProjectMembers),
     ("app_exit", Command::Exit),
     ("model_list", Command::Models),
@@ -919,6 +916,8 @@ mod tests {
         assert_eq!(keys.display("model_cycle_recent_reverse"), "shift+f2");
         assert_eq!(keys.display("messages_page_up"), "pgup, ⌃alt+b");
         assert_eq!(keys.display("mcp_list"), "");
+        assert_eq!(keys.display("details_toggle"), "");
+        assert_eq!(keys.display("board_details"), "");
     }
 
     #[test]

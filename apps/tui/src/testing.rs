@@ -378,7 +378,7 @@ impl Peer {
     /// Answers the next request with `data` as its successful result and
     /// returns the request's operation name and body.
     pub(crate) async fn answer(&mut self, data: serde_json::Value) -> (String, serde_json::Value) {
-        self.settle(Some(Ok(data))).await
+        self.settle(None, Some(Ok(data))).await
     }
 
     /// Answers the next request with a typed `type_name` error carrying `data`.
@@ -387,16 +387,21 @@ impl Peer {
         type_name: &str,
         data: serde_json::Value,
     ) -> (String, serde_json::Value) {
-        self.settle(Some(Err((type_name, data)))).await
+        self.settle(None, Some(Err((type_name, data)))).await
     }
 
     /// Accepts the next request without ever settling it.
     pub(crate) async fn ignore(&mut self) -> (String, serde_json::Value) {
-        self.settle(None).await
+        self.settle(None, None).await
+    }
+
+    pub(crate) async fn answer_only(&mut self, name: &str, data: serde_json::Value) -> (String, serde_json::Value) {
+        self.settle(Some(name), Some(Ok(data))).await
     }
 
     async fn settle(
         &mut self,
+        only: Option<&str>,
         reply: Option<Result<serde_json::Value, (&str, serde_json::Value)>>,
     ) -> (String, serde_json::Value) {
         use prost::Message as _;
@@ -430,6 +435,10 @@ impl Peer {
                     domain_json::decode(&operation.request_type, &request.payload).unwrap(),
                 )
                 .unwrap();
+                if only.is_some_and(|name| name != operation.diagnostic_name) {
+                    self.flush();
+                    continue;
+                }
                 let Some(reply) = reply else {
                     self.flush();
                     return (operation.diagnostic_name.clone(), body);

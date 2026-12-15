@@ -730,3 +730,35 @@ describe("transcript presentation", () => {
     expect(transcriptPresentation(input as Parameters<typeof transcriptPresentation>[0])).toEqual(expected as ReturnType<typeof transcriptPresentation>)
   })
 })
+
+test("instant slash replaces a delayed catalog on a same-Session source change", async () => {
+  let epoch = fixtureSourceEpoch
+  const replies: Array<(name: string) => void> = []
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (request.sessionID !== "ses_a") return false
+    if (request.operation === "session.snapshot") {
+      peer.result(dispatch, snapshot("ses_a", [], 1, epoch))
+      return true
+    }
+    if (request.operation !== "catalog.get") return false
+    replies.push(name => peer.result(dispatch, { data: { commands: [{ name }], models: [], skills: [], agents: [], resources: [], references: [] } }))
+    return true
+  } })
+  try {
+    await f.flushMicrotasks()
+    await f.store.selectSession("ses_a")
+    void f.store.loadCatalog({ sessionID: "ses_a" })
+    await f.advance(10)
+    expect(replies).toHaveLength(1)
+    epoch = "epoch_new"
+    await f.store.reloadMessages()
+    await f.advance(10)
+    expect(f.store.state().view?.sourceEpoch).toBe(epoch)
+    expect(replies).toHaveLength(2)
+    replies[1]!("dev:new")
+    await f.advance(10)
+    replies[0]!("dev:old")
+    await f.advance(10)
+    expect(f.store.state().catalogs["session:ses_a"]?.commands).toEqual([{ name: "dev:new" }])
+  } finally { f.cleanup() }
+})

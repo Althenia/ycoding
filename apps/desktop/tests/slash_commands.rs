@@ -499,11 +499,11 @@ fn completion_status_explains_missing_suggestions() {
     );
     assert_eq!(
         completion_status(&command, 0, CatalogRead::Failed, false),
-        unavailable
+        Some("Commands unavailable — retry before sending.")
     );
     assert_eq!(
         completion_status(&command, 0, CatalogRead::Loading, false),
-        Some("No matches")
+        Some("Loading commands…")
     );
     assert_eq!(
         completion_status(&skill, 0, CatalogRead::Loading, false),

@@ -127,7 +127,6 @@ pub(crate) enum Command {
     FocusSheet,
     UnitTimeline,
     BoardToggle,
-    Details,
     Usage,
     GateAllowOnce,
     GateAllowSession,
@@ -250,14 +249,6 @@ const ENTRIES: &[Entry] = &[
         "View",
         &[],
         "⌃x f",
-        Scope::Session,
-    ),
-    entry(
-        Command::Details,
-        "Toggle details",
-        "View",
-        &["details"],
-        "⌃x D",
         Scope::Session,
     ),
     entry(
@@ -1484,6 +1475,15 @@ mod tests {
                 ]
             })
             .collect()
+    }
+
+    #[test]
+    fn transcript_has_no_fold_command() {
+        let mut app = home();
+        app.id = Some("ses_transcript".into());
+        assert!(matches!(slash(&app, "focus"), Some(Command::FocusSheet)));
+        assert!(slash(&app, "details").is_none());
+        assert!(shown(&app).iter().all(|row| row[1] != "Toggle details"));
     }
 
     #[test]

@@ -1244,6 +1244,8 @@ fn file_search_is_requested_once_per_query_and_mentions_use_the_matching_result(
             .collect::<Vec<_>>(),
         [(SuggestionKind::File, "@src/lib.rs")]
     );
+    let other = ui::ModelSource::Session("ses_b".into());
+    assert!(view::mention_items(&state, &other, "/elsewhere", "bu").0.is_empty());
     let (stale, _) = view::mention_items(&state, &source, "/work", "bu");
     assert_eq!(
         stale

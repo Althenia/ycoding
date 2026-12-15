@@ -3288,10 +3288,7 @@ impl App {
             hidden: self.settings.sidebar_hidden(),
             ..Default::default()
         };
-        self.sheets = crate::sheet::State {
-            details: self.sheets.details,
-            ..Default::default()
-        };
+        self.sheets = crate::sheet::State::default();
         self.find = crate::find::State::default();
         self.session_preview = None;
         self.diagnostics = None;
@@ -6698,10 +6695,6 @@ impl App {
                 }
                 Action::None
             }
-            Command::Details => {
-                self.sheets.details = !self.sheets.details;
-                Action::None
-            }
             Command::AgentCycle => self.cycle_agent(true),
             Command::AgentCycleReverse => self.cycle_agent(false),
             Command::Terminals => {
@@ -7878,15 +7871,6 @@ impl App {
         }
         if has("board_follow") {
             self.follow_newest();
-            return Some(Action::None);
-        }
-        if has("board_details")
-            && let Some(unit) = focus.as_ref().and_then(Sheet::unit)
-        {
-            let hit = crate::sheet::details_hit(unit);
-            if !self.expanded_changes.remove(&hit) {
-                self.expanded_changes.insert(hit);
-            }
             return Some(Action::None);
         }
         match key {
@@ -10310,6 +10294,27 @@ impl SyncRetry {
     }
 }
 
+#[derive(Default)]
+struct AccountingRead {
+    dirty: bool,
+    active: bool,
+}
+
+impl AccountingRead {
+    fn published(&mut self, current: Option<&str>, notice: Option<&str>) {
+        self.dirty |= current.is_some() && (notice.is_none() || notice == current);
+    }
+
+    fn start(&mut self) -> bool {
+        if self.active || !self.dirty {
+            return false;
+        }
+        self.dirty = false;
+        self.active = true;
+        true
+    }
+}
+
 struct LiveState {
     session_gen: u64,
     location_gen: u64,
@@ -10332,8 +10337,7 @@ struct LiveState {
     reading_forms: bool,
     needs_chrome: bool,
     reading_chrome: bool,
-    needs_accounting: bool,
-    reading_accounting: bool,
+    accounting: AccountingRead,
     needs_mcp: bool,
     reading_mcp: bool,
     swarm_read: u64,
@@ -10618,8 +10622,7 @@ fn on_session_switched(
     state.loading_shell = None;
     state.reading_changes = false;
     state.changes_dirty = app.id.is_some();
-    state.reading_accounting = false;
-    state.needs_accounting = false;
+    state.accounting = AccountingRead::default();
     state.needs_sync = app.id.is_some();
     app.fresh = app.id.is_none();
     app.status(
@@ -10771,7 +10774,7 @@ async fn apply_transition(
             app.forms_fresh = false;
             state.reading_changes = false;
             state.changes_dirty = app.id.is_some();
-            state.reading_accounting = false;
+            state.accounting.active = false;
             state.project_snapshot = None;
             state.project_reads = state.project_reads.wrapping_add(1);
             state.project_read_due = true;
@@ -10824,8 +10827,7 @@ async fn connected(
         reading_forms: false,
         needs_chrome: true,
         reading_chrome: false,
-        needs_accounting: false,
-        reading_accounting: false,
+        accounting: AccountingRead::default(),
         needs_mcp: true,
         reading_mcp: false,
         swarm_read: 0,
@@ -11160,16 +11162,14 @@ async fn connected(
             state.needs_mcp = false;
             state.reading_mcp = true;
         }
-        if state.needs_accounting
-            && !state.reading_accounting
-            && let Some(id) = app.id.clone()
+        if let Some(id) = app.id.as_ref()
+            && state.accounting.start()
         {
             let client = client.clone();
             let revision = app.diagnostics_revision;
+            let id = id.clone();
             let session_gen = state.session_gen;
             jobs.spawn(async move { accounting(&client, session_gen, id, revision).await });
-            state.needs_accounting = false;
-            state.reading_accounting = true;
         }
         if state.needs_chrome && !state.reading_chrome {
             let client = client.clone();
@@ -11681,10 +11681,8 @@ async fn connected(
                                 ) {
                                     app.shell_sync.mark();
                                 }
-                                if notice_kind.as_deref() == Some("INDEX_NOTICE_USAGE_UPDATED")
-                                    && notice_session.as_deref() == app.id.as_deref()
-                                {
-                                    state.needs_accounting = true;
+                                if notice_kind.as_deref() == Some("INDEX_NOTICE_USAGE_UPDATED") {
+                                    state.accounting.published(app.id.as_deref(), notice_session.as_deref());
                                 }
                                 if wire::field(&event, "type") == Some("server.connected") {
                                     app.attention.available();
@@ -11793,7 +11791,7 @@ async fn connected(
                                 if autonomy {
                                     app.fresh = false;
                                 }
-                                state.needs_accounting |= app.accounting_event(&event);
+                                state.accounting.dirty |= app.accounting_event(&event);
                                 if wire::field(&event["data"], "sessionID") == app.id.as_deref()
                                     && wire::field(&event, "type") == Some("todo.updated")
                                     && let Some(todos) = event["data"]["todos"].as_array()
@@ -12177,7 +12175,7 @@ async fn connected(
                     }
                     Reply::Accounting(session_gen,id,revision,diagnostics,usage,tree)=>{
                         if session_gen != state.session_gen { continue; }
-                        state.reading_accounting=false;
+                        state.accounting.active=false;
                         if app.id.as_deref()==Some(id.as_str()) {
                             app.accept_accounting(revision,diagnostics,usage,tree);
                         }
@@ -12432,7 +12430,7 @@ async fn connected(
                         match result {
                             Ok(())=>{
                                 state.sync_retry.reset();
-                                state.needs_accounting=true;
+                                state.accounting.dirty=true;
                                 if let Some(sync)=SessionSync::accepts(&mut state.sync, serial) {
                                     sync.snapshot=true;
                                     if !state.buffered.gap
@@ -14460,7 +14458,6 @@ mod tests {
             },
             Selection::Exact("ses_test".into()),
         );
-        app.sheets.details = true;
         let png = crate::terminal::base64(&png_bytes(&solid(64, 32, [9, 120, 200, 255])));
         let text = format!(
             "Results\n\n| Name | Score |\n| --- | ---: |\n| a\\|b | 1 |\n\n![chart](data:image/png;base64,{png})"
@@ -15172,7 +15169,6 @@ mod tests {
             },
             Selection::Exact("ses_test".into()),
         );
-        app.sheets.details = true;
         app.apply_settings(crate::settings::Settings::with(
             json!({"session":{"thinking":"hide"}}),
         ));
@@ -15262,7 +15258,6 @@ mod tests {
             },
             Selection::Exact("ses_links".into()),
         );
-        app.sheets.details = true;
         app.id = Some("ses_links".into());
         app.online = true;
         app.transcript.messages = vec![
@@ -15412,7 +15407,6 @@ mod tests {
         app.id = Some(id.into());
         app.online = true;
         app.fresh = true;
-        app.sheets.details = true;
         app.transcript.messages = messages;
         app
     }
@@ -16363,7 +16357,6 @@ mod tests {
             },
             Selection::Exact("ses_test".into()),
         );
-        app.sheets.details = true;
         app.transcript.messages.push(json!({
             "id": "prompt", "type": "user", "text": "Review the guide", "time": { "created": 0 }
         }));
@@ -16405,7 +16398,6 @@ mod tests {
             },
             Selection::Exact("ses_test".into()),
         );
-        app.sheets.details = true;
         app.transcript.messages.push(json!({
             "id": "prompt", "type": "user", "text": "Review the guide", "time": { "created": 0 }
         }));
@@ -16995,6 +16987,71 @@ mod tests {
         assert!(!app.has_local_submissions());
         assert!(app.auto_prompt.is_none());
         assert!(crate::actions::due(app).is_none());
+    }
+
+    #[compio::test]
+    async fn instant_commands_do_not_wait_for_chrome() {
+        let app = transcript_app("ses_test", vec![]);
+        let (client, mut peer) = crate::testing::peer().await;
+        let response = json!({"location":{"directory":"/synthetic","project":{"directory":"/synthetic","id":"prj_test"}},"data":[{"name":"dev:build","template":"runtime only"}]});
+        let (result, request) = futures_util::join!(
+            timeout(Duration::from_secs(1), chrome(&client, &app.location)),
+            timeout(Duration::from_secs(2), peer.answer_only("command.list", response))
+        );
+        client.shutdown().await.unwrap();
+        assert_eq!(request.unwrap(), ("command.list".into(), json!({"query":{}})));
+        assert!(result.is_ok(), "command.list answered but blocked behind unrelated reads");
+    }
+
+    #[test]
+    fn instant_commands_cold_input_is_retained_and_visible() {
+        let mut app = transcript_app("ses_test", vec![]);
+        for ch in "/dev:build target".chars() {
+            app.edit(Key::Char(ch), (110, 30));
+        }
+        let action = app.edit(Key::Enter, (110, 30));
+        let frame = image_frame(&app);
+        assert!(matches!(action, Action::None) && !app.has_local_submissions(), "{frame}");
+        assert_eq!(app.draft.text(), "/dev:build target");
+        assert!(frame.contains("Loading commands"), "{frame}");
+    }
+
+    #[test]
+    fn instant_commands_source_switch_drops_old_entries() {
+        let mut app = transcript_app("ses_test", vec![]);
+        app.bind_connection(app.location.clone(), "epoch_a");
+        app.commands = vec![json!({"name":"dev:build"})];
+        app.skill_catalog = vec![json!({"id":"old","slash":true})];
+        app.bind_connection(app.location.clone(), "epoch_b");
+        let entries = crate::slash::catalog(&app);
+        assert!(entries.iter().any(|e| e.name == "goal"));
+        assert!(!entries.iter().any(|e| matches!(e.name.as_str(), "dev:build" | "old")));
+    }
+
+    #[test]
+    fn instant_commands_picker_pending_before_delivery_and_refusal() {
+        let mut app = transcript_app("ses_test", vec![]);
+        app.transcript.info = json!({"id":"ses_test","model":{"providerID":"p","id":"old"}});
+        app.models = vec![json!({"providerID":"acme","id":"one","name":"One","enabled":true,"variants":[{"id":"fast"},{"id":"careful"}]})];
+        app.actions.models = Some(crate::cycle::Preference {
+            variant: serde_json::from_value(json!({"acme/one":"careful"})).unwrap(),
+            ..Default::default()
+        });
+        let start = Instant::now();
+        app.open_models();
+        assert!(image_frame(&app).contains("One"));
+        eprintln!("cached picker {:?}", start.elapsed());
+        app.edit(Key::Enter, (110, 30));
+        let frame = image_frame(&app);
+        assert!(frame.contains("Model pending") && frame.contains("careful"), "{frame}");
+        assert!(app.begin_model_switch("ses_test").is_some());
+        app.edit(Key::Char('a'), (110, 30));
+        assert!(matches!(app.edit(Key::Enter, (110,30)), Action::Send(_)));
+        assert!(matches!(app.prepare_retry_head(Instant::now()), OutboxDispatch::None));
+        app.settle_model_switch(Err(Settlement::Rejected("offline".into())));
+        assert_eq!(app.draft.text(), "a");
+        assert!(image_frame(&app).contains("Model switch refused: offline"));
+        assert!(matches!(app.prepare_retry_head(Instant::now()), OutboxDispatch::None));
     }
 
     #[test]

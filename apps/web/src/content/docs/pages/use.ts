@@ -73,7 +73,7 @@ export const usePages: readonly DocPage[] = [
       {
         heading: "Orient in a Session",
         blocks: [
-          { kind: "paragraph", text: "Use Focus to read the conversation. Board shows prompt and outcome sheets, and Timeline jumps among loaded prompts. Open Details to inspect the recorded progression for a prompt. The header and composer show the selected model, agent and autonomy. Open the command palette with ctrl+p to find actions available in the current view." },
+          { kind: "paragraph", text: "Use Focus to read the conversation. Board shows prompt and outcome sheets, and Timeline jumps among loaded prompts. Focus shows the recorded steps inline. The header and composer show the selected model, agent and autonomy. Open the command palette with ctrl+p to find actions available in the current view." },
           {
             kind: "table",
             head: ["Area", "Use it to"],
@@ -433,7 +433,7 @@ export const usePages: readonly DocPage[] = [
       {
         heading: "Voice chat",
         blocks: [
-          { kind: "paragraph", text: "In a connected Session, open Voice chat beside the text composer, choose Gemini Live or OpenAI Realtime, and select Start voice. Allow microphone access when your browser asks. This is a live conversation with spoken replies, not dictation into the text box. The provider is configured on the connected machine; the browser does not ask for a provider key." },
+          { kind: "paragraph", text: "In Remote, use a connected root Session bound to a workspace. Within a Project, only the active Master can use voice. Open Voice chat beside the text composer, choose Gemini Live or OpenAI Realtime, and select Start voice. Allow microphone access when your browser asks. This is a live conversation with spoken replies, not dictation into the text box. The provider is configured on the connected machine; the browser does not ask for a provider key." },
           { kind: "paragraph", text: "You can keep typing while voice is on. Mute mic pauses microphone input without stopping replies. Speak over a reply or choose Interrupt playback to cut off the reply without interrupting Session work. Stop voice ends the conversation and releases the microphone. Changing Session or leaving it also stops voice." },
           { kind: "paragraph", text: "If access is denied or lost, check your browser's microphone permission and device, then choose Start voice again. Voice does not restart on its own. Public YCoding pages do not get microphone access." },
         ],

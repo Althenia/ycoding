@@ -1,8 +1,4 @@
-use crate::{
-    message::display,
-    terminal::{self, Hit},
-    wire::field,
-};
+use crate::{message::display, terminal, wire::field};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -11,9 +7,6 @@ pub(crate) const GUTTER: usize = 4;
 pub(crate) const LANES: usize = 4;
 pub(crate) const LANE_MIN: usize = 24;
 pub(crate) const LANE_MAX: usize = 52;
-pub(crate) const DETAILS: &str = "details";
-
-const OUTCOME_TOOLS: [&str; 6] = ["shell", "patch", "write", "edit", "subagent", "question"];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum View {
@@ -57,7 +50,6 @@ pub(crate) struct State {
     pub composing: bool,
     pub event: Option<(String, usize)>,
     pub top: Option<(String, usize)>,
-    pub details: bool,
     pub chosen: bool,
 }
 
@@ -71,14 +63,6 @@ impl State {
             };
             self.chosen = true;
         }
-    }
-}
-
-pub(crate) fn details_hit(unit: &str) -> Hit {
-    Hit::Toggle {
-        message: unit.into(),
-        part: DETAILS.into(),
-        target: DETAILS.into(),
     }
 }
 
@@ -108,22 +92,6 @@ pub(crate) fn spans(messages: &[&Value]) -> Vec<Span> {
     result
 }
 
-pub(crate) fn outcome_tool(part: &Value) -> bool {
-    part["state"]["status"] == "error"
-        || OUTCOME_TOOLS.contains(&display(field(part, "name").unwrap_or_default()))
-}
-
-fn settled(part: &Value) -> bool {
-    matches!(
-        field(&part["state"], "status").unwrap_or("completed"),
-        "completed" | "error"
-    )
-}
-
-fn process_message(message: &Value) -> bool {
-    matches!(field(message, "type"), Some("recall" | "skill"))
-}
-
 fn final_text(messages: &[&Value], span: &Span) -> Option<(usize, usize)> {
     (span.start..span.end).rev().find_map(|index| {
         let message = messages[index];
@@ -141,22 +109,6 @@ fn final_text(messages: &[&Value], span: &Span) -> Option<(usize, usize)> {
     })
 }
 
-#[derive(Debug, PartialEq)]
-pub(crate) enum Shown {
-    Whole,
-    Filtered(Value),
-    Hidden,
-}
-
-#[derive(Debug, PartialEq)]
-pub(crate) struct Disclosure {
-    pub unit: String,
-    pub after: usize,
-    pub expanded: bool,
-    pub steps: usize,
-    pub hidden: usize,
-}
-
 /// What the newest unit is doing while it runs: when it started, its steps, its current
 /// activity and the time of its newest event.
 #[derive(Debug, PartialEq)]
@@ -165,113 +117,6 @@ pub(crate) struct Live {
     pub steps: usize,
     pub current: String,
     pub latest: Option<u64>,
-}
-
-#[derive(Debug, Default, PartialEq)]
-pub(crate) struct Plan {
-    pub shown: Vec<Shown>,
-    pub disclosures: Vec<Disclosure>,
-}
-
-/// Splits resident messages into outcomes and process per prompt unit, using only durable
-/// message types, part types and tool kinds.
-pub(crate) fn plan(
-    messages: &[&Value],
-    expanded: &BTreeSet<Hit>,
-    all: bool,
-    running: bool,
-) -> Plan {
-    let mut plan = Plan {
-        shown: messages.iter().map(|_| Shown::Whole).collect(),
-        ..Plan::default()
-    };
-    let spans = spans(messages);
-    let closing = (!running)
-        .then(|| {
-            messages
-                .iter()
-                .rposition(|message| message["type"] == "assistant")
-        })
-        .flatten();
-    for (position, span) in spans.iter().enumerate() {
-        let active = running && position + 1 == spans.len();
-        let open = all || expanded.contains(&details_hit(&span.id));
-        let answer = final_text(messages, span);
-        let steps = (span.start..span.end)
-            .filter(|index| messages[*index]["type"] == "assistant")
-            .count();
-        let mut hidden = 0;
-        for index in span.start..span.end {
-            let message = messages[index];
-            if process_message(message) {
-                hidden += 1;
-                if !open {
-                    plan.shown[index] = Shown::Hidden;
-                }
-                continue;
-            }
-            if message["type"] != "assistant" {
-                continue;
-            }
-            let parts = message["content"].as_array().map_or(&[][..], Vec::as_slice);
-            let keep = |at: usize, part: &Value| match field(part, "type") {
-                Some("text") => answer == Some((index, at)),
-                Some("reasoning") => false,
-                Some("tool") => outcome_tool(part) && (!active || settled(part) || delegated(part)),
-                _ => true,
-            };
-            let mut filtered = false;
-            for (at, part) in parts.iter().enumerate() {
-                if keep(at, part) {
-                    continue;
-                }
-                filtered = true;
-                let visible = match field(part, "type") {
-                    Some("text" | "reasoning") => {
-                        !field(part, "text").unwrap_or_default().trim().is_empty()
-                    }
-                    Some("tool") => crate::message::tool_visible(part, true),
-                    _ => true,
-                };
-                hidden += usize::from(visible);
-            }
-            if open || !filtered {
-                continue;
-            }
-            let kept: Vec<_> = parts
-                .iter()
-                .enumerate()
-                .filter(|(at, part)| keep(*at, part))
-                .map(|(_, part)| part.clone())
-                .collect();
-            plan.shown[index] =
-                if kept.is_empty() && message["error"].is_null() && closing != Some(index) {
-                    Shown::Hidden
-                } else {
-                    let mut filtered = serde_json::Map::new();
-                    if let Some(object) = message.as_object() {
-                        filtered.extend(
-                            object
-                                .iter()
-                                .filter(|(key, _)| key.as_str() != "content")
-                                .map(|(key, value)| (key.clone(), value.clone())),
-                        );
-                    }
-                    filtered.insert("content".into(), Value::Array(kept));
-                    Shown::Filtered(Value::Object(filtered))
-                };
-        }
-        if hidden > 0 {
-            plan.disclosures.push(Disclosure {
-                unit: span.id.clone(),
-                after: span.start,
-                expanded: open,
-                steps,
-                hidden,
-            });
-        }
-    }
-    plan
 }
 
 fn target(input: &Value) -> Option<String> {
@@ -326,12 +171,6 @@ pub(crate) fn activity(part: &Value) -> String {
         }
         _ => "Working".into(),
     }
-}
-
-/// A subagent call whose child Session already exists: it stays on the thread while it runs.
-fn delegated(part: &Value) -> bool {
-    display(field(part, "name").unwrap_or_default()) == "subagent"
-        && field(&part["state"]["structured"], "sessionID").is_some()
 }
 
 pub(crate) fn live(messages: &[&Value]) -> Option<Live> {
@@ -1678,58 +1517,7 @@ mod tests {
     }
 
     #[test]
-    fn output_plan_hides_process_until_details_open() {
-        let messages = session();
-        let refs = messages.iter().collect::<Vec<_>>();
-        let plan = plan(&refs, &BTreeSet::new(), false, false);
-        assert_eq!(plan.shown[0], Shown::Whole);
-        assert_eq!(plan.shown[1], Shown::Hidden);
-        assert_eq!(plan.shown[2], Shown::Whole);
-        let Shown::Filtered(fix) = &plan.shown[4] else {
-            panic!("{:?}", plan.shown[4]);
-        };
-        let names = fix["content"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|part| {
-                field(part, "name")
-                    .or(field(part, "text"))
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(names, ["edit", "subagent", "bash", "Fixed."]);
-        assert_eq!(
-            plan.disclosures,
-            [
-                Disclosure {
-                    unit: "u1".into(),
-                    after: 0,
-                    expanded: false,
-                    steps: 2,
-                    hidden: 4,
-                },
-                Disclosure {
-                    unit: "u2".into(),
-                    after: 3,
-                    expanded: false,
-                    steps: 1,
-                    hidden: 1,
-                },
-            ]
-        );
-
-        let expanded = BTreeSet::from([details_hit("u1")]);
-        let open = super::plan(&refs, &expanded, false, false);
-        assert_eq!(open.shown[1], Shown::Whole);
-        assert!(open.disclosures[0].expanded);
-        let all = super::plan(&refs, &BTreeSet::new(), true, false);
-        assert!(all.shown.iter().all(|shown| *shown == Shown::Whole));
-    }
-
-    #[test]
-    fn output_plan_keeps_errors_and_live_reports_the_current_step() {
+    fn live_reports_the_current_step() {
         let messages = [
             user("u1", "Build it", 1_000),
             assistant(
@@ -1744,14 +1532,6 @@ mod tests {
             ),
         ];
         let refs = messages.iter().collect::<Vec<_>>();
-        let plan = plan(&refs, &BTreeSet::new(), false, true);
-        let Shown::Filtered(kept) = &plan.shown[1] else {
-            panic!("{:?}", plan.shown[1]);
-        };
-        let kept = kept["content"].as_array().unwrap();
-        assert_eq!(kept.len(), 2);
-        assert_eq!(field(&kept[0], "name"), Some("read"));
-        assert_eq!(field(&kept[1], "text"), Some("Interim note"));
         assert_eq!(
             live(&refs),
             Some(Live {

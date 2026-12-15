@@ -1367,6 +1367,9 @@ impl Fixture {
 
 impl Application for Fixture {
     fn submit(&self, intent: Intent) -> Result<(), &'static str> {
+        if matches!(&intent, Intent::Send(draft) if draft.text == "rejected 🦀 draft") {
+            return Err("Synthetic rejection");
+        }
         if matches!(
             intent,
             Intent::Send(_)
@@ -3448,7 +3451,25 @@ pub fn landing_slash_journey(viewport: Option<&str>) -> Result<(), String> {
                 phase += 1;
                 return None;
             }
+            if phase == 6 {
+                return Some(if desktop.composer.text() == "rejected 🦀 draft"
+                    && desktop.composer.selection() == (9, 2)
+                    && desktop.notice() == Some("Synthetic rejection") {
+                    Ok(())
+                } else {
+                    Err("Rejected input must retain the native draft, selection and error".into())
+                });
+            }
             if phase == 5 {
+                if desktop.composer.text() == "/status " && probe("composer-completion").is_none() {
+                    desktop.composer.set_text("rejected 🦀 draft");
+                    desktop.composer.set_selection(9, 2);
+                    desktop.read_composer();
+                    desktop.send_draft(None);
+                    desktop.update_inputs();
+                    phase += 1;
+                    return None;
+                }
                 return Some(
                     if desktop.composer.text() == "/status "
                         && probe("composer-completion").is_none()

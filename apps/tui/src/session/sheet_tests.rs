@@ -67,38 +67,25 @@ fn permission(app: &mut App, item: Value) {
 }
 
 #[test]
-fn focus_sheet_shows_outcomes_until_details_open() {
+fn focus_sheet_shows_process_and_outcomes_without_a_fold() {
     let mut app = fixture();
-    let size = (120, 64);
     assert_eq!(app.sheets.view, View::Focus);
-    let shown = screen(&app, size);
-    for text in [
-        "Explain the parser",
-        "The parser is recursive descent.",
-        "Fix the overflow bug",
-        "Fixed the overflow.",
-        "Details",
-    ] {
-        assert!(shown.contains(text), "missing {text}:\n{shown}");
+    for running in [false, true] {
+        app.transcript.running = running;
+        let shown = screen(&app, (120, 64));
+        for text in [
+            "Explain the parser",
+            "Thinking about the grammar",
+            "Let me look around first.",
+            "Explored",
+            "The parser is recursive descent.",
+            "Fix the overflow bug",
+            "Fixed the overflow.",
+        ] {
+            assert!(shown.contains(text), "missing {text}:\n{shown}");
+        }
+        assert!(!shown.contains("Details ·"), "{shown}");
     }
-    for text in [
-        "Thinking about the grammar",
-        "Let me look around first.",
-        "Explored",
-    ] {
-        assert!(!shown.contains(text), "process {text} shown:\n{shown}");
-    }
-    app.run(Command::Details);
-    let open = screen(&app, size);
-    for text in [
-        "Thinking about the grammar",
-        "Let me look around first.",
-        "Explored",
-    ] {
-        assert!(open.contains(text), "Details keeps {text} hidden:\n{open}");
-    }
-    app.run(Command::Details);
-    assert_eq!(screen(&app, size), shown);
 }
 
 #[test]
@@ -334,6 +321,62 @@ fn signal_cost_moves_only_during_animated_work() {
     app.transcript.running = true;
     assert!(value(&mut app, 502, 3.0).contains("$3.00"));
     assert!(value(&mut app, 503, 4.0).contains("$4.00"));
+}
+
+#[test]
+fn usage_publication_refreshes_open_session_once_and_preserves_missingness() {
+    let mut app = fixture();
+    let mut read = AccountingRead::default();
+    let bar = |app: &App| {
+        crate::atelier::top_bar(app, (140, 24), 0, None).0[0]
+            .text
+            .clone()
+    };
+    let apply = |app: &mut App, summary: Value| {
+        app.accept_accounting(app.diagnostics_revision, None, Some(summary), None)
+    };
+    read.published(None, None);
+    read.published(app.id.as_deref(), Some("ses_other"));
+    assert!(!read.start());
+    apply(
+        &mut app,
+        json!({"scope":"session","logical":0,"costCoverage":{"pricedRequests":0,"unpricedRequests":0}}),
+    );
+    assert!(bar(&app).contains("usage unreported"));
+    read.published(app.id.as_deref(), Some("ses_sheet"));
+    assert!(read.start());
+    read.published(app.id.as_deref(), None);
+    read.published(app.id.as_deref(), None);
+    assert!(!read.start());
+    read.active = false;
+    apply(
+        &mut app,
+        json!({"scope":"session","logical":2,"costCoverage":{"pricedRequests":0,"unpricedRequests":2}}),
+    );
+    assert!(bar(&app).contains("$0.00 · incomplete"));
+    assert!(read.start());
+    read.active = false;
+    assert!(!read.start());
+    let mixed = json!({"scope":"session","logical":2,"cost":438.37,"models":[{"requests":2,"cost":438.37}],"costCoverage":{"pricedRequests":1,"unpricedRequests":1}});
+    apply(&mut app, mixed);
+    app.accept_accounting(app.diagnostics_revision, None, None, None);
+    assert!(bar(&app).contains("$438.37 · incomplete"));
+    read.published(app.id.as_deref(), None);
+    assert!(read.start());
+    let priced = json!({"scope":"session","logical":2,"cost":438.41,"models":[{"requests":2,"cost":438.41}],"costCoverage":{"pricedRequests":2,"unpricedRequests":0}});
+    for _ in 0..2 {
+        apply(&mut app, priced.clone());
+        let line = bar(&app);
+        assert!(
+            line.contains("$438.41") && !line.contains("incomplete"),
+            "{line}"
+        );
+    }
+    apply(
+        &mut app,
+        json!({"scope":"session","logical":1,"cost":0.0,"costCoverage":{"pricedRequests":1,"unpricedRequests":0}}),
+    );
+    assert!(bar(&app).contains("$0.00") && !bar(&app).contains("incomplete"));
 }
 
 #[test]
@@ -3076,40 +3119,6 @@ mod pointer {
         app.sheets.view = View::Focus;
         assert!(find(&app, (200, 52), |intent| matches!(intent, Intent::Event(_))).is_none());
     }
-
-    #[test]
-    fn the_details_fold_opens_and_closes_by_click() {
-        let size = (120, 64);
-        let mut app = fixture();
-        app.sheets.view = View::Focus;
-        let row_of = |app: &App| {
-            view::frame(app, size)
-                .lines
-                .iter()
-                .position(|line| line.text.contains("Details"))
-                .expect("the Details row")
-        };
-        let click = |app: &mut App, row: usize, shift: usize| {
-            let at = view::frame(app, size).lines[row].text.find("Details");
-            let col = at.unwrap() + shift;
-            app.edit(Key::MouseDown { row, col }, size);
-            app.edit(Key::Click { row, col }, size);
-        };
-        let closed = screen(&app, size);
-        assert!(!closed.contains("Let me look around first."));
-        let row = row_of(&app);
-        click(&mut app, row, 0);
-        assert!(
-            screen(&app, size).contains("Let me look around first."),
-            "the first click opens the fold"
-        );
-        let row = row_of(&app);
-        click(&mut app, row, 3);
-        assert!(
-            !screen(&app, size).contains("Let me look around first."),
-            "the second click folds it again"
-        );
-    }
 }
 
 fn gutter(app: &App, size: (usize, usize)) -> Vec<String> {
@@ -3772,7 +3781,7 @@ fn focus_does_not_repeat_prompts_in_a_floating_list() {
     for size in [(200, 52), (160, 48), (120, 40)] {
         let text = screen(&app, size);
         assert!(!text.contains("01  Map the MoQ"), "{size:?}");
-        assert!(text.contains("Details"));
+        assert!(!text.contains("Details ·"));
     }
 }
 
