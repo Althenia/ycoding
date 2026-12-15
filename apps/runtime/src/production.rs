@@ -1382,38 +1382,7 @@ impl Factory {
             .credentials
             .all()
             .map_err(|error| Error::Record(Box::new(error)))?;
-        let model = catalog.get(
-            &ycoding_core::ycoding_schema::provider::Id(reference.provider.clone()),
-            &reference.model,
-            reference
-                .profile
-                .as_ref()
-                .map(|profile| ycoding_core::ycoding_schema::model::ProfileName(profile.clone()))
-                .as_ref(),
-            &saved,
-        );
-        let router_id = if reference.provider.as_str() == Some("openrouter") {
-            reference.model.clone()
-        } else {
-            LosslessString::from_utf16(
-                reference
-                    .provider
-                    .code_units()
-                    .chain(std::iter::once('/' as u16))
-                    .chain(reference.model.code_units())
-                    .collect(),
-            )
-        };
-        let router = catalog.get(
-            &ycoding_core::ycoding_schema::provider::Id("openrouter".into()),
-            &router_id,
-            None,
-            &saved,
-        );
-        let provider = model.map(|model| model.cost).unwrap_or_default();
-        let router = router.map(|model| model.cost).unwrap_or_default();
-        Ok((!provider.is_empty() || !router.is_empty())
-            .then_some(ycoding_core::session::usage_read::Pricing { provider, router }))
+        Ok(reference.resolve(&catalog, &saved))
     }
     pub(crate) async fn cancel_session(
         &self,

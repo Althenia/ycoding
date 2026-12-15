@@ -383,6 +383,26 @@ fn prompt_and_task_dimensions_distinguish_attribution_levels() {
 }
 
 #[test]
+fn summary_preserves_optional_cost_coverage() {
+    let summary = |extra: &str| {
+        json(&format!(
+            r#"{{"logical":2,"physical":2,"helpers":0,"continued":0,"fallback":0,"cost":1.25{extra},"tokens":{TOKENS}}}"#
+        ))
+    };
+    for input in [
+        summary(""),
+        summary(r#", "costCoverage":{"pricedRequests":1,"unpricedRequests":1}"#),
+    ] {
+        assert_eq!(
+            provider_request::Summary::decode(&input).unwrap().encode(),
+            input
+        );
+    }
+    let invalid = summary(r#", "costCoverage":{"pricedRequests":1,"unpricedRequests":-1}"#);
+    assert!(provider_request::Summary::decode(&invalid).is_err());
+}
+
+#[test]
 fn cost_coverage_counts_priced_and_unpriced_requests_on_rows_and_totals() {
     let value = report(
         "agent",

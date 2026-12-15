@@ -23,7 +23,7 @@ On both ACP routes, a new or reused downstream prompt requires a current input t
 
 ## Antigravity ACP isolation
 
-The configured ACP route starts the resolved `agy` executable directly as the host user, outside the shell tool's OS sandbox. This applies to inference and Session capacity probes, not to commands submitted through `shell`. In Sandboxed mode the runner honors an effective `sandbox_escalation` deny for the executable without asking for escalation or saving a path grant. It also checks the full ACP command for permission and guardrail denies before triggering catalog discovery. Backend inventory discovery is independent of Session connections and carries no user prompt.
+The configured ACP route starts the resolved `agy` executable directly as the host user, outside the shell tool's OS sandbox. This applies to inference and Session capacity probes, not to commands submitted through `shell`. The provider launch does not consult `sandbox_escalation` or save a path grant. The Project coordinator’s read-only shell restriction applies to tool commands, not to this native launch. Only the Antigravity adapter supplies that distinction; neither a command name nor a tool argument can select it. The runner checks the full ACP command for permission and guardrail denies before triggering catalog discovery. Backend inventory discovery is independent of Session connections and carries no user prompt.
 
 Each new Session connection still checks the `shell` permission and reserves guardrails for the executable and fixed arguments. A configured `ask` follows the Session's review policy. Reusing a connection rechecks denies without requesting another launch approval. Neither path changes the Session's execution mode or grants authority to a bridged tool.
 

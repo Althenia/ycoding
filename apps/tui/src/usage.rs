@@ -2744,6 +2744,12 @@ impl Usage {
             items.push(glyphs(&[span(&note, WARNING)]));
         }
         let cost = cost_label(total);
+        if let Some(missing) = total["costCoverage"]["unpricedRequests"]
+            .as_u64()
+            .filter(|count| *count > 0)
+        {
+            items.push(glyphs(&[span(&format!("{missing} unpriced"), WARNING)]));
+        }
         if !cost.is_empty() {
             let ink = if cost.contains("incomplete") {
                 WARNING
@@ -2858,7 +2864,17 @@ impl Usage {
         }
         let date = matches!(VIEWS[view], "daily" | "hourly" | "monthly");
         let indicator = if ascending { "▲" } else { "▼" };
-        let table = Table::new(inner);
+        let mut table = Table::new(inner);
+        if let Some(table) = &mut table
+            && let Some(rows) = report["rows"].as_array()
+            && let Some(width) = rows
+                .iter()
+                .filter(|row| incomplete_cost(row))
+                .map(|row| crate::terminal::cell_width(&table_cost(row)))
+                .max()
+        {
+            table.fit_cost(width);
+        }
         match &table {
             Some(table) => {
                 let mut header = Vec::new();
@@ -3009,7 +3025,11 @@ impl Usage {
                     let cost = table_cost(row);
                     if !cost.is_empty() {
                         second.push(span(" · ", SUBDUED));
-                        let ink = if cost == "Incomplete" { WARNING } else { TEXT };
+                        let ink = if cost.ends_with(" · incomplete") {
+                            WARNING
+                        } else {
+                            TEXT
+                        };
                         second.push(span(&cost, ink));
                     }
                     let mut first = glyphs(&[span(mark, INFO)]);
@@ -3185,7 +3205,7 @@ impl Usage {
                 },
                 ink: match cost.as_str() {
                     "" => SUBDUED,
-                    "Incomplete" => WARNING,
+                    value if value.ends_with(" · incomplete") => WARNING,
                     _ => TEXT,
                 },
                 note: "retained estimate".into(),
@@ -4328,7 +4348,7 @@ impl Column {
             }
             Self::Tokens => (token_total(row, compact_number), TEXT),
             Self::Cost => match table_cost(row) {
-                cost if cost == "Incomplete" => (cost, WARNING),
+                cost if cost.ends_with(" · incomplete") => (cost, WARNING),
                 cost => (cost, TEXT),
             },
             Self::Timing(index) => (
@@ -4355,6 +4375,21 @@ struct Table {
 }
 
 impl Table {
+    fn fit_cost(&mut self, width: usize) {
+        let Some(index) = self
+            .columns
+            .iter()
+            .position(|(column, _)| *column == Column::Cost)
+        else {
+            return;
+        };
+        let extra = width
+            .saturating_sub(self.columns[index].1)
+            .min(self.columns[0].1.saturating_sub(8));
+        self.columns[0].1 -= extra;
+        self.columns[index].1 += extra;
+    }
+
     fn new(inner: usize) -> Option<Self> {
         let (mut columns, compact) = if inner >= 144 {
             let mut columns = vec![
@@ -4976,14 +5011,32 @@ fn cache_read(value: &Value, format: fn(f64) -> String) -> String {
     }
 }
 
+pub(crate) fn incomplete_cost(summary: &Value) -> bool {
+    if let Some(missing) = summary["costCoverage"]["unpricedRequests"].as_u64() {
+        return missing > 0;
+    }
+    summary["models"]
+        .as_array()
+        .is_some_and(|models| models.iter().any(|entry| !entry["cost"].is_number()))
+        || (number(&summary["logical"]) > 0.0
+            && !summary["cost"].is_number()
+            && summary["scope"].is_string())
+}
+
+pub(crate) fn session_cost(summary: &Value) -> Option<String> {
+    let cost = summary["cost"].as_f64();
+    if incomplete_cost(summary) {
+        return Some(format!(
+            "{} · incomplete",
+            crate::rail::money(cost.unwrap_or_default())
+        ));
+    }
+    cost.map(crate::rail::money)
+}
+
 fn table_cost(value: &Value) -> String {
-    if value["usageReportedRequests"].is_number()
-        && value["costCoverage"]["unpricedRequests"]
-            .as_u64()
-            .unwrap_or(0)
-            > 0
-    {
-        return "Incomplete".into();
+    if incomplete_cost(value) {
+        return cost_label(value);
     }
     match value["cost"].as_f64() {
         None => String::new(),
@@ -4994,16 +5047,13 @@ fn table_cost(value: &Value) -> String {
 
 fn cost_label(value: &Value) -> String {
     let cost = value["cost"].as_f64();
-    let coverage = &value["costCoverage"];
-    if !coverage.is_object() {
+    if incomplete_cost(value) {
+        return format!("{} · incomplete", money(cost.unwrap_or_default()));
+    }
+    if !value["costCoverage"].is_object() {
         return cost
             .map(|cost| format!("${}", to_fixed(cost, 2)))
             .unwrap_or_default();
-    }
-    if value["usageReportedRequests"].is_number()
-        && coverage["unpricedRequests"].as_u64().unwrap_or(0) > 0
-    {
-        return format!("{} · incomplete", money(cost.unwrap_or_default()));
     }
     cost.map(money).unwrap_or_default()
 }
@@ -5985,6 +6035,40 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn usage_report_retains_known_subtotals_and_unpriced_counts() {
+        let row = |label: &str, cost: Option<f64>, priced: u64, missing: u64| {
+            json!({
+                "label":label,"logical":priced+missing,"usageReportedRequests":priced,
+                "cost":cost,"costCoverage":{"pricedRequests":priced,"unpricedRequests":missing}
+            })
+        };
+        let mixed = row("Hydrogen", Some(438.37), 1, 1);
+        let unknown = row("Unknown", None, 0, 1);
+        let free = row("Free", Some(0.0), 1, 0);
+        assert_eq!(table_cost(&mixed), "$438.37 · incomplete");
+        assert_eq!(table_cost(&unknown), "$0.00 · incomplete");
+        assert_eq!(table_cost(&free), "$0.00");
+        assert_eq!(table_cost(&row("Empty", None, 0, 0)), "");
+        assert!(
+            details_lines(&mixed, "model")
+                .iter()
+                .any(|(line, _)| line == "1 priced · 1 unpriced")
+        );
+        let (mut usage, _) = Usage::open();
+        usage.view = 2;
+        usage.report.report =
+            Some(json!({"rows":[mixed,unknown,free],"total":row("All",Some(438.37),2,2)}));
+        for width in [70, 105] {
+            let frame = usage.frame((width, 34), 1_800_000_000_000.0, &Keymap::default());
+            let text = crate::testing::grid(&frame).rows().join("\n");
+            assert_eq!(text.matches("$438.37 · incomplete").count(), 2, "{text}");
+            assert_eq!(text.matches("$0.00 · incomplete").count(), 1, "{text}");
+            assert_eq!(text.matches("$0.00").count(), 2, "{text}");
+            assert!(text.contains("2 unpriced"), "{text}");
         }
     }
 

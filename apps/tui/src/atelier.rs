@@ -123,7 +123,7 @@ pub(crate) fn cost(app: &App) -> (String, Color) {
         return ("usage unreported".into(), SUBDUED);
     };
     let models = summary["models"].as_array().map_or(&[][..], Vec::as_slice);
-    let unpriced = models.iter().any(|entry| entry["cost"].as_f64().is_none());
+    let unpriced = crate::usage::incomplete_cost(summary);
     let now = crate::ink::sample(app.presentation_time());
     let shown = summary["cost"].as_f64().map(|target| {
         if !app.transcript.running || app.transcript.still || !app.settings.animations() {
@@ -145,7 +145,7 @@ pub(crate) fn cost(app: &App) -> (String, Color) {
             format!("{} · {} models", crate::rail::money(cost), models.len())
         }
         Some(cost) => crate::rail::money(cost),
-        None if !models.is_empty() => "$0.00 · incomplete".into(),
+        None if unpriced => "$0.00 · incomplete".into(),
         None => return ("usage unreported".into(), SUBDUED),
     };
     (label, TEXT)

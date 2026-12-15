@@ -154,6 +154,7 @@ pub struct Summary {
     pub fallback: NonNegativeInt,
     pub cache_read_reported: Option<bool>,
     pub cost: Option<money::Usd>,
+    pub cost_coverage: Option<CostCoverage>,
     pub models: Option<Vec<ModelSpend>>,
     pub tokens: token_usage::Info,
     pub latest_invalidation: Option<Invalidation>,
@@ -580,6 +581,7 @@ impl DomainDecode for Summary {
             fallback: o.field("fallback")?,
             cache_read_reported: o.optional("cacheReadReported")?,
             cost: o.optional("cost")?,
+            cost_coverage: o.optional("costCoverage")?,
             models: o.optional("models")?,
             tokens: o.field("tokens")?,
             latest_invalidation: o
@@ -602,6 +604,7 @@ impl DomainEncode for Summary {
             .field("fallback", &self.fallback)
             .optional("cacheReadReported", &self.cache_read_reported)
             .optional("cost", &self.cost)
+            .optional("costCoverage", &self.cost_coverage)
             .optional("models", &self.models)
             .field("tokens", &self.tokens)
             .optional("latestInvalidation", &self.latest_invalidation)

@@ -16,6 +16,9 @@ use ycoding_schema::model;
 const SESSION_SETTINGS: &str = r#"{"modelProvider":"","useG1Credits":false,"agentMode":"","toolPermission":"strict","allowNonWorkspaceAccess":false,"permissions":{"deny":["read_file(*)","write_file(*)","command(*)","unsandboxed(*)","read_url(*)","execute_url(*)","download_url(*)","subagent(*)"],"ask":["mcp(*)"]}}"#;
 const DISCOVERY_SETTINGS: &str = r#"{"modelProvider":"","useG1Credits":false}"#;
 
+#[derive(Clone, Copy)]
+pub(crate) struct Launch(());
+
 #[derive(Clone)]
 pub(crate) struct Host {
     executable: PathBuf,
@@ -108,6 +111,7 @@ impl Host {
             self.runtime.clone(),
             self.policy.clone(),
         )
+        .with_antigravity(Launch(()))
         .model(options, context, &bound.conversation)
         .await
         .map_err(acp_error)
@@ -118,7 +122,8 @@ impl Host {
             spawn(&self.executable).await?,
             self.runtime.clone(),
             self.policy.clone(),
-        ))
+        )
+        .with_antigravity(Launch(())))
     }
 }
 
@@ -195,8 +200,14 @@ pub(crate) fn check_launch(
     context: &Context,
     executable: &Path,
 ) -> Result<(), Error> {
-    acp::Host::check_launch(policy, context, executable, &launch_args(SESSION_SETTINGS))
-        .map_err(acp_error)
+    acp::Host::check_launch(
+        policy,
+        context,
+        executable,
+        &launch_args(SESSION_SETTINGS),
+        Some(Launch(())),
+    )
+    .map_err(acp_error)
 }
 
 async fn spawn_with_settings(executable: &Path, settings: &str) -> Result<acp::Spawn, Error> {

@@ -1,3 +1,4 @@
+use crate::resources::{catalog::Catalog, credential};
 use crate::session::{
     store,
     usage_read::{self, Pricing, PricingRef},
@@ -12,7 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 use ycoding_schema::{
-    LosslessString, location, provider_request, session, session_message_id, usage_anchor,
+    LosslessString, location, model, money::UsdPerMillionTokens, provider, provider_request,
+    session, session_message_id, usage_anchor,
 };
 use ycoding_store::Decimal;
 use ycoding_store::{
@@ -42,6 +44,76 @@ pub const USAGE_SOURCE_TABLES: &[&str] = &[
 
 pub type PricingReader = Arc<dyn Fn(&PricingRef) -> Result<Option<Pricing>, Error> + Send + Sync>;
 type PriceCache = BTreeMap<PricingRef, (Instant, Option<Pricing>)>;
+
+impl PricingRef {
+    pub fn resolve(&self, catalog: &Catalog, saved: &[credential::Info]) -> Option<Pricing> {
+        let selection = model::Ref {
+            provider_id: provider::Id(self.provider.clone()),
+            id: self.model.clone(),
+            profile: self.profile.clone().map(model::ProfileName),
+            variant: None,
+        };
+        if catalog.uses_antigravity_acp(&selection) {
+            let mut provider = catalog.antigravity_cost(&selection.id);
+            provider.retain(|cost| cost.tier.is_none());
+            return (!provider.is_empty()).then_some(Pricing {
+                provider,
+                router: Vec::new(),
+            });
+        }
+        let lookup = |id| {
+            catalog.get(
+                &selection.provider_id,
+                id,
+                selection.profile.as_ref(),
+                saved,
+            )
+        };
+        let model = lookup(&self.model);
+        let mut provider = model
+            .as_ref()
+            .map(|model| model.cost.clone())
+            .unwrap_or_default();
+        if provider.is_empty()
+            && let Some(alias) = &model
+            && alias.model_id != alias.id
+            && let Some(master) = lookup(&alias.model_id)
+        {
+            provider = master.cost;
+        }
+        let router_id = if self.provider.as_str() == Some("openrouter") {
+            self.model.clone()
+        } else {
+            LosslessString::from_utf16(
+                self.provider
+                    .code_units()
+                    .chain(std::iter::once('/' as u16))
+                    .chain(self.model.code_units())
+                    .collect(),
+            )
+        };
+        let router = catalog
+            .get(&provider::Id("openrouter".into()), &router_id, None, saved)
+            .map(|model| model.cost)
+            .unwrap_or_default();
+        if provider.is_empty() && router.is_empty() {
+            if !catalog.custom_accounting_model(model.as_ref()?) {
+                return None;
+            }
+            let zero = UsdPerMillionTokens::zero();
+            provider.push(model::Cost {
+                tier: None,
+                input: zero,
+                output: zero,
+                cache: model::CacheCost {
+                    read: zero,
+                    write: zero,
+                },
+            });
+        }
+        Some(Pricing { provider, router })
+    }
+}
 
 #[derive(Clone)]
 pub struct Service {

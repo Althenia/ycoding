@@ -83,6 +83,23 @@ impl Endpoint {
         Self::from_registration(path, registration, &version)
     }
 
+    #[cfg(unix)]
+    pub fn registered_for_origin(path: &Path, file: File, url: &str) -> Result<Self, Error> {
+        let requested = Self::explicit(url, None)?;
+        requested.require_loopback()?;
+        let registration = read_registration_file(file)?;
+        if registration
+            .url
+            .strip_suffix('/')
+            .unwrap_or(&registration.url)
+            != url.strip_suffix('/').unwrap_or(url)
+        {
+            return Err(Error::IdentityMismatch);
+        }
+        let version = registration.version.clone();
+        Self::from_registration(path, registration, &version)
+    }
+
     pub fn private(url: &str, password: String, pid: u32, version: &str) -> Result<Self, Error> {
         if password.is_empty() || pid == 0 || version.is_empty() {
             return Err(Error::IdentityMismatch);
@@ -364,7 +381,11 @@ fn read_registration(path: &Path) -> Result<Registration, Error> {
     if !path.metadata().map_err(io_error)?.is_file() {
         return Err(Error::InvalidRegistration);
     }
-    let file = File::open(path).map_err(io_error)?;
+    read_registration_file(File::open(path).map_err(io_error)?)
+}
+
+fn read_registration_file(file: File) -> Result<Registration, Error> {
+    let io_error = |error: io::Error| Error::RegistrationIo(error.kind());
     if !file.metadata().map_err(io_error)?.is_file() {
         return Err(Error::InvalidRegistration);
     }

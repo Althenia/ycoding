@@ -1197,21 +1197,18 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
         .usage_tree
         .as_ref()
         .and_then(|tree| Some((usage_scope(tree)?, tree)));
-    if total.is_some() || !models.is_empty() || tree.is_some() {
+    let unpriced = crate::usage::incomplete_cost(usage);
+    if total.is_some() || unpriced || !models.is_empty() || tree.is_some() {
         builder.blank();
         builder.subheading(if usage["scope"] == "session" {
             "SESSION ESTIMATED COST"
         } else {
             "ESTIMATED COST"
         });
-        let mut unpriced = false;
         for entry in models {
             let (value, ink) = match entry["cost"].as_f64() {
                 Some(cost) => (money(cost), TEXT),
-                None => {
-                    unpriced = true;
-                    ("unpriced".to_owned(), SUBDUED)
-                }
+                None => ("unpriced".to_owned(), SUBDUED),
             };
             let label = fit(&spend_label(&entry["model"]), value.width());
             builder.row(&label, &value, ink);
@@ -1219,16 +1216,16 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
         match total {
             Some(total) if unpriced => builder.row("Total", &format!("≥{}", money(total)), TEXT),
             Some(total) => builder.row("Total", &money(total), TEXT),
+            None if unpriced => builder.row("Total", "$0.00 · incomplete", SUBDUED),
             None => builder.row("Total", "unpriced", SUBDUED),
         }
         if let Some((scope, tree)) = tree {
             let label = format!("{scope} total");
-            let unpriced = tree["models"]
-                .as_array()
-                .is_some_and(|models| models.iter().any(|entry| entry["cost"].as_f64().is_none()));
+            let unpriced = crate::usage::incomplete_cost(tree);
             match tree["cost"].as_f64() {
                 Some(cost) if unpriced => builder.row(&label, &format!("≥{}", money(cost)), TEXT),
                 Some(cost) => builder.row(&label, &money(cost), TEXT),
+                None if unpriced => builder.row(&label, "$0.00 · incomplete", SUBDUED),
                 None => builder.row(&label, "unpriced", SUBDUED),
             }
         }

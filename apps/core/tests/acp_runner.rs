@@ -60,6 +60,11 @@ async fn sandboxed_antigravity_inference_and_probes_need_no_launch_prompts_or_gr
 }
 
 #[compio::test]
+async fn sandboxed_antigravity_native_inference_and_probes_are_not_shell_escalations() {
+    sandboxed_launch(LaunchPolicy::EscalationDeny).await;
+}
+
+#[compio::test]
 async fn sandboxed_antigravity_connect_respects_shell_review_rejection_and_cancel() {
     sandboxed_launch(LaunchPolicy::Review).await;
 }
@@ -68,7 +73,6 @@ async fn sandboxed_antigravity_connect_respects_shell_review_rejection_and_cance
 async fn sandboxed_antigravity_denies_and_ceilings_prevent_even_cold_discovery() {
     for policy in [
         LaunchPolicy::ShellDeny,
-        LaunchPolicy::EscalationDeny,
         LaunchPolicy::Ceiling,
         LaunchPolicy::GuardrailDeny,
     ] {
@@ -76,7 +80,27 @@ async fn sandboxed_antigravity_denies_and_ceilings_prevent_even_cold_discovery()
     }
 }
 
+#[compio::test]
+async fn coordinator_child_native_model_launch_is_not_a_shell_command() {
+    for mode in [ExecutionMode::FullAccess, ExecutionMode::Sandboxed] {
+        launch(LaunchPolicy::Default, Some(mode)).await;
+    }
+    launch(LaunchPolicy::EscalationDeny, Some(ExecutionMode::Sandboxed)).await;
+    for policy in [
+        LaunchPolicy::Review,
+        LaunchPolicy::ShellDeny,
+        LaunchPolicy::Ceiling,
+        LaunchPolicy::GuardrailDeny,
+    ] {
+        launch(policy, Some(ExecutionMode::FullAccess)).await;
+    }
+}
+
 async fn sandboxed_launch(policy: LaunchPolicy) {
+    launch(policy, None).await;
+}
+
+async fn launch(policy: LaunchPolicy, parent_mode: Option<ExecutionMode>) {
     use futures_util::FutureExt;
     use ycoding_core::session::autonomy::DecisionMode;
     use ycoding_schema::guardrail;
@@ -95,14 +119,19 @@ async fn sandboxed_launch(policy: LaunchPolicy) {
         let directory = fixture.0.to_str().unwrap();
         let mut row = support::record("ses_sandboxed_ag");
         row.directory = directory.into();
-        row.agent = Some(agent::DEFAULT_ID.into());
+        let agent_id = if parent_mode.is_some() {
+            "wittgenstein"
+        } else {
+            agent::DEFAULT_ID
+        };
+        row.agent = Some(agent_id.into());
         let roots = ycoding_core::resources::config::Roots::development(&fixture.0).unwrap();
         roots.seed_user_prompts().unwrap();
         let mut builtin =
             agent::builtin::catalog(&roots, ycoding_schema::session_scope::Scope::Bound)
                 .unwrap()
                 .into_iter()
-                .find(|item| item.id.as_str() == Some(agent::DEFAULT_ID))
+                .find(|item| item.id.as_str() == Some(agent_id))
                 .unwrap();
         let shell_rule = permission::Rule {
             action: "shell".into(),
@@ -131,7 +160,85 @@ async fn sandboxed_launch(policy: LaunchPolicy) {
         }
         store
             .submit(move |tx| {
-                ycoding_store::session::SessionTable::put(tx, &row)?;
+                use ycoding_store::{
+                    coordination::{Group, GroupTable},
+                    session as tables,
+                };
+                if parent_mode.is_some() {
+                    let (session_id, parent_id, state) =
+                        ("ses_sandboxed_ag", "ses_project_master", "running");
+                    let mut master = support::record(parent_id);
+                    master.directory = row.directory.clone();
+                    tables::SessionTable::put(tx, &master)?;
+                    row.parent_id = Some(parent_id.into());
+                    GroupTable::insert(
+                        tx,
+                        &Group {
+                            id: "cgrp_ag".into(),
+                            name: "Provider".into(),
+                            revision: 1,
+                            master_session_id: parent_id.into(),
+                            concurrency: None,
+                            delegated_decisions: None,
+                            time_created: 1,
+                            time_updated: 1,
+                        },
+                    )?;
+                    tables::SessionTable::put(tx, &row)?;
+                    tables::TaskTable::put(
+                        tx,
+                        &tables::Task {
+                            session_id: session_id.into(),
+                            parent_id: parent_id.into(),
+                            parent_assistant_message_id: Some("msg_parent".into()),
+                            tool_call_id: Some(format!("call_{session_id}").as_str().into()),
+                            source: Some(
+                                ycoding_store::session::Document::from_domain(
+                                    &ycoding_schema::tool_invocation::Source::Assistant(
+                                        ycoding_schema::tool_invocation::AssistantSource {
+                                            message_id: ycoding_schema::session_message::Id::new(
+                                                "msg_parent",
+                                            )
+                                            .unwrap(),
+                                            call_id: format!("call_{session_id}").as_str().into(),
+                                        },
+                                    ),
+                                )
+                                .unwrap(),
+                            ),
+                            invocation_id: Some(format!("call_{session_id}").as_str().into()),
+                            input_id: format!("msg_input_{session_id}").as_str().into(),
+                            description: "Work".into(),
+                            agent: "wittgenstein".into(),
+                            model: tables::Document::new(
+                                parse_json(
+                                    r#"{"providerID":"antigravity","id":"gemini-4-hydrogen"}"#,
+                                )
+                                .unwrap(),
+                            )
+                            .unwrap(),
+                            prompt_digest: "0".repeat(64).as_str().into(),
+                            background: 1,
+                            delivery: "steer".into(),
+                            state: state.into(),
+                            progress: None,
+                            progress_time: None,
+                            question_id: None,
+                            question: None,
+                            question_data: None,
+                            question_time: None,
+                            usage_anchor: None,
+                            attempt_started: 0,
+                            owner_pid: None,
+                            owner_started: None,
+                            revision: 1,
+                            time_created: 1,
+                            time_updated: 1,
+                        },
+                    )?;
+                } else {
+                    tables::SessionTable::put(tx, &row)?;
+                }
                 Ok(())
             })
             .unwrap()
@@ -140,7 +247,7 @@ async fn sandboxed_launch(policy: LaunchPolicy) {
         let rules = builtin.permissions.clone();
         let authority = Authority {
             store: store.client(),
-            agents: Arc::new(move |_| Some((agent::DEFAULT_ID.into(), rules.clone()))),
+            agents: Arc::new(move |_| Some((agent_id.into(), rules.clone()))),
         };
         let (requests, asked) = async_channel::unbounded();
         let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
@@ -224,6 +331,15 @@ async fn sandboxed_launch(policy: LaunchPolicy) {
             auth: None,
         };
         let autonomy = AutonomyService::new(store.client());
+        if parent_mode == Some(ExecutionMode::FullAccess) {
+            autonomy
+                .set_execution(
+                    &session::Id::new("ses_project_master").unwrap(),
+                    ExecutionMode::FullAccess,
+                )
+                .await
+                .unwrap();
+        }
         let host = AntigravityHost::new(
             CatalogSource::local(
                 executable.parent().unwrap().as_os_str().to_owned(),
@@ -250,7 +366,23 @@ async fn sandboxed_launch(policy: LaunchPolicy) {
             .unwrap();
         let initial = autonomy.effective(&id).unwrap();
         assert_eq!(initial.permissions, DecisionMode::Manual);
-        assert_eq!(initial.execution, ExecutionMode::Sandboxed);
+        assert_eq!(
+            initial.execution,
+            parent_mode.unwrap_or(ExecutionMode::Sandboxed)
+        );
+        if parent_mode.is_some() {
+            assert_eq!(
+                permissions
+                    .evaluate_effective(
+                        &id,
+                        Some(&agent_id.into()),
+                        &"shell".into(),
+                        &format!("{} --settings x acp", executable.display()).into()
+                    )
+                    .unwrap(),
+                ycoding_core::tools::policy::Effect::Deny
+            );
+        }
         let launches = fixture.0.join("all-launches");
         let reply = fixture.0.join("followup");
         assert!(!launches.exists());
@@ -311,7 +443,7 @@ async fn sandboxed_launch(policy: LaunchPolicy) {
         } else {
             let exercise = async {
                 let result = coordinator.run(&id).await;
-                if policy != LaunchPolicy::Default {
+                if !matches!(policy, LaunchPolicy::Default | LaunchPolicy::EscalationDeny) {
                     assert!(
                         result
                             .unwrap_err()

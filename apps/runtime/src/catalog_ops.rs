@@ -283,11 +283,8 @@ async fn model_list(
     let saved = saved_profiles(&invocation, catalog.clone()).await?;
     let mut models = ycoding_core::resources::picker::standard(catalog.available(&saved));
     if let Some(linked) = discover_antigravity(core.antigravity.as_ref(), &catalog).await
-        && let Ok(mut discovered) = linked.models_for(catalog.antigravity_route())
+        && let Ok(discovered) = linked.models_for_catalog(&catalog)
     {
-        for model in &mut discovered {
-            catalog.cap_model_context_window(model);
-        }
         models.extend(discovered);
     }
     Ok(v5::ModelListResult {
@@ -346,15 +343,10 @@ async fn model_default(
     let selected = if let Some(selection) = catalog.configured_default()
         && catalog.uses_antigravity_cli(selection)
     {
-        let mut models = match discover_antigravity(core.antigravity.as_ref(), &catalog).await {
-            Some(linked) => linked
-                .models_for(catalog.antigravity_route())
-                .unwrap_or_default(),
+        let models = match discover_antigravity(core.antigravity.as_ref(), &catalog).await {
+            Some(linked) => linked.models_for_catalog(&catalog).unwrap_or_default(),
             None => Vec::new(),
         };
-        for model in &mut models {
-            catalog.cap_model_context_window(model);
-        }
         models
             .into_iter()
             .find(|info| antigravity_model_matches(info, selection))

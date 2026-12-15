@@ -1485,7 +1485,12 @@ impl Totals {
             continued: totals.continued,
             fallback: totals.fallback,
             tokens: totals.tokens,
-            cost: totals.cost,
+            cost: totals.cost.or_else(|| {
+                (totals.logical.get() > 0
+                    && totals.usage_reported_requests.is_some_and(|n| n.get() == 0))
+                .then(ycoding_schema::money::Usd::zero)
+            }),
+            cost_coverage: totals.cost_coverage,
             cache_read_reported: totals.cache_read_reported,
             models: (!models.is_empty()).then_some(models),
             latest_invalidation: latest.0,

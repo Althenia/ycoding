@@ -303,6 +303,7 @@ message ProviderRequest_Summary {
   optional LosslessString latestNamespace = 11 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/provider-request.ts#ProviderRequest.Summary" utf16_min: 8 utf16_max: 8 }];
   optional ProviderRequest_Timing latestTiming = 12;
   optional ProviderRequest_Summary_scope scope = 13;
+  optional ProviderRequest_CostCoverage costCoverage = 14;
 }
 
 message ProviderRequest_Summary_models {

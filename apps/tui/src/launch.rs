@@ -238,16 +238,23 @@ impl Target {
                         Some(url::Host::Ipv6(ip)) if ip.is_loopback()
                     )
                 });
-                Self::Explicit(
-                    ycoding_client::Endpoint::explicit(&url, explicit_password()).map_err(
-                        |_| {
-                            io::Error::other(
-                                "--server requires an HTTP(S) origin without credentials",
-                            )
-                        },
-                    )?,
-                    remote,
-                )
+                let password = explicit_password();
+                #[cfg(unix)]
+                let discover = password.is_none() && unix::local_origin(&url);
+                let endpoint =
+                    ycoding_client::Endpoint::explicit(&url, password).map_err(|_| {
+                        io::Error::other("--server requires an HTTP(S) origin without credentials")
+                    })?;
+                #[cfg(unix)]
+                let endpoint = if discover {
+                    select_biased! {
+                        _ = shutdown.as_mut().fuse() => return Ok(None),
+                        found = unix::matching_registration(url).fuse() => found.unwrap_or(endpoint),
+                    }
+                } else {
+                    endpoint
+                };
+                Self::Explicit(endpoint, remote)
             }
             #[cfg(unix)]
             Mode::Managed => {
@@ -492,6 +499,41 @@ mod unix {
                 _ => Box::pin(self.connect()).await,
             }
         }
+    }
+
+    pub(super) fn local_origin(url: &str) -> bool {
+        url.strip_suffix('/')
+            .unwrap_or(url)
+            .strip_prefix("http://")
+            .and_then(|address| address.parse::<std::net::SocketAddr>().ok())
+            .is_some_and(|address| address.ip().is_loopback() && address.port() != 0)
+    }
+
+    pub(super) async fn matching_registration(url: String) -> Option<Endpoint> {
+        use std::os::unix::fs::MetadataExt;
+        let path = Managed::resolve().await.ok()?.registration;
+        compio::runtime::spawn_blocking(move || {
+            let release = path.with_file_name("service.json");
+            let fallback = (path != release).then_some(release);
+            std::iter::once(path).chain(fallback).find_map(|path| {
+                let file = File::options()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(&path)
+                    .ok()?;
+                let metadata = file.metadata().ok()?;
+                if !metadata.is_file()
+                    || metadata.uid() != unsafe { libc::geteuid() }
+                    || metadata.mode() & 0o077 != 0
+                {
+                    return None;
+                }
+                Endpoint::registered_for_origin(&path, file, &url).ok()
+            })
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     impl Managed {
@@ -1174,6 +1216,25 @@ mod unix {
         };
         use std::{fs, io, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
         use ycoding_client::{Endpoint, Error};
+
+        #[test]
+        fn explicit_loopback_discovery_requires_a_literal_http_socket() {
+            for origin in ["http://127.0.0.1:42889", "http://[::1]:42889/"] {
+                assert!(super::local_origin(origin), "{origin}");
+            }
+            for origin in [
+                "https://127.0.0.1:42889",
+                "http://localhost:42889",
+                "http://example.test:42889",
+                "http://192.0.2.1:42889",
+                "http://0.0.0.0:42889",
+                "http://127.1:42889",
+                "http://127.0.0.1:42889/a/..",
+                "http://user@127.0.0.1:42889",
+            ] {
+                assert!(!super::local_origin(origin), "{origin}");
+            }
+        }
 
         #[compio::test]
         async fn managed_launcher_starts_on_cold_absence_stale_refusal_and_reconnect() {

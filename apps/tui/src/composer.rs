@@ -539,7 +539,7 @@ pub(crate) fn economics(app: &App, width: usize) -> Vec<Line> {
         ));
     }
     if let Some(summary) = app.usage_summary()
-        && let Some(cost) = summary["cost"].as_f64()
+        && let Some(cost) = crate::usage::session_cost(summary)
     {
         values.push((
             if summary["scope"] == "session" {
@@ -548,7 +548,7 @@ pub(crate) fn economics(app: &App, width: usize) -> Vec<Line> {
                 "Est. cost"
             }
             .to_owned(),
-            crate::rail::money(cost),
+            cost,
         ));
     }
     let width = width.max(1);

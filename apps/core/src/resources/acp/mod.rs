@@ -102,6 +102,7 @@ impl Error {
 
 #[derive(Clone)]
 pub(crate) struct Host {
+    provider: Option<crate::tools::builtin::antigravity::acp::Launch>,
     spawn: Spawn,
     runtime: PathBuf,
     policy: crate::tools::context::policy::LeafPolicy,
@@ -744,13 +745,23 @@ impl Host {
             spawn,
             runtime,
             policy,
+            provider: None,
         }
+    }
+
+    pub(crate) fn with_antigravity(
+        mut self,
+        launch: crate::tools::builtin::antigravity::acp::Launch,
+    ) -> Self {
+        self.provider = Some(launch);
+        self
     }
 
     #[cfg(unix)]
     pub(super) fn for_text_only(&self) -> Self {
         Self {
             spawn: self.spawn.restricted_for_text_only(),
+            provider: self.provider,
             runtime: self.runtime.clone(),
             policy: self.policy.clone(),
         }
@@ -773,6 +784,7 @@ impl Host {
             context,
             &self.spawn.executable,
             &self.spawn.args,
+            self.provider,
         )
     }
 
@@ -781,13 +793,15 @@ impl Host {
         context: &crate::tools::context::Context,
         executable: &std::path::Path,
         args: &[String],
+        provider: Option<crate::tools::builtin::antigravity::acp::Launch>,
     ) -> Result<(), Error> {
         let resource = Self::launch_resource(executable, args);
-        let permission = policy.permissions.evaluate_effective(
+        let permission = policy.permissions.evaluate_launch(
             &context.session_id,
             Some(&context.agent),
             &"shell".into(),
             &resource,
+            provider,
         );
         if !matches!(
             permission,
@@ -827,7 +841,7 @@ impl Host {
             &self.spawn.args,
         )];
         self.policy
-            .assert(context, "shell", resources.clone(), resources.clone(), None)
+            .assert_launch(context, resources.clone(), self.provider)
             .await
             .map_err(|_| Error::Permission)?;
         let reservation = self

@@ -18,6 +18,7 @@ pub struct DirectLeaf {
 }
 
 struct Identity<'a> {
+    provider: Option<crate::tools::builtin::antigravity::acp::Launch>,
     session: &'a session::Id,
     agent: &'a agent::Id,
     holder: &'a LosslessString,
@@ -29,6 +30,7 @@ struct Identity<'a> {
 impl<'a> From<&'a Context> for Identity<'a> {
     fn from(context: &'a Context) -> Self {
         Self {
+            provider: None,
             session: &context.session_id,
             agent: &context.agent,
             holder: context.invocation_id(),
@@ -42,6 +44,7 @@ impl<'a> From<&'a Context> for Identity<'a> {
 impl<'a> From<&'a DirectLeaf> for Identity<'a> {
     fn from(context: &'a DirectLeaf) -> Self {
         Self {
+            provider: None,
             session: &context.session_id,
             agent: &context.agent,
             holder: &context.invocation_id,
@@ -107,6 +110,21 @@ impl LeafPolicy {
         .await
     }
 
+    pub(crate) async fn assert_launch(
+        &self,
+        context: &Context,
+        resources: Vec<LosslessString>,
+        provider: Option<crate::tools::builtin::antigravity::acp::Launch>,
+    ) -> Result<(), Failure> {
+        let identity = Identity {
+            provider,
+            ..context.into()
+        };
+        self.permission(identity, "shell", resources.clone(), resources, None, true)
+            .await?
+            .map_err(|error| Failure::message(format!("Permission rejected: {error:?}")))
+    }
+
     pub(crate) async fn assert_direct(
         &self,
         context: &DirectLeaf,
@@ -150,7 +168,7 @@ impl LeafPolicy {
             coordination_escalation: None,
         };
         let result = futures_util::select! {
-            result = self.permissions.assert_with_review(request, Some(identity.agent.clone()), consume_review).fuse() => Ok(result),
+            result = self.permissions.assert_with_review(request, Some(identity.agent.clone()), consume_review,identity.provider).fuse() => Ok(result),
             _ = identity.cancellation.cancelled().fuse() => Err(Failure::Cancelled),
         }?;
         if let Some(current) = identity.current

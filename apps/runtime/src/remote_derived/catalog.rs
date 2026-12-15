@@ -97,11 +97,8 @@ pub async fn get(
     }
     let mut available_models = catalog.available(&saved);
     if let Some(linked) = linked.as_ref()
-        && let Ok(mut discovered) = linked.models_for(catalog.antigravity_route())
+        && let Ok(discovered) = linked.models_for_catalog(&catalog)
     {
-        for model in &mut discovered {
-            catalog.cap_model_context_window(model);
-        }
         available_models.extend(discovered);
     }
     let models = connector_models(available_models, &providers);

@@ -212,9 +212,23 @@ impl SavedPermissions {
     }
 }
 
+#[derive(Clone)]
+struct Request {
+    wire: permission::Request,
+    provider: Option<crate::tools::builtin::antigravity::acp::Launch>,
+}
+
+impl std::ops::Deref for Request {
+    type Target = permission::Request;
+
+    fn deref(&self) -> &Self::Target {
+        &self.wire
+    }
+}
+
 struct Pending {
     order: u64,
-    request: permission::Request,
+    request: Request,
     agent: Option<LosslessString>,
     sender: oneshot::Sender<Result<(), Error>>,
     reviewed: bool,
@@ -260,7 +274,7 @@ impl Permissions {
             .unwrap_or_else(|error| error.into_inner());
         let item = pending
             .get(id)
-            .filter(|item| crate::dots::authority::fingerprint(&item.request) == fingerprint)
+            .filter(|item| crate::dots::authority::fingerprint(&item.request.wire) == fingerprint)
             .ok_or(Error::NotFound)?;
         let service = self.clone();
         let request = item.request.clone();
@@ -301,7 +315,7 @@ impl Permissions {
         let item = pending.remove(id).expect("pending request held by lock");
         let result = match &published {
             Err(error) => Err(Error::Publish(error.clone())),
-            Ok(()) if allow => self.recheck(&item.request, item.agent.as_ref()),
+            Ok(()) if allow => self.recheck_request(&item.request, item.agent.as_ref()),
             Ok(()) => Err(Error::Declined),
         };
         let _ = item.sender.send(result);
@@ -785,7 +799,7 @@ impl Permissions {
 
     fn configured(
         &self,
-        request: &permission::Request,
+        request: &Request,
         agent: Option<&LosslessString>,
     ) -> Result<SessionAuthority, Error> {
         if self
@@ -797,17 +811,33 @@ impl Permissions {
             return Err(Error::Declined);
         }
         let mut authority = self.0.authority.session(&request.session_id, agent)?;
-        authority.configured.extend(self.coordinator_rules(
-            &request.session_id,
-            &request.action,
-            &request.resources,
-        )?);
+        if request.provider.is_none() {
+            authority.configured.extend(self.coordinator_rules(
+                &request.session_id,
+                &request.action,
+                &request.resources,
+            )?);
+        }
         Ok(authority)
     }
 
     pub(super) fn recheck(
         &self,
         request: &permission::Request,
+        agent: Option<&LosslessString>,
+    ) -> Result<(), Error> {
+        self.recheck_request(
+            &Request {
+                wire: request.clone(),
+                provider: None,
+            },
+            agent,
+        )
+    }
+
+    fn recheck_request(
+        &self,
+        request: &Request,
         agent: Option<&LosslessString>,
     ) -> Result<(), Error> {
         let authority = self.configured(request, agent)?;
@@ -842,7 +872,10 @@ impl Permissions {
         )
     }
 
-    fn coordinator_denied(&self, request: &permission::Request) -> Result<bool, Error> {
+    fn coordinator_denied(&self, request: &Request) -> Result<bool, Error> {
+        if request.provider.is_some() {
+            return Ok(false);
+        }
         Ok(decision(
             &request.action,
             &request.resources,
@@ -976,11 +1009,24 @@ impl Permissions {
         action: &LosslessString,
         resource: &LosslessString,
     ) -> Result<Effect, Error> {
+        self.evaluate_launch(session, agent, action, resource, None)
+    }
+
+    pub(crate) fn evaluate_launch(
+        &self,
+        session: &SessionId,
+        agent: Option<&LosslessString>,
+        action: &LosslessString,
+        resource: &LosslessString,
+        provider: Option<crate::tools::builtin::antigravity::acp::Launch>,
+    ) -> Result<Effect, Error> {
         let authority = self.0.authority.session(session, agent)?;
-        let coordinator =
-            self.coordinator_rules(session, action, std::slice::from_ref(resource))?;
-        if decision(action, std::slice::from_ref(resource), &coordinator, &[]) == Effect::Deny {
-            return Ok(Effect::Deny);
+        if provider.is_none() {
+            let coordinator =
+                self.coordinator_rules(session, action, std::slice::from_ref(resource))?;
+            if decision(action, std::slice::from_ref(resource), &coordinator, &[]) == Effect::Deny {
+                return Ok(Effect::Deny);
+            }
         }
         if decision(
             action,
@@ -1004,14 +1050,23 @@ impl Permissions {
         request: permission::Request,
         agent: Option<LosslessString>,
     ) -> Result<Admission, Error> {
-        self.admit(request, agent, true, false, true)
-            .now_or_never()
-            .expect("blocking admission settles its store writes without suspending")
+        self.admit(
+            Request {
+                wire: request,
+                provider: None,
+            },
+            agent,
+            true,
+            false,
+            true,
+        )
+        .now_or_never()
+        .expect("blocking admission settles its store writes without suspending")
     }
 
     fn rule_effect(
         &self,
-        request: &permission::Request,
+        request: &Request,
         authority: &SessionAuthority,
     ) -> Result<Effect, Error> {
         if self.coordinator_denied(request)? {
@@ -1038,18 +1093,17 @@ impl Permissions {
     /// `ask` entry; async callers pass `false` and never block a compio worker.
     async fn admit(
         &self,
-        request: permission::Request,
+        request: Request,
         agent: Option<LosslessString>,
         consume_review: bool,
         deferred: bool,
         blocking: bool,
     ) -> Result<Admission, Error> {
-        let rules =
-            |service: &Self, request: &permission::Request, agent: Option<&LosslessString>| {
-                let authority = service.configured(request, agent)?;
-                let effect = service.rule_effect(request, &authority)?;
-                Ok::<_, Error>((authority, effect))
-            };
+        let rules = |service: &Self, request: &Request, agent: Option<&LosslessString>| {
+            let authority = service.configured(request, agent)?;
+            let effect = service.rule_effect(request, &authority)?;
+            Ok::<_, Error>((authority, effect))
+        };
         let (authority, effect) = if blocking {
             rules(self, &request, agent.as_ref())?
         } else {
@@ -1263,7 +1317,7 @@ impl Permissions {
                                 let _ = service.append_assessed_event(event).await;
                             }
                             let mut escalated_req = req;
-                            escalated_req.escalation = Some(escalation);
+                            escalated_req.wire.escalation = Some(escalation);
                             if fresh_authority.autonomy.deferred
                                 && let Some((reviews, workdir)) = service.0.reviews.get().cloned()
                             {
@@ -1341,7 +1395,7 @@ impl Permissions {
                 blocking,
             )
             .await?;
-            request.escalation = Some(escalation);
+            request.wire.escalation = Some(escalation);
             reviewed = true;
         }
         if effect == Effect::Ask
@@ -1409,7 +1463,7 @@ impl Permissions {
         request: permission::Request,
         agent: Option<LosslessString>,
     ) -> Result<(), Error> {
-        self.assert_with_review(request, agent, true).await
+        self.assert_with_review(request, agent, true, None).await
     }
 
     pub async fn assert_deferred(
@@ -1417,7 +1471,16 @@ impl Permissions {
         request: permission::Request,
         agent: Option<LosslessString>,
     ) -> Result<(), Error> {
-        self.assert_inner(request, agent, true, true).await
+        self.assert_inner(
+            Request {
+                wire: request,
+                provider: None,
+            },
+            agent,
+            true,
+            true,
+        )
+        .await
     }
 
     pub(crate) async fn assert_with_review(
@@ -1425,14 +1488,23 @@ impl Permissions {
         request: permission::Request,
         agent: Option<LosslessString>,
         consume_review: bool,
+        provider: Option<crate::tools::builtin::antigravity::acp::Launch>,
     ) -> Result<(), Error> {
-        self.assert_inner(request, agent, consume_review, false)
-            .await
+        self.assert_inner(
+            Request {
+                wire: request,
+                provider,
+            },
+            agent,
+            consume_review,
+            false,
+        )
+        .await
     }
 
     async fn assert_inner(
         &self,
-        request: permission::Request,
+        request: Request,
         agent: Option<LosslessString>,
         consume_review: bool,
         deferred: bool,
@@ -1474,7 +1546,7 @@ impl Permissions {
                 .await
                 .map_err(|_| Error::Declined)??;
         }
-        self.off_reactor(move |service| service.recheck(&request, agent.as_ref()))
+        self.off_reactor(move |service| service.recheck_request(&request, agent.as_ref()))
             .await?
     }
 
@@ -1607,7 +1679,7 @@ impl Permissions {
         let item = pending.get(id).ok_or(Error::NotFound)?;
         let reject = reply.0.as_str() == Some("reject");
         if !reject {
-            self.recheck(&item.request, item.agent.as_ref())?;
+            self.recheck_request(&item.request, item.agent.as_ref())?;
         }
         let session_id = item.request.session_id.clone();
         state::emit::<permission::Replied>(
@@ -1644,7 +1716,7 @@ impl Permissions {
                 .filter(|message| !message.is_empty())
                 .map_or(Error::Declined, Error::Corrected))
         } else {
-            self.recheck(&item.request, item.agent.as_ref())
+            self.recheck_request(&item.request, item.agent.as_ref())
         };
         let _ = item.sender.send(result);
         let ids = pending
@@ -1676,7 +1748,7 @@ impl Permissions {
             let result = if reject {
                 Err(Error::Declined)
             } else {
-                self.recheck(&item.request, item.agent.as_ref())
+                self.recheck_request(&item.request, item.agent.as_ref())
             };
             let _ = item.sender.send(result);
         }
@@ -1759,7 +1831,7 @@ impl Permissions {
             .map(|item| Snapshot {
                 order: item.order,
                 fingerprint: self.fingerprint_of(&item.request),
-                request: item.request.clone(),
+                request: item.request.wire.clone(),
             })
     }
     pub fn snapshots(
@@ -1784,7 +1856,7 @@ impl Permissions {
             .map(|item| Snapshot {
                 order: item.order,
                 fingerprint: self.fingerprint_of(&item.request),
-                request: item.request.clone(),
+                request: item.request.wire.clone(),
             })
             .collect::<Vec<_>>();
         snapshots.sort_by_key(|snapshot| snapshot.order);
@@ -1827,7 +1899,7 @@ impl Permissions {
             Err(Error::Authority(state::Error::NotFound(_))) => return Ok(stale),
             Err(error) => return Err(coordination_error(error)),
         };
-        if !(input.gate.validate)(request.clone()).await {
+        if !(input.gate.validate)(request.wire.clone()).await {
             return Ok(Reconsidered::escalated(fingerprint, "delegation-invalid"));
         }
         if input.decision == Some(Decision::Decline) {
@@ -2019,7 +2091,7 @@ impl Permissions {
             let item = pending.remove(id).expect("pending request held by lock");
             let result = match error {
                 Some(error) => Err(error),
-                None => service.recheck(&item.request, item.agent.as_ref()),
+                None => service.recheck_request(&item.request, item.agent.as_ref()),
             };
             let _ = item.sender.send(result);
             Ok(Reconsidered::settled(fingerprint, outcome, via))
@@ -2066,7 +2138,7 @@ impl Permissions {
             return Ok(Escalated::appended(appended));
         };
         let value = value.clone();
-        item.request.coordination_escalation = Some(value.clone());
+        item.request.wire.coordination_escalation = Some(value.clone());
         let request = item.request.clone();
         state::emit::<ycoding_schema::coordination::event::RequestEscalated>(
             &self.0.publish,
@@ -2126,7 +2198,7 @@ impl Permissions {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .values()
-            .map(|item| (item.order, item.request.clone()))
+            .map(|item| (item.order, item.request.wire.clone()))
             .collect::<Vec<_>>();
         pending.sort_by_key(|(order, _)| *order);
         pending
@@ -2143,7 +2215,7 @@ impl Permissions {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get(id)
-            .map(|item| item.request.clone())
+            .map(|item| item.request.wire.clone())
     }
     pub fn cancel(&self, id: &permission::Id) {
         let item = self

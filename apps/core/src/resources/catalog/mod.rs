@@ -33,6 +33,7 @@ pub struct Catalog {
     pub providers: Vec<ProviderRecord>,
     default: Option<model::Ref>,
     upstream: BTreeSet<provider::Id>,
+    configured_models: BTreeSet<(provider::Id, model::Id)>,
     compatible_endpoints: BTreeSet<provider::Id>,
     accounts: Vec<Account>,
     contextual: BTreeSet<provider::Id>,
@@ -237,6 +238,72 @@ impl Catalog {
     pub fn uses_antigravity_acp(&self, selection: &model::Ref) -> bool {
         self.antigravity_route == crate::tools::builtin::antigravity::Route::Acp
             && crate::tools::builtin::antigravity::selected_for(selection, self.antigravity_route)
+    }
+    fn custom_accounting_model(&self, model: &model::Info) -> bool {
+        self.compatible_endpoints.contains(&model.provider_id)
+            && self
+                .configured_models
+                .contains(&(model.provider_id.clone(), model.id.clone()))
+    }
+    pub(crate) fn accounting_costs(
+        &self,
+        provider_id: &provider::Id,
+        id: &model::Id,
+        model: Option<&model::Info>,
+        profile: Option<&model::ProfileName>,
+        saved: &[credential::Info],
+    ) -> (Vec<model::Cost>, Vec<model::Cost>) {
+        let mut rates = model.map(|info| info.cost.clone()).unwrap_or_default();
+        if rates.is_empty()
+            && let Some(alias) = model
+            && alias.model_id != alias.id
+            && let Some(master) = self.get(provider_id, &alias.model_id, profile, saved)
+        {
+            rates = master.cost;
+        }
+        let router_id = if provider_id.0.as_str() == Some("openrouter") {
+            id.clone()
+        } else {
+            LosslessString::from_utf16(
+                provider_id
+                    .0
+                    .code_units()
+                    .chain(std::iter::once('/' as u16))
+                    .chain(id.code_units())
+                    .collect(),
+            )
+        };
+        let router = self
+            .get(&provider::Id("openrouter".into()), &router_id, None, saved)
+            .map(|model| model.cost)
+            .unwrap_or_default();
+        if rates.iter().all(|rate| rate.tier.is_some())
+            && model.is_some_and(|info| self.custom_accounting_model(info))
+        {
+            let first = rates
+                .iter()
+                .filter_map(|rate| rate.tier.as_ref().map(|tier| tier.size.get()))
+                .min();
+            rates.extend(router.into_iter().filter(|rate| {
+                rate.tier
+                    .as_ref()
+                    .is_none_or(|tier| first.is_none_or(|size| tier.size.get() < size))
+            }));
+            if rates.iter().all(|rate| rate.tier.is_some()) {
+                let zero = ycoding_schema::money::UsdPerMillionTokens::zero();
+                rates.push(model::Cost {
+                    tier: None,
+                    input: zero,
+                    output: zero,
+                    cache: model::CacheCost {
+                        read: zero,
+                        write: zero,
+                    },
+                });
+            }
+            return (rates, Vec::new());
+        }
+        (rates, router)
     }
     pub fn antigravity_cost(&self, id: &model::Id) -> Vec<model::Cost> {
         let priced = |provider: &str| {
@@ -671,13 +738,26 @@ impl Catalog {
         {
             return None;
         }
-        Some(if account_models.is_some() {
+        let mut resolved = if account_models.is_some() {
             selected.clone()
         } else {
             provider
                 .map(|p| project(selected, p))
                 .unwrap_or_else(|| selected.clone())
-        })
+        };
+        if resolved.cost.iter().all(|rate| rate.tier.is_some())
+            && self.custom_accounting_model(&resolved)
+        {
+            let (rates, _) = self.accounting_costs(
+                &resolved.provider_id,
+                &resolved.id,
+                Some(&resolved),
+                None,
+                credential.map(std::slice::from_ref).unwrap_or_default(),
+            );
+            resolved.cost = rates;
+        }
+        Some(resolved)
     }
     pub fn all(&self, saved: &[credential::Info]) -> Vec<model::Info> {
         let mut models = self
@@ -959,6 +1039,9 @@ impl Catalog {
                 if let Some(JsonValue::Object(models)) = field(item, "models") {
                     for (id, config) in models.iter() {
                         if !record.models.iter().any(|m| &m.id == id) {
+                            configured
+                                .configured_models
+                                .insert((provider_id.clone(), id.clone()));
                             record
                                 .models
                                 .push(empty_model(provider_id.clone(), id.clone())?);

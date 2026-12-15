@@ -8,7 +8,7 @@ use crate::{
         runner::{AntigravityHost, AntigravityHostError, antigravity_launch_context, messages},
         store,
     },
-    tools::{builtin::antigravity, policy::permissions::Permissions},
+    tools::{builtin::antigravity, context::Context, policy::permissions::Permissions},
 };
 use std::sync::Arc;
 use ycoding_schema::coordination::SubagentRequestBlockedReason as Reason;
@@ -71,7 +71,10 @@ impl Preflight {
             compaction,
             attachments,
         );
-        switch.antigravity = self.antigravity.clone();
+        switch.antigravity = self
+            .antigravity
+            .clone()
+            .map(|host| (host, self.agents.clone()));
         switch
     }
 
@@ -136,7 +139,7 @@ impl Preflight {
             if selection.provider_id.0.as_str() == Some("agy") {
                 return Err(invalid(antigravity::Error::ReselectionRequired.to_string()));
             }
-            if !catalog.provider_policy_allows(&selection.provider_id) {
+            if !antigravity::antigravity_allowed(&catalog, &selection) {
                 return Err(invalid(antigravity::Error::ModelUnavailable.to_string()));
             }
             let source = self
@@ -303,6 +306,15 @@ fn unroutable(error: Error) -> Error {
     }
 }
 
+fn host_unavailable(cause: AntigravityHostError) -> Error {
+    match cause {
+        AntigravityHostError::Antigravity(cause) => Error::ModelResolution(cause.to_string()),
+        AntigravityHostError::Cancelled => {
+            Error::Authorization("Antigravity provider launch was cancelled".into())
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ModelSwitch {
     sessions: store::Service,
@@ -310,7 +322,7 @@ pub struct ModelSwitch {
     credentials: credential::Service,
     compaction: compaction_policy::Resolved,
     attachments: Arc<attachment_store::Store>,
-    antigravity: Option<Arc<AntigravityHost>>,
+    antigravity: Option<(Arc<AntigravityHost>, DomainState<agent::Service>)>,
 }
 
 pub struct ResolvedSwitch {
@@ -341,53 +353,97 @@ impl ModelSwitch {
         self.models.catalog().uses_antigravity_cli(target)
     }
 
-    pub(super) async fn resolve_antigravity(
+    pub(crate) async fn resolve_for_session(
         &self,
-        child: &session::Info,
+        session: &session::Info,
         target: &ycoding_schema::model::Ref,
         prior: Option<&ResolvedSwitch>,
     ) -> Result<ResolvedSwitch, Error> {
+        if self.uses_antigravity_cli(target) {
+            self.resolve_antigravity(session, target, prior).await
+        } else {
+            self.resolve(target, prior.and_then(|resolved| resolved.binding.as_ref()))
+        }
+    }
+
+    async fn antigravity_catalog(
+        &self,
+        session: &session::Info,
+        target: &ycoding_schema::model::Ref,
+    ) -> Result<
+        (
+            &Arc<AntigravityHost>,
+            Arc<antigravity::LinkedCatalog>,
+            Context,
+        ),
+        Error,
+    > {
         if target.provider_id.0.as_str() == Some("agy") {
             return Err(Error::ModelResolution(
                 antigravity::Error::ReselectionRequired.to_string(),
             ));
         }
         let catalog = self.models.catalog();
-        if !catalog.uses_antigravity_cli(target)
-            || !catalog.provider_policy_allows(&target.provider_id)
-        {
+        if !antigravity::antigravity_allowed(&catalog, target) {
             return Err(Error::ModelResolution(
                 antigravity::Error::ModelUnavailable.to_string(),
             ));
         }
-        let unavailable = |cause: antigravity::Error| Error::ModelResolution(cause.to_string());
-        let host_unavailable = |cause: AntigravityHostError| match cause {
-            AntigravityHostError::Antigravity(cause) => unavailable(cause),
-            AntigravityHostError::Cancelled => {
-                Error::Authorization("Antigravity provider launch was cancelled".into())
-            }
-        };
-        let host = self
-            .antigravity
-            .as_ref()
-            .ok_or_else(|| unavailable(antigravity::Error::MissingExecutable))?;
-        let agent = child
-            .agent
-            .as_ref()
-            .ok_or_else(|| Error::Authorization("The child has no selected agent".into()))?;
+        let (host, agents) = self.antigravity.as_ref().ok_or_else(|| {
+            Error::ModelResolution(antigravity::Error::MissingExecutable.to_string())
+        })?;
+        if session.parent_id.is_some() && session.agent.is_none() {
+            return Err(Error::Authorization(
+                "The child has no selected agent".into(),
+            ));
+        }
+        let agents = agents.snapshot();
+        let agent = agents
+            .resolve(session.agent.as_ref())
+            .ok_or_else(|| Error::Authorization("Selected agent is unavailable".into()))?;
         let message = session_message::Id::from_event(
             &crate::session::projector::random_event_id()
                 .map_err(|cause| Error::ModelResolution(cause.to_string()))?,
         );
-        let context = antigravity_launch_context(&child.id, agent, message);
+        let context = antigravity_launch_context(&session.id, &agent.id, message);
         let linked = host
             .selection(target, &context)
             .await
             .map_err(host_unavailable)?;
-        let choice = linked.resolve(target).map_err(unavailable)?;
+        if !antigravity::antigravity_allowed(&self.models.catalog(), target) {
+            return Err(Error::ModelResolution(
+                antigravity::Error::ModelUnavailable.to_string(),
+            ));
+        }
+        Ok((host, linked, context))
+    }
+
+    pub async fn validate_antigravity(
+        &self,
+        session: &session::Info,
+        target: &ycoding_schema::model::Ref,
+    ) -> Result<(), Error> {
+        let (_, linked, _) = self.antigravity_catalog(session, target).await?;
+        linked
+            .resolve(target)
+            .map(drop)
+            .map_err(|cause| Error::ModelResolution(cause.to_string()))
+    }
+
+    pub(super) async fn resolve_antigravity(
+        &self,
+        session: &session::Info,
+        target: &ycoding_schema::model::Ref,
+        prior: Option<&ResolvedSwitch>,
+    ) -> Result<ResolvedSwitch, Error> {
+        let (host, linked, context) = self.antigravity_catalog(session, target).await?;
+        let choice = linked
+            .resolve(target)
+            .map_err(|cause| Error::ModelResolution(cause.to_string()))?;
         let digest = sha256(&canonical_json(
             &ObjectEncoder::new()
                 .field("selection", target)
+                .field("agent", &context.agent)
                 .field("cliSlug", choice.slug)
                 .finish(),
         ))

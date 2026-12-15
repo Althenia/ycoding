@@ -679,6 +679,15 @@ pub fn usage_scope(scope: &provider_request::Scope) -> Option<i32> {
     }
 }
 
+pub(crate) fn wire_coverage(
+    coverage: &provider_request::CostCoverage,
+) -> v5::ProviderRequestCostCoverage {
+    v5::ProviderRequestCostCoverage {
+        priced_requests: coverage.priced_requests.get() as u64,
+        unpriced_requests: coverage.unpriced_requests.get() as u64,
+    }
+}
+
 pub fn provider_summary(
     summary: &provider_request::Summary,
 ) -> Result<v5::ProviderRequestSummary, DecodeError> {
@@ -740,6 +749,7 @@ pub fn provider_summary(
         fallback: count(summary.fallback),
         cache_read_reported: summary.cache_read_reported,
         cost: summary.cost.map(|cost| cost.get()),
+        cost_coverage: summary.cost_coverage.as_ref().map(wire_coverage),
         models,
         tokens: tokens(&summary.tokens.encode())?,
         latest_invalidation: summary
@@ -1023,6 +1033,32 @@ mod tests {
         assert_eq!(timing.estimated_tokens, Some(12));
         assert_eq!(timing.estimated_generation_duration_ns, Some(2_000_000_000));
         assert!(timing.generated_tokens.is_none());
+    }
+
+    #[test]
+    fn usage_summary_wire_preserves_partial_cost_within_one_model() {
+        use prost::Message;
+        use ycoding_core::ycoding_schema::{DomainDecode, parse_json, provider_request};
+        use ycoding_protocol::v5::ProviderRequestSummary;
+
+        let tokens = r#"{"input":2,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}"#;
+        let read = |coverage: &str| {
+            let input = format!(
+                r#"{{"logical":2,"physical":2,"helpers":0,"continued":0,"fallback":0,"tokens":{tokens},"cost":1.25,"models":[{{"model":{{"providerID":"p","id":"m"}},"requests":2,"tokens":{tokens},"cost":1.25,"costProvenance":"recorded"}}]{coverage}}}"#
+            );
+            let summary = provider_request::Summary::decode(&parse_json(&input).unwrap()).unwrap();
+            let bytes = super::provider_summary(&summary).unwrap().encode_to_vec();
+            ProviderRequestSummary::decode(bytes.as_slice()).unwrap()
+        };
+        let partial = read(r#", "costCoverage":{"pricedRequests":1,"unpricedRequests":1}"#);
+        assert_eq!(partial.cost, Some(1.25));
+        assert_eq!(partial.models.unwrap().items[0].cost, Some(1.25));
+        let coverage = partial.cost_coverage.unwrap();
+        assert_eq!(
+            (coverage.priced_requests, coverage.unpriced_requests),
+            (1, 1)
+        );
+        assert!(read("").cost_coverage.is_none());
     }
 
     #[test]

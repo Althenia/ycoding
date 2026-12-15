@@ -1,14 +1,10 @@
 use super::{Local, Resolution, Unresolved, error};
 use crate::{
     resources::{catalog, model},
-    session::{
-        autonomy::{self, ExecutionMode},
-        run_coordinator::Error,
-    },
+    session::{autonomy, run_coordinator::Error},
     tools::{
         builtin::antigravity,
         context::{Context, policy::LeafPolicy},
-        policy::Effect,
     },
 };
 use std::{path::PathBuf, sync::Arc};
@@ -53,9 +49,7 @@ impl Local {
             return Err(model_error(antigravity::Error::ReselectionRequired));
         }
         let catalog = self.0.services.models.catalog();
-        if !catalog.uses_antigravity_cli(selection)
-            || !catalog.provider_policy_allows(&selection.provider_id)
-        {
+        if !antigravity::antigravity_allowed(&catalog, selection) {
             return Err(model_error(antigravity::Error::ModelUnavailable));
         }
         let source = self
@@ -106,9 +100,7 @@ impl Local {
             return Err(model_error(antigravity::Error::ReselectionRequired));
         }
         let catalog = self.0.services.models.catalog();
-        if !catalog.uses_antigravity_cli(selection)
-            || !catalog.provider_policy_allows(&selection.provider_id)
-        {
+        if !antigravity::antigravity_allowed(&catalog, selection) {
             return Err(model_error(antigravity::Error::ModelUnavailable));
         }
         let host = self
@@ -145,9 +137,7 @@ impl Local {
         }
         let catalog = self.0.services.models.catalog();
         let route = catalog.antigravity_route();
-        if !catalog.uses_antigravity_cli(selection)
-            || !catalog.provider_policy_allows(&selection.provider_id)
-        {
+        if !antigravity::antigravity_allowed(&catalog, selection) {
             return Err(resolve_error(antigravity::Error::ModelUnavailable));
         }
         let host = self
@@ -254,21 +244,9 @@ impl AntigravityHost {
         executable: &std::path::Path,
         context: &Context,
     ) -> Result<(), antigravity::Error> {
-        let mode = self
-            .autonomy
-            .execution(&context.session_id)
+        self.autonomy
+            .effective(&context.session_id)
             .map_err(|_| antigravity::Error::AcpPermission)?;
-        if mode == ExecutionMode::Sandboxed {
-            let effect = self.policy.permissions.evaluate_effective(
-                &context.session_id,
-                Some(&context.agent),
-                &"sandbox_escalation".into(),
-                &executable.display().to_string().into(),
-            );
-            if !matches!(effect, Ok(Effect::Allow | Effect::Ask)) {
-                return Err(antigravity::Error::AcpPermission);
-            }
-        }
         antigravity::acp::check_launch(&self.policy, context, executable)
     }
 

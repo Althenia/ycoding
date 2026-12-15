@@ -237,7 +237,7 @@ fn write_rows(store: &ycoding_store::Client, rows: Vec<Request>) {
                             prompt_cache_key: LosslessString::from_utf16(
                                 row.prompt_cache_key.code_units().take(8).collect(),
                             ),
-                            usage_reported: Some(1),
+                            usage_reported: row.usage_reported,
                             cache_read_reported: row.cache_read_reported,
                             tokens: row.tokens.clone(),
                             cost: row.cost,
@@ -1500,6 +1500,427 @@ fn unpriced(store: &ReportStore) {
 }
 
 #[test]
+fn pricing_missing_usage_only_has_zero_subtotal_without_claiming_a_price() {
+    let (store, service) = setup();
+    let mut row = Spec::new("ses_one", "prq_missing_usage", 1).row();
+    row.cost = None;
+    row.usage_reported = Some(0);
+    store.price(Some(Arc::new(|_| Ok(Some(catalog(2.0))))));
+    insert_rows(&store, vec![row]);
+    let summary = service.usage(&id("ses_one"), None).unwrap().encode();
+    assert_eq!(number(&summary, "costCoverage.pricedRequests"), 0.0);
+    assert_eq!(number(&summary, "costCoverage.unpricedRequests"), 1.0);
+    assert!(!has(&summary, "models.0.costProvenance"));
+    assert!(!has(&summary, "models.0.cost"));
+    assert_eq!(number(&summary, "cost"), 0.0);
+}
+
+#[test]
+fn pricing_live_custom_uses_exact_rates_before_intentional_zero() {
+    use ycoding_core::{
+        resources::{catalog::Catalog, model::Resolver},
+        session::usage,
+    };
+    let mut catalog = Catalog::new(vec![]);
+    catalog.configure(&[json(r#"{"providers":{
+        "private":{"package":"aisdk:@ai-sdk/openai-compatible","settings":{"baseURL":"http://127.0.0.1:1/v1"},"models":{
+            "local":{},"priced":{"cost":{"input":4,"output":8}},"alias":{"modelID":"priced"},"routed":{}
+        }},
+        "openrouter":{"models":{"private/routed":{"cost":{"input":6,"output":10}}}}
+    }}"#)]).unwrap();
+    let resolver = Resolver::new(catalog);
+    let cost = |name: &str, output_tokens| {
+        let selection = model::Ref {
+            provider_id: provider::Id("private".into()),
+            id: name.into(),
+            profile: None,
+            variant: None,
+        };
+        let info = resolver.resolve(&selection, &[], None).unwrap().info;
+        let report = ycoding_ai::llm::Usage {
+            non_cached_input_tokens: Some(100_000.0),
+            output_tokens,
+            ..Default::default()
+        };
+        usage::estimated_cost_from_llm(
+            &info.cost,
+            &report,
+            &usage::tokens(Some(&report)),
+            "compatible",
+            None,
+        )
+    };
+    assert_eq!(cost("priced", Some(0.0)), Some(0.4));
+    assert_eq!(cost("local", None), None);
+    assert_eq!(cost("local", Some(0.0)), Some(0.0));
+    assert_eq!(cost("alias", Some(0.0)), Some(0.4));
+    assert_eq!(cost("routed", Some(0.0)), Some(0.6));
+}
+
+#[test]
+fn pricing_custom_without_an_applicable_tier_only_defaults_below_threshold() {
+    use ycoding_core::{
+        resources::{catalog::Catalog, model::Resolver},
+        session::usage,
+    };
+    let mut catalog = Catalog::new(vec![]);
+    catalog.configure(&[json(r#"{"providers":{"private":{
+        "package":"aisdk:@ai-sdk/openai-compatible","settings":{"baseURL":"http://127.0.0.1:1/v1"},
+        "models":{"tiered":{"cost":[{"tier":{"type":"context","size":100000},"input":4,"output":8}]}}
+    }}}"#)]).unwrap();
+    let resolver = Resolver::new(catalog);
+    let selection = model::Ref {
+        provider_id: provider::Id("private".into()),
+        id: "tiered".into(),
+        variant: None,
+        profile: None,
+    };
+    let rates = resolver.resolve(&selection, &[], None).unwrap().info.cost;
+    let price = |input| {
+        let report = ycoding_ai::llm::Usage {
+            non_cached_input_tokens: Some(input),
+            output_tokens: Some(0.0),
+            ..Default::default()
+        };
+        usage::estimated_cost_from_llm(
+            &rates,
+            &report,
+            &usage::tokens(Some(&report)),
+            "compatible",
+            None,
+        )
+    };
+    assert_eq!(price(200_000.0), Some(0.8));
+    assert_eq!(price(100_000.0), Some(0.0));
+    let reference = PricingRef {
+        directory: "/project".into(),
+        workspace_id: None,
+        provider: "private".into(),
+        model: "tiered".into(),
+        profile: None,
+    };
+    assert_eq!(
+        reference
+            .resolve(&resolver.catalog(), &[])
+            .unwrap()
+            .provider,
+        rates
+    );
+}
+
+#[test]
+fn pricing_alias_cycles_and_openrouter_self_lookup_leave_catalog_rates_untouched() {
+    use ycoding_core::resources::{catalog::Catalog, model::Resolver};
+    let mut catalog = Catalog::new(vec![]);
+    catalog.configure(&[json(r#"{"providers":{
+        "private":{"package":"aisdk:@ai-sdk/openai-compatible","settings":{"baseURL":"http://127.0.0.1:1/v1"},"models":{
+            "a":{"modelID":"b"},"b":{"modelID":"a"}
+        }},
+        "openrouter":{"models":{"private/a":{},"self":{"modelID":"self"}}}
+    }}"#)]).unwrap();
+    let before = catalog.all(&[]);
+    let resolver = Resolver::new(catalog);
+    let catalog = resolver.catalog();
+    let reference = |provider: &str, model: &str| PricingRef {
+        directory: "/project".into(),
+        workspace_id: None,
+        provider: provider.into(),
+        model: model.into(),
+        profile: None,
+    };
+    assert!(
+        reference("openrouter", "self")
+            .resolve(&catalog, &[])
+            .is_none()
+    );
+    for name in ["a", "b"] {
+        let selection = model::Ref {
+            provider_id: provider::Id("private".into()),
+            id: name.into(),
+            variant: None,
+            profile: None,
+        };
+        let rates = resolver.resolve(&selection, &[], None).unwrap().info.cost;
+        assert_eq!(rates.len(), 1);
+        assert_eq!(rates[0].input.get(), 0.0);
+        assert_eq!(
+            reference("private", name)
+                .resolve(&catalog, &[])
+                .unwrap()
+                .provider,
+            rates
+        );
+        assert!(
+            catalog
+                .get(&selection.provider_id, &selection.id, None, &[])
+                .unwrap()
+                .cost
+                .is_empty()
+        );
+    }
+    assert_eq!(catalog.all(&[]), before);
+}
+
+#[test]
+fn pricing_historical_antigravity_survives_a_route_switch_without_prefix_matching() {
+    let mut catalog = ycoding_core::resources::catalog::Catalog::new(vec![]);
+    catalog
+        .configure(&[json(
+            r#"{"providers":{"antigravity":{"route":"oauth"},"google":{"models":{
+        "gemini-4-neon":{"cost":{"input":3,"output":15}}
+    }}}}"#,
+        )])
+        .unwrap();
+    let price = |provider: &str, model: &str| {
+        PricingRef {
+            directory: "/project".into(),
+            workspace_id: None,
+            provider: provider.into(),
+            model: model.into(),
+            profile: None,
+        }
+        .resolve(&catalog, &[])
+    };
+    for provider in ["antigravity", "agy"] {
+        assert!(price(provider, "gemini-4-neon-unknown").is_none());
+        assert_eq!(
+            price(provider, "gemini-4-neon").unwrap().provider[0]
+                .input
+                .get(),
+            3.0
+        );
+    }
+}
+
+#[test]
+fn historical_antigravity_summary_reprices_reported_usage_once_and_keeps_unknowns_unpriced() {
+    let (store, service) = setup();
+    let session = id("ses_one");
+    let summary = || service.usage(&session, None).unwrap().encode();
+    let row = |number, model: &str, cost, reported| {
+        let mut request = Spec::new("ses_one", &format!("prq_acp_{number}"), number).row();
+        request.model = Document::from_domain(&model::Ref {
+            provider_id: provider::Id("antigravity".into()),
+            id: model.into(),
+            variant: Some("high".into()),
+            profile: None,
+        })
+        .unwrap();
+        request.route_id = "antigravity-acp".into();
+        request.cost = cost;
+        request.usage_reported = reported;
+        request.tokens = Document::new(json(
+            r#"{"input":300000,"output":20000,"reasoning":10000,"cache":{"read":50000,"write":0}}"#,
+        ))
+        .unwrap();
+        request
+    };
+    let coverage = |summary: &JsonValue, priced, unpriced| {
+        assert_eq!(number(summary, "costCoverage.pricedRequests"), priced);
+        assert_eq!(number(summary, "costCoverage.unpricedRequests"), unpriced);
+    };
+    let empty = summary();
+    coverage(&empty, 0.0, 0.0);
+    assert!(!has(&empty, "cost"));
+    insert_rows(
+        &store,
+        vec![
+            row(1, "gemini-4-neon", Some(1.25), Some(1)),
+            row(2, "gemini-4-neon", None, Some(1)),
+        ],
+    );
+    let before = summary();
+    coverage(&before, 1.0, 1.0);
+    assert_eq!(number(&before, "cost"), 1.25);
+    assert_eq!(number(&before, "models.0.requests"), 2.0);
+    let mut catalog = ycoding_core::resources::catalog::Catalog::new(Vec::new());
+    catalog.configure(&[json(r#"{"providers":{"google":{"models":{
+        "gemini-4-neon":{"cost":[{"input":3,"output":15,"cache":{"read":1}},{"tier":{"type":"context","size":200000},"input":9,"output":30}]},
+        "gemini-4-carbon":{"cost":{"input":0,"output":0}}
+    }}}}"#)]).unwrap();
+    store.price(Some(Arc::new(move |reference| {
+        Ok(reference.resolve(&catalog, &[]))
+    })));
+    assert!(matches!(
+        service.usage(&session, None),
+        Err(Error::Domain {
+            kind: "Usage.PreparedUnavailable",
+            ..
+        })
+    ));
+    for pass in 0..2 {
+        if pass == 1 {
+            store.views.invalidate();
+        }
+        store.publish();
+        for current in [summary(), service.usage_all().unwrap().encode()] {
+            coverage(&current, 2.0, 0.0);
+            assert_eq!(number(&current, "cost"), 2.65);
+            assert_eq!(number(&current, "models.0.cost"), 2.65);
+            assert_eq!(
+                string(&current, "models.0.costProvenance"),
+                "current_catalog"
+            );
+            assert_eq!(at(&current, "tokens"), at(&before, "tokens"));
+        }
+    }
+    for (number, recorded) in [(1, Some(1.25)), (2, None)] {
+        let key = ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(
+            &format!("prq_acp_{number}").into(),
+        )]);
+        let snapshot = store.client().snapshot().unwrap();
+        assert_eq!(
+            snapshot.get::<RequestTable>(&key).unwrap().unwrap().cost,
+            recorded
+        );
+        assert_eq!(
+            snapshot
+                .get::<UsageAnalyticsRequestTable>(&key)
+                .unwrap()
+                .unwrap()
+                .cost,
+            recorded
+        );
+    }
+    insert_rows(
+        &store,
+        vec![
+            row(3, "gemini-4-neon", None, Some(0)),
+            row(4, "gemini-4-neon", None, None),
+            row(5, "gemini-4-unknown", None, Some(1)),
+            row(6, "gemini-4-carbon", None, Some(1)),
+            row(7, "gemini-4-neon", Some(0.0), Some(1)),
+        ],
+    );
+    let mixed = summary();
+    coverage(&mixed, 4.0, 3.0);
+    assert_eq!(number(&mixed, "cost"), 2.65);
+    assert_eq!(number(&mixed, "models.1.cost"), 0.0);
+    assert!(!has(&mixed, "models.2.cost"));
+    let report = report(&store, &service, "ses_one", r#"{"group":"model"}"#);
+    coverage(at(&report, "total"), 4.0, 3.0);
+    assert_eq!(number(&report, "total.cost"), 2.65);
+}
+
+#[test]
+fn historical_custom_accounting_zero_requires_an_exact_configured_model_and_reported_usage() {
+    let (store, service) = setup();
+    let mut catalog = ycoding_core::resources::catalog::Catalog::new(
+        ycoding_core::resources::catalog::models_dev::normalize(&json(include_str!(
+            "fixtures/model-catalog/models-dev-priced.json"
+        )))
+        .unwrap(),
+    );
+    catalog.configure(&[json(r#"{"providers":{
+        "acme":{"models":{"priced":{"name":"Configured"},"alias":{"modelID":"priced"}}},
+        "private":{"package":"aisdk:@ai-sdk/openai-compatible","settings":{"baseURL":"http://127.0.0.1:1/v1"},"models":{
+            "local":{},"priced":{"cost":{"input":4,"output":8}},"explicit-zero":{"cost":{"input":0,"output":0}},"routed":{}
+        }},
+        "openrouter":{"models":{"private/routed":{"cost":{"input":6,"output":10}}}}
+    }}"#)]).unwrap();
+    let reference = |provider: &str, model: &str| PricingRef {
+        directory: "/project".into(),
+        workspace_id: None,
+        provider: provider.into(),
+        model: model.into(),
+        profile: None,
+    };
+    for model in ["priced", "alias"] {
+        let master = reference("acme", model).resolve(&catalog, &[]).unwrap();
+        assert_eq!(master.provider[0].input.get(), 2.0);
+    }
+    assert!(
+        reference("acme", "unknown")
+            .resolve(&catalog, &[])
+            .is_none()
+    );
+    let mut invalid_profile = reference("private", "local");
+    invalid_profile.profile = Some("missing".into());
+    assert!(invalid_profile.resolve(&catalog, &[]).is_none());
+    store.price(Some(Arc::new(move |reference| {
+        Ok(reference.resolve(&catalog, &[]))
+    })));
+    let request = |number, model: &'static str| {
+        let mut spec = Spec::new("ses_one", &format!("prq_custom_{number}"), number);
+        spec.provider = "private";
+        spec.model = model;
+        spec.input = 100_000.0;
+        spec.cost = None;
+        spec.row()
+    };
+    insert_rows(
+        &store,
+        vec![request(1, "local"), request(2, "explicit-zero")],
+    );
+    let summary = || service.usage(&id("ses_one"), None).unwrap().encode();
+    let free = summary();
+    assert_eq!(number(&free, "cost"), 0.0);
+    assert_eq!(number(&free, "costCoverage.pricedRequests"), 2.0);
+    assert_eq!(number(&free, "costCoverage.unpricedRequests"), 0.0);
+    for i in 0..2 {
+        assert_eq!(
+            string(&free, &format!("models.{i}.costProvenance")),
+            "current_catalog"
+        );
+    }
+    let mut unreported = request(5, "local");
+    unreported.usage_reported = Some(0);
+    insert_rows(
+        &store,
+        vec![
+            request(3, "priced"),
+            request(4, "routed"),
+            unreported,
+            request(6, "unknown"),
+        ],
+    );
+    let mixed = summary();
+    assert_eq!(number(&mixed, "cost"), 1.0);
+    assert_eq!(number(&mixed, "costCoverage.pricedRequests"), 4.0);
+    assert_eq!(number(&mixed, "costCoverage.unpricedRequests"), 2.0);
+    assert_eq!(number(&mixed, "models.0.cost"), 0.6);
+    assert_eq!(number(&mixed, "models.1.cost"), 0.4);
+    assert!(!has(&mixed, "models.4.cost"));
+}
+
+#[test]
+fn reported_zero_tokens_need_an_applicable_rate_even_on_a_configured_standard_model() {
+    let (store, service) = setup();
+    let mut catalog = ycoding_core::resources::catalog::Catalog::new(Vec::new());
+    catalog
+        .configure(&[json(
+            r#"{"providers":{"openai":{"models":{
+            "known":{"cost":{"input":2,"output":4}},"missing":{}
+        }}}}"#,
+        )])
+        .unwrap();
+    store.price(Some(Arc::new(move |reference| {
+        Ok(reference.resolve(&catalog, &[]))
+    })));
+    let mut known = Spec::new("ses_one", "prq_zero", 1);
+    known.model = "known";
+    known.cost = None;
+    known.input = 0.0;
+    insert(&store, vec![known]);
+    let summary = || service.usage(&id("ses_one"), None).unwrap().encode();
+    let free = summary();
+    assert_eq!(number(&free, "cost"), 0.0);
+    assert_eq!(number(&free, "costCoverage.pricedRequests"), 1.0);
+    assert_eq!(number(&free, "costCoverage.unpricedRequests"), 0.0);
+    let mut missing = Spec::new("ses_one", "prq_missing", 2);
+    missing.model = "missing";
+    missing.cost = None;
+    missing.input = 0.0;
+    insert(&store, vec![missing]);
+    let mixed = summary();
+    assert_eq!(number(&mixed, "cost"), 0.0);
+    assert_eq!(number(&mixed, "costCoverage.pricedRequests"), 1.0);
+    assert_eq!(number(&mixed, "costCoverage.unpricedRequests"), 1.0);
+    assert_eq!(string(&mixed, "models.1.model.id"), "missing");
+    assert!(!has(&mixed, "models.1.cost"));
+}
+
+#[test]
 fn unpriced_requests_are_priced_from_the_catalog_with_current_catalog_provenance() {
     let (store, service) = setup();
     unpriced(&store);
@@ -1569,6 +1990,8 @@ fn without_catalog_pricing_unpriced_requests_report_no_cost() {
     .encode();
     assert_eq!(number(&summary, "logical"), 3.0);
     assert!(!has(&summary, "cost"));
+    assert_eq!(number(&summary, "costCoverage.pricedRequests"), 0.0);
+    assert_eq!(number(&summary, "costCoverage.unpricedRequests"), 3.0);
     assert!(!has(&summary, "models.0.cost"));
     store.price(Some(Arc::new(|_: &PricingRef| Ok(None))));
     store.publish();
@@ -1999,7 +2422,7 @@ fn summaries_rank_models_by_cost_and_keep_the_root_default_to_its_own_requests()
     assert_eq!(
         empty,
         json(
-            r#"{"scope":"session","logical":0,"physical":0,"helpers":0,"continued":0,"fallback":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}"#
+            r#"{"scope":"session","logical":0,"physical":0,"helpers":0,"continued":0,"fallback":0,"costCoverage":{"pricedRequests":0,"unpricedRequests":0},"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}"#
         )
     );
     let backend = {

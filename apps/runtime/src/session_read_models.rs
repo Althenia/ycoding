@@ -353,7 +353,11 @@ pub(crate) fn wire_report(
                     .transpose()
                     .map_err(|_| unrepresentable())?,
                 dimensions: row.dimensions.as_ref().map(wire_dimensions).transpose()?,
-                cost_coverage: row.metrics.cost_coverage.as_ref().map(wire_coverage),
+                cost_coverage: row
+                    .metrics
+                    .cost_coverage
+                    .as_ref()
+                    .map(convert::wire_coverage),
                 usage_reported_requests: row.metrics.usage_reported_requests.map(count),
                 key: convert::wire(&row.key),
                 label: convert::wire(&row.label),
@@ -382,7 +386,7 @@ pub(crate) fn wire_report(
         group: tag(&GROUPS, literal(&report.group.0)?)?,
         rows: v5::ProviderRequestReportRows { items: rows },
         total: v5::ProviderRequestReportMetrics {
-            cost_coverage: total.cost_coverage.as_ref().map(wire_coverage),
+            cost_coverage: total.cost_coverage.as_ref().map(convert::wire_coverage),
             usage_reported_requests: total.usage_reported_requests.map(count),
             logical: count(total.logical),
             physical: count(total.physical),
@@ -404,15 +408,6 @@ pub(crate) fn wire_report(
             .map(|scope| convert::usage_scope(scope).ok_or_else(unrepresentable))
             .transpose()?,
     })
-}
-
-pub(crate) fn wire_coverage(
-    coverage: &provider_request::CostCoverage,
-) -> v5::ProviderRequestCostCoverage {
-    v5::ProviderRequestCostCoverage {
-        priced_requests: count(coverage.priced_requests),
-        unpriced_requests: count(coverage.unpriced_requests),
-    }
 }
 
 fn wire_dimensions(

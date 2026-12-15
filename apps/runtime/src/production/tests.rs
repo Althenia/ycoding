@@ -1242,6 +1242,70 @@ fn configured_catalog_variant_costs_and_explicit_key_override_environment() {
     );
 }
 
+#[test]
+fn historical_antigravity_pricing_uses_the_exact_acp_catalog_without_exposing_oauth() {
+    let f = fixture("{}", "{}");
+    let locations = f.locations();
+    let services = f.services(&locations);
+    let models = &services.production.as_ref().unwrap().models;
+    let mut catalog = (*models.catalog()).clone();
+    catalog
+        .configure(&[parse_json(
+            r#"{"providers":{
+        "google":{"models":{"gemini-4-neon":{"cost":{"input":3,"output":15}}}},
+        "antigravity":{"models":{"gemini-4-carbon":{"cost":{"input":1,"output":2}}}},
+        "openai":{"models":{"gemini-4-hydrogen":{"cost":{"input":77,"output":99}}}}
+    }}"#,
+        )
+        .unwrap()])
+        .unwrap();
+    models.replace(catalog).unwrap();
+    let price = |provider: &str, model: &str| {
+        locations
+            .pricing(&PricingRef {
+                directory: f.directory().to_str().unwrap().into(),
+                workspace_id: None,
+                provider: provider.into(),
+                model: model.into(),
+                profile: None,
+            })
+            .unwrap()
+    };
+    for provider in ["antigravity", "agy"] {
+        let neon = price(provider, "gemini-4-neon").expect("exact Google price");
+        assert!(neon.router.is_empty());
+        assert_eq!(neon.provider[0].input.get(), 3.0);
+        assert_eq!(neon.provider[0].output.get(), 15.0);
+        assert_eq!(
+            price(provider, "gemini-4-carbon").unwrap().provider[0]
+                .input
+                .get(),
+            1.0
+        );
+        assert!(price(provider, "gemini-4-hydrogen").is_none());
+        assert!(price(provider, "gemini-4-neon-other").is_none());
+    }
+    let mut catalog = (*models.catalog()).clone();
+    assert!(
+        catalog
+            .get(
+                &ycoding_schema::provider::Id("antigravity".into()),
+                &"gemini-4-neon".into(),
+                None,
+                &[]
+            )
+            .is_none()
+    );
+    catalog.configure(&[parse_json(r#"{"providers":{"antigravity":{"route":"oauth","models":{"gemini-4-neon":{"cost":{"input":0,"output":0}}}}}}"#).unwrap()]).unwrap();
+    models.replace(catalog).unwrap();
+    assert_eq!(
+        price("antigravity", "gemini-4-neon").unwrap().provider[0]
+            .input
+            .get(),
+        0.0
+    );
+}
+
 #[compio::test]
 async fn credentials_are_shared_profiles_are_strict_and_pricing_stays_unreported_when_unknown() {
     let f = fixture("{}", "{}");

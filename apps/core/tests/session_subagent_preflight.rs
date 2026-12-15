@@ -683,9 +683,14 @@ mod switch {
             }
             Ok(())
         });
+        let ask = permission::Rule {
+            action: "shell".into(),
+            resource: format!("{} --settings *", executable.display()).into(),
+            effect: permission::Effect("ask".into()),
+        };
         let authority = Authority {
             store: f.fixture.store.client(),
-            agents: Arc::new(|id| id.cloned().map(|id| (id, Vec::new()))),
+            agents: Arc::new(move |id| id.cloned().map(|id| (id, vec![ask.clone()]))),
         };
         let permissions = Permissions::new(
             authority.clone(),
@@ -718,12 +723,19 @@ mod switch {
         );
         let target = r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"}"#;
         let preflight = f.fixture.preflight.clone().with_antigravity(host);
+        let selected = request("explore", Some(target), None);
+        let mut disabled = catalog();
+        disabled
+            .configure(&[parse_json(
+                r#"{"providers":{"antigravity":{"models":{"gemini-4-neon":{"disabled":true}}}}}"#,
+            )
+            .unwrap()])
+            .unwrap();
+        f.fixture.resolver.replace(disabled.clone()).unwrap();
+        assert!(preflight.prepare(&parent(), &selected).await.is_err());
+        f.fixture.resolver.replace(catalog()).unwrap();
         assert_eq!(
-            preflight
-                .prepare(&parent(), &request("explore", Some(target), None))
-                .await
-                .unwrap()
-                .model,
+            preflight.prepare(&parent(), &selected).await.unwrap().model,
             model_ref(target)
         );
         assert!(!directory.0.join("launches").exists());
@@ -779,6 +791,15 @@ mod switch {
             "launched\nlaunched\n"
         );
         assert!(!directory.0.join("instructions").exists());
+        let invalid = r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"medium"}"#;
+        assert!(
+            preflight
+                .prepare(&parent(), &request("explore", Some(invalid), None))
+                .await
+                .is_err()
+        );
+        f.fixture.resolver.replace(disabled).unwrap();
+        assert!(preflight.prepare(&parent(), &selected).await.is_err());
     }
 
     #[compio::test]

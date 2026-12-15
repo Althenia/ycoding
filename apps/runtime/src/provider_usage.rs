@@ -339,7 +339,7 @@ fn wire_forecast(data: &usage_forecast::Info) -> Result<v5::UsageForecastInfo, F
                         estimated_usd_per_hour: rate
                             .estimated_usd_per_hour
                             .map(|value| value.get()),
-                        coverage: crate::session_read_models::wire_coverage(&rate.coverage),
+                        coverage: crate::convert::wire_coverage(&rate.coverage),
                     })
                     .collect(),
             }),

@@ -366,6 +366,24 @@ pub(crate) fn selected(selection: &model::Ref) -> bool {
     selected_for(selection, Route::Acp)
 }
 
+pub(crate) fn antigravity_allowed(
+    catalog: &crate::resources::catalog::Catalog,
+    target: &model::Ref,
+) -> bool {
+    catalog.uses_antigravity_cli(target)
+        && catalog.provider_permitted(&target.provider_id)
+        && configured_model_allowed(catalog, &target.id)
+}
+
+fn configured_model_allowed(catalog: &crate::resources::catalog::Catalog, id: &model::Id) -> bool {
+    !catalog
+        .providers
+        .iter()
+        .filter(|record| record.provider.id.0.as_str() == Some(PROVIDER_ID))
+        .flat_map(|record| &record.models)
+        .any(|model| &model.id == id && !model.enabled)
+}
+
 #[derive(Clone)]
 pub struct CatalogSource {
     executable: ExecutableSource,
@@ -717,6 +735,23 @@ impl LinkedCatalog {
 
     pub fn models(&self) -> Result<Vec<model::Info>, Error> {
         self.models_for(Route::Acp)
+    }
+
+    pub fn models_for_catalog(
+        &self,
+        catalog: &crate::resources::catalog::Catalog,
+    ) -> Result<Vec<model::Info>, Error> {
+        if !catalog.antigravity_route().uses_cli()
+            || !catalog.provider_permitted(&provider::Id(PROVIDER_ID.into()))
+        {
+            return Ok(Vec::new());
+        }
+        let mut models = self.models_for(catalog.antigravity_route())?;
+        models.retain(|model| configured_model_allowed(catalog, &model.id));
+        for model in &mut models {
+            catalog.cap_model_context_window(model);
+        }
+        Ok(models)
     }
 
     pub fn models_for(&self, route: Route) -> Result<Vec<model::Info>, Error> {
@@ -1173,6 +1208,53 @@ mod tests {
         assert!(selected_for(&legacy, Route::Acp));
         assert!(!selected_for(&legacy, Route::OAuth));
         assert!(selected(&legacy));
+    }
+
+    #[test]
+    fn picker_distinguishes_variant_only_cli_families_from_configured_denials() {
+        use crate::resources::catalog::Catalog;
+        let linked = LinkedCatalog {
+            executable: PathBuf::new(),
+            link: Arc::new(()),
+            tier: acp::Tier::Pro,
+            catalog: parse_catalog(
+                b"gemini-4-hydrogen\tGemini 4 Hydrogen (High)\n\
+                  gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n\
+                  gemini-4-neon-low\tGemini 4 Neon (Low)\n\
+                  new-model\tFresh model\n",
+            )
+            .unwrap(),
+            capacities: BTreeMap::new(),
+        };
+        let mut catalog = Catalog::new(vec![]);
+        catalog
+            .configure(&[ycoding_schema::parse_json(
+                r#"{"providers":{"antigravity":{"models":{"gemini-4-neon":{"disabled":true}}}}}"#,
+            )
+            .unwrap()])
+            .unwrap();
+        let visible = linked.models_for_catalog(&catalog).unwrap();
+        assert_eq!(visible.len(), 2);
+        assert_eq!(visible[0].id.as_str(), Some("gemini-4-hydrogen"));
+        assert!(!visible[0].enabled);
+        assert_eq!(visible[0].variants.len(), 2);
+        assert_eq!(visible[1].id.as_str(), Some("new-model"));
+        assert!(visible[1].enabled);
+        for variant in ["high", "medium"] {
+            let selected = model_ref("gemini-4-hydrogen", Some(variant));
+            assert!(antigravity_allowed(&catalog, &selected));
+            assert!(linked.resolve(&selected).is_ok());
+        }
+        assert!(matches!(
+            linked.resolve(&model_ref("gemini-4-hydrogen", None)),
+            Err(Error::VariantRequired)
+        ));
+        assert!(!antigravity_allowed(
+            &catalog,
+            &model_ref("gemini-4-neon", Some("low"))
+        ));
+        catalog.set_disabled(&provider::Id(PROVIDER_ID.into()), true);
+        assert!(linked.models_for_catalog(&catalog).unwrap().is_empty());
     }
 
     #[test]
