@@ -22,6 +22,18 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.3.1",
+    date: "2026-12-16",
+    title: "Remote enrollment from the terminal",
+    tags: ["Fixed"],
+    changes: [
+      {
+        tag: "Fixed",
+        text: "`ycoding remote enroll <enrollmentID> --relay <origin>` enrolls this machine again. It reads the one-use code at a hidden prompt, and `ycoding remote connect`, `disconnect`, `status` and `sessions` turn on, turn off and inspect the remote connection.",
+      },
+    ],
+  },
+  {
     version: "0.3.0",
     date: "2026-12-16",
     title: "Project Home, voice conversations, Google Meet and faster controls",
