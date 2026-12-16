@@ -15,14 +15,17 @@ use ycoding_client::Scope;
 const INSTALLER: &str = include_str!("../../../../../script/install.sh");
 const PROGRESS_PREFIX: &str = "YCODING_PROGRESS ";
 const RESTART: &str = "`ycoding service restart`";
+const DESKTOP_APP: &str = "YCoding Desktop.app";
 const HELP: &str = "\
 Usage: ycoding update [--version <version>] [--force]
 
 Install the newest stable YCoding release when it is newer than the installed one, or the
-release named by --version, which may be older. The archive checksum, its entries and the
-macOS code signatures are verified before anything is replaced, and a failed replacement
-restores the previous installation. A running background server without Session work is
-then restarted onto the new release.
+release named by --version, which may be older. The terminal client, the runtime and an
+installed YCoding Desktop (in /Applications, ~/Applications or YCODING_DESKTOP_APP) are
+replaced together with the same release. The archive checksums, their entries and the macOS
+code signatures are verified before anything is replaced, and a failed replacement restores
+the previous installation. A running background server without Session work is then
+restarted onto the new release; a running Desktop restarts itself onto it.
 
 Options:
   --version <version>  Install this published release instead of the newest one
@@ -94,7 +97,7 @@ fn versions(selection: &str) -> io::Result<(&str, &str)> {
         .ok_or_else(|| io::Error::other("the installer returned an invalid selection"))
 }
 
-fn newer_release(selection: &str) -> io::Result<Option<&str>> {
+fn newer_release<'a>(selection: &'a str, desktop: Option<&Desktop>) -> io::Result<Option<&'a str>> {
     let (installed, target) = versions(selection)?;
     if installed == "-" {
         return Err(io::Error::other("No verified YCoding installation found"));
@@ -103,7 +106,50 @@ fn newer_release(selection: &str) -> io::Result<Option<&str>> {
     if candidate.pre.is_some() || target.chars().any(char::is_whitespace) {
         return Err(io::Error::other("Expected a stable YCoding release"));
     }
-    Ok((candidate.rank() > Version::parse(installed)?.rank()).then_some(target))
+    let installed = Version::parse(installed)?.rank();
+    let desktop_behind = desktop.is_some_and(|desktop| desktop.behind(target));
+    Ok(
+        (candidate.rank() > installed || desktop_behind && candidate.rank() == installed)
+            .then_some(target),
+    )
+}
+
+struct Desktop {
+    app: PathBuf,
+    version: Option<String>,
+}
+
+impl Desktop {
+    fn installed() -> Option<Self> {
+        let candidates = match std::env::var_os("YCODING_DESKTOP_APP") {
+            Some(app) => vec![PathBuf::from(app)],
+            None => {
+                let home = std::env::var_os("HOME").map(PathBuf::from)?;
+                vec![
+                    Path::new("/Applications").join(DESKTOP_APP),
+                    home.join("Applications").join(DESKTOP_APP),
+                ]
+            }
+        };
+        let app = candidates
+            .into_iter()
+            .find(|app| app.is_absolute() && app.join("Contents/Info.plist").is_file())?;
+        let version = Command::new("/usr/bin/plutil")
+            .args(["-extract", "YCodingReleaseVersion", "raw", "-o", "-"])
+            .arg(app.join("Contents/Info.plist"))
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .map(|version| version.trim().to_owned());
+        Some(Self { app, version })
+    }
+
+    fn behind(&self, target: &str) -> bool {
+        self.version.as_deref() != Some(target)
+    }
 }
 
 pub(crate) fn managed() -> bool {
@@ -112,20 +158,23 @@ pub(crate) fn managed() -> bool {
 
 pub(crate) fn interactive(confirmed: Option<&str>) -> io::Result<crate::updates::Outcome> {
     install_directory()?;
-    run_interactive(confirmed, |mut command| command.output())
+    run_interactive(confirmed, Desktop::installed().as_ref(), |mut command| {
+        command.output()
+    })
 }
 
 fn run_interactive(
     confirmed: Option<&str>,
+    desktop: Option<&Desktop>,
     mut run: impl FnMut(Command) -> io::Result<std::process::Output>,
 ) -> io::Result<crate::updates::Outcome> {
     use crate::updates::Outcome;
-    let check = run(installer(None, &["--check"]))?;
+    let check = run(installer(None, None, &["--check"]))?;
     if !check.status.success() {
         return Err(io::Error::other("Release check failed. Try /update again."));
     }
     let selection = String::from_utf8(check.stdout).map_err(io::Error::other)?;
-    let newer = newer_release(&selection)?;
+    let newer = newer_release(&selection, desktop)?;
     let Some(version) = confirmed else {
         return Ok(newer.map_or(Outcome::Current, |version| {
             Outcome::Available(version.to_owned())
@@ -136,13 +185,7 @@ fn run_interactive(
             "Release changed. Check again with /update.",
         ));
     }
-    if !run(installer(
-        Some(version),
-        &["--cli-only", "--defer-rollback-cleanup"],
-    ))?
-    .status
-    .success()
-    {
+    if !run(install(version, desktop))?.status.success() {
         return Err(io::Error::other(
             "Installation failed. Run `ycoding update` for details.",
         ));
@@ -152,9 +195,10 @@ fn run_interactive(
 
 fn update(options: &Options) -> io::Result<ExitCode> {
     let target_install = install_directory()?;
+    let desktop = Desktop::installed();
     let mut progress = ProgressBar::stderr("Checking ycoding release");
     progress.update(10, "Checking release");
-    let check = installer(options.version.as_deref(), &["--check"])
+    let check = installer(options.version.as_deref(), None, &["--check"])
         .stdout(Stdio::piped())
         .output()?;
     if !check.status.success() {
@@ -177,10 +221,11 @@ fn update(options: &Options) -> io::Result<ExitCode> {
     }
     let (current, selected) = (Version::parse(installed)?, Version::parse(target)?);
     let same_version = selected.core == current.core && selected.pre == current.pre;
-    if !target_install.migrating && !options.force && same_version {
+    let desktop_behind = desktop.as_ref().filter(|desktop| desktop.behind(target));
+    if !target_install.migrating && !options.force && same_version && desktop_behind.is_none() {
         progress.clear();
         if cfg!(target_os = "macos")
-            && !installer(None, &["--repair-chrome-host"])
+            && !installer(None, None, &["--repair-chrome-host"])
                 .status()?
                 .success()
         {
@@ -212,6 +257,12 @@ fn update(options: &Options) -> io::Result<ExitCode> {
             target_install.directory.display()
         );
         progress.set_title(format!("Migrating ycoding {target}"));
+    } else if let Some(desktop) = desktop_behind.filter(|_| same_version && !options.force) {
+        println!(
+            "Updating YCoding Desktop from {} to {target}",
+            desktop.version.as_deref().unwrap_or("an unknown version")
+        );
+        progress.set_title(format!("Updating YCoding Desktop {target}"));
     } else if same_version {
         println!("Reinstalling ycoding {target}");
         progress.set_title(format!("Reinstalling ycoding {target}"));
@@ -220,7 +271,7 @@ fn update(options: &Options) -> io::Result<ExitCode> {
         progress.set_title(format!("Updating ycoding {target}"));
     }
     progress.update(15, "Preparing update");
-    if let Err(error) = run_installer_with_progress(target, &mut progress) {
+    if let Err(error) = run_installer_with_progress(target, desktop.as_ref(), &mut progress) {
         progress.fail("Installation failed");
         return Err(error);
     }
@@ -230,12 +281,17 @@ fn update(options: &Options) -> io::Result<ExitCode> {
         &target_install.directory,
         target,
         options.force,
+        desktop.as_ref(),
         &mut progress,
     ))
 }
 
-fn run_installer_with_progress(target: &str, progress: &mut ProgressBar) -> io::Result<()> {
-    let mut child = installer(Some(target), &["--cli-only", "--defer-rollback-cleanup"])
+fn run_installer_with_progress(
+    target: &str,
+    desktop: Option<&Desktop>,
+    progress: &mut ProgressBar,
+) -> io::Result<()> {
+    let mut child = install(target, desktop)
         .env("YCODING_PROGRESS", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -332,7 +388,16 @@ fn install_directory() -> io::Result<InstallTarget> {
     )))
 }
 
-fn installer(version: Option<&str>, args: &[&str]) -> Command {
+fn install(version: &str, desktop: Option<&Desktop>) -> Command {
+    let desktop = desktop.map(|desktop| desktop.app.as_path());
+    let args: &[&str] = match desktop {
+        Some(_) => &["--defer-rollback-cleanup"],
+        None => &["--cli-only", "--defer-rollback-cleanup"],
+    };
+    installer(Some(version), desktop, args)
+}
+
+fn installer(version: Option<&str>, desktop: Option<&Path>, args: &[&str]) -> Command {
     let mut command = Command::new("/bin/sh");
     command.arg("-c").arg(INSTALLER).arg("install.sh");
     for arg in args {
@@ -341,6 +406,10 @@ fn installer(version: Option<&str>, args: &[&str]) -> Command {
     match version {
         Some(version) => command.env("YCODING_VERSION", version),
         None => command.env_remove("YCODING_VERSION"),
+    };
+    match desktop {
+        Some(app) => command.env("YCODING_DESKTOP_APP", app),
+        None => command.env_remove("YCODING_DESKTOP_APP"),
     };
     command
         .env_remove("YCODING_REPLACE_BUN")
@@ -386,8 +455,11 @@ fn sessions(count: usize) -> &'static str {
     if count == 1 { "Session" } else { "Sessions" }
 }
 
-fn cleanup_deferred_rollback(mut run: impl FnMut(Command) -> io::Result<std::process::Output>) {
-    match run(installer(None, &["--cleanup-rollback"])) {
+fn cleanup_deferred_rollback(
+    desktop: Option<&Path>,
+    mut run: impl FnMut(Command) -> io::Result<std::process::Output>,
+) {
+    match run(installer(None, desktop, &["--cleanup-rollback"])) {
         Ok(output) if output.status.success() => {}
         Ok(output) => {
             let detail = String::from_utf8_lossy(&output.stderr);
@@ -413,7 +485,13 @@ fn cleanup_deferred_rollback(mut run: impl FnMut(Command) -> io::Result<std::pro
     }
 }
 
-fn restart(directory: &Path, version: &str, force: bool, progress: &mut ProgressBar) -> ExitCode {
+fn restart(
+    directory: &Path,
+    version: &str,
+    force: bool,
+    desktop: Option<&Desktop>,
+    progress: &mut ProgressBar,
+) -> ExitCode {
     progress.update(92, "Checking server");
     let running = compio::runtime::Runtime::new()
         .and_then(|runtime| runtime.block_on(running_sessions(directory)));
@@ -421,6 +499,7 @@ fn restart(directory: &Path, version: &str, force: bool, progress: &mut Progress
         version,
         force,
         running,
+        desktop.map(|desktop| desktop.app.as_path()),
         progress,
         || {
             Command::new(directory.join("ycoding"))
@@ -438,6 +517,7 @@ fn finish_restart(
     version: &str,
     force: bool,
     running: io::Result<Option<usize>>,
+    desktop: Option<&Path>,
     progress: &mut ProgressBar,
     mut run_restart: impl FnMut() -> io::Result<std::process::Output>,
     mut run_cleanup: impl FnMut(Command) -> io::Result<std::process::Output>,
@@ -498,7 +578,7 @@ fn finish_restart(
                 let _ = io::stderr().flush();
             }
             if output.status.success() {
-                cleanup_deferred_rollback(&mut run_cleanup);
+                cleanup_deferred_rollback(desktop, &mut run_cleanup);
                 progress.finish(format!("Updated to {version}"));
                 match interrupted {
                     Some(count) => println!(
@@ -554,32 +634,52 @@ mod tests {
     fn in_app_update_checks_again_and_only_installs_the_confirmed_version() {
         use crate::updates::Outcome;
         use std::os::unix::process::ExitStatusExt;
-        for (confirmed, successful, expected_calls) in [
-            (None, true, 1),
-            (Some("2.0.0"), true, 1),
-            (Some("1.1.0"), false, 2),
-            (Some("1.1.0"), true, 2),
+        let desktop = Desktop {
+            app: PathBuf::from("/fixture/YCoding Desktop.app"),
+            version: Some("1.0.0".into()),
+        };
+        for (confirmed, successful, expected_calls, desktop) in [
+            (None, true, 1, None),
+            (Some("2.0.0"), true, 1, None),
+            (Some("1.1.0"), false, 2, None),
+            (Some("1.1.0"), true, 2, None),
+            (Some("1.1.0"), true, 2, Some(&desktop)),
         ] {
             let mut calls = 0;
-            let result = run_interactive(confirmed, |command| {
+            let result = run_interactive(confirmed, desktop, |command| {
                 calls += 1;
                 assert_eq!(command.get_program(), "/bin/sh");
                 let args = command
                     .get_args()
                     .map(|arg| arg.to_str().unwrap())
                     .collect::<Vec<_>>();
-                let pin = command
-                    .get_envs()
-                    .find(|(key, _)| *key == "YCODING_VERSION")
-                    .unwrap()
-                    .1;
+                let env = |name: &str| {
+                    command
+                        .get_envs()
+                        .find(|(key, _)| *key == name)
+                        .unwrap()
+                        .1
+                        .map(|value| value.to_str().unwrap().to_owned())
+                };
                 if calls == 1 {
                     assert_eq!(args, ["-c", INSTALLER, "install.sh", "--check"]);
-                    assert!(pin.is_none());
+                    assert_eq!(env("YCODING_VERSION"), None);
                 } else {
-                    assert_eq!(&args[3..], ["--cli-only", "--defer-rollback-cleanup"]);
                     assert_eq!(&args[..3], ["-c", INSTALLER, "install.sh"]);
-                    assert_eq!(pin.unwrap(), "1.1.0");
+                    assert_eq!(env("YCODING_VERSION").as_deref(), Some("1.1.0"));
+                    match desktop {
+                        Some(desktop) => {
+                            assert_eq!(&args[3..], ["--defer-rollback-cleanup"]);
+                            assert_eq!(
+                                env("YCODING_DESKTOP_APP").map(PathBuf::from),
+                                Some(desktop.app.clone())
+                            );
+                        }
+                        None => {
+                            assert_eq!(&args[3..], ["--cli-only", "--defer-rollback-cleanup"]);
+                            assert_eq!(env("YCODING_DESKTOP_APP"), None);
+                        }
+                    }
                 }
                 Ok(std::process::Output {
                     status: std::process::ExitStatus::from_raw(if calls == 1 || successful {
@@ -606,21 +706,42 @@ mod tests {
 
     #[test]
     fn in_app_update_selects_only_newer_verified_stable_versions() {
-        assert_eq!(newer_release("1.2.9 1.2.10\n").unwrap(), Some("1.2.10"));
         assert_eq!(
-            newer_release("1.2.10-rc.1 1.2.10\n").unwrap(),
+            newer_release("1.2.9 1.2.10\n", None).unwrap(),
+            Some("1.2.10")
+        );
+        assert_eq!(
+            newer_release("1.2.10-rc.1 1.2.10\n", None).unwrap(),
             Some("1.2.10")
         );
         for pair in ["1.2.9 1.2.9\n", "2.0.0 1.2.9\n", "1.2.9 1.2.9+build\n"] {
-            assert_eq!(newer_release(pair).unwrap(), None);
+            assert_eq!(newer_release(pair, None).unwrap(), None);
         }
+        let desktop = |version: Option<&str>| Desktop {
+            app: PathBuf::from("/fixture/YCoding Desktop.app"),
+            version: version.map(str::to_owned),
+        };
+        for (version, expected) in [
+            (Some("1.2.8"), Some("1.2.9")),
+            (None, Some("1.2.9")),
+            (Some("1.2.9"), None),
+        ] {
+            assert_eq!(
+                newer_release("1.2.9 1.2.9\n", Some(&desktop(version))).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            newer_release("2.0.0 1.2.9\n", Some(&desktop(Some("1.0.0")))).unwrap(),
+            None
+        );
         for pair in [
             "- 1.2.10\n",
             "bad",
             "1.0.0 2.0.0-beta\n",
             "1.0.0 2.0.0\n3.0.0\n",
         ] {
-            assert!(newer_release(pair).is_err(), "{pair:?}");
+            assert!(newer_release(pair, None).is_err(), "{pair:?}");
         }
     }
 
@@ -661,7 +782,7 @@ mod tests {
     fn deferred_rollback_cleanup_invokes_cleanup_flag_only_without_pinning_version() {
         use std::os::unix::process::ExitStatusExt;
         let mut called = 0;
-        cleanup_deferred_rollback(|command| {
+        cleanup_deferred_rollback(None, |command| {
             called += 1;
             assert_eq!(command.get_program(), "/bin/sh");
             let args = command
@@ -695,6 +816,7 @@ mod tests {
             "0.15.0",
             false,
             Ok(None),
+            None,
             &mut progress,
             || {
                 restart_calls += 1;
@@ -721,6 +843,7 @@ mod tests {
             "0.15.0",
             false,
             Ok(Some(2)),
+            None,
             &mut progress,
             || panic!("restart should not run while sessions are active"),
             |_| {
@@ -740,6 +863,7 @@ mod tests {
             "0.15.0",
             false,
             Ok(Some(0)),
+            None,
             &mut progress,
             || {
                 Ok(std::process::Output {
@@ -765,6 +889,7 @@ mod tests {
             "0.15.0",
             false,
             Ok(Some(0)),
+            None,
             &mut progress,
             || {
                 Ok(std::process::Output {

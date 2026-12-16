@@ -95,6 +95,42 @@ describe("combined installer", () => {
     expect((await readdir(f.install)).filter((name) => name.startsWith("."))).toEqual([".ycoding-native-release"])
   })
 
+  test("YCODING_DESKTOP_APP replaces the Desktop where it is installed, restores it on failure and never creates ~/Applications", async () => {
+    const f = await desktopFixture()
+    const desktop = path.join(path.dirname(f.home), "Applications", "YCoding Desktop.app")
+    const env = { YCODING_VERSION: f.version, YCODING_DESKTOP_APP: desktop }
+    expect((await runInstaller(f, env, [], path.join(f.fixture, "install.sh"))).exitCode).toBe(0)
+    const update = await desktopFixture("0.1.3")
+    await writeExecutable(path.join(update.path.split(":")[0]!, "mv"), `#!/bin/sh
+destination=
+for argument do destination=$argument; done
+if [ "$destination" = '${desktop}' ] && [ ! -e "$FIXTURE/mv-failed" ]; then touch "$FIXTURE/mv-failed"; exit 70; fi
+exec /bin/mv "$@"
+`)
+    const failed = await runInstaller({ ...update, home: f.home }, { ...env, YCODING_VERSION: "0.1.3" }, [], path.join(update.fixture, "install.sh"))
+    expect(failed.exitCode, failed.stderr).not.toBe(0)
+    expect(await readFile(path.join(desktop, "Contents/Resources/backend/ycoding-runtime"), "utf8")).toBe(runtimeScript("0.1.2"))
+    expect(await readFile(path.join(f.install, ".ycoding-native-release"), "utf8")).toContain("0.1.2 ")
+    expect(await readdir(path.dirname(desktop))).toEqual(["YCoding Desktop.app"])
+    const result = await runInstaller({ ...update, home: f.home }, { ...env, YCODING_VERSION: "0.1.3" }, [], path.join(update.fixture, "install.sh"))
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(result.stdout).toContain(`Installed YCoding Desktop 0.1.3 to ${desktop}`)
+    expect(await readFile(path.join(desktop, "Contents/Resources/backend/ycoding-runtime"), "utf8")).toBe(runtimeScript("0.1.3"))
+    expect(await readFile(path.join(f.install, ".ycoding-native-release"), "utf8")).toContain("0.1.3 ")
+    expect(await readdir(f.home)).not.toContain("Applications")
+    const cleanup = await runInstaller({ ...update, home: f.home }, { ...env, YCODING_VERSION: "0.1.3" }, ["--cleanup-rollback"], path.join(update.fixture, "install.sh"))
+    expect(cleanup.exitCode, cleanup.stderr).toBe(0)
+    expect(await readdir(path.dirname(desktop))).toEqual(["YCoding Desktop.app"])
+  }, 60_000)
+
+  test.each(["relative/YCoding Desktop.app", "/tmp/Other.app", "/tmp/YCoding Desktop.app/"])("rejects YCODING_DESKTOP_APP %s before any request", async (value) => {
+    const f = await desktopFixture()
+    const result = await f.invoke([], { YCODING_DESKTOP_APP: value })
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr).toContain("YCODING_DESKTOP_APP")
+    expect(await releaseRequests(f)).toEqual([])
+  })
+
   test("pinned embedded CLI rejects incorrect or malformed pins even when the checksum manifest is valid", async () => {
     const f = await desktopFixture()
     for (const key of Object.keys(f.pins)) {

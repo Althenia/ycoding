@@ -977,8 +977,8 @@ impl Desktop {
         if Arc::ptr_eq(&self.state, &snapshot) {
             return attention_changed || composition_ended;
         }
-        let update_installed = self.state.desktop_update.installed.is_none()
-            && snapshot.desktop_update.installed.is_some();
+        let update_installed =
+            snapshot.desktop_update.installed.is_some() && !self.update_relaunch.attempted();
         let prior_page = self.state.page;
         if self.state.model_catalog_epoch != snapshot.model_catalog_epoch {
             self.requested_models = None;
@@ -1493,6 +1493,7 @@ impl Desktop {
     fn update_relaunch_blocked(&self) -> bool {
         self.composer.is_composing()
             || self.draft.blocks_update_relaunch()
+            || !self.state.work_idle()
             || !self.state.chat.outbox.is_empty()
             || self
                 .state

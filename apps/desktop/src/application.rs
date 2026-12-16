@@ -351,6 +351,47 @@ fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+const UPDATE_RECHECK: Duration = Duration::from_secs(4 * 60 * 60);
+const BUNDLE_RECHECK: Duration = Duration::from_secs(60);
+
+fn watch_bundle(jobs: &mut JoinSet<Job>, app: Option<PathBuf>, delay: Duration) {
+    let Some(app) = app else {
+        return;
+    };
+    jobs.spawn(async move {
+        crate::runtime::sleep(delay).await;
+        Job::BundleChecked(crate::updates::replaced_bundle(&app).await)
+    });
+}
+
+fn begin_update_install(
+    snapshot: &Snapshot,
+    jobs: &mut JoinSet<Job>,
+    lifecycle: &Arc<Lifecycle>,
+    installed: PathBuf,
+    release: ui::DesktopUpdate,
+) {
+    let mut restart_service = false;
+    update(snapshot, |state| {
+        restart_service = state.work_idle();
+        state.desktop_update.installing = true;
+        state.desktop_update.error = None;
+    });
+    let lifecycle = lifecycle.clone();
+    jobs.spawn(async move {
+        let result = match lifecycle.disconnect().await {
+            Ok(()) => crate::updates::install(&installed, APP_VERSION, &release, restart_service)
+                .await
+                .map(|()| installed)
+                .map_err(|error| error.to_string()),
+            Err(_) => {
+                Err("The backend could not be disconnected. The update was not installed.".into())
+            }
+        };
+        Job::UpdateInstalled(result)
+    });
+}
+
 fn update(snapshot: &Snapshot, update: impl FnOnce(&mut ui::State)) {
     update(snapshot.edit(&mut lock(snapshot)));
 }
@@ -670,6 +711,8 @@ enum Job {
         outcome: Result<Value, WorkspaceError>,
     },
     UpdateChecked(Result<ui::DesktopUpdate, crate::updates::Error>),
+    UpdateDue,
+    BundleChecked(Option<String>),
     UpdateInstalled(Result<PathBuf, String>),
     BackendSettingsRead {
         token: u64,
@@ -860,10 +903,13 @@ async fn window_loop(
     let mut rollback_target = app_root.clone();
     let mut attempts = crate::meeting::Attempts::default();
     let mut jobs = JoinSet::new();
-    // An installed, signed bundle looks for a newer release once at launch so the footer can
-    // say so; development and unsupported builds check only when asked. Nothing installs
-    // without the Settings action.
-    if app_root.is_some() && crate::updates::supported() {
+    // An installed, signed bundle looks for a newer release at launch and every
+    // `UPDATE_RECHECK`, and applies it by itself once no Session has running or waiting work;
+    // development and unsupported builds check only when asked.
+    let automatic_updates =
+        app_root.is_some() && crate::updates::supported() && !workspace.meeting_window;
+    if automatic_updates {
+        watch_bundle(&mut jobs, app_root.clone(), Duration::ZERO);
         let mut started = false;
         update(&snapshot, |state| started = state.desktop_update.start());
         if started {
@@ -904,6 +950,15 @@ async fn window_loop(
         }
     };
     loop {
+        if automatic_updates {
+            let release = {
+                let state = lock(&snapshot);
+                state.desktop_update.automatic(&state)
+            };
+            if let Some((release, installed)) = release.zip(app_root.clone()) {
+                begin_update_install(&snapshot, &mut jobs, &lifecycle, installed, release);
+            }
+        }
         let retry_deadline = workspace.revision().and_then(|_| {
             next_outbox_retry(&view)
                 .into_iter()
@@ -1684,18 +1739,7 @@ async fn window_loop(
                             continue;
                         };
                         drop(state);
-                        update(&snapshot, |state| {
-                            state.desktop_update.installing = true;
-                            state.desktop_update.error = None;
-                        });
-                        let lifecycle = lifecycle.clone();
-                        jobs.spawn(async move {
-                            let result = match lifecycle.disconnect().await {
-                                Ok(()) => crate::updates::install(&installed, APP_VERSION, &release).await.map(|()| installed).map_err(|error| error.to_string()),
-                                Err(_) => Err("The backend could not be disconnected. The update was not installed.".into()),
-                            };
-                            Job::UpdateInstalled(result)
-                        });
+                        begin_update_install(&snapshot, &mut jobs, &lifecycle, installed, release);
                     }
                     Intent::ReadBackendSettings { revision, source } => {
                         if workspace.revision() != Some(revision) {
@@ -3764,6 +3808,27 @@ async fn window_loop(
                             .desktop_update
                             .finish(outcome.map_err(|error| error.to_string()));
                     });
+                    if automatic_updates {
+                        jobs.spawn(async {
+                            crate::runtime::sleep(UPDATE_RECHECK).await;
+                            Job::UpdateDue
+                        });
+                    }
+                }
+                Some(Ok(Job::BundleChecked(replaced))) => match (replaced, app_root.clone()) {
+                    (Some(_), Some(app)) => {
+                        update(&snapshot, |state| state.desktop_update.bundle_replaced(app))
+                    }
+                    (_, app) => watch_bundle(&mut jobs, app, BUNDLE_RECHECK),
+                },
+                Some(Ok(Job::UpdateDue)) => {
+                    let mut started = false;
+                    update(&snapshot, |state| started = state.desktop_update.start());
+                    if started {
+                        jobs.spawn(async {
+                            Job::UpdateChecked(crate::updates::check(APP_VERSION).await)
+                        });
+                    }
                 }
                 Some(Ok(Job::UpdateInstalled(outcome))) => {
                     update(&snapshot, |state| {

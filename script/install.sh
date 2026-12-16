@@ -267,6 +267,13 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
+if [ -n "${YCODING_DESKTOP_APP:-}" ]; then
+  case "$YCODING_DESKTOP_APP" in
+    /*/"$desktop_name") desktop=$YCODING_DESKTOP_APP; applications=${desktop%/*} ;;
+    *) fail "YCODING_DESKTOP_APP must be an absolute path ending in /$desktop_name" ;;
+  esac
+fi
+
 validate_pin() {
   [ "${#2}" -eq 64 ] || fail "Invalid $1"
   case "$2" in *[!0123456789abcdef]*) fail "Invalid $1" ;; esac
@@ -1362,7 +1369,8 @@ EOF
     END { if (n != count || i != count) exit 1 }
   ' "$temporary/zip-required" "$temporary/zip-names" "$temporary/zip-details" || fail "Invalid Desktop archive inventory, file types or sizes"
   if [ ! -e "$applications" ]; then mkdir "$applications" || fail "Failed to create $applications"; fi
-  [ -d "$applications" ] && [ ! -L "$applications" ] && [ -O "$applications" ] || fail "Applications must be an owned directory"
+  [ -d "$applications" ] && [ ! -L "$applications" ] && { [ -O "$applications" ] || [ "$(stat -f %u "$applications")" = 0 ]; } ||
+    fail "Applications must be a directory owned by you or the system"
   desktop_stage=$(mktemp -d "$applications/.ycoding-desktop.XXXXXX") || fail "Failed to stage Desktop"
   while IFS= read -r entry; do
     case "$entry" in

@@ -484,6 +484,24 @@ impl DesktopUpdates {
         }
     }
 
+    pub(crate) fn bundle_replaced(&mut self, app: std::path::PathBuf) {
+        if !self.installing {
+            self.installed.get_or_insert(app);
+        }
+    }
+
+    pub(crate) fn automatic(&self, state: &State) -> Option<DesktopUpdate> {
+        if self.checking || self.installing || self.installed.is_some() || self.error.is_some() {
+            return None;
+        }
+        self.latest
+            .as_ref()
+            .filter(|release| {
+                state.work_idle() && release.available && release.desktop_artifacts_listed
+            })
+            .cloned()
+    }
+
     pub(crate) fn start(&mut self) -> bool {
         if self.checking || self.installing || self.installed.is_some() {
             return false;
@@ -498,6 +516,20 @@ impl DesktopUpdates {
         match result {
             Ok(info) => self.latest = Some(info),
             Err(error) => self.error = Some(error),
+        }
+    }
+}
+
+impl State {
+    pub(crate) fn work_idle(&self) -> bool {
+        match &self.sessions {
+            Read::Unavailable => true,
+            Read::Ready(page) => page
+                .value
+                .items
+                .iter()
+                .all(|session| !session.running && !session.waiting),
+            Read::Loading | Read::Failed(_) => false,
         }
     }
 }
@@ -605,6 +637,95 @@ mod desktop_update_tests {
                 "This release needs the Desktop and terminal archives and their checksum manifest."
             )
         );
+    }
+
+    #[test]
+    fn a_bundle_replaced_on_disk_becomes_ready_to_restart_unless_an_install_runs() {
+        let app = std::path::PathBuf::from("/synthetic/YCoding Desktop.app");
+        let mut updates = DesktopUpdates {
+            installing: true,
+            ..DesktopUpdates::default()
+        };
+        updates.bundle_replaced(app.clone());
+        assert_eq!(updates.installed, None);
+        updates.installing = false;
+        updates.bundle_replaced(app.clone());
+        assert_eq!(updates.installed, Some(app));
+        assert_eq!(updates.notice(), Some(UpdateNotice::Ready));
+    }
+
+    #[test]
+    fn a_checked_release_applies_itself_only_while_no_work_is_running() {
+        let release = DesktopUpdate {
+            version: "8.0.0".into(),
+            available: true,
+            release_url: "https://example.test/release".into(),
+            notes: String::new(),
+            desktop_artifacts_listed: true,
+        };
+        let row = |running: bool, waiting: bool| SessionRow {
+            id: "ses_a".into(),
+            title: "Synthetic".into(),
+            directory: None,
+            parent_id: None,
+            origin: None,
+            activity: 1,
+            archived: false,
+            pinned: false,
+            ordinary: true,
+            status_known: true,
+            running,
+            waiting,
+        };
+        let sessions = |rows: Vec<SessionRow>| {
+            Read::Ready(AtRevision {
+                revision: 1,
+                value: SessionPage {
+                    items: rows,
+                    next: None,
+                },
+            })
+        };
+        let mut state = State::default();
+        assert_eq!(state.desktop_update.automatic(&state), None);
+        state.desktop_update.start();
+        state.desktop_update.finish(Ok(release.clone()));
+        assert_eq!(
+            state.desktop_update.automatic(&state),
+            Some(release.clone())
+        );
+        state.sessions = sessions(vec![row(false, false)]);
+        assert_eq!(
+            state.desktop_update.automatic(&state),
+            Some(release.clone())
+        );
+        for blocked in [
+            sessions(vec![row(true, false)]),
+            sessions(vec![row(false, true)]),
+            Read::Loading,
+            Read::Failed("Synthetic read failure".into()),
+        ] {
+            state.sessions = blocked;
+            assert_eq!(state.desktop_update.automatic(&state), None);
+        }
+        state.sessions = sessions(vec![]);
+        for (available, listed) in [(false, true), (true, false)] {
+            state.desktop_update.latest = Some(DesktopUpdate {
+                available,
+                desktop_artifacts_listed: listed,
+                ..release.clone()
+            });
+            assert_eq!(state.desktop_update.automatic(&state), None);
+        }
+        state.desktop_update.latest = Some(release.clone());
+        state.desktop_update.error = Some("Synthetic install failure".into());
+        assert_eq!(state.desktop_update.automatic(&state), None);
+        state.desktop_update.error = None;
+        state.desktop_update.installing = true;
+        assert_eq!(state.desktop_update.automatic(&state), None);
+        state.desktop_update.installing = false;
+        state.desktop_update.installed = Some("/Applications/YCoding Desktop.app".into());
+        assert_eq!(state.desktop_update.automatic(&state), None);
     }
 
     #[test]

@@ -100,6 +100,7 @@ pub(crate) async fn install(
     installed: &Path,
     current: &str,
     release: &DesktopUpdate,
+    restart_service: bool,
 ) -> Result<(), Error> {
     #[cfg(all(
         target_os = "macos",
@@ -152,7 +153,14 @@ pub(crate) async fn install(
             atomic_exchange,
             super::cli::install,
         )
-        .await
+        .await?;
+        if restart_service
+            && let Some(home) =
+                std::env::var_os("HOME").filter(|home| Path::new(home).is_absolute())
+        {
+            super::cli::restart_service(Path::new(&home)).await;
+        }
+        Ok(())
     }
     #[cfg(not(all(
         target_os = "macos",
@@ -160,7 +168,7 @@ pub(crate) async fn install(
         not(feature = "local-bundle")
     )))]
     {
-        let _ = (installed, current, release);
+        let _ = (installed, current, release, restart_service);
         Err(Error::Unsupported)
     }
 }
@@ -1390,7 +1398,13 @@ mod tests {
     async fn unsupported_targets_exit_before_opening_paths_or_network() {
         assert!(!supported());
         assert!(matches!(
-            install(Path::new("/nonexistent/fixture.app"), "1.2.2", &release()).await,
+            install(
+                Path::new("/nonexistent/fixture.app"),
+                "1.2.2",
+                &release(),
+                false
+            )
+            .await,
             Err(Error::Unsupported)
         ));
     }

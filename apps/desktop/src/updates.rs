@@ -244,6 +244,29 @@ async fn fetch_metadata() -> Result<Vec<u8>, Error> {
     timeout.await.map_err(|_| Error::Unavailable)?
 }
 
+fn newer_bundle(plist: &str, current: &str) -> Option<String> {
+    let (_, rest) = plist.split_once("<key>YCodingReleaseVersion</key>")?;
+    let version = rest
+        .trim_start()
+        .strip_prefix("<string>")?
+        .split_once("</string>")?
+        .0;
+    (crate::resources::valid_version(version) && is_newer(version, current))
+        .then(|| version.to_owned())
+}
+
+/// The release version of the bundle at `app` when it is newer than the running build, as after
+/// `ycoding update` replaced the installed Desktop while this copy kept running.
+pub(crate) async fn replaced_bundle(app: &std::path::Path) -> Option<String> {
+    let plist = compio::fs::read(app.join("Contents/Info.plist"))
+        .await
+        .ok()?;
+    newer_bundle(
+        std::str::from_utf8(&plist).ok()?,
+        crate::application::APP_VERSION,
+    )
+}
+
 pub(crate) async fn check(current: &str) -> Result<DesktopUpdate, Error> {
     metadata(&fetch_metadata().await?, current)
 }
@@ -262,6 +285,23 @@ mod tests {
                 "name":name, "browser_download_url":format!("{DOWNLOAD_BASE}/{tag}/{name}")
             })).collect::<Vec<_>>(),
         })
+    }
+
+    #[test]
+    fn reads_the_release_version_a_replaced_bundle_carries() {
+        let plist = "<?xml version=\"1.0\"?>\n<plist version=\"1.0\"><dict>\n<key>CFBundleVersion</key><string>0.3.3</string>\n<key>YCodingReleaseVersion</key>\n  <string>0.3.3</string>\n</dict></plist>\n";
+        assert_eq!(newer_bundle(plist, "0.3.2").as_deref(), Some("0.3.3"));
+        assert_eq!(newer_bundle(plist, "0.3.3"), None);
+        assert_eq!(newer_bundle(plist, "0.3.4"), None);
+        assert_eq!(newer_bundle(plist, "0.3.3-rc.1").as_deref(), Some("0.3.3"));
+        for broken in [
+            "<key>YCodingReleaseVersion</key><string>bad</string>",
+            "<key>CFBundleVersion</key><string>9.9.9</string>",
+            "<key>YCodingReleaseVersion</key>",
+            "",
+        ] {
+            assert_eq!(newer_bundle(broken, "0.3.2"), None, "{broken}");
+        }
     }
 
     #[test]

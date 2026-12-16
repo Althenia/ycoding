@@ -85,6 +85,37 @@ fn cleanup_command(home: &Path) -> Command {
     command
 }
 
+pub(super) async fn restart_service(home: &Path) -> bool {
+    let cli = home.join(".ycoding/bin/ycoding");
+    let service = |action: &str| {
+        let mut command = Command::new(&cli);
+        command
+            .args(["service", action])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", home)
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .unwrap()
+            .stdout(Stdio::piped())
+            .unwrap()
+            .stderr(Stdio::null())
+            .unwrap();
+        command
+    };
+    let running =
+        match crate::runtime::timeout(Duration::from_secs(30), service("status").output()).await {
+            Ok(Ok(output)) => {
+                output.status.success()
+                    && output
+                        .stdout
+                        .starts_with(b"Managed runtime already running")
+            }
+            _ => false,
+        };
+    running && run(service("restart"), Duration::from_secs(120)).await
+}
+
 struct InstallerGroup(libc::pid_t);
 
 impl InstallerGroup {
@@ -198,6 +229,52 @@ mod tests {
                 ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
             ])
         );
+    }
+
+    #[compio::test]
+    async fn restarts_only_a_running_managed_service_through_the_installed_cli() {
+        use std::os::unix::fs::PermissionsExt;
+        for (status, restarted) in [
+            (
+                "echo 'Managed runtime already running at http://127.0.0.1:1 (PID 7)'",
+                true,
+            ),
+            ("echo 'Managed runtime already stopped'", false),
+            ("exit 1", false),
+        ] {
+            let home = std::env::temp_dir().join(format!(
+                "ycoding-service-restart-{}-{restarted}-{}",
+                std::process::id(),
+                status.len()
+            ));
+            let bin = home.join(".ycoding/bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let log = home.join("log");
+            let cli = bin.join("ycoding");
+            std::fs::write(
+                &cli,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$HOME\" = '{}' ] || exit 9\ncase \"$*\" in\n  'service status') {status} ;;\n  'service restart') echo 'Managed runtime restarted (PID 8)' ;;\n  *) exit 3 ;;\nesac\n",
+                    log.display(),
+                    home.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(restart_service(&home).await, restarted, "{status}");
+            let calls = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(
+                calls,
+                if restarted {
+                    "service status\nservice restart\n"
+                } else {
+                    "service status\n"
+                },
+                "{status}"
+            );
+            std::fs::remove_dir_all(home).unwrap();
+        }
+        assert!(!restart_service(Path::new("/nonexistent ycoding home")).await);
     }
 
     #[compio::test]

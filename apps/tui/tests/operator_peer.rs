@@ -1157,6 +1157,58 @@ impl Install {
         .unwrap();
     }
 
+    fn desktop(&self) -> std::path::PathBuf {
+        self.root.join("Applications/YCoding Desktop.app")
+    }
+
+    fn desktop_version(&self) -> String {
+        let output = std::process::Command::new("/usr/bin/plutil")
+            .args(["-extract", "YCodingReleaseVersion", "raw", "-o", "-"])
+            .arg(self.desktop().join("Contents/Info.plist"))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        text(&output.stdout).trim().to_owned()
+    }
+
+    fn install_desktop(&self, version: &str) {
+        let runtime = self.root.join("tmp/desktop-runtime");
+        std::fs::copy("/usr/bin/true", &runtime).unwrap();
+        sign("runtime", &runtime);
+        std::fs::create_dir_all(self.desktop().parent().unwrap()).unwrap();
+        build_desktop(&self.desktop(), version, &runtime);
+    }
+
+    /// Adds the signed Desktop archive of a release published by `publish`, carrying the same
+    /// runtime as the terminal archive, to the release's checksum manifest.
+    fn publish_desktop(&self, version: &str) {
+        let parent = self.fixture().join(format!("desktop-{version}"));
+        std::fs::create_dir_all(&parent).unwrap();
+        build_desktop(
+            &parent.join("YCoding Desktop.app"),
+            version,
+            &self
+                .fixture()
+                .join(format!("stage-{version}/ycoding-runtime")),
+        );
+        let release = self.fixture().join(format!("assets/v{version}"));
+        let zip = format!("YCoding-Desktop-v{version}-darwin-arm64.zip");
+        succeed(
+            std::process::Command::new("/usr/bin/zip")
+                .current_dir(&parent)
+                .args(["-qry"])
+                .arg(release.join(&zip))
+                .arg("YCoding Desktop.app"),
+        );
+        let checksums = release.join(format!("ycoding-{version}-checksums.txt"));
+        let mut manifest = std::fs::read_to_string(&checksums).unwrap();
+        manifest.push_str(&format!(
+            "{}  {zip}\n",
+            sha256(&std::fs::read(release.join(&zip)).unwrap())
+        ));
+        std::fs::write(checksums, manifest).unwrap();
+    }
+
     fn register(&self, address: std::net::SocketAddr) {
         std::fs::write(
             self.root.join("state/service.json"),
@@ -1184,6 +1236,7 @@ impl Install {
             .env("FIXTURE", self.fixture())
             .env("UPDATE_FIXTURE_LOG", self.fixture().join("log"))
             .env("UPDATE_FIXTURE_STATE", self.root.join("state"))
+            .env("YCODING_DESKTOP_APP", self.desktop())
             .stdin(std::process::Stdio::null());
         command
     }
@@ -1233,6 +1286,30 @@ impl Install {
         .expect("update finished");
         output
     }
+}
+
+/// A signed Desktop bundle with the release layout `script/build-desktop-release.sh` produces.
+fn build_desktop(app: &std::path::Path, version: &str, runtime: &std::path::Path) {
+    let contents = app.join("Contents");
+    std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+    std::fs::create_dir_all(contents.join("Resources/backend")).unwrap();
+    std::fs::write(
+        contents.join("Info.plist"),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>app.ycoding.desktop</string><key>CFBundleExecutable</key><string>ycoding-desktop</string><key>CFBundleIconFile</key><string>AppIcon.icns</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>{version}</string><key>CFBundleShortVersionString</key><string>{version}</string><key>YCodingReleaseVersion</key><string>{version}</string></dict></plist>"
+        ),
+    )
+    .unwrap();
+    std::fs::copy("/usr/bin/true", contents.join("MacOS/ycoding-desktop")).unwrap();
+    std::fs::write(contents.join("Resources/AppIcon.icns"), "fixture icon\n").unwrap();
+    let backend = contents.join("Resources/backend/ycoding-runtime");
+    std::fs::copy(runtime, &backend).unwrap();
+    std::fs::write(
+        contents.join("Resources/backend-manifest.json"),
+        json!({"version": version, "files": {"backend/ycoding-runtime": sha256(&std::fs::read(&backend).unwrap())}}).to_string(),
+    )
+    .unwrap();
+    sign("desktop", app);
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -1624,4 +1701,104 @@ fn update_force_reinstalls_same_or_older_version_and_restarts_server_regardless(
     );
     assert!(newer.receipt().starts_with("0.15.2 "));
     assert!(newer.log().ends_with("ycoding service restart\n"));
+}
+
+fn desktop_requests(version: &str) -> Vec<String> {
+    let mut expected = vec![RELEASE_LIST.to_owned()];
+    expected.extend(asset_requests(version));
+    expected.push(format!(
+        "https://github.com/Althenia/ycoding/releases/download/v{version}/YCoding-Desktop-v{version}-darwin-arm64.zip"
+    ));
+    expected
+}
+
+#[test]
+fn update_replaces_the_installed_desktop_together_with_the_cli_and_runtime() {
+    if !pinned_signing() {
+        return;
+    }
+    let install = Install::new("0.3.2");
+    install.install_desktop("0.3.2");
+    install.releases(&[("v0.3.3", false, false)]);
+    install.publish("0.3.3", Payload::Signed, |_| {});
+    install.publish_desktop("0.3.3");
+    let output = install.update(&[]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("Updated ycoding to 0.3.3\n"), "{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "Installed YCoding Desktop 0.3.3 to {}",
+            install.desktop().display()
+        )),
+        "{stdout}"
+    );
+    assert_eq!(install.requests(), desktop_requests("0.3.3"));
+    assert!(install.receipt().starts_with("0.3.3 "));
+    assert_eq!(install.desktop_version(), "0.3.3");
+    assert_eq!(
+        std::fs::read(
+            install
+                .desktop()
+                .join("Contents/Resources/backend/ycoding-runtime")
+        )
+        .unwrap(),
+        std::fs::read(install.dir().join("ycoding-runtime")).unwrap()
+    );
+    assert!(!install.root.join("home/Applications").exists());
+}
+
+#[test]
+fn update_brings_a_stale_desktop_to_the_installed_release() {
+    if !pinned_signing() {
+        return;
+    }
+    let install = Install::new("0.3.3");
+    install.install_desktop("0.3.2");
+    install.releases(&[("v0.3.3", false, false)]);
+    install.publish("0.3.3", Payload::Signed, |_| {});
+    install.publish_desktop("0.3.3");
+    let output = install.update(&[]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.starts_with("Updating YCoding Desktop from 0.3.2 to 0.3.3\n"),
+        "{stdout}"
+    );
+    assert_eq!(install.requests(), desktop_requests("0.3.3"));
+    assert_eq!(install.desktop_version(), "0.3.3");
+    assert!(install.receipt().starts_with("0.3.3 "));
+
+    let current = Install::new("0.3.3");
+    current.install_desktop("0.3.3");
+    current.releases(&[("v0.3.3", false, false)]);
+    let before = current.snapshot();
+    let output = current.update(&[]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "ycoding 0.3.3 is already up to date\n"
+    );
+    assert_eq!(current.requests(), [RELEASE_LIST]);
+    assert_eq!(current.snapshot(), before);
+}
+
+#[test]
+fn update_without_an_installed_desktop_updates_only_the_cli_and_runtime() {
+    if !pinned_signing() {
+        return;
+    }
+    let install = Install::new("0.3.2");
+    install.releases(&[("v0.3.3", false, false)]);
+    install.publish("0.3.3", Payload::Signed, |_| {});
+    install.publish_desktop("0.3.3");
+    let output = install.update(&[]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(text(&output.stdout).contains("Updated ycoding to 0.3.3\n"));
+    let mut expected = vec![RELEASE_LIST.to_owned()];
+    expected.extend(asset_requests("0.3.3"));
+    assert_eq!(install.requests(), expected);
+    assert!(install.receipt().starts_with("0.3.3 "));
+    assert!(!install.desktop().exists());
+    assert!(!install.root.join("home/Applications").exists());
 }
