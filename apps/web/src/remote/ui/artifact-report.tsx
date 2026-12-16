@@ -46,6 +46,27 @@ function reportFrame() {
       if ((init?.method ?? (input instanceof Request ? input.method : "GET")) !== "GET") throw new Error("Read-only report")
       return new Response(await read(path(value)))
     }
+    const memoryStorage = () => {
+      const values = new Map<string, string>()
+      const api: Storage = {
+        get length() { return values.size },
+        key: (index) => [...values.keys()][index] ?? null,
+        getItem: (key) => values.get(key) ?? null,
+        setItem: (key, value) => { values.set(key, value) },
+        removeItem: (key) => { values.delete(key) },
+        clear: () => values.clear(),
+      }
+      const own = (key: string | symbol): key is string => typeof key === "string" && !(key in api)
+      return new Proxy(api, {
+        get: (target, key) => own(key) ? values.get(key) : Reflect.get(target, key),
+        set: (target, key, value) => own(key) ? (values.set(key, String(value)), true) : Reflect.set(target, key, value),
+        has: (target, key) => own(key) ? values.has(key) : Reflect.has(target, key),
+        deleteProperty: (target, key) => own(key) ? (values.delete(key), true) : Reflect.deleteProperty(target, key),
+      })
+    }
+    for (const name of ["localStorage", "sessionStorage"] as const) {
+      try { void window[name] } catch { Object.defineProperty(window, name, { value: memoryStorage(), configurable: true }) }
+    }
     const doc = new DOMParser().parseFromString(event.data.html, "text/html")
     doc.querySelectorAll("base, meta[http-equiv], link:not([rel=stylesheet])").forEach((node) => node.remove())
     const sources = new WeakMap<Element, string>()

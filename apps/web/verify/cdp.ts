@@ -77,6 +77,13 @@ export const cdpResponses = {
     const result = decodeRecord(value)
     return { ...result, sessionId: decodeString(result.sessionId) }
   },
+  "Target.getTargets": (value: unknown) => {
+    const result = decodeRecord(value)
+    return { ...result, targetInfos: decodeArray((value) => {
+      const info = decodeRecord(value)
+      return { ...info, targetId: decodeString(info.targetId), type: decodeString(info.type), url: decodeString(info.url) }
+    })(result.targetInfos) }
+  },
   "DOM.getDocument": (value: unknown) => {
     const result = decodeRecord(value)
     const root = decodeRecord(result.root)
@@ -239,6 +246,15 @@ export async function launchBrowser(executable: string, width: number, height: n
               pausedCleanup.delete(cleanup)
             },
           }
+        },
+        evaluateInFrames: async (expression: string) => {
+          const targets = cdpResponses["Target.getTargets"](await send("Target.getTargets")).targetInfos.filter((info) => info.type === "iframe")
+          return Promise.all(targets.map(async (info) => {
+            const frame = cdpResponses["Target.attachToTarget"](await send("Target.attachToTarget", { targetId: info.targetId, flatten: true }))
+            try {
+              return { url: info.url, value: cdpResponses["Runtime.evaluate"](await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, frame.sessionId)) }
+            } finally { await send("Target.detachFromTarget", { sessionId: frame.sessionId }) }
+          }))
         },
         screenshot: async () => cdpResponses["Page.captureScreenshot"](await call("Page.captureScreenshot", { format: "png" })).data,
         allowServiceWorker: () => call("Network.setBlockedURLs", { urls: [] }),
