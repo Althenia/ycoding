@@ -184,7 +184,8 @@ fn registration_conflicts_retry_with_the_canonical_bounded_backoff() {
     assert_eq!(retry_delay_ms(3, 0.0), 4_000);
     assert_eq!(retry_delay_ms(4, 0.0), 5_000);
     assert_eq!(retry_delay_ms(40, 0.0), 5_000);
-    assert_eq!(retry_delay_ms(40, 0.999), 5_000 + 2_500);
+    assert_eq!(retry_delay_ms(40, 0.999), 5_000 + 2_498);
+    assert_eq!(retry_delay_ms(40, 0.9999), 5_000 + 2_500);
 }
 
 #[test]

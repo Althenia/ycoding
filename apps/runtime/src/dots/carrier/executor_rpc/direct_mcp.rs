@@ -2141,27 +2141,33 @@ mod tests {
             path.iter().try_fold(value, |value, key| field(value, key))
         }
 
+        fn run_in_subprocess(env_var: &str) -> bool {
+            if std::env::var_os(env_var).is_some() {
+                return false;
+            }
+            let thread = std::thread::current();
+            let name = thread
+                .name()
+                .unwrap()
+                .trim_start_matches("ycoding_runtime::");
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(env_var, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            true
+        }
+
         #[compio::test]
         async fn task_delegate_binds_the_caller_and_admits_once() {
-            const CHILD: &str = "YCODING_DELEGATION_TEST_PROCESS";
-            if std::env::var_os(CHILD).is_none() {
-                let thread = std::thread::current();
-                let name = thread
-                    .name()
-                    .unwrap()
-                    .trim_start_matches("ycoding_runtime::");
-                let result = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", name, "--nocapture"])
-                    .env(CHILD, "1")
-                    .output()
-                    .unwrap();
-                assert!(
-                    result.status.success()
-                        && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
-                    "{}\n{}",
-                    String::from_utf8_lossy(&result.stdout),
-                    String::from_utf8_lossy(&result.stderr)
-                );
+            if run_in_subprocess("YCODING_DELEGATION_TEST_PROCESS") {
                 return;
             }
             struct Messenger(async_channel::Sender<JsonValue>);
@@ -2369,6 +2375,9 @@ mod tests {
 
         #[compio::test]
         async fn direct_mcp_supports_full_dot_session_lifecycle_and_enforces_security_gates() {
+            if run_in_subprocess("YCODING_DIRECT_MCP_LIFECYCLE_TEST_PROCESS") {
+                return;
+            }
             let harness = Harness::new().await;
             let directory = harness.project.to_string_lossy().into_owned();
 
@@ -3692,6 +3701,9 @@ mod tests {
 
         #[compio::test]
         async fn stdio_mcp_pushes_notifications_directly_through_established_process_stdout() {
+            if run_in_subprocess("YCODING_DIRECT_MCP_STDIO_PUSH_TEST_PROCESS") {
+                return;
+            }
             let harness = Harness::new().await;
             let launcher = harness
                 .data

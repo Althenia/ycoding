@@ -1606,6 +1606,27 @@ mod tests {
 
     #[compio::test]
     async fn dot_session_ensure_promote_master_and_member_lifecycle() {
+        const CHILD: &str = "YCODING_DOT_PROJECTS_LIFECYCLE_TEST_PROCESS";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let name = thread
+                .name()
+                .unwrap()
+                .trim_start_matches("ycoding_runtime::");
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
         let harness = Harness::new();
         let dir_str = harness.project_dir.to_string_lossy().into_owned();
         let ctx = StdioContext {

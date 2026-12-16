@@ -226,6 +226,10 @@ export function autocompleteBound(availableAbove: number, viewportHeight: number
   return Math.floor(Math.max(54, Math.min(share, availableAbove - 8)))
 }
 
+export function autocompleteGap(availableAbove: number): number {
+  return Math.floor(Math.max(0, Math.min(8, availableAbove - 54)))
+}
+
 const canonical = (value: string) => value.toLocaleLowerCase().replace(/[:/._]+/g, "-")
 
 function fuzzy(value: string, search: string): number {

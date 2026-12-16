@@ -352,6 +352,16 @@ async fn supervisor_mirrors_descendant_progress_results_and_idle_without_waking(
         session_orchestration::Change::Completed { excerpt: None },
     )
     .await;
+    mirrored(
+        &connection,
+        &[
+            "evt_progress",
+            "evt_success",
+            "evt_verified_ses_child",
+            "evt_done",
+        ],
+    )
+    .await;
     let child = session::Id::new("ses_child").unwrap();
     feed.publish(Ephemeral {
         id: "evt_idle".into(),

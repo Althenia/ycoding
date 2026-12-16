@@ -560,10 +560,41 @@ where
 {
     let guard = CURRENT_CORE.with_borrow(|core| core.clone().map(ActiveTaskGuard::new));
     let future = make();
-    TaskHandle::from_local(compio::runtime::spawn(async move {
-        let _guard = guard;
-        future.await
-    }))
+    let (result_tx, result_rx) = oneshot::channel();
+    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_worker = cancelled.clone();
+    let finished = Arc::new(AtomicBool::new(false));
+    let done_flag = finished.clone();
+    compio::runtime::spawn(async move {
+        let outcome = if cancelled_worker.load(Ordering::Acquire) {
+            drop(future);
+            Err(TaskError::Cancelled)
+        } else {
+            let mut future = pin!(std::panic::AssertUnwindSafe(future).catch_unwind());
+            match select(Pin::new(&mut cancel_rx), future.as_mut()).await {
+                Either::Left((Ok(()), _)) => Err(TaskError::Cancelled),
+                Either::Left((Err(_), _)) => match future.await {
+                    Ok(output) => Ok(output),
+                    Err(_) => Err(TaskError::Panicked),
+                },
+                Either::Right((Ok(output), _)) => Ok(output),
+                Either::Right((Err(_), _)) => Err(TaskError::Panicked),
+            }
+        };
+        drop(guard);
+        done_flag.store(true, Ordering::Release);
+        let _ = result_tx.send(outcome);
+    })
+    .detach();
+    TaskHandle {
+        kind: HandleKind::Remote {
+            result: result_rx,
+            cancel: Some(Cancellation::Core(cancel_tx)),
+            cancelled,
+            finished,
+        },
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -4332,5 +4363,239 @@ mod tests {
         let runtime = build_runtime().unwrap();
         runtime.block_on(first).unwrap();
         assert_eq!(runtime.block_on(second).unwrap(), 7);
+    }
+
+    #[compio::test]
+    async fn local_task_abort_waits_for_capture_drop_before_settling() {
+        struct DropSignal {
+            dropped: Arc<AtomicBool>,
+            wait: Arc<WaitQueue>,
+        }
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+                self.wait.wake_all();
+            }
+        }
+
+        let entered = Arc::new(WaitQueue::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let wait = Arc::new(WaitQueue::new());
+        let mut handle = spawn_local({
+            let entered = entered.clone();
+            let guard = DropSignal {
+                dropped: dropped.clone(),
+                wait: wait.clone(),
+            };
+            async move {
+                let _guard = guard;
+                entered.wake();
+                std::future::pending::<()>().await;
+            }
+        });
+        timeout(Duration::from_secs(1), entered.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        handle.abort();
+        let outcome = (&mut handle).await;
+        assert_eq!(outcome, Err(TaskError::Cancelled));
+        assert!(handle.is_finished());
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "spawn_local abort+await returned before pending future captures dropped"
+        );
+
+        let pool = CorePool::new(1).unwrap();
+        let pool_check = pool.clone();
+        pool.spawn_on_core(0, async move {
+            for kind in [
+                "on_core_local",
+                "round_robin",
+                "session_bounded",
+                "write_bounded",
+            ] {
+                let entered = Arc::new(WaitQueue::new());
+                let dropped = Arc::new(AtomicBool::new(false));
+                let wait = Arc::new(WaitQueue::new());
+                let make_future = {
+                    let entered = entered.clone();
+                    let guard = DropSignal {
+                        dropped: dropped.clone(),
+                        wait: wait.clone(),
+                    };
+                    move || async move {
+                        let _guard = guard;
+                        entered.wake();
+                        std::future::pending::<()>().await;
+                    }
+                };
+                let mut inner = match kind {
+                    "on_core_local" => pool_check.try_spawn_on_core_local(0, make_future).unwrap(),
+                    "round_robin" => pool_check.try_spawn_round_robin(make_future()).unwrap(),
+                    "session_bounded" => pool_check
+                        .spawn_for_session_bounded("ses_local_abort", make_future())
+                        .await
+                        .unwrap(),
+                    "write_bounded" => {
+                        pool_check
+                            .spawn_write_bounded(0, WritePriority::Session, make_future())
+                            .await
+                    }
+                    _ => unreachable!(),
+                };
+                timeout(Duration::from_secs(1), entered.wait())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(pool_check.diagnostics().active_tasks, 2, "{kind}");
+                inner.abort();
+                let outcome = (&mut inner).await;
+                assert_eq!(outcome, Err(TaskError::Cancelled), "{kind}");
+                assert!(inner.is_finished(), "{kind}");
+                assert!(
+                    dropped.load(Ordering::Acquire),
+                    "{kind}: abort+await returned before future captures dropped"
+                );
+                assert_eq!(
+                    pool_check.diagnostics().active_tasks,
+                    1,
+                    "{kind}: ActiveTaskGuard must drop before abort+await settles"
+                );
+            }
+        })
+        .await
+        .unwrap();
+        pool.shutdown();
+    }
+
+    #[compio::test]
+    async fn local_task_drop_releases_captures_detach_completes_and_panic_settles_observably() {
+        struct DropSignal {
+            dropped: Arc<AtomicBool>,
+            wait: Arc<WaitQueue>,
+        }
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+                self.wait.wake_all();
+            }
+        }
+
+        let entered = Arc::new(WaitQueue::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_wait = Arc::new(WaitQueue::new());
+        let handle = spawn_local({
+            let entered = entered.clone();
+            let guard = DropSignal {
+                dropped: dropped.clone(),
+                wait: dropped_wait.clone(),
+            };
+            async move {
+                let _guard = guard;
+                entered.wake();
+                std::future::pending::<()>().await;
+            }
+        });
+        timeout(Duration::from_secs(1), entered.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(handle);
+        timeout(Duration::from_secs(1), dropped_wait.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(dropped.load(Ordering::Acquire));
+
+        let started = Arc::new(AtomicBool::new(false));
+        let pre_dropped = Arc::new(AtomicBool::new(false));
+        let pre_wait = Arc::new(WaitQueue::new());
+        let pre_handle = spawn_local({
+            let started = started.clone();
+            let guard = DropSignal {
+                dropped: pre_dropped.clone(),
+                wait: pre_wait.clone(),
+            };
+            async move {
+                let _guard = guard;
+                started.store(true, Ordering::Release);
+                std::future::pending::<()>().await;
+            }
+        });
+        drop(pre_handle);
+        timeout(Duration::from_secs(1), pre_wait.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pre_dropped.load(Ordering::Acquire));
+        assert!(!started.load(Ordering::Acquire));
+
+        let (gate_tx, gate_rx) = oneshot::channel::<usize>();
+        let (done_tx, done_rx) = oneshot::channel::<usize>();
+        spawn_local(async move {
+            let value = gate_rx.await.unwrap();
+            let _ = done_tx.send(value + 1);
+        })
+        .detach();
+        gate_tx.send(41).unwrap();
+        assert_eq!(timeout(Duration::from_secs(1), done_rx).await, Ok(Ok(42)));
+
+        let parked = Arc::new(WaitQueue::new());
+        let (gate_tx, gate_rx) = oneshot::channel::<usize>();
+        let (done_tx, done_rx) = oneshot::channel::<usize>();
+        let handle = spawn_local({
+            let parked = parked.clone();
+            async move {
+                parked.wake();
+                let value = gate_rx.await.unwrap();
+                let _ = done_tx.send(value + 2);
+            }
+        });
+        timeout(Duration::from_secs(1), parked.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        handle.detach();
+        gate_tx.send(40).unwrap();
+        assert_eq!(timeout(Duration::from_secs(1), done_rx).await, Ok(Ok(42)));
+
+        let panic_dropped = Arc::new(AtomicBool::new(false));
+        let panic_wait = Arc::new(WaitQueue::new());
+        let mut panicking = spawn_local({
+            let guard = DropSignal {
+                dropped: panic_dropped.clone(),
+                wait: panic_wait.clone(),
+            };
+            async move {
+                let _guard = guard;
+                yield_now().await;
+                panic!("synthetic local task panic");
+            }
+        });
+        let outcome = (&mut panicking).await;
+        assert_eq!(outcome, Err(TaskError::Panicked));
+        assert!(panicking.is_finished());
+        assert!(panic_dropped.load(Ordering::Acquire));
+
+        let detached_dropped = Arc::new(AtomicBool::new(false));
+        let detached_wait = Arc::new(WaitQueue::new());
+        spawn_local({
+            let guard = DropSignal {
+                dropped: detached_dropped.clone(),
+                wait: detached_wait.clone(),
+            };
+            async move {
+                let _guard = guard;
+                yield_now().await;
+                panic!("synthetic detached local task panic");
+            }
+        })
+        .detach();
+        timeout(Duration::from_secs(1), detached_wait.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(detached_dropped.load(Ordering::Acquire));
     }
 }

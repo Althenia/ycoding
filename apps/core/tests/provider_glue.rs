@@ -123,32 +123,37 @@ fn info(package: &str, settings: serde_json::Value) -> ycoding_schema::model::In
 
 #[compio::test]
 async fn configured_bundled_families_reach_real_core_resolution_and_http_wire() {
-    for (package, stream, path, auth) in [
+    for (provider_id, package, stream, path, auth) in [
         (
+            "openai",
             "aisdk:@ai-sdk/openai",
             RESPONSES,
             "/responses",
             "authorization",
         ),
         (
+            "anthropic",
             "aisdk:@ai-sdk/anthropic",
             MESSAGES,
             "/messages",
             "x-api-key",
         ),
         (
+            "fixture",
             "aisdk:@ai-sdk/openai-compatible",
             CHAT,
             "/chat/completions",
             "authorization",
         ),
         (
+            "openrouter",
             "aisdk:@openrouter/ai-sdk-provider",
             RESPONSES,
             "/responses",
             "authorization",
         ),
         (
+            "google",
             "aisdk:@ai-sdk/google",
             GEMINI,
             "/models/fixture-model:streamGenerateContent",
@@ -164,10 +169,10 @@ async fn configured_bundled_families_reach_real_core_resolution_and_http_wire() 
         )
         .unwrap();
         let mut catalog = Catalog::new(source);
-        catalog.configure(&[parse_json(&serde_json::json!({"providers":{"fixture":{"package":package,"settings":{"baseURL":fixture.base,"apiKey":"fixture-key"},"models":{"selected":{"modelID":"fixture-model","limit":{"context":10000,"output":1000}}}}}}).to_string()).unwrap()]).unwrap();
+        catalog.configure(&[parse_json(&serde_json::json!({"providers":{provider_id:{"package":package,"settings":{"baseURL":fixture.base,"apiKey":"fixture-key"},"models":{"selected":{"modelID":"fixture-model","limit":{"context":10000,"output":1000}}}}}}).to_string()).unwrap()]).unwrap();
         let selection = ycoding_schema::model::Ref {
             id: "selected".into(),
-            provider_id: provider::Id("fixture".into()),
+            provider_id: provider::Id(provider_id.into()),
             profile: None,
             variant: None,
         };
@@ -724,11 +729,11 @@ fn builtin_account_methods_register_browser_and_headless_contracts() {
 #[test]
 fn live_model_resolver_replaces_one_catalog_authority_without_changing_prior_snapshots() {
     let mut first = Catalog::new(Vec::new());
-    first.configure(&[parse_json(r#"{"providers":{"fixture":{"package":"aisdk:@ai-sdk/openai","settings":{"apiKey":"first"},"models":{"selected":{"modelID":"first-api"}}}}}"#).unwrap()]).unwrap();
+    first.configure(&[parse_json(r#"{"providers":{"openai":{"package":"aisdk:@ai-sdk/openai","settings":{"apiKey":"first"},"models":{"selected":{"modelID":"first-api"}}}}}"#).unwrap()]).unwrap();
     let resolver = model::Resolver::new(first);
     let snapshot = resolver.catalog();
     let selection = ycoding_schema::model::Ref {
-        provider_id: provider::Id("fixture".into()),
+        provider_id: provider::Id("openai".into()),
         id: "selected".into(),
         profile: None,
         variant: None,
@@ -742,7 +747,7 @@ fn live_model_resolver_replaces_one_catalog_authority_without_changing_prior_sna
         "first-api".into()
     );
     let mut second = Catalog::new(Vec::new());
-    second.configure(&[parse_json(r#"{"providers":{"fixture":{"package":"aisdk:@ai-sdk/openai","settings":{"apiKey":"second"},"models":{"selected":{"modelID":"second-api"}}}}}"#).unwrap()]).unwrap();
+    second.configure(&[parse_json(r#"{"providers":{"openai":{"package":"aisdk:@ai-sdk/openai","settings":{"apiKey":"second"},"models":{"selected":{"modelID":"second-api"}}}}}"#).unwrap()]).unwrap();
     resolver.replace(second).unwrap();
     assert_eq!(
         resolver

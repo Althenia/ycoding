@@ -484,7 +484,7 @@ impl Shared {
                     .await
                     .map_err(observation_error)?;
                 if interactive {
-                    if !seen_backends.insert((session.clone(), backend)) {
+                    if !seen_backends.insert((session.clone(), frame.clone(), backend)) {
                         continue;
                     }
                     sequence += 1;
@@ -557,7 +557,7 @@ impl Shared {
                 }
             }
             for (backend, name) in rows {
-                if !seen_backends.insert((session.clone(), backend)) {
+                if !seen_backends.insert((session.clone(), frame.clone(), backend)) {
                     continue;
                 }
                 if elements.len() >= browser::MAX_OBSERVATION_ELEMENTS {

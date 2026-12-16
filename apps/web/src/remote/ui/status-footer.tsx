@@ -81,7 +81,7 @@ export function StatusFooterTail(props: StatusFooterActions & { readonly context
     <For each={status().meters.filter((item) => props.context || item.key !== "context")}>{(item) => <Item item={item} />}</For>
     <button type="button" class="status-footer__item status-footer__action" data-key="usage" aria-label="Usage" onClick={() => props.onUsage()}><Icon name="usage" size={16} class="status-footer__icon" /><span>Usage</span></button>
     <button type="button" class="status-footer__item status-footer__action app-header__palette" data-key="commands" aria-label="Open command palette"
-      aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K Control+P" onClick={(event) => openCommandPalette(event.currentTarget)}><Icon name="terminal" size={16} class="status-footer__icon" /><span>Commands</span></button>
+      data-tooltip="Command palette (Ctrl+K)" aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K Control+P" onClick={(event) => openCommandPalette(event.currentTarget)}><Icon name="terminal" size={16} class="status-footer__icon" /><span>Commands</span></button>
   </>
 }
 

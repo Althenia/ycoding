@@ -1244,21 +1244,21 @@ function createFixtureStore(): Fixture {
     }
     operationCounts.set(operation, (operationCounts.get(operation) ?? 0) + 1)
     if (operation === "session.attachment.upload") {
-      const uploaded: RemoteRequestOutcome = { status: "ok", value: input?.last ? { uri: `ycoding-upload://${String(input.uploadID)}` } : {} }
+      const uploaded: RemoteRequestOutcome = { status: "ok", value: input?.last ? { uri: `ycoding-upload://${String(input.uploadID)}` } : { received: Number(input?.offset ?? 0) + (input?.data instanceof Uint8Array ? input.data.byteLength : 0) } }
       return accountParams.get("attachmentGate") === "1" ? attachmentGate.promise.then(() => uploaded) : uploaded
     }
-    if (operation === "machine.latency.list") {
+    if (operation === "telemetry.list") {
       const offset = typeof input?.before === "string" ? Number(atob(input.before)) : 0
       const limit = typeof input?.limit === "number" ? input.limit : 60
       const next = offset + limit < storedLatency.length ? btoa(String(offset + limit)) : undefined
-      return { status: "ok", value: { data: storedLatency.slice(offset, offset + limit), cursor: next === undefined ? {} : { next } } }
+      return { status: "ok", value: { data: { data: storedLatency.slice(offset, offset + limit), cursor: next === undefined ? {} : { next } } } }
     }
     if (operation === "telemetry.consent.get") return { status: "ok", value: { data: { noticeVersion: 1, ...(accountParams.get("telemetryConsent") === "undecided" && !telemetryConsentEnabled && operationCounts.get(operation) === 1 ? {} : { consent: { enabled: telemetryConsentEnabled, noticeVersion: 1, decidedAt: 1 } }) } } }
     if (operation === "telemetry.consent.set") {
       telemetryConsentEnabled = input?.enabled === true
       return { status: "ok", value: { data: { enabled: telemetryConsentEnabled, noticeVersion: 1, decidedAt: 1 } } }
     }
-    if (operation === "machine.latency.append") {
+    if (operation === "telemetry.append") {
       const samples = Array.isArray(input?.samples) ? input.samples.filter(isRemoteLatencySample) : []
       storedLatency.unshift(...samples.map((sample) => ({ receivedAt: Date.now(), sample })))
       return { status: "ok", value: { accepted: samples.length } }

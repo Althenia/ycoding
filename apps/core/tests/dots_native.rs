@@ -118,11 +118,21 @@ struct NativeBackend {
     calls: AtomicUsize,
     interrupted: AtomicUsize,
     active: Arc<AtomicBool>,
-    listeners: std::sync::Mutex<Vec<Listener>>,
+    listeners: Arc<std::sync::Mutex<BTreeMap<usize, Listener>>>,
+    next_listener: AtomicUsize,
+    stopped_subscriptions: Arc<AtomicUsize>,
     failing_selections: std::sync::Mutex<std::collections::BTreeSet<String>>,
     archiving_selections: std::sync::Mutex<std::collections::BTreeSet<String>>,
     client: ycoding_store::Client,
     pause_catalog: std::sync::Mutex<Option<AsyncGate>>,
+}
+impl NativeBackend {
+    fn active_subscriptions(&self) -> usize {
+        self.listeners.lock().unwrap().len()
+    }
+    fn stopped_subscriptions(&self) -> usize {
+        self.stopped_subscriptions.load(Ordering::Acquire)
+    }
 }
 struct NativeRemoval {
     members: Vec<session::Id>,
@@ -247,8 +257,15 @@ impl Backend for NativeBackend {
         listener: Listener,
         _: ycoding_core::dots::native::Retirement,
     ) -> Result<Subscription, Error> {
-        self.listeners.lock().unwrap().push(listener);
-        Ok(Subscription::new(|| {}))
+        let id = self.next_listener.fetch_add(1, Ordering::Relaxed);
+        self.listeners.lock().unwrap().insert(id, listener);
+        let listeners = self.listeners.clone();
+        let stopped = self.stopped_subscriptions.clone();
+        Ok(Subscription::new(move || {
+            if listeners.lock().unwrap().remove(&id).is_some() {
+                stopped.fetch_add(1, Ordering::AcqRel);
+            }
+        }))
     }
 }
 struct NativeFixture {
@@ -410,7 +427,9 @@ impl NativeFixture {
             calls: AtomicUsize::new(0),
             interrupted: AtomicUsize::new(0),
             active: Arc::new(AtomicBool::new(false)),
-            listeners: std::sync::Mutex::new(Vec::new()),
+            listeners: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            next_listener: AtomicUsize::new(0),
+            stopped_subscriptions: Arc::new(AtomicUsize::new(0)),
             failing_selections: std::sync::Mutex::new(Default::default()),
             archiving_selections: std::sync::Mutex::new(Default::default()),
             client: fixture.store.client(),
@@ -504,7 +523,14 @@ impl NativeFixture {
                 data: parse_json("{}").unwrap(),
             }),
         };
-        let listeners = self.backend.listeners.lock().unwrap().clone();
+        let listeners = self
+            .backend
+            .listeners
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
         for listener in listeners {
             listener(&item);
         }
@@ -2234,14 +2260,25 @@ async fn an_unreusable_browser_identity_does_not_consume_a_review_grant() {
         Some(metadata.clone()),
         false,
     ));
-    assert!(matches!(
-        std::future::poll_fn(|context| std::task::Poll::Ready(std::future::Future::poll(
-            pending.as_mut(),
-            context
-        )))
-        .await,
-        std::task::Poll::Pending
-    ));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        assert!(matches!(
+            std::future::poll_fn(|context| std::task::Poll::Ready(std::future::Future::poll(
+                pending.as_mut(),
+                context
+            )))
+            .await,
+            std::task::Poll::Pending
+        ));
+        if !permissions.for_session(&fixture.root).is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for pending permission admission"
+        );
+        ycoding_core::exec::sleep(std::time::Duration::from_millis(5)).await;
+    }
     assert_eq!(permissions.for_session(&fixture.root).len(), 1);
     drop(pending);
     assert!(permissions.for_session(&fixture.root).is_empty());
@@ -2610,51 +2647,182 @@ async fn escalations_reconcile_roots_after_a_snapshot_failure() {
 
 #[compio::test]
 async fn escalations_report_roots_with_pending_decisions_and_only_for_current_authority() {
+    struct EscalationProbe {
+        roots: Arc<std::sync::Mutex<Vec<session::Id>>>,
+        events: async_channel::Receiver<session::Id>,
+    }
+    impl EscalationProbe {
+        fn new() -> (Self, ycoding_core::dots::native::EscalationListener) {
+            let roots = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (tx, events) = async_channel::unbounded();
+            let sink = roots.clone();
+            let listener = Arc::new(move |root: &session::Id| {
+                sink.lock().unwrap().push(root.clone());
+                let _ = tx.try_send(root.clone());
+            });
+            (Self { roots, events }, listener)
+        }
+        fn roots(&self) -> Vec<session::Id> {
+            self.roots.lock().unwrap().clone()
+        }
+        async fn wait_for_len(&self, expected: usize) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while self.roots.lock().unwrap().len() < expected {
+                let remaining = deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "timed out waiting for {expected} escalations (got {})",
+                            self.roots.lock().unwrap().len()
+                        )
+                    });
+                match ycoding_core::exec::timeout(remaining, self.events.recv()).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) => panic!(
+                        "escalation listener closed before reaching {expected} (got {})",
+                        self.roots.lock().unwrap().len()
+                    ),
+                    Err(_) => panic!(
+                        "timed out waiting for {expected} escalations (got {})",
+                        self.roots.lock().unwrap().len()
+                    ),
+                }
+            }
+        }
+        async fn wait_closed(&self) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                let remaining = deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .expect("timed out waiting for escalation listener teardown");
+                match ycoding_core::exec::timeout(remaining, self.events.recv()).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) => return,
+                    Err(_) => panic!("timed out waiting for escalation listener teardown"),
+                }
+            }
+        }
+    }
+
     let fixture = NativeFixture::new().await;
     let child =
         fixture
             .fixture
             .session("ses_native_child", Some("ses_native_root"), 0, false, None);
+    let probe = fixture
+        .fixture
+        .session("ses_native_probe", None, 0, false, None);
     let channel = fixture.channel("stream_escalation");
-    let (quiet, listener) = notified();
+    assert_eq!(fixture.backend.active_subscriptions(), 1);
+    let (quiet, listener) = EscalationProbe::new();
     let idle = channel.subscribe_escalations(listener).await.unwrap();
-    assert!(quiet.lock().unwrap().is_empty());
+    assert_eq!(fixture.backend.active_subscriptions(), 2);
+    assert!(quiet.roots().is_empty());
     idle.stop();
+    assert_eq!(fixture.backend.active_subscriptions(), 1);
+    assert_eq!(fixture.backend.stopped_subscriptions(), 1);
+    quiet.wait_closed().await;
+    assert!(quiet.roots().is_empty());
     fixture.form("frm_native_escalated");
-    let (roots, listener) = notified();
+    let (roots, listener) = EscalationProbe::new();
     let subscription = channel.subscribe_escalations(listener).await.unwrap();
-    assert_eq!(*roots.lock().unwrap(), vec![fixture.root.clone()]);
+    assert_eq!(fixture.backend.active_subscriptions(), 2);
+    assert_eq!(roots.roots(), vec![fixture.root.clone()]);
     fixture.emit("ses_native_root", "session.task.updated.1");
     fixture.emit(
         child.as_lossless().as_str().unwrap(),
         "session.review.decided.1",
     );
-    assert_eq!(roots.lock().unwrap().len(), 3);
-    assert_eq!(roots.lock().unwrap()[2], fixture.root);
+    roots.wait_for_len(3).await;
+    assert_eq!(
+        roots.roots(),
+        vec![
+            fixture.root.clone(),
+            fixture.root.clone(),
+            fixture.root.clone(),
+        ]
+    );
     fixture.emit("ses_native_root", "session.step.started.1");
     fixture.emit("ses_native_missing", "session.task.updated.1");
-    assert_eq!(roots.lock().unwrap().len(), 3);
+    fixture.emit(
+        probe.as_lossless().as_str().unwrap(),
+        "session.task.updated.1",
+    );
+    roots.wait_for_len(4).await;
+    assert_eq!(
+        roots.roots(),
+        vec![
+            fixture.root.clone(),
+            fixture.root.clone(),
+            fixture.root.clone(),
+            probe.clone(),
+        ]
+    );
     channel.archive_root(&fixture.root).await.unwrap();
     fixture.emit("ses_native_root", "session.task.updated.1");
-    assert_eq!(roots.lock().unwrap().len(), 3);
+    fixture.emit(
+        probe.as_lossless().as_str().unwrap(),
+        "session.task.updated.1",
+    );
+    roots.wait_for_len(5).await;
+    assert_eq!(
+        roots.roots(),
+        vec![
+            fixture.root.clone(),
+            fixture.root.clone(),
+            fixture.root.clone(),
+            probe.clone(),
+            probe.clone(),
+        ]
+    );
     channel.unarchive_root(&fixture.root).await.unwrap();
     fixture.emit("ses_native_root", "session.unarchived.2");
-    assert_eq!(roots.lock().unwrap().len(), 4);
+    roots.wait_for_len(6).await;
+    assert_eq!(
+        roots.roots(),
+        vec![
+            fixture.root.clone(),
+            fixture.root.clone(),
+            fixture.root.clone(),
+            probe.clone(),
+            probe.clone(),
+            fixture.root.clone(),
+        ]
+    );
     subscription.stop();
+    assert_eq!(fixture.backend.active_subscriptions(), 1);
+    assert_eq!(fixture.backend.stopped_subscriptions(), 2);
     fixture.emit("ses_native_root", "session.task.updated.1");
-    assert_eq!(roots.lock().unwrap().len(), 4);
-    let (after, listener) = notified();
+    roots.wait_closed().await;
+    assert_eq!(
+        roots.roots(),
+        vec![
+            fixture.root.clone(),
+            fixture.root.clone(),
+            fixture.root.clone(),
+            probe.clone(),
+            probe.clone(),
+            fixture.root.clone(),
+        ]
+    );
+    let (after, listener) = EscalationProbe::new();
     let _retained = channel.subscribe_escalations(listener).await.unwrap();
-    let before = after.lock().unwrap().len();
+    assert_eq!(fixture.backend.active_subscriptions(), 2);
+    let before = after.roots();
+    assert_eq!(before, vec![fixture.root.clone()]);
     fixture.access.set(false, 1).await.unwrap();
+    assert_eq!(fixture.backend.active_subscriptions(), 1);
+    assert_eq!(fixture.backend.stopped_subscriptions(), 3);
     fixture.emit("ses_native_root", "session.task.updated.1");
-    assert_eq!(after.lock().unwrap().len(), before);
+    after.wait_closed().await;
+    assert_eq!(after.roots(), before);
     assert!(
         channel
             .subscribe_escalations(Arc::new(|_| {}))
             .await
             .is_err()
     );
+    assert_eq!(fixture.backend.active_subscriptions(), 1);
 }
 
 #[cfg(target_os = "linux")]

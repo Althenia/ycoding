@@ -163,7 +163,7 @@ test("new chat retains its draft across navigation and preserves it when choosin
         describedByMatches: repo.getAttribute('aria-describedby') === helper.id && helper.id.length > 0,
         badge: repo.querySelector('.mini-picker__badge')?.textContent?.trim() ?? null,
         compact: repo.getBoundingClientRect().width < card.getBoundingClientRect().width / 2,
-        plainText: repoStyle.backgroundColor === 'rgba(0, 0, 0, 0)' && sendStyle.backgroundColor === 'rgba(0, 0, 0, 0)',
+        plainText: repoStyle.backgroundColor === 'rgba(0, 0, 0, 0)' && sendStyle.backgroundColor !== 'rgba(0, 0, 0, 0)',
       };
     })()`)).toEqual({ ariaRequired: "true", describedByMatches: true, badge: "Required", compact: true, plainText: true })
     expect(await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="New chat"]').disabled`)).toBe(true)
@@ -332,7 +332,7 @@ test("the first inventory read holds a named loading frame before Conversation r
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&noSelection=1&inventoryGate=1`)
     await wait(page, `window.requestLog.some(item => item.operation === 'workspace.list' && item.input?.sessionsOnly === true)`)
-    expect(await page.evaluate(`document.querySelector('.route-panel:not([inert]) .loading-placeholder--screen') !== null`)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('.workspace__main .loading-placeholder--screen') !== null`)).toBe(true)
     expect(await page.evaluate(`document.querySelector('.route-panel:not([inert]) .new-session-composer') === null`)).toBe(true)
     await page.evaluate(`window.remoteReleaseInventory()`)
     await wait(page, `document.querySelector('.route-panel:not([inert]) .new-session-composer') !== null`)
@@ -508,10 +508,10 @@ test("new-session landing centers on desktop, stays compact on phone, and remain
       }
       await wait(page, `document.querySelector('.workspace__scroll .new-session-composer textarea') !== null`)
       if (width === 390 || width === 1440) expect(await page.evaluate(`document.querySelector('.new-session-composer__close, .new-session-composer [aria-label="Close new session"], .new-session-composer__brand') === null`)).toBe(true)
-      const measure = () => page.evaluate(`(() => { const scroll=document.querySelector('.workspace__scroll'), block=scroll.querySelector('.new-session-composer'), header=block.querySelector('.new-session-composer__header'), repository=block.querySelector('.new-session-composer__repository'), card=block.querySelector('.composer__row'), helper=block.querySelector('.new-session-composer__helper'), s=scroll.getBoundingClientRect(), b=block.getBoundingClientRect(), h=header.getBoundingClientRect(), c=card.getBoundingClientRect(), r=repository.getBoundingClientRect(), hp=helper.getBoundingClientRect(), end=Math.max(...[...block.children].filter(child=>child.getClientRects().length && child.getAttribute('aria-hidden')!=='true').map(child=>child.getBoundingClientRect().bottom)); return { centerX:Math.abs((b.left+b.right-s.left-s.right)/2), centerY:Math.abs((h.top+end-s.top-s.bottom)/2), repositoryEdge:Math.abs(r.left-c.left), ordered:h.bottom<=r.top && r.bottom<=c.top && c.bottom<=hp.top, overflow:document.documentElement.scrollWidth>innerWidth || scroll.scrollWidth>scroll.clientWidth+1 } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, centerX: (decodeNumber)(record["centerX"]), centerY: (decodeNumber)(record["centerY"]), repositoryEdge: (decodeNumber)(record["repositoryEdge"]), ordered: (decodeBoolean)(record["ordered"]), overflow: (decodeBoolean)(record["overflow"]) } })
+      const measure = () => page.evaluate(`(() => { const scroll=document.querySelector('.workspace__scroll'), block=scroll.querySelector('.new-session-composer'), header=block.querySelector('.new-session-composer__header'), repository=block.querySelector('.new-session-composer__repository'), card=block.querySelector('.composer__row'), helper=block.querySelector('.new-session-composer__helper'), s=scroll.getBoundingClientRect(), b=block.getBoundingClientRect(), h=header.getBoundingClientRect(), c=card.getBoundingClientRect(), r=repository.getBoundingClientRect(), hp=helper.getBoundingClientRect(), end=Math.max(...[...block.children].filter(child=>child.getClientRects().length && child.getAttribute('aria-hidden')!=='true').map(child=>child.getBoundingClientRect().bottom)); return { centerX:Math.abs((b.left+b.right-s.left-s.right)/2), centerY:Math.abs((h.top+end-s.top-s.bottom)/2), top:h.top-s.top, scrollable:scroll.scrollHeight>scroll.clientHeight+1, repositoryEdge:Math.abs(r.left-c.left), ordered:h.bottom<=r.top && r.bottom<=c.top && c.bottom<=hp.top, overflow:document.documentElement.scrollWidth>innerWidth || scroll.scrollWidth>scroll.clientWidth+1 } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, centerX: (decodeNumber)(record["centerX"]), centerY: (decodeNumber)(record["centerY"]), top: (decodeNumber)(record["top"]), scrollable: (decodeBoolean)(record["scrollable"]), repositoryEdge: (decodeNumber)(record["repositoryEdge"]), ordered: (decodeBoolean)(record["ordered"]), overflow: (decodeBoolean)(record["overflow"]) } })
       const layout = await measure()
       expect(layout.centerX).toBeLessThanOrEqual(8)
-      if (width! >= 768) expect(layout.centerY).toBeLessThanOrEqual(8)
+      if (width! >= 768) expect(layout.scrollable ? layout.top >= 16 && layout.top <= 56 : layout.centerY <= 8).toBe(true)
       expect(layout.repositoryEdge).toBeLessThanOrEqual(1)
       expect(layout.ordered).toBe(true)
       expect(layout.overflow).toBe(false)
@@ -613,8 +613,13 @@ for (const width of [390, 1440]) test(`${width}px Sessions switcher enters from 
     await page.setAnimationPlaybackRate(1)
     await page.evaluate(`Promise.all(${surface}.getAnimations().map(a=>a.finished))`)
     const end = await page.evaluate(position, decodeArray(decodeNumber))
-    expect(start[0]).toBe(end[0])
-    expect(start[1]!).toBeLessThan(end[1]!)
+    if (width < 768) {
+      expect(start[0]!).toBeLessThan(end[0]!)
+      expect(start[1]).toBe(end[1])
+    } else {
+      expect(start[0]).toBe(end[0])
+      expect(start[1]!).toBeLessThan(end[1]!)
+    }
     await page.evaluate(`document.querySelector('.overlay--sessions-sheet .overlay__close').click()`)
     expect(await page.evaluate(`(()=>{const d=document.querySelector('.overlay--sessions-sheet');return !!d&&!d.open&&d.inert&&d.getAttribute('aria-hidden')==='true'&&document.activeElement===window.sessionsOpener})()`)).toBe(true)
     await wait(page, `document.querySelector('.overlay--sessions-sheet')===null`)
@@ -740,10 +745,10 @@ test("repository picker keeps a compact neutral layout and green focus-visible r
       expect(report.outlineStyle).toBe("solid")
       expect(report.outlineWidth).toBeGreaterThanOrEqual(2)
       expect(contrast(report.outlineColor, report.pageBg)).toBeGreaterThanOrEqual(3)
-      expect(contrast(report.outlineColor, report.repoBg)).toBeGreaterThanOrEqual(3)
+      expect(contrast(report.outlineColor, report.repoBg === "rgba(0, 0, 0, 0)" ? report.pageBg : report.repoBg)).toBeGreaterThanOrEqual(3)
       expect(report.outlineColor).not.toBe(report.repoBorder)
       expect(report.repoBg).toBe("rgba(0, 0, 0, 0)")
-      expect(report.sendBg).toBe("rgba(0, 0, 0, 0)")
+      expect(report.sendBg).not.toBe("rgba(0, 0, 0, 0)")
       expect(report.alignedLeft).toBe(true)
       expect(report.refreshBeside).toBe(true)
       expect(report.overflow).toBe(false)

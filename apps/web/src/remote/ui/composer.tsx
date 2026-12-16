@@ -13,7 +13,7 @@ import { contextWindowDisplay, generationSpeedDisplay } from "../projection"
 import { processingGlowActive } from "./status-footer-model"
 import { nextMessagePrediction, acceptNextMessagePrediction, heldModelSwitch, heldSend, recordedPrompt } from "../view-model"
 import type { ModelRefView } from "../projection"
-import { applyMention, autocompleteBound, effortLabel, footerModelName, modelSelection, modelSelectionKey, modelSpeeds, needsCatalogRead, optionsForTrigger, promptGenerateModes, queuedDraftDelivery, queuedPromptIndicator, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, type MentionPart, type PromptGenerateMode } from "./composer-logic"
+import { applyMention, autocompleteBound, autocompleteGap, effortLabel, footerModelName, modelSelection, modelSelectionKey, modelSpeeds, needsCatalogRead, optionsForTrigger, promptGenerateModes, queuedDraftDelivery, queuedPromptIndicator, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, type MentionPart, type PromptGenerateMode } from "./composer-logic"
 import { ComposerPicker } from "./composer-picker"
 import { attachmentCapacitySummary, attachmentIsImage, attachmentLimit, encodeAttachment, type ComposerAttachment } from "./composer-attachment"
 import { ModelControl } from "./model-control"
@@ -112,6 +112,7 @@ export function MiniComposer(props: {
   const [unresolved, setUnresolved] = createSignal<string>()
   const [dismissed, setDismissed] = createSignal<string>()
   const [bound, setBound] = createSignal<number>()
+  const [gap, setGap] = createSignal<number>()
   const [mobileOpen, setMobileOpen] = createSignal(false)
   const [phone, setPhone] = createSignal(false)
   const [contextOpen, setContextOpen] = createSignal(false)
@@ -353,7 +354,9 @@ export function MiniComposer(props: {
     const region = inputWrap.closest<HTMLElement>(".workspace__scroll") ?? inputWrap.closest(".workspace__main")?.querySelector<HTMLElement>(":scope > .workspace__scroll")
     const top = Math.max(viewport?.offsetTop ?? 0, region?.getBoundingClientRect().top ?? 0)
     const card = inputWrap.closest(".composer__body") ?? inputWrap
-    setBound(autocompleteBound(card.getBoundingClientRect().top - top, viewport?.height ?? window.innerHeight, window.matchMedia("(max-width: 767px)").matches))
+    const available = card.getBoundingClientRect().top - top
+    setBound(autocompleteBound(available, viewport?.height ?? window.innerHeight, window.matchMedia("(max-width: 767px)").matches))
+    setGap(autocompleteGap(available))
   }
   const pacedBound = createThrottler(measureBound, { wait: 50 })
   createEffect(() => {
@@ -769,7 +772,7 @@ export function MiniComposer(props: {
           onClick={(event) => setCursor(event.currentTarget.selectionStart)}
           onKeyUp={(event) => { if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) setCursor(event.currentTarget.selectionStart) }} onKeyDown={keyDown} />
         <Show when={queuedPromptIndicator(props.text, queuedDraft())}>{(label) => <p class="composer__queue-indicator" role="status">{label()}</p>}</Show>
-        <Show when={suggesting()}><div class="mini-composer__suggestions" style={{ "--composer-suggest-max": bound() === undefined ? undefined : `${bound()}px` }}>
+        <Show when={suggesting()}><div class="mini-composer__suggestions" style={{ "--composer-suggest-max": bound() === undefined ? undefined : `${bound()}px`, "--composer-suggest-gap": gap() === undefined ? undefined : `${gap()}px` }}>
           <div class="mini-composer__suggestions-head"><strong>Suggestions</strong><button type="button" aria-label="Close suggestions" onPointerDown={(event) => event.preventDefault()} onClick={() => dismissSuggestions()}><Icon name="close" size={16} />Close</button></div>
           <div ref={autocomplete} class="mini-composer__autocomplete" id="composer-autocomplete" role="listbox" aria-label="Suggestions" style={{ "--composer-name-width": `${Math.min(20, Math.max(9, ...options().map((item) => item.label.length)))}ch` }}>
             <For each={options()}>{(option, index) => <button id={`composer-option-${index()}`} type="button" role="option" aria-selected={index() === active()} classList={{ "mini-composer__option--active": index() === active(), "mini-composer__option--label-only": !option.description }} onPointerDown={(event) => event.preventDefault()} onClick={() => select(index())}>

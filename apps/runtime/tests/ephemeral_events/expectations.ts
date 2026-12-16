@@ -65,7 +65,6 @@ const samples: Record<string, Record<string, unknown>> = {
     resources: [],
     ruleIDs: [],
     reason: lossless,
-    standard: true,
   },
   "guardrail.replied": { rootSessionID: sessionID, sessionID, requestID: "grq_fixture", reply: "once" },
   "guardrail.decided": { rootSessionID: sessionID, sessionID, action: "shell", ruleIDs: [], decision: "allow" },
@@ -129,7 +128,6 @@ const extra: Record<string, Record<string, unknown>> = {
     source: { type: "tool", messageID: assistantMessageID, callID: lossless },
   },
   "guardrail.asked": {
-    hardReview: false,
     risk: { level: 1, label: "", score: 0.5, metric: "confidence" },
     metadata: opaque,
     escalation: {

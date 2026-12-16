@@ -1199,7 +1199,7 @@ impl Attempt<'_> {
             };
             for (backend, name) in candidates {
                 if !super::operation::locator_name_matches(&locator.name, &name)
-                    || !seen.insert((session.clone(), backend))
+                    || !seen.insert((session.clone(), frame.clone(), backend))
                 {
                     continue;
                 }

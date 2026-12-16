@@ -806,10 +806,10 @@ async fn preflight_failure_after_operator_provisioning_prevents_enrollment() {
     let next: Prepare = Box::new(move || {
         Box::pin(async move {
             let bytes = ycoding_core::exec::fs::read(skill).await.unwrap();
-            assert_eq!(bytes.len(), 30_096);
+            assert_eq!(bytes.len(), 9_865);
             assert_eq!(
                 ycoding_core::session::prompt_cache::sha256(std::str::from_utf8(&bytes).unwrap()),
-                "6a4288cb9beac56b16a4cd0230a9ad30c0fc6525bd9af7db461c95a1c02b06f8",
+                "25e5ce3cfd25037cd9a917b62dfd764c75f86bb83d16559b18b51e4691cf472a",
             );
             called.fetch_add(1, Ordering::SeqCst);
             Err(PrepareError::Held {

@@ -13,7 +13,7 @@ export function ComposerToolbar(props: { readonly compact?: boolean; readonly ch
   let panel!: HTMLDivElement
   let trigger!: HTMLButtonElement
   const controls = () => [...panel.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")].filter((button) =>
-    button.getClientRects().length > 0 && getComputedStyle(button).visibility === "visible" && button.closest('[role="dialog"], [role="menu"], [role="listbox"]') === panel)
+    button.getClientRects().length > 0 && getComputedStyle(button).visibility === "visible" && button.closest('dialog, [role="dialog"], [role="menu"], [role="listbox"]') === panel)
   const close = (restoreFocus: boolean) => {
     setOpen(false)
     if (restoreFocus) trigger.focus({ preventScroll: true })
@@ -32,7 +32,7 @@ export function ComposerToolbar(props: { readonly compact?: boolean; readonly ch
       if (restore) queueMicrotask(() => (next ? trigger : panel.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus({ preventScroll: true }))
     })
     const dismiss = (event: PointerEvent) => {
-      if (open() && event.target instanceof Element && !bar.contains(event.target) && !panel.querySelector('[aria-expanded="true"]') && !event.target.closest('[role="dialog"], [role="menu"], [role="listbox"]')) close(false)
+      if (open() && event.target instanceof Element && !bar.contains(event.target) && !panel.querySelector('[aria-expanded="true"]') && !event.target.closest('dialog, [role="dialog"], [role="menu"], [role="listbox"]')) close(false)
     }
     document.addEventListener("pointerdown", dismiss)
     onCleanup(() => {
@@ -42,7 +42,7 @@ export function ComposerToolbar(props: { readonly compact?: boolean; readonly ch
   const keyboard: JSX.EventHandler<HTMLDivElement, KeyboardEvent> = (event) => {
     if (!compact() || !open() || event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return
     const focus = document.activeElement
-    const layer = focus?.closest('[role="dialog"], [role="menu"], [role="listbox"]')
+    const layer = focus?.closest('dialog, [role="dialog"], [role="menu"], [role="listbox"]')
     if (layer && layer !== panel) return
     if (event.key === "Escape") {
       event.preventDefault()

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { autocompleteBound, defaultVariantForModel, modelSelection, modelSelectionKey, optionsForTrigger, applyMention, pickModelOption, profileForModel, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, orderedVariants, visibleModels, orderedModelOptions, modelSpeeds, switchModelSpeed, effortLabel, effortLevel, needsCatalogRead } from "./composer-logic"
+import { autocompleteBound, autocompleteGap, defaultVariantForModel, modelSelection, modelSelectionKey, optionsForTrigger, applyMention, pickModelOption, profileForModel, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, orderedVariants, visibleModels, orderedModelOptions, modelSpeeds, switchModelSpeed, effortLabel, effortLevel, needsCatalogRead } from "./composer-logic"
 import { readCatalog, type CatalogView, type ModelOption } from "../catalog"
 
 const models: ModelOption[] = [
@@ -319,6 +319,12 @@ test("phone suggestions use the visual viewport space above the field up to thre
   expect(autocompleteBound(60, 300, true)).toBe(54)
   expect(autocompleteBound(30, 300, true)).toBe(54)
   expect(autocompleteBound(700, 844, false)).toBe(autocompleteBound(700, 844))
+  expect(autocompleteGap(70)).toBe(8)
+  expect(autocompleteGap(62)).toBe(8)
+  expect(autocompleteGap(58)).toBe(4)
+  expect(autocompleteGap(57)).toBe(3)
+  expect(autocompleteGap(54)).toBe(0)
+  expect(autocompleteGap(30)).toBe(0)
 })
 
 test("a dismissed suggestion token stays closed until the token changes or another token is chosen", () => {

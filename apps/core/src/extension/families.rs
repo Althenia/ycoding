@@ -1805,8 +1805,9 @@ mod tests {
         let wildcard = vec!["*".to_owned()];
         assert!(event_matches(&wildcard, "config.updated"));
         assert!(event_matches(&wildcard, "session.created"));
+        assert!(event_matches(&wildcard, "lsp.updated"));
         assert!(!event_matches(&wildcard, "session.compacted"));
-        assert!(!event_matches(&wildcard, "lsp.updated"));
+        assert!(!event_matches(&wildcard, "project.updated"));
         assert!(!event_matches(&wildcard, "credential.changed"));
     }
 

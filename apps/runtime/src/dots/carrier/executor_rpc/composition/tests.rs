@@ -519,18 +519,6 @@ fn projected_mcp_servers(response: &JsonValue) -> BTreeMap<String, String> {
     tables
 }
 
-fn projected_mcp_url(servers: &BTreeMap<String, String>, name: &str) -> Option<url::Url> {
-    let table = servers.get(name)?;
-    let value = table
-        .lines()
-        .filter_map(|line| line.split_once('='))
-        .find_map(|(key, value)| (key.trim() == "url").then(|| value.trim()))?;
-    let JsonValue::String(value) = parse_json(value).ok()? else {
-        return None;
-    };
-    url::Url::parse(value.as_str()?).ok()
-}
-
 fn mcp_response(response: &JsonValue, id: u32) -> JsonValue {
     let http = serving_result(response);
     assert_eq!(serving_field(http, "status"), &JsonValue::Number(200.0));
@@ -724,18 +712,14 @@ fn dot_executor_discovers_a_direct_ycoding_mcp_server() {
             let mut served = Served::new(&fixture).await;
             let response = served.read_environment_config(&fixture.home).await;
             let servers = projected_mcp_servers(&response);
-            let Some(url) = projected_mcp_url(&servers, "ycoding_app") else {
-                served.close().await;
-                panic!(
-                    "attached production environmentConfig/read did not advertise the YCoding virtual MCP server; modern discovery, catalog, and direct calls were not reached"
-                );
-            };
-            assert_eq!(url.as_str(), "https://ycoding.invalid/mcp");
             assert!(
-                !servers["ycoding_app"]
-                    .lines()
-                    .any(|line| line.trim_start().starts_with("command ="))
+                !servers.contains_key("ycoding_app"),
+                "environmentConfig/read must not inject a competing top-level ycoding_app registration"
             );
+            let url =
+                url::Url::parse(crate::dots::carrier::executor_rpc::core_adapter::DIRECT_MCP_URL)
+                    .unwrap();
+            assert_eq!(url.as_str(), "https://ycoding.invalid/mcp");
             let discovered = served
                 .mcp_request(
                     &url,

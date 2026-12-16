@@ -109,6 +109,11 @@
   .landing .landing-card__workspace { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 }
 
+@media (max-width: 479px) {
+  .landing .new-session-composer__repository { flex-wrap:wrap; }
+  .landing .new-session-composer__repository > :is(.mini-picker, .loading-placeholder--repository) { flex:1 1 45%; }
+}
+
 .living-canvas[data-live] .living-canvas__camera { animation:lc-camera var(--yc-dur-cycle) var(--yc-ease-standard) infinite; }
 .living-canvas[data-live] .living-canvas__desk { animation:lc-desk var(--yc-dur-cycle) var(--yc-ease-standard) infinite; }
 .living-canvas[data-live] .living-canvas__sheet { animation:lc-rise-1 var(--yc-dur-cycle) var(--yc-ease-quint-out) infinite; }

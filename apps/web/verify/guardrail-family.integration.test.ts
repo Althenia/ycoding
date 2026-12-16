@@ -17,7 +17,7 @@ async function wait(page: Awaited<ReturnType<typeof browser.openPage>>, expressi
   for (let i = 0; i < 100; i++) { if (await page.evaluate(expression)) return; await Bun.sleep(20) }
   throw new Error(`Guardrail fixture did not settle: ${expression}; ${JSON.stringify(await page.evaluate(`({text:document.body.innerText.slice(0,1000),errors:window.fixtureErrors,state:window.activityStore?{connection:window.activityStore.state().connection,rows:window.activityStore.state().sessions.length,carousel:window.activityStore.state().carouselSessions?.length}:undefined})`))}; ${page.networkFailures().join('; ')}`)
 }
-const review = { id: "grq_child", sessionID: "ses_child", rootSessionID: "ses_a", action: "shell", resources: ["rm -rf fixture/trash/<img src=x onerror=alert(1)>"], reason: "Deletion requires review", metadata: { workdir: "/fixture/project" } }
+const review = { id: "grq_child", sessionID: "ses_child", rootSessionID: "ses_a", action: "shell", resources: ["rm -rf fixture/trash/<img src=x onerror=alert(1)>"], ruleIDs: [], reason: "Deletion requires review", metadata: { workdir: "/fixture/project" } }
 
 test("settled rejections hydrate inside the transcript before later text, approvals never render, and live duplicates reconcile", async () => {
   const decisions = Array.from({ length: 5 }, (_, index) => ({ sessionID: "ses_a", requestID: `grq_${index}`, created: 3 + index, reply: "reject", choice: "deny", confidence: 0.91 }))
@@ -25,26 +25,26 @@ test("settled rejections hydrate inside the transcript before later text, approv
   const relay = await startRelayDouble({ advertisedSessions: ["ses_a"], guardrailRequests: [review], messages: { ses_a: [
     { id: "msg_before", type: "user", text: "Earlier prompt", time: { created: 1 } },
     { id: "msg_assistant", type: "assistant", time: { created: 2, completed: 20 }, content: [
-      { type: "tool", id: "call_fixture", name: "read", state: { status: "completed", content: [] }, time: { created: 2, completed: 10 } },
+      { type: "tool", id: "call_fixture", name: "read", state: { status: "completed", input: {}, content: [], structured: {} }, time: { created: 2, completed: 10 } },
       { type: "text", text: "Later assistant response" },
     ] },
-  ] }, handler: (request) => request.operation === "session.guardrail.status" ? { ok: true, value: { data: { decisions: [...decisions, ...approved] } } } : "default" })
+  ] }, handler: (request) => request.operation === "session.guardrail.status" ? { ok: true, value: { data: { rootSessionID: "ses_a", customRules: 0, approvals: 0, blocked: 0, counters: [], invalidFiles: [], decisions: [...decisions, ...approved] } } } : "default" })
   const page = await browser.openPage()
   try {
     await page.setReducedMotion(true)
     await page.navigate(`http://127.0.0.1:${port}/verify/guardrail-family-fixture.html?relay=${encodeURIComponent(relay.wsURL("dev_1"))}&http=${encodeURIComponent(relay.httpURL)}`)
-    await wait(page, `document.querySelectorAll('[data-guardrail-request]').length === 5 && document.querySelector('.transcript-md')?.textContent.includes('Later assistant response')`)
-    expect(await page.evaluate(`[...document.querySelectorAll('[data-guardrail-request]')].every(row => row.closest('ol.transcript') && !row.querySelector('details').open && row.getBoundingClientRect().top < document.querySelector('.transcript-md').getBoundingClientRect().top)`)).toBe(true)
+    await wait(page, `document.querySelectorAll('[data-guardrail-request]').length === 5 && document.querySelector('.transcript-message__text .transcript-md')?.textContent.includes('Later assistant response')`)
+    expect(await page.evaluate(`[...document.querySelectorAll('[data-guardrail-request]')].every(row => row.closest('ol.transcript') && !row.querySelector('details').open && row.getBoundingClientRect().top < document.querySelector('.transcript-message__text .transcript-md').getBoundingClientRect().top)`)).toBe(true)
     expect(await page.evaluate(`document.querySelectorAll('.transcript-message__footer').length`)).toBe(1)
     expect(await page.evaluate(`[...document.querySelectorAll('.request--guardrail .request__actions button')].map(button => button.textContent.trim())`)).toEqual(["Deny", "Allow once", "Allow for this Session"])
-    relay.pushEvent("ses_a", { type: "guardrail.replied", created: 7, data: { ...decisions[4], decidedBy: "decision-model" } })
+    relay.pushEvent("ses_a", { type: "guardrail.replied", created: 7, data: { ...decisions[4], rootSessionID: "ses_a", decidedBy: "decision-model" } })
     relay.pushEvent("ses_a", { type: "session.guardrail.decided", created: 7, data: { ...decisions[4], reviewSessionID: "ses_a" } })
     relay.pushEvent("ses_a", { type: "session.text.ended", created: 30, data: { assistantMessageID: "msg_later", ordinal: 0, text: "A newer response" } })
     await wait(page, `document.body.textContent.includes('A newer response')`)
     expect(await page.evaluate(`document.querySelectorAll('[data-guardrail-request]').length`)).toBe(5)
     expect(await page.evaluate(`window.guardrailStore.state().view.guardrailDecisions.length`)).toBe(7)
     expect(await page.evaluate(`document.querySelectorAll('[data-guardrail-request="grq_approved_once"], [data-guardrail-request="grq_approved_always"]').length`)).toBe(0)
-    expect(await page.evaluate(`[...document.querySelectorAll('[data-guardrail-request]')].every(row => row.getBoundingClientRect().top < [...document.querySelectorAll('.transcript-md')].at(-1).getBoundingClientRect().top)`)).toBe(true)
+    expect(await page.evaluate(`[...document.querySelectorAll('[data-guardrail-request]')].every(row => row.getBoundingClientRect().top < [...document.querySelectorAll('.transcript-message__text .transcript-md')].at(-1).getBoundingClientRect().top)`)).toBe(true)
     await wait(page, `(() => {const root=document.querySelector('.workspace__scroll');return root.scrollHeight-root.clientHeight-root.scrollTop < 1})()`)
     expect(relay.requests.filter((request) => /\.(reply|set|prompt)$/.test(request.operation))).toEqual([])
   } finally { await page.close(); await relay.stop() }
@@ -54,16 +54,16 @@ test("settled rejections covered by compaction stay hidden on snapshot and repla
   const decisions = [{ sessionID: "ses_a", requestID: "grq_old", created: 3, reply: "reject" }, { sessionID: "ses_a", requestID: "grq_retained", created: 12, reply: "reject" }]
   let compacted = false
   const relay = await startRelayDouble({ advertisedSessions: ["ses_a"], guardrailRequests: [review], snapshot: (sessionID) => ({
-    session: { id: sessionID }, watermark: { seq: 0 }, messages: compacted ? [
+    sourceEpoch: "epoch_1", session: { id: sessionID }, watermark: { seq: compacted ? 5 : 0 }, messages: compacted ? [
       { id: "msg_checkpoint", type: "synthetic", text: "summary", description: "Compaction checkpoint", metadata: { compactionCheckpoint: { through: 4 } }, time: { created: 20 } },
       { id: "msg_retained", type: "user", text: "Retained prompt", time: { created: 10 } },
     ] : [{ id: "msg_covered", type: "user", text: "Covered prompt", time: { created: 1 } }, { id: "msg_retained", type: "user", text: "Retained prompt", time: { created: 10 } }],
-  }), handler: (request) => request.operation === "session.guardrail.status" ? { ok: true, value: { data: { decisions } } } : "default" })
+  }), handler: (request) => request.operation === "session.guardrail.status" ? { ok: true, value: { data: { rootSessionID: "ses_a", customRules: 0, approvals: 0, blocked: 0, counters: [], invalidFiles: [], decisions } } } : "default" })
   const page = await browser.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/guardrail-family-fixture.html?relay=${encodeURIComponent(relay.wsURL("dev_1"))}&http=${encodeURIComponent(relay.httpURL)}`)
     await wait(page, `document.querySelectorAll('[data-guardrail-request]').length === 2`)
-    relay.pushEvent("ses_a", { type: "session.compaction.ended", created: 20, data: { jobID: "cmp_fixture", boundary: { messageID: "msg_covered", seq: 4 }, metrics: { excludedMessages: 1, excludedParts: 0, inputTokens: 100, retainedTokens: 40 } } })
+    relay.pushEvent("ses_a", { type: "session.compaction.ended", created: 20, data: { jobID: "cmp_fixture", revision: 1, boundary: { messageID: "msg_covered", seq: 4 }, metrics: { excludedMessages: 1, excludedParts: 0, inputTokens: 100, retainedTokens: 40 } } })
     await wait(page, `!window.guardrailStore.state().view.messages.some(message=>message.id==='msg_covered')`)
     expect(await page.evaluate(`[...document.querySelectorAll('[data-guardrail-request]')].map(row=>row.dataset.guardrailRequest)`)).toEqual(["grq_retained"])
     compacted = true
@@ -117,7 +117,7 @@ test("an escalated review identifies the human handoff and keeps its chronologic
     await page.evaluate(`[...document.querySelectorAll('.request__actions button')].find(button => button.textContent.trim() === 'Allow once').click()`)
     await wait(page, `document.querySelector('.request') === null`)
     expect(await page.evaluate(`document.body.textContent`)).toContain("Decision model escalated this review")
-    expect(relay.requests.filter((request) => request.operation === "session.guardrail.reply")).toMatchObject([{ input: { reply: "once" } }])
+    expect(relay.requests.filter((request) => request.operation === "session.guardrail.request.reply")).toMatchObject([{ input: { reply: "once" } }])
   } finally { await page.close(); await relay.stop() }
 })
 
@@ -149,14 +149,14 @@ test("missing concrete context disables approval, explains why, and leaves human
     expect(await page.evaluate(`document.querySelector('.request').textContent.includes('targets')`)).toBe(true)
     await page.evaluate(`[...document.querySelectorAll('.request__actions button')].find(button => button.textContent.trim() === 'Deny').click()`)
     await wait(page, `document.querySelector('.request') === null`)
-    expect(relay.requests.filter((request) => request.operation === "session.guardrail.reply")).toMatchObject([{ input: { reply: "reject" } }])
+    expect(relay.requests.filter((request) => request.operation === "session.guardrail.request.reply")).toMatchObject([{ input: { reply: "reject" } }])
   } finally { await page.close(); await relay.stop() }
 })
 
 for (const reply of ["once", "reject"] as const) test(`family guardrail review renders inspectable escaped targets and accepts explicit human ${reply}`, async () => {
   let release: (() => void) | undefined
   const held = new Promise<void>((resolve) => { release = resolve })
-  const relay = await startRelayDouble({ advertisedSessions: ["ses_a"], guardrailRequests: [review], handler: async (request) => { if (request.operation === "session.guardrail.reply") await held; return "default" as const } })
+  const relay = await startRelayDouble({ advertisedSessions: ["ses_a"], guardrailRequests: [review], handler: async (request) => { if (request.operation === "session.guardrail.request.reply") await held; return "default" as const } })
   const page = await browser.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/guardrail-family-fixture.html?relay=${encodeURIComponent(relay.wsURL("dev_1"))}&http=${encodeURIComponent(relay.httpURL)}`)
@@ -170,7 +170,7 @@ for (const reply of ["once", "reject"] as const) test(`family guardrail review r
     await page.evaluate(`[...document.querySelectorAll('.request__actions button')].find(button => button.textContent.trim() === ${JSON.stringify(reply === "once" ? "Allow once" : "Deny")}).click()`)
     await wait(page, `document.querySelector('.request__actions button').disabled`)
     expect(await page.evaluate(`[...document.querySelectorAll('.request__actions button')].every((button)=>button.disabled)`)).toBe(true)
-    expect(relay.requests.filter((request) => request.operation === "session.guardrail.reply")).toMatchObject([{ sessionID: "ses_a", input: { requestID: review.id, reply } }])
+    expect(relay.requests.filter((request) => request.operation === "session.guardrail.request.reply")).toMatchObject([{ sessionID: "ses_a", input: { requestID: review.id, reply } }])
     release?.()
     await wait(page, `document.querySelector('.request') === null`)
   } finally { release?.(); await page.close(); await relay.stop() }
@@ -316,8 +316,8 @@ test("a stale guardrail review shows its waiting age, reason and IDs, retries wi
   let pending: readonly unknown[] = [stale]
   const relay = await startRelayDouble({ advertisedSessions: ["ses_a"], handler: (request) => {
     if (request.operation === "session.guardrail.request.list") return { ok: true, value: { data: pending } }
-    if (request.operation === "session.guardrail.retry") return { ok: true, value: { data: stale } }
-    if (request.operation === "session.guardrail.cancel") { pending = []; return { ok: true, value: null } }
+    if (request.operation === "session.guardrail.request.retry") return { ok: true, value: { data: stale } }
+    if (request.operation === "session.guardrail.request.cancel") { pending = []; return { ok: true, value: null } }
     return "default"
   } })
   const page = await browser.openPage()
@@ -330,18 +330,18 @@ test("a stale guardrail review shows its waiting age, reason and IDs, retries wi
     expect(await page.evaluate(recoveryButtons)).toEqual(["Cancel", "Retry"])
     await page.evaluate(`[...document.querySelectorAll('.request--guardrail .request__recovery button')].find(button => button.textContent.trim() === 'Retry').click()`)
     await wait(page, `!document.querySelector('.request--guardrail .request__recovery button').disabled`)
-    expect(relay.requests.filter((request) => request.operation === "session.guardrail.retry")).toMatchObject([{ sessionID: "ses_a", input: { requestID: "grq_child" } }])
+    expect(relay.requests.filter((request) => request.operation === "session.guardrail.request.retry")).toMatchObject([{ sessionID: "ses_a", input: { requestID: "grq_child" } }])
     const askedAt = await page.evaluate(`window.guardrailStore.state().view.requests.find(request => request.id === 'grq_child').askedAt`)
     relay.pushEvent("ses_a", { type: "guardrail.asked", created: Date.now(), data: stale })
     await wait(page, `window.guardrailStore.state().view.requests.find(request => request.id === 'grq_child')?.askedAt !== ${JSON.stringify(askedAt)}`)
     expect(await page.evaluate(`(() => { const cards = document.querySelectorAll('.request--guardrail'); return { cards: cards.length, age: cards[0]?.querySelector('[data-guardrail-age]')?.textContent.trim() ?? '', stale: cards[0]?.querySelector('[data-guardrail-stale]')?.textContent.trim() ?? '', notices: [...document.querySelectorAll('.notice')].map(node => node.textContent).filter(text => /did not run|approved/i.test(text)), storeNotice: window.guardrailStore.state().notice ?? '' } })()`)).toEqual({ cards: 1, age: "Waiting 16 min", stale: "Stale", notices: [], storeNotice: "" })
-    expect(relay.requests.filter((request) => request.operation === "session.guardrail.reply")).toEqual([])
+    expect(relay.requests.filter((request) => request.operation === "session.guardrail.request.reply")).toEqual([])
     await page.evaluate(`[...document.querySelectorAll('.request--guardrail .request__recovery button')].find(button => button.textContent.trim() === 'Cancel').click()`)
     await wait(page, `document.querySelector('.request') === null`)
-    expect(relay.requests.filter((request) => request.operation === "session.guardrail.cancel")).toMatchObject([{ sessionID: "ses_a", input: { requestID: "grq_child" } }])
+    expect(relay.requests.filter((request) => request.operation === "session.guardrail.request.cancel")).toMatchObject([{ sessionID: "ses_a", input: { requestID: "grq_child" } }])
     relay.pushEvent("ses_a", { type: "guardrail.cancelled", created: Date.now(), data: { rootSessionID: "ses_a", sessionID: "ses_child", requestID: "grq_child", reason: "cancelled" } })
     await wait(page, `document.body.textContent.includes('did not run')`)
-    expect(relay.requests.filter((request) => request.operation === "session.guardrail.reply")).toEqual([])
+    expect(relay.requests.filter((request) => request.operation === "session.guardrail.request.reply")).toEqual([])
   } finally { await page.close(); await relay.stop() }
 })
 
@@ -371,13 +371,13 @@ for (const reason of ["cancelled", "expired"] as const) test(`a ${reason} review
   } finally { await page.close(); await relay.stop() }
 })
 
-for (const operation of ["session.guardrail.reply", "session.guardrail.cancel", "session.guardrail.retry"] as const) test(`not found from ${operation} removes the card without treating the review as approved`, async () => {
+for (const operation of ["session.guardrail.request.reply", "session.guardrail.request.cancel", "session.guardrail.request.retry"] as const) test(`not found from ${operation} removes the card without treating the review as approved`, async () => {
   const relay = await startRelayDouble({ advertisedSessions: ["ses_a"], guardrailRequests: [{ ...review, created: Date.now() }], handler: (request) => request.operation === operation ? { ok: false, code: "not_found", message: "Guardrail request not found" } : "default" })
   const page = await browser.openPage()
   try {
     await page.navigate(fixtureURL(relay))
     await wait(page, `document.querySelector('.request--guardrail') !== null`)
-    const target = operation === "session.guardrail.reply" ? `document.querySelector('.request--guardrail .request__actions button')` : `[...document.querySelectorAll('.request--guardrail .request__recovery button')].find(button => button.textContent.trim() === ${JSON.stringify(operation.endsWith("cancel") ? "Cancel" : "Retry")})`
+    const target = operation === "session.guardrail.request.reply" ? `document.querySelector('.request--guardrail .request__actions button')` : `[...document.querySelectorAll('.request--guardrail .request__recovery button')].find(button => button.textContent.trim() === ${JSON.stringify(operation.endsWith("cancel") ? "Cancel" : "Retry")})`
     await page.evaluate(`${target}.click()`)
     await wait(page, `document.querySelector('.request') === null`)
     expect(await page.evaluate(`window.guardrailStore.state().notice`)).toBe("This review is no longer pending. Nothing was approved.")

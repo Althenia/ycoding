@@ -2181,6 +2181,26 @@ async fn unclaimed_model_packages_fail_without_launching_the_frontend() {
 
 #[test]
 fn bootstrap_rejects_invalid_roots_and_unavailable_catalog_without_installing_execution() {
+    const CHILD: &str = "YCODING_BOOTSTRAP_EXECUTION_ISOLATION_TEST_PROCESS";
+    if std::env::var_os(CHILD).is_none() {
+        let thread = std::thread::current();
+        let name = thread
+            .name()
+            .unwrap()
+            .trim_start_matches("ycoding_runtime::");
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
     let runtime = compio::runtime::Runtime::new().unwrap();
     let _engine = runtime.block_on(ANALYTICS_ENGINE.lock());
     let f = fixture("{}", "{}");
@@ -2266,6 +2286,15 @@ async fn dashboard_publication_signals_when_a_custom_report_becomes_readable() {
     .await
     .expect("accounting must publish");
     let handle = f.store.analytics().unwrap();
+    let prepare = handle.clone();
+    ycoding_core::exec::timeout(
+        Duration::from_secs(15),
+        ycoding_core::exec::spawn_blocking(move || prepare.prepare_presentations()),
+    )
+    .await
+    .expect("standard Usage presentations must finish warming")
+    .expect("standard Usage warmup worker must finish")
+    .expect("standard Usage warmup must succeed");
     let mut publications = globals.composition.usage_published().subscribe();
     let key = "custom-held-usage";
     handle
