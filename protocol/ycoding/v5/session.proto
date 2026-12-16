@@ -4560,6 +4560,7 @@ message session_interaction_stop_Result {
 
 message session_interrupt_Request_params {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  optional bool signalOnly = 2;
 }
 
 message session_interrupt_Request {
@@ -5214,6 +5215,7 @@ message session_question_reply_Result {
 
 message session_remove_Request_params {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  optional LosslessString commandID = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
 }
 
 message session_remove_Request {

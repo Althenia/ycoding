@@ -1,4 +1,10 @@
-use axum::{Router, body::Bytes, extract::State, http::StatusCode, routing::post};
+use axum::{
+    Router,
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, HeaderValue, StatusCode, header::RETRY_AFTER},
+    routing::post,
+};
 use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 use serde_json::{Value, json};
 use std::{
@@ -29,6 +35,8 @@ struct Relay {
     enroll_status: Mutex<Option<StatusCode>>,
     revoked: Mutex<bool>,
     failures: Mutex<BTreeMap<String, StatusCode>>,
+    failure_bodies: Mutex<BTreeMap<String, String>>,
+    failure_retry_after: Mutex<BTreeMap<String, String>>,
     held: Mutex<Option<Hold>>,
     issued: AtomicUsize,
 }
@@ -88,7 +96,7 @@ async fn handle(
     State(relay): State<Arc<Relay>>,
     axum::extract::Path(operation): axum::extract::Path<String>,
     body: Bytes,
-) -> (StatusCode, String) {
+) -> (StatusCode, HeaderMap, String) {
     let body: Value = serde_json::from_slice(&body).unwrap();
     relay
         .requests
@@ -103,15 +111,36 @@ async fn handle(
         let _ = release.wait().await;
     }
     if let Some(status) = relay.failures.lock().unwrap().get(&operation).copied() {
-        return (status, "{}".into());
+        let body = relay
+            .failure_bodies
+            .lock()
+            .unwrap()
+            .get(&operation)
+            .cloned()
+            .unwrap_or_else(|| "{}".into());
+        let mut headers = HeaderMap::new();
+        if let Some(retry_after) = relay
+            .failure_retry_after
+            .lock()
+            .unwrap()
+            .get(&operation)
+            .cloned()
+        {
+            headers.insert(RETRY_AFTER, HeaderValue::from_str(&retry_after).unwrap());
+        }
+        return (status, headers, body);
     }
     if operation != "enroll" && *relay.revoked.lock().unwrap() {
-        return (StatusCode::UNAUTHORIZED, "{}".into());
+        return (StatusCode::UNAUTHORIZED, HeaderMap::new(), "{}".into());
     }
-    match operation.as_str() {
+    let (status, payload) = match operation.as_str() {
         "enroll" => {
             if let Some(status) = *relay.enroll_status.lock().unwrap() {
-                return (status, "{\"error\":{\"code\":\"raw-relay-text\"}}".into());
+                return (
+                    status,
+                    HeaderMap::new(),
+                    "{\"error\":{\"code\":\"raw-relay-text\"}}".into(),
+                );
             }
             *relay.public_key.lock().unwrap() = Some(body["publicKey"].clone());
             let id = relay.requests.lock().unwrap().len();
@@ -151,7 +180,8 @@ async fn handle(
         }
         "refresh" => relay.tokens(),
         _ => (StatusCode::NOT_FOUND, "{}".into()),
-    }
+    };
+    (status, HeaderMap::new(), payload)
 }
 
 fn base64url(text: &str) -> Vec<u8> {
@@ -576,6 +606,8 @@ async fn relay_revocation_is_terminal_and_reported_until_a_new_enrollment() {
         .unwrap();
     device.access(NOW).await.unwrap();
     *relay.revoked.lock().unwrap() = true;
+    assert!(matches!(device.renew(NOW).await, Err(Error::Revoked)));
+    assert_eq!(relay.operations()[3..], ["refresh", "challenge"]);
     assert!(matches!(device.access(NOW).await, Err(Error::Revoked)));
     assert_eq!(relay.operations()[3..], ["refresh", "challenge"]);
     let revoked = device.summary(NOW).await.unwrap().unwrap();
@@ -611,7 +643,7 @@ async fn consumed_refresh_recovers_once_with_the_enrolled_key_and_preserves_iden
         .unwrap()
         .insert("refresh".into(), StatusCode::UNAUTHORIZED);
 
-    let recovered = device.access(NOW).await.unwrap();
+    let recovered = device.renew(NOW).await.unwrap();
 
     assert_eq!(relay.operations()[3..], ["refresh", "challenge", "token"]);
     assert_eq!(recovered.token, "access-secret-1");
@@ -661,7 +693,7 @@ async fn definitive_or_uncertain_refresh_failures_do_not_start_key_recovery() {
         } else {
             Error::Relay
         };
-        assert!(matches!(device.access(NOW).await, Err(error) if error == expected));
+        assert!(matches!(device.renew(NOW).await, Err(error) if error == expected));
         assert_eq!(relay.operations()[3..], ["refresh"]);
         assert_eq!(std::fs::read(state.join(FILE)).unwrap(), before);
     }
@@ -689,7 +721,7 @@ async fn recovery_rejection_is_terminal_without_a_second_challenge_or_persistenc
                 (stage.into(), status),
             ]);
 
-            assert!(matches!(device.access(NOW).await, Err(Error::Revoked)));
+            assert!(matches!(device.renew(NOW).await, Err(Error::Revoked)));
             let expected = if stage == "challenge" {
                 vec!["refresh", "challenge"]
             } else {
@@ -722,7 +754,7 @@ async fn canceled_authentication_cannot_continue_recovery_or_persist_late_tokens
         let release = Arc::new(maitake_sync::WaitQueue::new());
         *relay.held.lock().unwrap() = Some((stage.into(), entered.clone(), release.clone()));
         let mut attempt =
-            ycoding_core::exec::spawn(async move { device.access(NOW).await.map(|_| ()) });
+            ycoding_core::exec::spawn(async move { device.renew(NOW).await.map(|_| ()) });
         let _ = ycoding_core::exec::timeout(std::time::Duration::from_secs(5), entered.wait())
             .await
             .unwrap();
@@ -770,7 +802,7 @@ async fn results_errors_and_logs_never_contain_secrets() {
     let access = device.access(NOW).await.unwrap();
     assert!(access.token.starts_with("access-secret-"));
     *relay.revoked.lock().unwrap() = true;
-    rendered.push(format!("{:?}", device.access(NOW).await.err()));
+    rendered.push(format!("{:?}", device.renew(NOW).await.err()));
     rendered.push(format!("{:?}", device.summary(NOW).await));
 
     let identity = stored(&state);
@@ -793,5 +825,249 @@ async fn results_errors_and_logs_never_contain_secrets() {
         for result in &rendered {
             assert!(!result.contains(secret.as_str()), "result leaked {secret}");
         }
+    }
+}
+
+#[compio::test]
+async fn network_reconnects_share_one_access_window() {
+    let (relay, origin) = Relay::start().await;
+    let state = state("reconnect");
+    let device = Device::new(&state).unwrap();
+    device
+        .enroll(enrollment(&origin, None, false), NOW)
+        .await
+        .unwrap();
+    let first = device.access(NOW).await.unwrap();
+    for offset in 1..=1000 {
+        let next = device.access(NOW + offset).await.unwrap();
+        assert_eq!(next.expires_at, first.expires_at);
+        assert!(next.token == first.token);
+    }
+    assert_eq!(relay.operations(), ["enroll", "challenge", "token"]);
+    let due = first.expires_at - 60_000;
+    let (a, b) = futures_util::join!(device.access(due), device.access(due));
+    assert!(a.unwrap().token == b.unwrap().token);
+    assert_eq!(
+        relay.operations(),
+        ["enroll", "challenge", "token", "refresh"]
+    );
+}
+
+#[compio::test]
+async fn single_flight_shares_held_refresh_and_invalidate_forces_rotation() {
+    let (relay, origin) = Relay::start().await;
+    let state = state("single-flight");
+    let device = Device::new(&state).unwrap();
+    device
+        .enroll(enrollment(&origin, Some("Laptop"), false), NOW)
+        .await
+        .unwrap();
+    let first = device.access(NOW).await.unwrap();
+    assert!(!first.is_reused());
+    let cached = device.access(NOW + 1_000).await.unwrap();
+    assert!(cached.is_reused());
+    assert_eq!(cached.token, first.token);
+    assert_eq!(device.metrics().cache_hits, 1);
+
+    let entered = Arc::new(maitake_sync::WaitQueue::new());
+    let release = Arc::new(maitake_sync::WaitQueue::new());
+    *relay.held.lock().unwrap() = Some(("refresh".into(), entered.clone(), release.clone()));
+    let due = first.expires_at - 60_000;
+    let d1 = device.clone();
+    let d2 = device.clone();
+    let first_task = ycoding_core::exec::spawn_local(async move { d1.access(due).await });
+    let _ = ycoding_core::exec::timeout(std::time::Duration::from_secs(5), entered.wait())
+        .await
+        .unwrap();
+    let second_task = ycoding_core::exec::spawn_local(async move { d2.access(due).await });
+    ycoding_core::exec::sleep(std::time::Duration::from_millis(25)).await;
+    release.wake();
+
+    let a = first_task.await.unwrap().unwrap();
+    let b = second_task.await.unwrap().unwrap();
+    assert_eq!(a.token, "access-secret-1");
+    assert_eq!(b.token, "access-secret-1");
+    assert!(!a.is_reused());
+    assert!(b.is_reused());
+    assert_eq!(
+        relay.operations(),
+        ["enroll", "challenge", "token", "refresh"]
+    );
+    assert_eq!(device.metrics().shared_results, 1);
+
+    *relay.held.lock().unwrap() = None;
+    device.invalidate();
+    let rotated = device.access(NOW).await.unwrap();
+    assert_eq!(rotated.token, "access-secret-2");
+    assert!(!rotated.is_reused());
+    assert_eq!(device.metrics().invalidations, 1);
+    assert_eq!(
+        relay.operations(),
+        ["enroll", "challenge", "token", "refresh", "refresh"]
+    );
+}
+
+#[compio::test]
+async fn rate_limit_and_quota_exhaustion_enter_shared_cooldown_without_futile_retries() {
+    use std::time::Duration;
+    use ycoding_core::remote::CooldownPolicy;
+
+    let policy = CooldownPolicy {
+        transient_base: Duration::from_millis(60),
+        transient_max: Duration::from_millis(120),
+        rate_limit_base: Duration::from_millis(120),
+        rate_limit_max: Duration::from_millis(240),
+    };
+    for (label, status, body) in [
+        ("rate-limit-429", StatusCode::TOO_MANY_REQUESTS, "{}"),
+        (
+            "quota-503",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{\"error\":{\"code\":\"d1_quota_exceeded\"}}",
+        ),
+    ] {
+        let (relay, origin) = Relay::start().await;
+        let state = state(label);
+        let device = Device::with_cooldown_policy(&state, policy).unwrap();
+        device
+            .enroll(enrollment(&origin, Some("Laptop"), false), NOW)
+            .await
+            .unwrap();
+        let first = device.access(NOW).await.unwrap();
+        relay
+            .failures
+            .lock()
+            .unwrap()
+            .insert("refresh".into(), status);
+        relay
+            .failure_bodies
+            .lock()
+            .unwrap()
+            .insert("refresh".into(), body.into());
+
+        assert!(matches!(device.renew(NOW).await, Err(Error::Relay)));
+        let cooldown = device.cooldown().expect("expected shared cooldown");
+        assert!(cooldown.rate_limited);
+        assert_eq!(
+            relay.operations(),
+            ["enroll", "challenge", "token", "refresh"]
+        );
+
+        assert!(matches!(device.renew(NOW).await, Err(Error::Relay)));
+        assert!(matches!(
+            device.access(first.expires_at - 60_000).await,
+            Err(Error::Relay)
+        ));
+        assert_eq!(
+            relay.operations(),
+            ["enroll", "challenge", "token", "refresh"]
+        );
+        assert_eq!(device.metrics().cooldown_skips, 2);
+        assert_eq!(device.metrics().rate_limited_errors, 1);
+
+        ycoding_core::exec::sleep(Duration::from_millis(180)).await;
+        relay.failures.lock().unwrap().clear();
+        relay.failure_bodies.lock().unwrap().clear();
+        let recovered = device.renew(NOW).await.unwrap();
+        assert_eq!(recovered.token, "access-secret-1");
+        assert!(device.cooldown().is_none());
+    }
+}
+
+#[compio::test]
+async fn re_enrollment_and_in_flight_invalidation_discard_stale_credentials() {
+    let (relay, origin) = Relay::start().await;
+    let state = state("re-enroll-invalidate");
+    let device = Device::new(&state).unwrap();
+    device
+        .enroll(enrollment(&origin, Some("Laptop"), false), NOW)
+        .await
+        .unwrap();
+    let first = device.access(NOW).await.unwrap();
+    assert_eq!(first.device_id, "device-1");
+
+    let entered = Arc::new(maitake_sync::WaitQueue::new());
+    let release = Arc::new(maitake_sync::WaitQueue::new());
+    *relay.held.lock().unwrap() = Some(("refresh".into(), entered.clone(), release.clone()));
+    let d1 = device.clone();
+    let in_flight = ycoding_core::exec::spawn_local(async move { d1.renew(NOW).await });
+    let _ = ycoding_core::exec::timeout(std::time::Duration::from_secs(5), entered.wait())
+        .await
+        .unwrap();
+    device.invalidate();
+    release.wake();
+    assert!(matches!(in_flight.await.unwrap(), Err(Error::Relay)));
+
+    *relay.held.lock().unwrap() = None;
+    let after_invalidation = device.access(NOW).await.unwrap();
+    assert_eq!(after_invalidation.token, "access-secret-2");
+    assert!(!after_invalidation.is_reused());
+
+    device
+        .enroll(enrollment(&origin, Some("Laptop"), true), NOW)
+        .await
+        .unwrap();
+    let replaced = device.access(NOW).await.unwrap();
+    assert_ne!(replaced.device_id, first.device_id);
+    assert_eq!(replaced.token, "access-secret-3");
+    assert!(!replaced.is_reused());
+}
+
+#[compio::test]
+async fn daily_quota_retry_after_honors_utc_reset_up_to_one_day_with_positive_jitter() {
+    use std::time::Duration;
+
+    for (label, retry_after_secs, expected_min_secs, expected_max_secs) in [
+        ("utc-reset-12h", 43_200_u64, 43_200_u64, 43_205_u64),
+        ("utc-reset-24h", 86_400_u64, 86_400_u64, 86_405_u64),
+        ("utc-reset-clamped", 172_800_u64, 86_400_u64, 86_405_u64),
+    ] {
+        let (relay, origin) = Relay::start().await;
+        let state = state(label);
+        let device = Device::new(&state).unwrap();
+        device
+            .enroll(enrollment(&origin, Some("Laptop"), false), NOW)
+            .await
+            .unwrap();
+        let first = device.access(NOW).await.unwrap();
+        relay
+            .failures
+            .lock()
+            .unwrap()
+            .insert("refresh".into(), StatusCode::TOO_MANY_REQUESTS);
+        relay.failure_bodies.lock().unwrap().insert(
+            "refresh".into(),
+            "{\"error\":{\"code\":\"d1_quota_exceeded\"}}".into(),
+        );
+        relay
+            .failure_retry_after
+            .lock()
+            .unwrap()
+            .insert("refresh".into(), retry_after_secs.to_string());
+
+        assert!(matches!(device.renew(NOW).await, Err(Error::Relay)));
+        let cooldown = device.cooldown().expect("expected shared cooldown");
+        assert!(cooldown.rate_limited);
+        assert!(
+            cooldown.remaining > Duration::from_secs(expected_min_secs),
+            "{label}: expected remaining {:?} > {}s (positive jitter past reset)",
+            cooldown.remaining,
+            expected_min_secs
+        );
+        assert!(
+            cooldown.remaining <= Duration::from_secs(expected_max_secs),
+            "{label}: expected remaining {:?} <= {}s",
+            cooldown.remaining,
+            expected_max_secs
+        );
+        assert!(matches!(
+            device.access(first.expires_at - 60_000).await,
+            Err(Error::Relay)
+        ));
+        assert_eq!(
+            relay.operations(),
+            ["enroll", "challenge", "token", "refresh"]
+        );
+        assert_eq!(device.metrics().cooldown_skips, 1);
     }
 }

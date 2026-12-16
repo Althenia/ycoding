@@ -27,6 +27,7 @@ struct TranscriptBlock<'a> {
     lines: std::cell::OnceCell<Arc<[Line]>>,
     deferred: Option<DeferredRows<'a>>,
     changes: Vec<Line>,
+    gap_after: bool,
 }
 
 enum RowSource<'a> {
@@ -47,7 +48,7 @@ struct DeferredRows<'a> {
 
 impl TranscriptBlock<'_> {
     fn len(&self) -> usize {
-        self.height + self.changes.len()
+        self.height + self.changes.len() + usize::from(self.gap_after)
     }
 
     fn rows(&self) -> &Arc<[Line]> {
@@ -97,10 +98,22 @@ struct TranscriptLayout<'a> {
     at_end: bool,
     len: usize,
     blocks: Vec<TranscriptBlock<'a>>,
+    needs_prompt_gap: bool,
 }
 
 impl<'a> TranscriptLayout<'a> {
+    fn separate_prompt(&mut self) {
+        if let Some(previous) = self.blocks.last_mut()
+            && self.needs_prompt_gap
+        {
+            previous.gap_after = true;
+            self.len += 1;
+            self.needs_prompt_gap = false;
+        }
+    }
+
     fn push(&mut self, id: &'a str, lines: Arc<[Line]>, changes: Vec<Line>) {
+        self.needs_prompt_gap = false;
         self.push_block(TranscriptBlock {
             id,
             start: self.len,
@@ -108,6 +121,7 @@ impl<'a> TranscriptLayout<'a> {
             lines: lines.into(),
             deferred: None,
             changes,
+            gap_after: false,
         });
     }
 
@@ -139,10 +153,15 @@ impl<'a> TranscriptLayout<'a> {
                     .rows()
                     .iter()
                     .chain(&block.changes)
+                    .cloned()
+                    .chain(block.gap_after.then(|| {
+                        let mut gap = Line::new("", Ink::Normal);
+                        gap.selectable = terminal::SelectionArea::None;
+                        gap
+                    }))
                     .skip(start.saturating_sub(block.start))
             })
             .take(rows)
-            .cloned()
     }
 }
 
@@ -324,6 +343,7 @@ struct CachedMessage {
     markdown_bytes: usize,
     line_bytes: usize,
     height: usize,
+    ends_blank: bool,
     sequence: u64,
     message: Arc<Value>,
     closing: bool,
@@ -480,6 +500,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
         at_end: end == count,
         len: 0,
         blocks: Vec::with_capacity(messages.len() + 1),
+        needs_prompt_gap: false,
     };
     let history = if app.paging {
         Some("Loading older history…")
@@ -544,8 +565,12 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                 && entry.todo_key == todo_key
                 && entry.active_part.as_deref() == selected.map(|found| found.part.as_str())
         });
-        let (height, source) = if let Some(entry) = cached {
-            (entry.height, RowSource::Cached(Arc::clone(&entry.message)))
+        let (height, ends_blank, source) = if let Some(entry) = cached {
+            (
+                entry.height,
+                entry.ends_blank,
+                RowSource::Cached(Arc::clone(&entry.message)),
+            )
         } else {
             let mut markdown = cache
                 .remove(id)
@@ -572,6 +597,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                     .as_ref()
                     .and_then(|(_, part)| part.as_ref())
                     .map_or(0, String::capacity);
+            let ends_blank = lines.last().is_some_and(Line::blank);
             let rendered_bytes = line_storage(&lines, &mut shared);
             let mut line_bytes = rendered_bytes;
             let mut markdown_bytes = markdown.heap_bytes(&mut shared);
@@ -604,6 +630,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                             markdown_bytes,
                             line_bytes,
                             height: lines.len(),
+                            ends_blank,
                             sequence,
                             message: Arc::new(message.clone()),
                             closing,
@@ -640,9 +667,16 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                 let (_, _, bytes) = measured.pop_front().unwrap();
                 measured_bytes -= bytes;
             }
-            (height, source)
+            (height, ends_blank, source)
         };
         let changes = captured_lines(app, &captured, id, width);
+        if height > 0 && message["type"] == "user" {
+            result.separate_prompt();
+        }
+        if height > 0 || !changes.is_empty() {
+            result.needs_prompt_gap =
+                message["type"] != "user" && !changes.last().map_or(ends_blank, Line::blank);
+        }
         result.push_block(TranscriptBlock {
             id,
             start: result.len,
@@ -659,6 +693,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                 latest,
             }),
             changes,
+            gap_after: false,
         });
     }
     for (index, lines, _) in measured {
@@ -678,6 +713,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
             }
             let text = field(&pending["data"], "text").unwrap_or_default();
             let receipt = crate::message::receipt(app, pending, now, still);
+            result.separate_prompt();
             result.push(
                 id,
                 crate::message::user_as(
@@ -705,6 +741,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
             }
             let message = serde_json::json!({"id": submission.id, "type": "user", "time": {}});
             let label = crate::message::receipt(app, &message, now, still);
+            result.separate_prompt();
             result.push(
                 &submission.id,
                 crate::message::user_as(
@@ -4930,6 +4967,38 @@ mod tests {
                 .iter()
                 .any(|line| line.text.contains("Recalled 1 skill: review"))
         );
+    }
+
+    #[test]
+    fn focus_separates_prompts_from_preceding_content() {
+        let mut app = crate::browse::sample();
+        app.transcript.running = true;
+        let prompt = json!({"id":"next","type":"user","text":"Next prompt","time":{"created":3,"consumed":4}});
+        for width in [80, 140, 80] {
+            app.transcript.messages = vec![prompt.clone()];
+            let rows = |app: &App| {
+                let layout = transcript(app, width);
+                layout.visible(0, layout.len).collect::<Vec<_>>()
+            };
+            assert!(rows(&app)[0].text.trim_end().ends_with('┐'));
+            for text in ["Previous reply", "```rust\nlet n = 1;\n```"] {
+                app.transcript.messages = vec![
+                    json!({"id":"reply","type":"assistant","time":{"created":1},"content":[{"type":"text","text":text}]}),
+                    prompt.clone(),
+                ];
+                let lines = rows(&app);
+                let top = lines
+                    .iter()
+                    .position(|line| line.text.trim_end().ends_with('┐'))
+                    .unwrap();
+                assert!(lines[top - 1].blank(), "expected a gap after {text}");
+                assert!(!lines[top - 2].blank());
+                assert_eq!(lines[top - 1].selectable, terminal::SelectionArea::None);
+                assert!(lines[top - 1].spans.is_empty());
+                assert!(lines[top + 1].text.contains("Next prompt"));
+                assert!(lines[top + 3].text.trim_end().ends_with('✓'));
+            }
+        }
     }
 
     #[test]

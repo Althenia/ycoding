@@ -38,6 +38,12 @@ impl Options {
             max_snapshots: 64,
         }
     }
+    pub const fn read() -> Self {
+        Self {
+            cache_bytes: 16 * 1024 * 1024,
+            ..Self::core()
+        }
+    }
     pub const fn meeting() -> Self {
         Self {
             cache_bytes: 64 * 1024 * 1024,
@@ -61,6 +67,8 @@ impl Options {
 
 const GROUP_COMMIT_MAX: usize = 16;
 const HIGH_BURST: usize = 8;
+const DECISION_BURST: usize = 4;
+const PRIORITY_BURST: usize = 8;
 const DECISION_RESERVE: usize = 4;
 const SESSION_RESERVE: usize = 8;
 
@@ -115,6 +123,7 @@ enum Lane {
 
 struct QueuedRequest {
     priority: WritePriority,
+    queued_at: Instant,
     run: Request,
     snapshot: bool,
 }
@@ -122,26 +131,83 @@ struct QueuedRequest {
 #[derive(Default)]
 struct WriteQueues {
     admitted: [usize; 3],
-    high: VecDeque<QueuedRequest>,
+    lanes: [VecDeque<QueuedRequest>; 3],
     low: VecDeque<QueuedRequest>,
+    consecutive_decisions: usize,
+    consecutive_priority: usize,
     consecutive_high: usize,
     observer_retry: Option<Instant>,
     closed: bool,
 }
 
 impl WriteQueues {
+    fn has_high(&self) -> bool {
+        self.lanes.iter().any(|lane| !lane.is_empty())
+    }
+
+    fn oldest_age(&self, now: Instant) -> Duration {
+        self.lanes
+            .iter()
+            .chain(std::iter::once(&self.low))
+            .filter_map(|lane| {
+                lane.front()
+                    .map(|req| now.saturating_duration_since(req.queued_at))
+            })
+            .max()
+            .unwrap_or(Duration::ZERO)
+    }
+
     fn pop(&mut self) -> Option<QueuedRequest> {
-        if !self.low.is_empty() && (self.high.is_empty() || self.consecutive_high >= HIGH_BURST) {
+        if !self.low.is_empty() && (!self.has_high() || self.consecutive_high >= HIGH_BURST) {
             self.consecutive_high = 0;
             return self.low.pop_front();
         }
-        let request = self.high.pop_front()?;
+        let order = if self.consecutive_priority >= PRIORITY_BURST
+            && self.consecutive_decisions >= DECISION_BURST
+        {
+            [
+                WritePriority::Ordinary,
+                WritePriority::Session,
+                WritePriority::Decision,
+            ]
+        } else if self.consecutive_priority >= PRIORITY_BURST {
+            [
+                WritePriority::Ordinary,
+                WritePriority::Decision,
+                WritePriority::Session,
+            ]
+        } else if self.consecutive_decisions >= DECISION_BURST {
+            [
+                WritePriority::Session,
+                WritePriority::Decision,
+                WritePriority::Ordinary,
+            ]
+        } else {
+            [
+                WritePriority::Decision,
+                WritePriority::Session,
+                WritePriority::Ordinary,
+            ]
+        };
+        let request = order
+            .into_iter()
+            .find_map(|priority| self.lanes[priority as usize].pop_front())?;
+        self.admitted[request.priority as usize] -= 1;
+        self.consecutive_decisions = if request.priority == WritePriority::Decision {
+            self.consecutive_decisions + 1
+        } else {
+            0
+        };
+        self.consecutive_priority = if request.priority == WritePriority::Ordinary {
+            0
+        } else {
+            self.consecutive_priority + 1
+        };
         self.consecutive_high = if self.low.is_empty() {
             0
         } else {
             self.consecutive_high + 1
         };
-        self.admitted[request.priority as usize] -= 1;
         Some(request)
     }
 }
@@ -153,6 +219,20 @@ pub(super) struct WriteQueue {
 }
 
 impl WriteQueue {
+    fn depths_and_oldest(&self) -> ([usize; 4], Duration) {
+        let queues = self
+            .queues
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let depths = [
+            queues.lanes[WritePriority::Decision as usize].len(),
+            queues.lanes[WritePriority::Session as usize].len(),
+            queues.lanes[WritePriority::Ordinary as usize].len(),
+            queues.low.len(),
+        ];
+        (depths, queues.oldest_age(Instant::now()))
+    }
+
     fn push(&self, lane: Lane, capacity: usize, request: QueuedRequest) -> Result<(), Error> {
         let mut queues = self
             .queues
@@ -175,7 +255,7 @@ impl WriteQueue {
                     return Err(Error::QueueFull);
                 }
                 queues.admitted[index] += 1;
-                queues.high.push_back(request);
+                queues.lanes[index].push_back(request);
             }
             Lane::Background => {
                 if queues.low.len() >= capacity {
@@ -220,7 +300,7 @@ impl WriteQueue {
                     .unwrap_or_else(|error| error.into_inner());
                 continue;
             }
-            if !queues.high.is_empty() || !queues.low.is_empty() {
+            if queues.has_high() || !queues.low.is_empty() {
                 break;
             }
             queues = match delay {
@@ -1619,6 +1699,7 @@ impl Client {
             QueuedRequest {
                 run,
                 snapshot,
+                queued_at: Instant::now(),
                 priority: match lane {
                     Lane::Interactive => WRITE_PRIORITY.get(),
                     Lane::Background => WritePriority::Ordinary,
@@ -1630,6 +1711,10 @@ impl Client {
             writer,
             cancel_on_drop,
         })
+    }
+
+    pub fn write_queue_telemetry(&self) -> ([usize; 4], Duration) {
+        self.0.queue.depths_and_oldest()
     }
 
     pub fn snapshot(&self) -> Result<Snapshot, Error> {
@@ -3926,14 +4011,27 @@ mod tests {
         let client = store.client();
         let (entered, release, blocker) = hold_writer(&client);
         entered.recv_timeout(Duration::from_secs(10)).unwrap();
-        let ordinary = client.submit(|tx| tx.put::<Stamp>(&1)).unwrap();
+        let ordinary = client
+            .submit(|tx| {
+                tx.put::<Stamp>(&1)?;
+                Ok((
+                    tx.get::<Stamp>(&2_u64.to_be_bytes())?,
+                    tx.get::<Stamp>(&3_u64.to_be_bytes())?,
+                ))
+            })
+            .unwrap();
         use super::WritePriority::{Decision, Session};
-        let model = Session.enter(|| client.submit(|tx| tx.put::<Stamp>(&2)));
+        let model = Session.enter(|| {
+            client.submit(|tx| {
+                tx.put::<Stamp>(&2)?;
+                tx.get::<Stamp>(&3_u64.to_be_bytes())
+            })
+        });
         assert!(matches!(
             Session.enter(|| client.submit(|_| Ok(()))),
             Err(Error::QueueFull)
         ));
-        let decision = Decision.enter(|| client.submit(|tx| tx.get::<Stamp>(&2_u64.to_be_bytes())));
+        let decision = Decision.enter(|| client.submit(|tx| tx.put::<Stamp>(&3)));
         assert!(matches!(
             Decision.enter(|| client.submit(|_| Ok(()))),
             Err(Error::QueueFull)
@@ -3941,9 +4039,9 @@ mod tests {
         let overflow = client.submit(|_| Ok(()));
         release.send(()).unwrap();
         blocker.wait().unwrap();
-        ordinary.wait().unwrap();
-        model.expect("session reserve").wait().unwrap();
-        assert_eq!(decision.expect("decision reserve").wait().unwrap(), Some(2));
+        decision.expect("decision reserve").wait().unwrap();
+        assert_eq!(model.expect("session reserve").wait().unwrap(), Some(3));
+        assert_eq!(ordinary.wait().unwrap(), (Some(2), Some(3)));
         assert!(matches!(overflow, Err(Error::QueueFull)));
         store.shutdown().unwrap();
     }
@@ -5624,5 +5722,101 @@ mod tests {
         drop(snap);
         reopened.shutdown().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn decision_writes_preempt_queued_ordinary_writes_without_starving_ordinary_or_background() {
+        let store =
+            Store::disposable(Options::core(), STAMP_CATALOG, Metadata::new([15; 16], 1)).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+
+        let blocker = store
+            .submit(move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let mut ordinary = Vec::new();
+        for _ in 0..8 {
+            let order = Arc::clone(&order);
+            ordinary.push(
+                store
+                    .submit(move |_| {
+                        order.lock().unwrap().push("ordinary");
+                        Ok(())
+                    })
+                    .unwrap(),
+            );
+        }
+        let mut background = Vec::new();
+        for _ in 0..2 {
+            let order = Arc::clone(&order);
+            background.push(
+                store
+                    .submit_background(move |_| {
+                        order.lock().unwrap().push("background");
+                        Ok(())
+                    })
+                    .unwrap(),
+            );
+        }
+        let session = crate::WritePriority::Session.enter(|| {
+            let order = Arc::clone(&order);
+            store
+                .submit(move |_| {
+                    order.lock().unwrap().push("session");
+                    Ok(())
+                })
+                .unwrap()
+        });
+        let decision = crate::WritePriority::Decision.enter(|| {
+            let order = Arc::clone(&order);
+            store
+                .submit(move |_| {
+                    order.lock().unwrap().push("decision");
+                    Ok(())
+                })
+                .unwrap()
+        });
+
+        release_tx.send(()).unwrap();
+        blocker.wait().unwrap();
+        decision.wait().unwrap();
+        session.wait().unwrap();
+        for receipt in ordinary {
+            receipt.wait().unwrap();
+        }
+        for receipt in background {
+            receipt.wait().unwrap();
+        }
+
+        let recorded = order.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 12);
+        let decision_pos = recorded
+            .iter()
+            .position(|entry| *entry == "decision")
+            .unwrap();
+        let session_pos = recorded
+            .iter()
+            .position(|entry| *entry == "session")
+            .unwrap();
+        let first_ordinary = recorded
+            .iter()
+            .position(|entry| *entry == "ordinary")
+            .unwrap();
+        assert!(
+            decision_pos < first_ordinary,
+            "decision write must preempt queued ordinary writes: {recorded:?}"
+        );
+        assert!(
+            session_pos < first_ordinary,
+            "session write must preempt queued ordinary writes: {recorded:?}"
+        );
+        store.shutdown().unwrap();
     }
 }

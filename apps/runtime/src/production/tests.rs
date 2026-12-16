@@ -1481,7 +1481,7 @@ fn eviction_pins_leases_resets_the_deadline_and_reloads_configuration() {
     let released = Instant::now();
     assert_eq!(
         locations
-            .evict_idle(released + Duration::from_secs(3599))
+            .evict_idle(released + Duration::from_secs(119))
             .unwrap(),
         0
     );
@@ -1509,12 +1509,22 @@ fn eviction_pins_leases_resets_the_deadline_and_reloads_configuration() {
             .unwrap(),
         0
     );
+    let busy_platform = reacquired.production.as_ref().unwrap().platform.clone();
     drop(reacquired);
     assert_eq!(
         locations
-            .evict_idle(Instant::now() + Duration::from_secs(3601))
+            .evict_idle(Instant::now() + Duration::from_secs(121))
             .unwrap(),
-        1
+        0,
+        "busy heavy-Location owner must survive past 120s"
+    );
+    drop(busy_platform);
+    assert_eq!(
+        locations
+            .evict_idle(Instant::now() + Duration::from_secs(121))
+            .unwrap(),
+        1,
+        "idle heavy Location must retire after 120s"
     );
     let fresh = f.services(&locations);
     assert_eq!(
@@ -5333,6 +5343,38 @@ async fn notifications_arms_retry_when_startup_drain_leaves_pending_row() {
 }
 
 #[compio::test]
+async fn autonomy_notification_does_not_compose_a_cold_location() {
+    let f = fixture("{}", "{}");
+    let locations = f.locations();
+    let (wakes, _receiver) = async_channel::unbounded();
+    let orchestration = orchestration::Service::new(
+        f.sessions(),
+        Arc::new(NotificationExecution {
+            fail_wakes: AtomicUsize::new(0),
+            wakes,
+        }),
+    );
+    let (reviews, _) = crate::session_review::service(f.sessions());
+    let id = session::Id::new("ses_one").unwrap();
+    assert!(f.sessions().get_async(&id).await.unwrap().is_some());
+    assert!(locations.current_sets().is_empty());
+    reconcile_autonomy(
+        &AutonomyConsumers {
+            locations: locations.clone(),
+            orchestration,
+            reviews,
+        },
+        &id,
+    )
+    .await;
+    assert!(
+        locations.current_sets().is_empty(),
+        "autonomy activated an idle Location"
+    );
+    locations.close().unwrap();
+}
+
+#[compio::test]
 async fn notifications_drains_queued_task_update_after_autonomy_event() {
     let f = fixture("{}", "{}");
     seed_subagent_task(&f, "ses_child_autonomy", "running", None).await;
@@ -5350,6 +5392,7 @@ async fn notifications_drains_queued_task_update_after_autonomy_event() {
         .feed
         .subscribe_recovery(&["session.task.updated.1"], || {})
         .unwrap();
+    let mut observed = autonomy_service.changes();
     let (stop, stopped) = watch::channel(false);
     let task = ycoding_core::exec::spawn_local(notifications(
         stopped,
@@ -5369,14 +5412,13 @@ async fn notifications_drains_queued_task_update_after_autonomy_event() {
         .set_execution(&parent_id, autonomy::ExecutionMode::FullAccess)
         .await
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while locations.current_sets().is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "warm-up autonomy event did not run"
-        );
-        ycoding_core::exec::sleep_local(Duration::from_millis(10)).await;
-    }
+    assert_eq!(
+        ycoding_core::exec::timeout(Duration::from_secs(2), observed.next())
+            .await
+            .unwrap(),
+        Some(parent_id.clone())
+    );
+    assert!(locations.current_sets().is_empty());
     let child_id = session::Id::new("ses_child_autonomy").unwrap();
     f.sessions()
         .publish(ycoding_core::ycoding_store::session::NewEvent {

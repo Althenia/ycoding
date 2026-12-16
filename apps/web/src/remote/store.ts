@@ -379,7 +379,41 @@ export type RemoteStore = {
   readonly loadOlderMessages: () => Promise<void>
   readonly loadOversizedMessage: (messageID: string) => Promise<void>
   readonly loadImageSource: (input: { readonly deviceID: string; readonly sessionID: string; readonly digest: string; readonly mime: string }) => Promise<string>
-  readonly readArtifact: (input: { deviceID: string; sessionID: string; path: string; resource?: string; offset: number; length: number }, signal: AbortSignal) => Promise<{ data: Uint8Array; size: number }>
+  readonly resolveArtifact: (input: { readonly deviceID: string; readonly sessionID: string; readonly path?: string; readonly artifactID?: string; readonly subpath?: string }, signal: AbortSignal) => Promise<{
+    readonly artifactID: string
+    readonly ownerSessionID: string
+    readonly runID?: string
+    readonly displayName: string
+    readonly resolvedPath: string
+    readonly kind: string
+    readonly mime: string
+    readonly size: number
+    readonly modifiedMs: number
+    readonly revision: string
+    readonly status: string
+    readonly reportEntry?: string
+    readonly entryCount?: number
+    readonly actions: readonly string[]
+  }>
+  readonly listArtifact: (input: { readonly deviceID: string; readonly sessionID: string; readonly artifactID?: string; readonly path?: string; readonly subpath?: string; readonly filter?: string; readonly kind?: string; readonly cursor?: string; readonly limit?: number }, signal: AbortSignal) => Promise<{
+    readonly artifactID: string
+    readonly revision: string
+    readonly subpath: string
+    readonly totalCount: number
+    readonly items: readonly {
+      readonly path: string
+      readonly name: string
+      readonly kind: string
+      readonly mime: string
+      readonly size: number
+      readonly modifiedMs: number
+      readonly revision: string
+      readonly thumbnail?: boolean
+    }[]
+    readonly nextCursor?: string
+    readonly reportEntry?: string
+  }>
+  readonly readArtifact: (input: { deviceID: string; sessionID: string; path: string; resource?: string; artifactID?: string; expectedRevision?: string; offset: number; length: number }, signal: AbortSignal) => Promise<{ data: Uint8Array; size: number; revision?: string; mime?: string }>
   readonly loadSessionFile: (input: { readonly deviceID: string; readonly sessionID: string; readonly path: string }, signal: AbortSignal) => Promise<Uint8Array>
   readonly openSessionHtml: (input: { readonly deviceID: string; readonly sessionID: string; readonly path: string }) => Promise<void>
   readonly loadAttachmentFile: (input: { readonly deviceID: string; readonly sessionID: string; readonly digest: string; readonly mime: string; readonly bytes: number }, signal: AbortSignal) => Promise<Blob>
@@ -5363,6 +5397,98 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (typeof outcome.value !== "object" || outcome.value === null || !("started" in outcome.value) || outcome.value.started !== true)
         throw new Error("The Session machine did not confirm that its opener started")
     },
+    resolveArtifact: async (input, signal) => {
+      const owner = transport
+      const token = selectionToken
+      const owns = () => owner !== undefined && isCurrentConnection(owner) && owner.status().kind === "open" && !signal.aborted &&
+        token === selectionToken && input.deviceID === container.state.activeDeviceID && input.sessionID === container.state.activeSessionID
+      if (!owner || !owns()) throw new Error("Session unavailable")
+      const outcome = await owner.request("session.artifact.resolve", { sessionID: input.sessionID, signal, timeoutMs: 120_000,
+        input: { ...(input.path ? { path: input.path } : {}), ...(input.artifactID ? { artifactID: input.artifactID } : {}), ...(input.subpath ? { subpath: input.subpath } : {}) } })
+      if (!owns()) throw new Error("Session changed during preview")
+      if (outcome.status !== "ok") throw new Error(outcome.status === "unavailable" ? outcome.reason : outcome.error.message)
+      const value = outcome.value
+      if (!value || typeof value !== "object" || !("artifactID" in value) || typeof value.artifactID !== "string" ||
+        !("displayName" in value) || typeof value.displayName !== "string" ||
+        !("resolvedPath" in value) || typeof value.resolvedPath !== "string" ||
+        !("kind" in value) || typeof value.kind !== "string" ||
+        !("mime" in value) || typeof value.mime !== "string" ||
+        !("size" in value) || typeof value.size !== "number" ||
+        !("modifiedMs" in value) || typeof value.modifiedMs !== "number" ||
+        !("revision" in value) || typeof value.revision !== "string" ||
+        !("status" in value) || typeof value.status !== "string" ||
+        !("ownerSessionID" in value) || typeof value.ownerSessionID !== "string") throw new Error("Invalid artifact resolution")
+      const actions = "actions" in value && Array.isArray(value.actions) ? value.actions.filter((item): item is string => typeof item === "string") : []
+      return {
+        artifactID: value.artifactID,
+        ownerSessionID: value.ownerSessionID,
+        runID: "runID" in value && typeof value.runID === "string" ? value.runID : undefined,
+        displayName: value.displayName,
+        resolvedPath: value.resolvedPath,
+        kind: value.kind,
+        mime: value.mime,
+        size: value.size,
+        modifiedMs: value.modifiedMs,
+        revision: value.revision,
+        status: value.status,
+        reportEntry: "reportEntry" in value && typeof value.reportEntry === "string" ? value.reportEntry : undefined,
+        entryCount: "entryCount" in value && typeof value.entryCount === "number" ? value.entryCount : undefined,
+        actions,
+      }
+    },
+    listArtifact: async (input, signal) => {
+      const owner = transport
+      const token = selectionToken
+      const owns = () => owner !== undefined && isCurrentConnection(owner) && owner.status().kind === "open" && !signal.aborted &&
+        token === selectionToken && input.deviceID === container.state.activeDeviceID && input.sessionID === container.state.activeSessionID
+      if (!owner || !owns()) throw new Error("Session unavailable")
+      const outcome = await owner.request("session.artifact.list", { sessionID: input.sessionID, signal, timeoutMs: 120_000,
+        input: {
+          ...(input.artifactID ? { artifactID: input.artifactID } : {}),
+          ...(input.path ? { path: input.path } : {}),
+          ...(input.subpath ? { subpath: input.subpath } : {}),
+          ...(input.filter ? { filter: input.filter } : {}),
+          ...(input.kind ? { kind: input.kind } : {}),
+          ...(input.cursor ? { cursor: input.cursor } : {}),
+          ...(input.limit !== undefined ? { limit: input.limit } : {}),
+        } })
+      if (!owns()) throw new Error("Session changed during preview")
+      if (outcome.status !== "ok") throw new Error(outcome.status === "unavailable" ? outcome.reason : outcome.error.message)
+      const value = outcome.value
+      if (!value || typeof value !== "object" || !("artifactID" in value) || typeof value.artifactID !== "string" ||
+        !("revision" in value) || typeof value.revision !== "string" ||
+        !("subpath" in value) || typeof value.subpath !== "string" ||
+        !("totalCount" in value) || typeof value.totalCount !== "number" ||
+        !("items" in value) || !Array.isArray(value.items)) throw new Error("Invalid artifact listing")
+      const items = value.items.flatMap((entry) => {
+        if (!entry || typeof entry !== "object" || !("path" in entry) || typeof entry.path !== "string" ||
+          !("name" in entry) || typeof entry.name !== "string" ||
+          !("kind" in entry) || typeof entry.kind !== "string" ||
+          !("mime" in entry) || typeof entry.mime !== "string" ||
+          !("size" in entry) || typeof entry.size !== "number" ||
+          !("modifiedMs" in entry) || typeof entry.modifiedMs !== "number" ||
+          !("revision" in entry) || typeof entry.revision !== "string") return []
+        return [{
+          path: entry.path,
+          name: entry.name,
+          kind: entry.kind,
+          mime: entry.mime,
+          size: entry.size,
+          modifiedMs: entry.modifiedMs,
+          revision: entry.revision,
+          thumbnail: "thumbnail" in entry && typeof entry.thumbnail === "boolean" ? entry.thumbnail : undefined,
+        }]
+      })
+      return {
+        artifactID: value.artifactID,
+        revision: value.revision,
+        subpath: value.subpath,
+        totalCount: value.totalCount,
+        items,
+        nextCursor: "nextCursor" in value && typeof value.nextCursor === "string" ? value.nextCursor : undefined,
+        reportEntry: "reportEntry" in value && typeof value.reportEntry === "string" ? value.reportEntry : undefined,
+      }
+    },
     readArtifact: async (input, signal) => {
       const owner = transport
       const token = selectionToken
@@ -5370,14 +5496,26 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         token === selectionToken && input.deviceID === container.state.activeDeviceID && input.sessionID === container.state.activeSessionID
       if (!owner || !owns()) throw new Error("Session unavailable")
       const outcome = await owner.request("session.artifact.read", { sessionID: input.sessionID, signal, timeoutMs: 120_000,
-        input: { path: input.path, offset: input.offset, length: input.length, ...(input.resource ? { resource: input.resource } : {}) } })
+        input: {
+          path: input.path,
+          offset: input.offset,
+          length: input.length,
+          ...(input.resource ? { resource: input.resource } : {}),
+          ...(input.artifactID ? { artifactID: input.artifactID } : {}),
+          ...(input.expectedRevision ? { expectedRevision: input.expectedRevision } : {}),
+        } })
       if (!owns()) throw new Error("Session changed during preview")
       if (outcome.status !== "ok") throw new Error(outcome.status === "unavailable" ? outcome.reason : outcome.error.message)
       const value = outcome.value
       if (!value || typeof value !== "object" || !("data" in value) || !(value.data instanceof Uint8Array) ||
         !("size" in value) || typeof value.size !== "number" || !Number.isSafeInteger(value.size) || value.size < 0 ||
         value.data.length !== Math.min(input.length, Math.max(0, value.size - input.offset))) throw new Error("Invalid artifact range")
-      return { data: value.data, size: value.size }
+      return {
+        data: value.data,
+        size: value.size,
+        revision: "revision" in value && typeof value.revision === "string" ? value.revision : undefined,
+        mime: "mime" in value && typeof value.mime === "string" ? value.mime : undefined,
+      }
     },
     loadSessionFile: async (input, signal) => {
       const owner = transport
@@ -5657,7 +5795,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           state: "sending",
           sessionID,
           operation: "session.interrupt",
-          input: {},
+          input: { signalOnly: true },
         },
         { sessionID },
       )
@@ -5787,25 +5925,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const outcome = await request({ id: `form_cancel_${formID}_${now()}`, kind: "form", label: "Cancel form", state: "sending", sessionID, operation: "session.form.cancel", input: { formID } }, { sessionID })
       if (token === selectionToken && container.state.activeSessionID === sessionID) settleRequest(formID, outcome)
     },
-    setAutonomous: async (change) => {
-      const sessionID = container.state.activeSessionID
-      const token = selectionToken
-      const owner = transport
-      if (sessionID === undefined || owner === undefined || Object.keys(change).length === 0) return false
-      const earlier = modeRequests(sessionID)
-      if (earlier.some((mutation) => mutation.state === "sending")) return false
-      setState({
-        mutations: container.state.mutations.filter((mutation) => !earlier.includes(mutation)),
-        mutationToasts: (container.state.mutationToasts ?? []).filter((toast) => !earlier.some((mutation) => mutation.id === toast.id)),
-      })
-      const outcome = await request(
-        { id: `autonomy_modes_${now()}`, kind: "autonomy", label: "Autonomous", state: "sending", sessionID, operation: "session.autonomy.set", input: change },
-        { sessionID },
-      )
-      applyAutonomyResponse(outcome, sessionID)
-      if (outcome.status === "unknown") await refreshAutonomy(owner, sessionID, token)
-      return outcome.status === "ok" && token === selectionToken && container.state.activeSessionID === sessionID
-    },
+    setAutonomous: (change) => queueSettings(change),
     decideReview: async (itemID, decision) => {
       const sessionID = container.state.activeSessionID
       const owner = transport
@@ -5831,40 +5951,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     },
     reloadNotificationFilter: () => setState({ notificationFilter: readFilter(storage) }),
     externalAllowed,
-    setExecution: async (execution) => {
-      const sessionID = container.state.activeSessionID
-      const owner = transport
-      const token = selectionToken
-      if (sessionID === undefined || owner === undefined) return false
-      const earlier = container.state.mutations.filter((mutation) =>
-        mutation.kind === "autonomy" && mutation.operation === "session.autonomy.set" && mutation.sessionID === sessionID && "execution" in mutation.input)
-      if (earlier.some((mutation) => mutation.state === "sending")) return false
-      setState({
-        mutations: container.state.mutations.filter((mutation) => !earlier.includes(mutation)),
-        mutationToasts: (container.state.mutationToasts ?? []).filter((toast) => !earlier.some((mutation) => mutation.id === toast.id)),
-      })
-      const outcome = await request(
-        { id: `autonomy_execution_${now()}`, kind: "autonomy", label: execution === "full_access" ? "Full Access" : "Sandboxed", state: "sending", sessionID, operation: "session.autonomy.set", input: { execution } },
-        { sessionID },
-      )
-      applyAutonomyResponse(outcome, sessionID)
-      if (outcome.status === "unknown") await refreshAutonomy(owner, sessionID, token)
-      return outcome.status === "ok" && token === selectionToken && container.state.activeSessionID === sessionID
-    },
-    setDefer: async (defer) => {
-      const sessionID = container.state.activeSessionID
-      const token = selectionToken
-      if (sessionID === undefined) return false
-      const outcome = await request(
-        { id: `autonomy_defer_${now()}`, kind: "autonomy", label: defer ? "Enable defer" : "Disable defer", state: "sending", sessionID, operation: "session.autonomy.set", input: { defer } },
-        { sessionID },
-      )
-      applyAutonomyResponse(outcome, sessionID)
-      const changed = outcome.status === "ok" && token === selectionToken && container.state.activeSessionID === sessionID
-      const scope = currentScope()
-      if (changed && scope !== undefined) void queryClient.invalidateQueries({ queryKey: remoteKeys.keepAwake(scope) }, { cancelRefetch: false })
-      return changed
-    },
+    setExecution: (execution) => queueSettings({ execution }),
+    setDefer: (defer) => queueSettings({ defer }),
     setGoal: async (text) => {
       const sessionID = container.state.activeSessionID
       if (sessionID === undefined) return false
@@ -6046,9 +6134,73 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     reconcileGoalDraft(sessionID, autonomy.goalRequest)
   }
 
-  const modeRequests = (sessionID: string) => container.state.mutations.filter((mutation) =>
-    mutation.kind === "autonomy" && mutation.operation === "session.autonomy.set" && mutation.sessionID === sessionID &&
-    autonomyCategories.some((category) => category in mutation.input))
+  type SettingsPatch = Partial<AutonomyModes> & { readonly execution?: ExecutionMode; readonly defer?: boolean }
+  type SettingsBatch = { patch: SettingsPatch; readonly completion: ReturnType<typeof Promise.withResolvers<boolean>> }
+  type SettingsLane = { readonly token: number; readonly owner: RemoteTransport; readonly pending: Map<string, SettingsBatch> }
+  const settings = new Map<string, SettingsLane>()
+  let settingsSequence = 0
+
+  const queueSettings = async (patch: SettingsPatch) => {
+    const sessionID = container.state.activeSessionID
+    const owner = transport
+    const token = selectionToken
+    if (sessionID === undefined || owner === undefined || Object.keys(patch).length === 0) return false
+    const lane = settings.get(sessionID)
+    if (lane && lane.token === token && lane.owner === owner) {
+      const kind = "execution" in patch ? "execution" : "defer" in patch ? "defer" : "modes"
+      const next = lane.pending.get(kind) ?? { patch: {}, completion: Promise.withResolvers<boolean>() }
+      lane.pending.set(kind, next)
+      next.patch = { ...next.patch, ...patch }
+      const applied = await next.completion.promise
+      return applied && Object.entries(patch).every(([field, value]) => Reflect.get(next.patch, field) === value)
+    }
+    const active: SettingsLane = { token, owner, pending: new Map() }
+    settings.set(sessionID, active)
+    const send = async (input: SettingsPatch): Promise<boolean> => {
+      const current = () => token === selectionToken && isCurrentConnection(owner) && container.state.activeSessionID === sessionID
+      if (!current()) return false
+      const earlier = container.state.mutations.filter((mutation) => mutation.sessionID === sessionID &&
+        mutation.kind === "autonomy" && mutation.operation === "session.autonomy.set" && mutation.state !== "sending" &&
+        Object.keys(input).some((key) => key in mutation.input))
+      setState({
+        mutations: container.state.mutations.filter((mutation) => !earlier.includes(mutation)),
+        mutationToasts: (container.state.mutationToasts ?? []).filter((toast) => !earlier.some((mutation) => mutation.id === toast.id)),
+      })
+      const label = input.execution !== undefined ? (input.execution === "full_access" ? "Full Access" : "Sandboxed")
+        : input.defer !== undefined ? (input.defer ? "Enable defer" : "Disable defer") : "Autonomous"
+      const outcome = await request(
+        { id: `autonomy_settings_${++settingsSequence}`, kind: "autonomy", label, state: "sending", sessionID, operation: "session.autonomy.set", input },
+        { sessionID },
+      )
+      if (!current()) return false
+      applyAutonomyResponse(outcome, sessionID)
+      if (outcome.status === "unknown") await refreshAutonomy(owner, sessionID, token)
+      if (outcome.status !== "ok") return false
+      const scope = currentScope()
+      if (input.defer !== undefined && scope !== undefined) void queryClient.invalidateQueries({ queryKey: remoteKeys.keepAwake(scope) }, { cancelRefetch: false })
+      return true
+    }
+    const finish = () => {
+      for (const batch of active.pending.values()) batch.completion.resolve(false)
+      if (settings.get(sessionID) === active) settings.delete(sessionID)
+    }
+    const drain = () => {
+      const entry = active.pending.entries().next().value
+      if (!entry) return finish()
+      active.pending.delete(entry[0])
+      const batch = entry[1]
+      void send(batch.patch).then((ok) => {
+        batch.completion.resolve(ok)
+        drain()
+      }, () => {
+        batch.completion.resolve(false)
+        finish()
+      })
+    }
+    const result = send(patch)
+    void result.then(drain, finish)
+    return result
+  }
 
   const goalRequests = (sessionID: string) => container.state.mutations.filter((mutation) =>
     isGoalSetting(mutation) && mutation.sessionID === sessionID)

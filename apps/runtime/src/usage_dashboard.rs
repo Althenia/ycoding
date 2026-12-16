@@ -15,6 +15,14 @@ pub async fn read(
     invocation: Invocation,
     request: v5::UsageDashboardRequest,
 ) -> Result<v5::UsageDashboardResult, Failure> {
+    if invocation
+        .cancelled
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(Failure::Unavailable(
+            "Usage dashboard request cancelled".into(),
+        ));
+    }
     let core = invocation.core()?;
     let service = core
         .usage_dashboard
@@ -29,11 +37,25 @@ pub async fn read(
     let input = usage_dashboard::Input::decode(&json(input)?)
         .map_err(|_| Failure::Invalid("Invalid Usage dashboard input".into()))?;
     let refresh = input.refresh.unwrap_or(false);
+    let cancelled = invocation.cancelled.clone();
     let mut data = ycoding_core::exec::spawn_read_blocking(move || {
-        service.read(usage_dashboard::Quota::Preparing, &input)
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Failure::Unavailable(
+                "Usage dashboard request cancelled".into(),
+            ));
+        }
+        Ok(service.read(usage_dashboard::Quota::Preparing, &input))
     })
     .await
-    .map_err(|_| unavailable())?;
+    .map_err(|_| unavailable())??;
+    if invocation
+        .cancelled
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(Failure::Unavailable(
+            "Usage dashboard request cancelled".into(),
+        ));
+    }
     if let usage_dashboard::Info::Ready(ready) = &mut data {
         let (quota, selected) = crate::provider_usage::dashboard(&invocation, refresh).await;
         if selected.is_none_or(|selected| {
@@ -42,7 +64,13 @@ pub async fn read(
             ready.quota = quota;
         }
     }
+    let cancelled = invocation.cancelled.clone();
     ycoding_core::exec::spawn_read_blocking(move || {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Failure::Unavailable(
+                "Usage dashboard request cancelled".into(),
+            ));
+        }
         Ok(v5::UsageDashboardResult { data: wire(&data)? })
     })
     .await

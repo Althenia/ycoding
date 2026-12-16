@@ -38,6 +38,9 @@ pub fn independent_session_decision(name: &str) -> bool {
             | "session.review.decide"
             | "session.interaction.resume"
             | "session.interaction.stop"
+            | "session.interrupt"
+            | "session.turn.interrupt"
+            | "session.remove"
     )
 }
 
@@ -57,6 +60,7 @@ pub fn request_priority(name: &str) -> RequestPriority {
         | "session.interaction.resume"
         | "session.interaction.stop"
         | "session.interrupt"
+        | "session.remove"
         | "session.turn.interrupt" => RequestPriority::Decision,
         "session.switchModel"
         | "session.switchAgent"
@@ -101,5 +105,20 @@ impl RequestTurns {
             RequestPriority::Intent => 1,
             RequestPriority::Ordinary => 0,
         }
+    }
+}
+
+#[test]
+fn deletion_and_interrupts_use_independent_control_capacity() {
+    for operation in [
+        "session.remove",
+        "session.interrupt",
+        "session.turn.interrupt",
+    ] {
+        assert_eq!(request_priority(operation), RequestPriority::Decision);
+        assert!(independent_session_decision(operation));
+    }
+    for operation in ["session.prompt", "session.switchModel", "session.rename"] {
+        assert!(!independent_session_decision(operation));
     }
 }

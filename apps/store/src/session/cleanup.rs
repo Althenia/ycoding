@@ -12,6 +12,7 @@ use ycoding_schema::LosslessString;
 
 pub const CLEANUP_BATCH: usize = 200;
 pub const CLEANUP_ROWS: usize = 100;
+pub const CLEANUP_SCAN_BUDGET: usize = 512;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CleanupSession {
@@ -302,35 +303,76 @@ pub fn has_expired_external_invocations(snapshot: &Snapshot, cutoff: i64) -> Res
     }
 }
 
-pub fn delete_expired_external_invocations(
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExternalInvocationBatch {
+    pub deleted: usize,
+    pub scanned: usize,
+    pub cursor: Option<Vec<u8>>,
+    pub exhausted: bool,
+}
+
+pub fn delete_expired_external_invocations_batch(
     tx: &mut Write<'_>,
     cutoff: i64,
-) -> Result<usize, Error> {
-    let mut after = None;
+    after: Option<&[u8]>,
+    scan_budget: usize,
+) -> Result<ExternalInvocationBatch, Error> {
+    let scan_budget = scan_budget.max(1);
+    let mut cursor = after.map(ToOwned::to_owned);
     let mut deleted = 0;
+    let mut scanned = 0;
     loop {
+        let remaining = scan_budget.saturating_sub(scanned);
+        if remaining == 0 {
+            return Ok(ExternalInvocationBatch {
+                deleted,
+                scanned,
+                cursor,
+                exhausted: false,
+            });
+        }
+        let page_limit = remaining.min(CLEANUP_ROWS);
         let rows = tx.scan::<ExternalInvocationTable>(
-            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+            cursor.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
             Bound::Unbounded,
-            CLEANUP_ROWS,
+            page_limit,
         )?;
-        let exhausted = rows.len() < CLEANUP_ROWS;
-        after = rows.last().map(ExternalInvocationTable::primary_key);
+        let exhausted = rows.len() < page_limit;
         for row in &rows {
+            scanned += 1;
+            let key = ExternalInvocationTable::primary_key(row);
+            cursor = Some(key);
             if !is_expired_external_invocation(row, cutoff) {
                 continue;
             }
-            if tx.delete::<ExternalInvocationTable>(&ExternalInvocationTable::primary_key(row))? {
+            if tx.delete::<ExternalInvocationTable>(cursor.as_deref().expect("row key"))? {
                 deleted += 1;
                 if deleted >= CLEANUP_ROWS {
-                    return Ok(deleted);
+                    return Ok(ExternalInvocationBatch {
+                        deleted,
+                        scanned,
+                        cursor,
+                        exhausted: false,
+                    });
                 }
             }
         }
         if exhausted {
-            return Ok(deleted);
+            return Ok(ExternalInvocationBatch {
+                deleted,
+                scanned,
+                cursor,
+                exhausted: true,
+            });
         }
     }
+}
+
+pub fn delete_expired_external_invocations(
+    tx: &mut Write<'_>,
+    cutoff: i64,
+) -> Result<usize, Error> {
+    Ok(delete_expired_external_invocations_batch(tx, cutoff, None, CLEANUP_SCAN_BUDGET)?.deleted)
 }
 
 fn prune_primary<T: TableSpec>(
@@ -551,6 +593,63 @@ mod tests {
             matches!(row.state.as_str(), Some("admitted" | "dispatched"))
                 || row.time_updated >= cutoff
         }));
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn expired_external_invocations_batch_bounds_scan_and_resumes_with_cursor() {
+        const CATALOG: Catalog =
+            Catalog::new(1, &[TableDeclaration::of::<ExternalInvocationTable>()]);
+        let store =
+            Store::disposable(Options::core(), CATALOG, Metadata::new([78; 16], 1)).unwrap();
+        let cutoff = 10_000;
+        let mut rows = Vec::new();
+        for i in 0..600_u64 {
+            rows.push(invocation(i, "completed", cutoff + 100));
+        }
+        for i in 600..603_u64 {
+            rows.push(invocation(i, "completed", cutoff - 10));
+        }
+        store
+            .submit(move |tx| {
+                for row in &rows {
+                    ExternalInvocationTable::insert(tx, row)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+
+        let first = store
+            .submit_background(move |tx| {
+                delete_expired_external_invocations_batch(tx, cutoff, None, CLEANUP_SCAN_BUDGET)
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(first.deleted, 0);
+        assert_eq!(first.scanned, CLEANUP_SCAN_BUDGET);
+        assert!(!first.exhausted);
+        assert!(first.cursor.is_some());
+
+        let cursor = first.cursor;
+        let second = store
+            .submit_background(move |tx| {
+                delete_expired_external_invocations_batch(
+                    tx,
+                    cutoff,
+                    cursor.as_deref(),
+                    CLEANUP_SCAN_BUDGET,
+                )
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(second.deleted, 3);
+        assert_eq!(second.scanned, 603 - CLEANUP_SCAN_BUDGET);
+        assert!(second.exhausted);
+        assert!(!has_expired_external_invocations(&store.snapshot().unwrap(), cutoff).unwrap());
         store.shutdown().unwrap();
     }
 }

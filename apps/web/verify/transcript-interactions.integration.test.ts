@@ -497,6 +497,133 @@ describe("transcript links and tool display", () => {
     } finally { await page.close() }
   }, 60_000)
 
+  test("an evidence folder link opens a paginated 312-item browser with filters, inline image, trace download and isolated report without local picker or host launch", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page, 390, 844)
+      const link = '[data-message-id="probe_evidence"] [data-file-ref]'
+      await inject(page, [assistantRow("probe_evidence", [textPart("Review ~/.ycoding/data/tasks/ses_fixture/evidence-run4/ (312 items).")], 3)], `document.querySelector('${link}') !== null`)
+      await click(page, link)
+      await wait(page, `document.querySelector('.artifact-preview iframe') !== null`)
+      await click(page, '.artifact-preview [aria-label="Back to folder"]')
+      await wait(page, `document.querySelector('.artifact-preview__summary')?.textContent?.includes('Showing 50 of 312 items')`)
+      expect(await page.evaluate(`document.querySelectorAll('.artifact-preview__row').length`)).toBe(50)
+      expect(await page.evaluate(`document.querySelector('.artifact-preview').scrollWidth <= innerWidth`)).toBe(true)
+      expect(await page.evaluate(`document.body.textContent?.includes('Choose file on this device')`)).toBe(false)
+
+      for (const count of [100, 150, 200, 250, 300, 312]) {
+        await page.evaluate(`document.querySelector('.artifact-preview__more button').scrollIntoView({block: 'center', behavior: 'instant'})`)
+        await frames(page)
+        await click(page, '.artifact-preview__more button')
+        await wait(page, `document.querySelectorAll('.artifact-preview__row').length === ${count}`)
+      }
+      expect(await page.evaluate(`new Set(Array.from(document.querySelectorAll('[data-artifact-entry]'), el => el.dataset.artifactEntry)).size`)).toBe(312)
+      expect(await page.evaluate(`document.querySelector('.artifact-preview__more button') === null`)).toBe(true)
+      await page.evaluate(`document.querySelector('.artifact-preview__folder').scrollTo({top: 0, behavior: 'instant'})`)
+      await frames(page)
+      await click(page, '[data-artifact-kind-filter="video"]')
+      await wait(page, `document.querySelector('.artifact-preview__summary')?.textContent?.includes('Showing 28 of 28 items')`)
+      await click(page, '[data-artifact-kind-filter="trace"]')
+      await wait(page, `document.querySelector('.artifact-preview__summary')?.textContent?.includes('Showing 28 of 28 items')`)
+      await click(page, '[data-artifact-entry="traces/trace-01.zip"]')
+      await wait(page, `document.querySelector('.artifact-preview__fallback a[download="trace-01.zip"]') !== null`)
+      await click(page, '.artifact-preview [aria-label="Back to folder"]')
+      await wait(page, `document.querySelector('[data-artifact-folder="true"]') !== null`)
+
+      await click(page, '[data-artifact-kind-filter="image"]')
+      await wait(page, `document.querySelector('.artifact-preview__summary')?.textContent?.includes('Showing 50 of 256 items')`)
+      await page.evaluate(`(() => { const input = document.querySelector('.artifact-preview__search input'); input.value = 'shot-256'; input.dispatchEvent(new Event('input', { bubbles: true })); })()`)
+      await wait(page, `document.querySelector('[data-artifact-entry="screenshots/shot-256.png"]') !== null`)
+      await click(page, '[data-artifact-entry="screenshots/shot-256.png"]')
+      await wait(page, `document.querySelector('.artifact-preview__image img')?.naturalWidth === 1`)
+      await click(page, '.artifact-preview [aria-label="Back to folder"]')
+      await wait(page, `document.querySelector('[data-artifact-open-report="true"]') !== null`)
+
+      await page.evaluate(`window.reports = []; window.addEventListener('message', e => { if (e.data?.report) window.reports.push(e.data) })`)
+      await click(page, '[data-artifact-open-report="true"]')
+      await wait(page, `window.reports.length === 1`)
+      expect(await page.evaluate(`window.reports[0]`)).toEqual({ report: true, isolated: true, blocked: true, color: "rgb(18, 52, 86)" })
+      expect(await page.evaluate(`window.requestLog.some(r => r.operation === 'session.file.open')`)).toBe(false)
+      await page.pressKey("Escape", "Escape", 27)
+      await wait(page, `document.querySelector('[data-artifact-folder="true"]') !== null`)
+      await page.pressKey("Escape", "Escape", 27)
+      await wait(page, `!document.querySelector('.artifact-preview')`)
+    } finally { await page.close() }
+  }, 60_000)
+
+  const runtimeEvidence = process.env.YCODING_TEST_EVIDENCE_ENDPOINT
+  if (runtimeEvidence) test("runtime evidence through the real connector plays and seeks on a narrow browser", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page, 390, 844)
+      await page.evaluate(`window.runtimeEvidence = ${JSON.stringify(runtimeEvidence)}`)
+      const link = '[data-message-id="probe_runtime"] [data-file-ref]'
+      await inject(page, [assistantRow("probe_runtime", [textPart("Review ~/.ycoding/data/tasks/ses_real_connector/evidence-run4/")], 3)], `document.querySelector('${link}') !== null`)
+      await click(page, link)
+      await wait(page, `document.querySelector('.artifact-preview__summary')?.textContent?.includes('Showing 50 of 312 items')`)
+      for (const count of [100, 150, 200, 250, 300, 312]) {
+        await page.evaluate(`document.querySelector('.artifact-preview__more button').scrollIntoView({block: 'center', behavior: 'instant'})`)
+        await frames(page)
+        await click(page, '.artifact-preview__more button')
+        await wait(page, `document.querySelectorAll('.artifact-preview__row').length === ${count}`)
+      }
+      expect(await page.evaluate(`new Set(Array.from(document.querySelectorAll('[data-artifact-entry]'), el => el.dataset.artifactEntry)).size`)).toBe(312)
+      const video = '[data-artifact-entry="000.mp4"]'
+      await page.evaluate(`document.querySelector('${video}').scrollIntoView({block:'center',behavior:'instant'})`)
+      await frames(page)
+      await click(page, video)
+      await wait(page, `document.querySelector('.artifact-preview video')?.duration >= 23`)
+      await page.evaluate(`(async () => {const video = document.querySelector('.artifact-preview video'); video.muted = true; await video.play(); return true})()`)
+      await wait(page, `document.querySelector('.artifact-preview video').currentTime > 0.05`)
+      await page.evaluate(`document.querySelector('.artifact-preview video').currentTime = 22`)
+      await wait(page, `document.querySelector('.artifact-preview video').currentTime >= 22 && !document.querySelector('.artifact-preview video').seeking`)
+      expect(await page.evaluate(`window.requestLog.some(r => r.operation === 'session.artifact.read' && r.input.offset > 8388608)`)).toBe(true)
+      expect(await page.evaluate(`window.requestLog.some(r => r.operation === 'session.file.open' || r.operation === 'session.file.read' || r.input?.length > 1048576)`)).toBe(false)
+      expect(await page.evaluate(`document.querySelector('.artifact-preview input[type=file]') === null`)).toBe(true)
+      const clip = Bun.file(process.env.YCODING_TEST_EVIDENCE_CLIP!)
+      const ranges = decodeArray(decodeArray(decodeNumber))(await page.evaluate(`window.requestLog.filter(r => r.operation === 'session.artifact.read' && r.input.resource === '000.mp4').map(r => [r.input.offset, r.input.length])`))
+      const covered = new Uint8Array(clip.size)
+      for (const pair of ranges) {
+        const start = decodeNumber(pair[0])
+        covered.fill(1, start, start + decodeNumber(pair[1]))
+      }
+      const distinct = covered.reduce((count, byte) => count + byte, 0)
+      console.error(`Playback and seek requested ${distinct} distinct bytes of ${clip.size} over ${ranges.length} requests`)
+      expect(distinct).toBeGreaterThan(0)
+      expect(distinct).toBeLessThan(clip.size)
+      const digest = await page.evaluate(`(async () => {
+        const response = await fetch(document.querySelector('.artifact-preview a[download="000.mp4"]').href)
+        const hash = await crypto.subtle.digest('SHA-256', await response.arrayBuffer())
+        return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('')
+      })()`)
+      expect(digest).toBe(new Bun.CryptoHasher("sha256").update(await clip.arrayBuffer()).digest("hex"))
+    } finally { await page.close() }
+  }, 60_000)
+
+  test("managed artifact failure states show explicit expired, generating, missing, denied and same-size change notices without a local file picker", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page)
+      const cases = [
+        ["probe_exp", "~/.ycoding/data/tasks/ses_fixture/expired-run/", "expired"],
+        ["probe_gen", "~/.ycoding/data/tasks/ses_fixture/generating-run/", "generating"],
+        ["probe_mis", "~/.ycoding/data/tasks/ses_fixture/missing-run/", "missing"],
+        ["probe_den", "~/.ycoding/data/tasks/ses_fixture/denied-other/secret.txt", "denied"],
+        ["probe_mut", "~/.ycoding/data/tasks/ses_fixture/mutated-file.txt", "changed"],
+      ] as const
+      for (const [id, ref, kind] of cases) {
+        const link = `[data-message-id="${id}"] [data-file-ref]`
+        await inject(page, [assistantRow(id, [textPart(`Check ${ref}`)], 3)], `document.querySelector('${link}') !== null`)
+        await click(page, link)
+        await wait(page, `document.querySelector('.artifact-preview__alert')?.getAttribute('data-error-kind') === '${kind}'`)
+        expect(await page.evaluate(`document.body.textContent?.includes('Choose file on this device') || document.querySelector('.artifact-preview input[type=file]') !== null`)).toBe(false)
+        await click(page, '.artifact-preview [aria-label="Close preview"]')
+        await wait(page, `!document.querySelector('.artifact-preview')`)
+      }
+      expect(await page.evaluate(`window.requestLog.some(r => r.operation === 'session.file.open')`)).toBe(false)
+    } finally { await page.close() }
+  }, 60_000)
+
   test("an HTML link asks before opening it on the Session machine", async () => {
     const page = await browser!.openPage()
     try {

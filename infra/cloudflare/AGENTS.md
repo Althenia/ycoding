@@ -15,6 +15,7 @@ It does not own the wire types or parsers (`apps/shared/src/remote`, `apps/share
 | Path | Responsibility |
 | --- | --- |
 | `src/index.ts` | Worker entry: builds the router once, exports `DeviceRelay` and `PreviewDirectory`, runs the cron cleanup sweep. |
+| `src/d1-cost.ts` | Fixed-name D1 operation accounting from result metadata, aggregated outside D1 |
 | `src/router.ts`, `src/http.ts` | Routes, origin and CSRF guards, rate limits, security headers, bounded bodies. |
 | `src/env.ts` | The `WorkerEnv` bindings and secrets the code reads. |
 | `src/auth/` | Google OIDC, JWKS, allowlist, crypto, auth service and its D1 store. |

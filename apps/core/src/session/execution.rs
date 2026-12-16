@@ -173,10 +173,20 @@ impl Execution {
     }
     pub fn is_active(&self, id: &session::Id) -> bool {
         self.coordinator.is_active(id)
+            && !self
+                .store
+                .index_snapshot()
+                .is_ok_and(|index| index.get(id.as_lossless()).is_none())
     }
 
     pub fn active(&self) -> Vec<session::Id> {
-        self.coordinator.active()
+        let mut active = self.coordinator.active();
+        if !active.is_empty()
+            && let Ok(index) = self.store.index_snapshot()
+        {
+            active.retain(|id| index.get(id.as_lossless()).is_some());
+        }
+        active
     }
 
     pub fn wake(&self, id: &session::Id) -> Outcome {
@@ -227,6 +237,17 @@ impl Execution {
             .request_stop(id);
         self.coordinator.interrupt(id, InterruptReason::User).await
     }
+    pub fn revoke_removed(&self, id: &session::Id) {
+        let mut successors = self
+            .successors
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        successors.woken.remove(id);
+        successors.clear(id);
+        drop(successors);
+        self.coordinator.revoke_removed(id);
+    }
+
     pub fn request_interrupt(&self, id: &session::Id) -> Outcome {
         self.require(id)?;
         self.successors
@@ -964,7 +985,9 @@ impl Drain for RuntimeDrain {
             } else {
                 None
             };
-            lifecycle(&store, &id, Some(terminal.clone())).await?;
+            if !lifecycle(&store, &id, Some(terminal.clone())).await? {
+                return Ok(());
+            }
             if terminal == Terminal::Succeeded {
                 let coordinated =
                     Arc::new(|| Execution::global().map_or_else(Vec::new, Execution::active));
@@ -1320,6 +1343,11 @@ async fn lifecycle(
     store
         .client
         .submit(move |tx| {
+            let Some(mut row) =
+                tx.get::<ycoding_store::session::SessionTable>(&super::key(&event.aggregate_id))?
+            else {
+                return Ok(false);
+            };
             if starting
                 && let Some(task) = tx.get::<TaskTable>(&super::key(&event.aggregate_id))?
                 && (!ledger::locally_owned(&task) || interrupted::open(tx, &event.aggregate_id)?)
@@ -1329,10 +1357,7 @@ async fn lifecycle(
             if withdraw && let Some(turn) = &turn {
                 super::pending::withdraw_app_turn_in(tx, &event.aggregate_id, turn, event.created)?;
             }
-            if clear_suspended
-                && let Some(mut row) = tx
-                    .get::<ycoding_store::session::SessionTable>(&super::key(&event.aggregate_id))?
-            {
+            if clear_suspended && row.time_suspended.is_some() {
                 row.time_suspended = None;
                 ycoding_store::session::SessionTable::put(tx, &row)?;
             }

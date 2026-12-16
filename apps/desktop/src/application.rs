@@ -268,6 +268,39 @@ impl Application for DesktopApplication {
     }
 
     #[cfg(target_os = "macos")]
+    fn media_range(
+        &self,
+        source: &crate::artifact::MediaSource,
+        offset: u64,
+        length: u32,
+        reply: Box<dyn FnOnce(Option<Vec<u8>>) + Send>,
+    ) -> Option<crate::runtime::AbortHandle> {
+        if !source.current(&self.snapshot()) {
+            return None;
+        }
+        let request = source.request(offset, length)?;
+        let source = source.clone();
+        let workspace = self.workspace.clone();
+        let snapshot = self.snapshot.clone();
+        let task = lock(&self.worker).as_ref()?.runtime.spawn(async move {
+            let result = workspace
+                .artifact_read(source.revision, &request)
+                .await
+                .ok()
+                .filter(|chunk| {
+                    chunk.size == source.size
+                        && chunk.revision == request.expected_revision
+                        && chunk.data.len() == request.length as usize
+                        && source.current(&lock(&snapshot))
+                });
+            reply(result.map(|chunk| chunk.data));
+        });
+        let abort = task.abort_handle();
+        task.detach();
+        Some(abort)
+    }
+
+    #[cfg(target_os = "macos")]
     fn start_voice(
         &self,
         scope: &crate::voice::Scope,
@@ -371,6 +404,10 @@ struct View {
     attachment_job: Option<AbortHandle>,
     image_request: u64,
     image_job: Option<AbortHandle>,
+    artifact_request: u64,
+    artifact_job: Option<AbortHandle>,
+    artifact_save_request: u64,
+    artifact_save_job: Option<AbortHandle>,
     managing: bool,
     session_tool: Option<ActiveTool>,
     inspector: Option<ActiveInspector>,
@@ -667,6 +704,37 @@ enum Job {
         revision: u64,
         outcome: Result<(), WorkspaceError>,
     },
+    ArtifactOpen {
+        token: u64,
+        revision: u64,
+        session_id: String,
+        outcome: Result<crate::artifact::LoadedTarget, crate::artifact::ArtifactError>,
+    },
+    ArtifactList {
+        token: u64,
+        revision: u64,
+        session_id: String,
+        subpath: String,
+        kind_filter: String,
+        query: String,
+        append: bool,
+        outcome: Result<crate::artifact::ListResult, crate::artifact::ArtifactError>,
+    },
+    ArtifactRead {
+        token: u64,
+        revision: u64,
+        session_id: String,
+        entry: crate::artifact::ArtifactEntry,
+        outcome: Result<crate::artifact::FilePreview, crate::artifact::ArtifactError>,
+    },
+    ArtifactSave {
+        token: u64,
+        revision: u64,
+        session_id: String,
+        name: String,
+        destination: PathBuf,
+        outcome: Result<u64, crate::artifact::ArtifactError>,
+    },
     EditorWatch,
     Connection,
 }
@@ -677,6 +745,20 @@ impl View {
             job.abort();
         }
         self.image_request = self.image_request.wrapping_add(1);
+    }
+
+    fn cancel_artifact(&mut self) {
+        if let Some(job) = self.artifact_job.take() {
+            job.abort();
+        }
+        self.artifact_request = self.artifact_request.wrapping_add(1);
+    }
+
+    fn cancel_artifact_save(&mut self) {
+        if let Some(job) = self.artifact_save_job.take() {
+            job.abort();
+        }
+        self.artifact_save_request = self.artifact_save_request.wrapping_add(1);
     }
 
     fn cancel_refresh(&mut self, pending: &mut Reads) {
@@ -770,6 +852,12 @@ async fn window_loop(
 ) {
     let WindowInput { snapshot, commands } = input;
     let mut visible = !workspace.meeting_window;
+    #[cfg(all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(feature = "local-bundle")
+    ))]
+    let mut rollback_target = app_root.clone();
     let mut attempts = crate::meeting::Attempts::default();
     let mut jobs = JoinSet::new();
     // An installed, signed bundle looks for a newer release once at launch so the footer can
@@ -1224,6 +1312,11 @@ async fn window_loop(
                                 outcome,
                             }
                         }));
+                    }
+                    Intent::Artifact(command) => {
+                        handle_artifact_command(
+                            &workspace, &snapshot, &mut view, &mut jobs, command,
+                        );
                     }
                     Intent::CancelAttachment => {
                         if let Some(job) = view.attachment_job.take() {
@@ -2085,6 +2178,8 @@ async fn window_loop(
                         }
                         view.attachment_request = view.attachment_request.wrapping_add(1);
                         view.cancel_image();
+                        view.cancel_artifact();
+                        view.cancel_artifact_save();
                         view.cancel_refresh(&mut pending_reads);
                         view.model_request = view.model_request.wrapping_add(1);
                         if let Some(previous) = view.selected.take() {
@@ -2354,6 +2449,8 @@ async fn window_loop(
                         }
                         view.attachment_request = view.attachment_request.wrapping_add(1);
                         view.cancel_image();
+                        view.cancel_artifact();
+                        view.cancel_artifact_save();
                         view.cancel_refresh(&mut pending_reads);
                         view.model_request = view.model_request.wrapping_add(1);
                         if let Some(previous) = view.selected.take() {
@@ -2892,6 +2989,8 @@ async fn window_loop(
                         if let Some(tool) = view.session_tool.take() {
                             tool.job.abort();
                         }
+                        view.cancel_artifact();
+                        view.cancel_artifact_save();
                         view.cancel_refresh(&mut pending_reads);
                         view.model_request = view.model_request.wrapping_add(1);
                         view.remote_read = None;
@@ -2935,6 +3034,21 @@ async fn window_loop(
                         sync_dot_outbox(&view, &snapshot);
                     }
                     Notice::Ready { ready, .. } if workspace.revision() == Some(ready.revision) => {
+                        #[cfg(all(
+                            target_os = "macos",
+                            target_arch = "aarch64",
+                            not(feature = "local-bundle")
+                        ))]
+                        if ready.mode == preferences::Mode::Own
+                            && ready.version == APP_VERSION
+                            && let Some(installed) = rollback_target.take()
+                        {
+                            jobs.spawn(async move {
+                                crate::updates::cleanup_verified_rollback(&installed, APP_VERSION)
+                                    .await;
+                                Job::Connection
+                            });
+                        }
                         restoring = false;
                         let source =
                             workspace
@@ -3393,6 +3507,72 @@ async fn window_loop(
                     (token, revision),
                     key,
                     declared,
+                    outcome,
+                ),
+                Some(Ok(Job::ArtifactOpen {
+                    token,
+                    revision,
+                    session_id,
+                    outcome,
+                })) => finish_artifact_open(
+                    &workspace,
+                    &snapshot,
+                    &mut view,
+                    (token, revision),
+                    &session_id,
+                    outcome,
+                ),
+                Some(Ok(Job::ArtifactList {
+                    token,
+                    revision,
+                    session_id,
+                    subpath,
+                    kind_filter,
+                    query,
+                    append,
+                    outcome,
+                })) => finish_artifact_list(
+                    &workspace,
+                    &snapshot,
+                    &mut view,
+                    (token, revision),
+                    &session_id,
+                    subpath,
+                    kind_filter,
+                    query,
+                    append,
+                    outcome,
+                ),
+                Some(Ok(Job::ArtifactRead {
+                    token,
+                    revision,
+                    session_id,
+                    entry,
+                    outcome,
+                })) => finish_artifact_read(
+                    &workspace,
+                    &snapshot,
+                    &mut view,
+                    (token, revision),
+                    &session_id,
+                    entry,
+                    outcome,
+                ),
+                Some(Ok(Job::ArtifactSave {
+                    token,
+                    revision,
+                    session_id,
+                    name,
+                    destination,
+                    outcome,
+                })) => finish_artifact_save(
+                    &workspace,
+                    &snapshot,
+                    &mut view,
+                    (token, revision),
+                    &session_id,
+                    name,
+                    &destination,
                     outcome,
                 ),
                 Some(Ok(Job::UsageClear(revision, outcome)))
@@ -4880,6 +5060,8 @@ fn connection_ready(
     }
     view.attachment_request = view.attachment_request.wrapping_add(1);
     view.cancel_image();
+    view.cancel_artifact();
+    view.cancel_artifact_save();
     view.model_request = view.model_request.wrapping_add(1);
     view.dot_thread_request = view.dot_thread_request.wrapping_add(1);
     update(snapshot, |state| {
@@ -4980,6 +5162,8 @@ fn open_session_with_project(
     }
     view.attachment_request = view.attachment_request.wrapping_add(1);
     view.cancel_image();
+    view.cancel_artifact();
+    view.cancel_artifact_save();
     view.cancel_refresh(pending);
     view.model_request = view.model_request.wrapping_add(1);
     if view.selected.as_deref() != Some(session_id.as_str())
@@ -5073,6 +5257,1227 @@ fn preview_declaration(
         .into_iter()
         .find(|target| target.message == message_id && target.digest == digest)
         .map(|target| (target.mime.to_owned(), target.bytes))
+}
+
+fn non_empty_string(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn format_artifact_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024. * 1024.))
+    } else {
+        format!("{:.2} GiB", bytes as f64 / (1024. * 1024. * 1024.))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_artifact_preview(
+    workspace: &Workspace,
+    revision: u64,
+    session_id: &str,
+    artifact_id: &str,
+    resolved_path: &str,
+    resource: Option<&str>,
+    name: &str,
+    kind: &str,
+    mime: &str,
+    declared_size: u64,
+    expected_revision: Option<&str>,
+) -> Result<crate::artifact::FilePreview, crate::artifact::ArtifactError> {
+    use crate::artifact::{
+        ArtifactError, ArtifactErrorKind, FileBody, FilePreview, MAX_PREVIEW_TEXT_BYTES,
+        READ_CHUNK_BYTES, ReadRequest, is_text_mime,
+    };
+
+    let rel_path = resource.unwrap_or(name).to_owned();
+    let mut pinned_revision = expected_revision
+        .filter(|rev| !rev.is_empty())
+        .map(ToOwned::to_owned);
+
+    let text_mode = is_text_mime(mime) || kind == "report";
+    let image_mode = !text_mode && crate::artifact::previewable_image(mime, declared_size);
+
+    if !text_mode && !image_mode {
+        let probe = workspace
+            .artifact_read(
+                revision,
+                &ReadRequest {
+                    session_id: session_id.to_owned(),
+                    path: resolved_path.to_owned(),
+                    resource: resource.map(ToOwned::to_owned),
+                    offset: 0,
+                    length: 0,
+                    artifact_id: Some(artifact_id.to_owned()),
+                    expected_revision: pinned_revision.clone(),
+                },
+            )
+            .await?;
+        let actual_revision = probe
+            .revision
+            .clone()
+            .or(pinned_revision)
+            .unwrap_or_default();
+        let actual_mime = probe.mime.unwrap_or_else(|| mime.to_owned());
+        return Ok(FilePreview {
+            rel_path,
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            mime: actual_mime.clone(),
+            size: probe.size,
+            revision: actual_revision,
+            body: FileBody::Metadata {
+                note: format!(
+                    "{name} ({actual_mime}, {}) is verified by the runtime.",
+                    format_artifact_size(probe.size)
+                ),
+            },
+        });
+    }
+
+    let max_bytes: usize = if text_mode {
+        MAX_PREVIEW_TEXT_BYTES
+    } else {
+        usize::try_from(declared_size.min(ui::IMAGE_PREVIEW_MAX_BYTES))
+            .unwrap_or(MAX_PREVIEW_TEXT_BYTES)
+    };
+    let mut bytes = Vec::new();
+    let mut offset: u64 = 0;
+    let mut total_size;
+    let mut actual_mime = mime.to_owned();
+
+    loop {
+        let remaining = max_bytes.saturating_sub(bytes.len());
+        let length = if remaining == 0 {
+            0
+        } else {
+            u32::try_from(remaining.min(READ_CHUNK_BYTES as usize)).unwrap_or(READ_CHUNK_BYTES)
+        };
+        let chunk = workspace
+            .artifact_read(
+                revision,
+                &ReadRequest {
+                    session_id: session_id.to_owned(),
+                    path: resolved_path.to_owned(),
+                    resource: resource.map(ToOwned::to_owned),
+                    offset,
+                    length,
+                    artifact_id: Some(artifact_id.to_owned()),
+                    expected_revision: pinned_revision.clone(),
+                },
+            )
+            .await?;
+        if let Some(chunk_revision) = chunk.revision.as_deref() {
+            if let Some(expected) = pinned_revision.as_deref() {
+                if expected != chunk_revision {
+                    return Err(ArtifactError::new(
+                        ArtifactErrorKind::Changed,
+                        "Artifact revision changed. Refresh the preview.",
+                    ));
+                }
+            } else {
+                pinned_revision = Some(chunk_revision.to_owned());
+            }
+        }
+        if let Some(chunk_mime) = chunk.mime {
+            actual_mime = chunk_mime;
+        }
+        total_size = chunk.size;
+        let received = chunk.data.len();
+        bytes.extend_from_slice(&chunk.data);
+        offset = offset.saturating_add(received as u64);
+        if received == 0 || offset >= total_size || bytes.len() >= max_bytes {
+            break;
+        }
+    }
+
+    let final_revision = pinned_revision.unwrap_or_default();
+    let body = if text_mode {
+        FileBody::Text {
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+            truncated: total_size > bytes.len() as u64,
+        }
+    } else if total_size <= ui::IMAGE_PREVIEW_MAX_BYTES
+        && bytes.len() as u64 == total_size
+        && crate::artifact::bounded_raster(&actual_mime, &bytes)
+    {
+        FileBody::Image {
+            mime: actual_mime.clone(),
+            bytes,
+        }
+    } else {
+        FileBody::Metadata {
+            note: format!(
+                "{name} ({actual_mime}, {}) cannot be rendered inline safely.",
+                format_artifact_size(total_size)
+            ),
+        }
+    };
+
+    Ok(FilePreview {
+        rel_path,
+        name: name.to_owned(),
+        kind: kind.to_owned(),
+        mime: actual_mime,
+        size: total_size,
+        revision: final_revision,
+        body,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_artifact_list(
+    workspace: &Workspace,
+    snapshot: &Snapshot,
+    view: &mut View,
+    jobs: &mut JoinSet<Job>,
+    revision: u64,
+    session_id: String,
+    artifact_id: String,
+    resolved_path: String,
+    subpath: String,
+    kind_filter: String,
+    query: String,
+    cursor: Option<String>,
+    append: bool,
+) {
+    view.cancel_artifact();
+    let token = view.artifact_request;
+    update(snapshot, |state| {
+        if let Some(artifact) = state.chat.artifact.as_mut()
+            && artifact.revision == revision
+            && artifact.session_id == session_id
+            && let crate::artifact::ViewerContent::Folder {
+                loading_more,
+                selected,
+                ..
+            } = &mut artifact.content
+        {
+            *loading_more = true;
+            if !append {
+                *selected = None;
+            }
+        }
+    });
+    let workspace = workspace.clone();
+    view.artifact_job = Some(jobs.spawn(async move {
+        let outcome = workspace
+            .artifact_list(
+                revision,
+                &crate::artifact::ListRequest {
+                    session_id: session_id.clone(),
+                    artifact_id: Some(artifact_id.clone()),
+                    path: Some(resolved_path),
+                    subpath: non_empty_string(&subpath),
+                    filter: non_empty_string(&query),
+                    kind: non_empty_string(&kind_filter),
+                    cursor,
+                    limit: Some(crate::artifact::PAGE_SIZE),
+                },
+            )
+            .await
+            .and_then(|page| {
+                if page.artifact_id != artifact_id || page.subpath != subpath {
+                    return Err(crate::artifact::ArtifactError::new(
+                        crate::artifact::ArtifactErrorKind::Changed,
+                        "Directory changed. Refresh the preview.",
+                    ));
+                }
+                Ok(page)
+            });
+        Job::ArtifactList {
+            token,
+            revision,
+            session_id,
+            subpath,
+            kind_filter,
+            query,
+            append,
+            outcome,
+        }
+    }));
+}
+
+fn handle_artifact_command(
+    workspace: &Workspace,
+    snapshot: &Snapshot,
+    view: &mut View,
+    jobs: &mut JoinSet<Job>,
+    command: crate::artifact::Command,
+) {
+    use crate::artifact::{
+        ArtifactEntry, Command, ListRequest, LoadedTarget, PAGE_SIZE, ResolveRequest, SaveState,
+        SelectedFileState, ViewerContent, ViewerState, parent_subpath,
+    };
+
+    match command {
+        Command::Close => {
+            view.cancel_artifact();
+            view.cancel_artifact_save();
+            update(snapshot, |state| {
+                state.chat.artifact = None;
+            });
+        }
+        Command::StepBack => {
+            enum BackAction {
+                Close,
+                ClearSelected,
+                Parent {
+                    revision: u64,
+                    session_id: String,
+                    artifact_id: String,
+                    resolved_path: String,
+                    parent: String,
+                    kind_filter: String,
+                    query: String,
+                },
+            }
+            let action = {
+                let state = lock(snapshot);
+                match state.chat.artifact.as_ref() {
+                    Some(artifact) => match &artifact.content {
+                        ViewerContent::Folder {
+                            selected: Some(_), ..
+                        } => BackAction::ClearSelected,
+                        ViewerContent::Folder {
+                            subpath,
+                            kind_filter,
+                            query,
+                            ..
+                        } => match (parent_subpath(subpath), artifact.resolved.as_ref()) {
+                            (Some(parent), Some(resolved)) => BackAction::Parent {
+                                revision: artifact.revision,
+                                session_id: artifact.session_id.clone(),
+                                artifact_id: resolved.artifact_id.clone(),
+                                resolved_path: resolved.resolved_path.clone(),
+                                parent,
+                                kind_filter: kind_filter.clone(),
+                                query: query.clone(),
+                            },
+                            _ => BackAction::Close,
+                        },
+                        _ => BackAction::Close,
+                    },
+                    None => BackAction::Close,
+                }
+            };
+            match action {
+                BackAction::Close => {
+                    view.cancel_artifact();
+                    view.cancel_artifact_save();
+                    update(snapshot, |state| {
+                        state.chat.artifact = None;
+                    });
+                }
+                BackAction::ClearSelected => {
+                    view.cancel_artifact();
+                    update(snapshot, |state| {
+                        if let Some(artifact) = state.chat.artifact.as_mut()
+                            && let ViewerContent::Folder { selected, .. } = &mut artifact.content
+                        {
+                            *selected = None;
+                            artifact.save = None;
+                        }
+                    });
+                }
+                BackAction::Parent {
+                    revision,
+                    session_id,
+                    artifact_id,
+                    resolved_path,
+                    parent,
+                    kind_filter,
+                    query,
+                } => {
+                    if workspace.revision() == Some(revision)
+                        && view.selected.as_deref() == Some(session_id.as_str())
+                    {
+                        spawn_artifact_list(
+                            workspace,
+                            snapshot,
+                            view,
+                            jobs,
+                            revision,
+                            session_id,
+                            artifact_id,
+                            resolved_path,
+                            parent,
+                            kind_filter,
+                            query,
+                            None,
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+        Command::Open {
+            revision,
+            session_id,
+            path,
+        } => {
+            if workspace.revision() != Some(revision)
+                || view.selected.as_deref() != Some(session_id.as_str())
+            {
+                return;
+            }
+            view.cancel_artifact();
+            let token = view.artifact_request;
+            update(snapshot, |state| {
+                state.chat.artifact = Some(ViewerState::loading(
+                    revision,
+                    session_id.clone(),
+                    path.clone(),
+                ));
+            });
+            let workspace = workspace.clone();
+            view.artifact_job = Some(jobs.spawn(async move {
+                let outcome = async {
+                    let resolved = workspace
+                        .artifact_resolve(
+                            revision,
+                            &ResolveRequest {
+                                session_id: session_id.clone(),
+                                path: Some(path.clone()),
+                                artifact_id: None,
+                                subpath: None,
+                            },
+                        )
+                        .await?;
+                    if let Some(error) = resolved.status_error() {
+                        return Err(error);
+                    }
+                    if resolved.kind == "directory" {
+                        let list = workspace
+                            .artifact_list(
+                                revision,
+                                &ListRequest {
+                                    session_id: session_id.clone(),
+                                    artifact_id: Some(resolved.artifact_id.clone()),
+                                    path: Some(resolved.resolved_path.clone()),
+                                    subpath: None,
+                                    filter: None,
+                                    kind: None,
+                                    cursor: None,
+                                    limit: Some(PAGE_SIZE),
+                                },
+                            )
+                            .await?;
+                        if list.artifact_id != resolved.artifact_id || !list.subpath.is_empty() {
+                            return Err(crate::artifact::ArtifactError::new(
+                                crate::artifact::ArtifactErrorKind::Changed,
+                                "Directory changed. Refresh the preview.",
+                            ));
+                        }
+                        Ok(LoadedTarget::Folder { resolved, list })
+                    } else {
+                        let preview = load_artifact_preview(
+                            &workspace,
+                            revision,
+                            &session_id,
+                            &resolved.artifact_id,
+                            &resolved.resolved_path,
+                            None,
+                            &resolved.display_name,
+                            &resolved.kind,
+                            &resolved.mime,
+                            resolved.size,
+                            Some(&resolved.revision),
+                        )
+                        .await?;
+                        Ok(LoadedTarget::File { resolved, preview })
+                    }
+                }
+                .await;
+                Job::ArtifactOpen {
+                    token,
+                    revision,
+                    session_id,
+                    outcome,
+                }
+            }));
+        }
+        Command::Browse {
+            revision,
+            session_id,
+            subpath,
+            kind_filter,
+            query,
+        } => {
+            if workspace.revision() != Some(revision)
+                || view.selected.as_deref() != Some(session_id.as_str())
+            {
+                return;
+            }
+            let target = {
+                let state = lock(snapshot);
+                state
+                    .chat
+                    .artifact
+                    .as_ref()
+                    .filter(|artifact| {
+                        artifact.revision == revision && artifact.session_id == session_id
+                    })
+                    .and_then(|artifact| artifact.resolved.as_ref())
+                    .map(|resolved| (resolved.artifact_id.clone(), resolved.resolved_path.clone()))
+            };
+            let Some((artifact_id, resolved_path)) = target else {
+                return;
+            };
+            spawn_artifact_list(
+                workspace,
+                snapshot,
+                view,
+                jobs,
+                revision,
+                session_id,
+                artifact_id,
+                resolved_path,
+                subpath,
+                kind_filter,
+                query,
+                None,
+                false,
+            );
+        }
+        Command::LoadMore {
+            revision,
+            session_id,
+        } => {
+            if workspace.revision() != Some(revision)
+                || view.selected.as_deref() != Some(session_id.as_str())
+            {
+                return;
+            }
+            let next = {
+                let state = lock(snapshot);
+                state
+                    .chat
+                    .artifact
+                    .as_ref()
+                    .filter(|artifact| {
+                        artifact.revision == revision && artifact.session_id == session_id
+                    })
+                    .and_then(|artifact| {
+                        let resolved = artifact.resolved.as_ref()?;
+                        let ViewerContent::Folder {
+                            subpath,
+                            kind_filter,
+                            query,
+                            next_cursor: Some(cursor),
+                            ..
+                        } = &artifact.content
+                        else {
+                            return None;
+                        };
+                        Some((
+                            resolved.artifact_id.clone(),
+                            resolved.resolved_path.clone(),
+                            subpath.clone(),
+                            kind_filter.clone(),
+                            query.clone(),
+                            cursor.clone(),
+                        ))
+                    })
+            };
+            let Some((artifact_id, resolved_path, subpath, kind_filter, query, cursor)) = next
+            else {
+                return;
+            };
+            spawn_artifact_list(
+                workspace,
+                snapshot,
+                view,
+                jobs,
+                revision,
+                session_id,
+                artifact_id,
+                resolved_path,
+                subpath,
+                kind_filter,
+                query,
+                Some(cursor),
+                true,
+            );
+        }
+        Command::SelectEntry {
+            revision,
+            session_id,
+            entry,
+        } => {
+            if workspace.revision() != Some(revision)
+                || view.selected.as_deref() != Some(session_id.as_str())
+            {
+                return;
+            }
+            let target = {
+                let state = lock(snapshot);
+                state
+                    .chat
+                    .artifact
+                    .as_ref()
+                    .filter(|artifact| {
+                        artifact.revision == revision && artifact.session_id == session_id
+                    })
+                    .and_then(|artifact| artifact.resolved.as_ref())
+                    .map(|resolved| (resolved.artifact_id.clone(), resolved.resolved_path.clone()))
+            };
+            let Some((artifact_id, resolved_path)) = target else {
+                return;
+            };
+            if entry.kind == "directory" {
+                spawn_artifact_list(
+                    workspace,
+                    snapshot,
+                    view,
+                    jobs,
+                    revision,
+                    session_id,
+                    artifact_id,
+                    resolved_path,
+                    entry.path,
+                    String::new(),
+                    String::new(),
+                    None,
+                    false,
+                );
+                return;
+            }
+            view.cancel_artifact();
+            let token = view.artifact_request;
+            let entry_for_state = entry.clone();
+            update(snapshot, |state| {
+                if let Some(artifact) = state.chat.artifact.as_mut()
+                    && artifact.revision == revision
+                    && artifact.session_id == session_id
+                    && let ViewerContent::Folder { selected, .. } = &mut artifact.content
+                {
+                    *selected = Some(SelectedFileState::Loading {
+                        entry: entry_for_state,
+                    });
+                    artifact.save = None;
+                }
+            });
+            let workspace = workspace.clone();
+            view.artifact_job = Some(jobs.spawn(async move {
+                let outcome = load_artifact_preview(
+                    &workspace,
+                    revision,
+                    &session_id,
+                    &artifact_id,
+                    &resolved_path,
+                    Some(&entry.path),
+                    &entry.name,
+                    &entry.kind,
+                    &entry.mime,
+                    entry.size,
+                    Some(&entry.revision),
+                )
+                .await;
+                Job::ArtifactRead {
+                    token,
+                    revision,
+                    session_id,
+                    entry,
+                    outcome,
+                }
+            }));
+        }
+        Command::OpenReport {
+            revision,
+            session_id,
+            report_entry,
+        } => {
+            if workspace.revision() != Some(revision)
+                || view.selected.as_deref() != Some(session_id.as_str())
+            {
+                return;
+            }
+            let target = {
+                let state = lock(snapshot);
+                state
+                    .chat
+                    .artifact
+                    .as_ref()
+                    .filter(|artifact| {
+                        artifact.revision == revision && artifact.session_id == session_id
+                    })
+                    .and_then(|artifact| {
+                        let resolved = artifact.resolved.as_ref()?;
+                        let matching_entry = match &artifact.content {
+                            ViewerContent::Folder { entries, .. } => entries
+                                .iter()
+                                .find(|entry| entry.path == report_entry)
+                                .cloned(),
+                            _ => None,
+                        };
+                        Some((
+                            resolved.artifact_id.clone(),
+                            resolved.resolved_path.clone(),
+                            matching_entry,
+                        ))
+                    })
+            };
+            let Some((artifact_id, resolved_path, matching_entry)) = target else {
+                return;
+            };
+            let entry = matching_entry.unwrap_or_else(|| {
+                let name = std::path::Path::new(&report_entry)
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or(&report_entry)
+                    .to_owned();
+                ArtifactEntry {
+                    path: report_entry.clone(),
+                    name,
+                    kind: "report".into(),
+                    mime: "text/html".into(),
+                    size: 0,
+                    modified_ms: 0,
+                    revision: String::new(),
+                    thumbnail: None,
+                }
+            });
+            view.cancel_artifact();
+            let token = view.artifact_request;
+            let entry_for_state = entry.clone();
+            update(snapshot, |state| {
+                if let Some(artifact) = state.chat.artifact.as_mut()
+                    && artifact.revision == revision
+                    && artifact.session_id == session_id
+                    && let ViewerContent::Folder { selected, .. } = &mut artifact.content
+                {
+                    *selected = Some(SelectedFileState::Loading {
+                        entry: entry_for_state,
+                    });
+                    artifact.save = None;
+                }
+            });
+            let workspace = workspace.clone();
+            view.artifact_job = Some(jobs.spawn(async move {
+                let expected = if entry.revision.is_empty() {
+                    None
+                } else {
+                    Some(entry.revision.as_str())
+                };
+                let outcome = load_artifact_preview(
+                    &workspace,
+                    revision,
+                    &session_id,
+                    &artifact_id,
+                    &resolved_path,
+                    Some(&entry.path),
+                    &entry.name,
+                    &entry.kind,
+                    &entry.mime,
+                    entry.size,
+                    expected,
+                )
+                .await;
+                Job::ArtifactRead {
+                    token,
+                    revision,
+                    session_id,
+                    entry,
+                    outcome,
+                }
+            }));
+        }
+        Command::Play(_) | Command::PromptSaveOriginal { .. } => {}
+        Command::SaveOriginal {
+            revision,
+            session_id,
+            target,
+            destination,
+        } => {
+            let destination_path = PathBuf::from(&destination);
+            let valid = workspace.revision() == Some(revision)
+                && view.selected.as_deref() == Some(session_id.as_str())
+                && destination_path.is_absolute()
+                && lock(snapshot)
+                    .chat
+                    .artifact
+                    .as_ref()
+                    .is_some_and(|artifact| {
+                        artifact.revision == revision
+                            && artifact.session_id == session_id
+                            && artifact.active_save_target().as_ref() == Some(&target)
+                    });
+            if !valid {
+                return;
+            }
+            view.cancel_artifact_save();
+            let token = view.artifact_save_request;
+            let safe_name = crate::view::safe_text(&target.name);
+            update(snapshot, |state| {
+                state.notice = Some(format!("Saving {safe_name}…"));
+                if let Some(artifact) = state.chat.artifact.as_mut()
+                    && artifact.revision == revision
+                    && artifact.session_id == session_id
+                {
+                    artifact.save = Some(SaveState::Saving {
+                        name: safe_name.clone(),
+                    });
+                }
+            });
+            let workspace = workspace.clone();
+            let name = target.name.clone();
+            view.artifact_save_job = Some(jobs.spawn(async move {
+                let outcome = save_artifact_original(
+                    &workspace,
+                    revision,
+                    &session_id,
+                    &target,
+                    destination_path.clone(),
+                )
+                .await;
+                Job::ArtifactSave {
+                    token,
+                    revision,
+                    session_id,
+                    name,
+                    destination: destination_path,
+                    outcome,
+                }
+            }));
+        }
+    }
+}
+
+struct TempSaveGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempSaveGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempSaveGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn map_save_io_error(error: &std::io::Error) -> crate::artifact::ArtifactError {
+    use crate::artifact::{ArtifactError, ArtifactErrorKind};
+    if error.kind() == std::io::ErrorKind::AlreadyExists {
+        ArtifactError::new(
+            ArtifactErrorKind::Error,
+            "That file already exists. Choose a new name and retry.",
+        )
+    } else {
+        ArtifactError::new(
+            ArtifactErrorKind::Error,
+            "Could not save the artifact. Choose a new name and retry.",
+        )
+    }
+}
+
+async fn save_artifact_original(
+    workspace: &Workspace,
+    revision: u64,
+    session_id: &str,
+    target: &crate::artifact::SaveTarget,
+    destination: PathBuf,
+) -> Result<u64, crate::artifact::ArtifactError> {
+    use crate::artifact::{
+        ArtifactError, ArtifactErrorKind, MAX_ARTIFACT_READ_BYTES, ReadRequest, SAVE_CHUNK_BYTES,
+    };
+    use std::{
+        io::Write,
+        os::unix::fs::OpenOptionsExt,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let destination_check = destination.clone();
+    let (mut file, tmp_path) = crate::runtime::spawn_blocking(move || {
+        if destination_check.symlink_metadata().is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "destination already exists",
+            ));
+        }
+        let parent = destination_check
+            .parent()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent"))?;
+        for _ in 0..8 {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(
+                ".ycoding-artifact-save-{}-{seq}.tmp",
+                std::process::id()
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&candidate)
+            {
+                Ok(file) => return Ok((file, candidate)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate temporary save file",
+        ))
+    })
+    .await
+    .map_err(|_| ArtifactError::new(ArtifactErrorKind::Error, "Save task stopped unexpectedly."))?
+    .map_err(|error| map_save_io_error(&error))?;
+
+    let mut guard = TempSaveGuard::new(tmp_path.clone());
+    let chunk_size = SAVE_CHUNK_BYTES.min(MAX_ARTIFACT_READ_BYTES);
+    let mut offset: u64 = 0;
+    let mut pinned_revision = target.expected_revision.clone();
+    let mut expected_size: Option<u64> = None;
+
+    loop {
+        let chunk = workspace
+            .artifact_read(
+                revision,
+                &ReadRequest {
+                    session_id: session_id.to_owned(),
+                    path: target.resolved_path.clone(),
+                    resource: target.resource.clone(),
+                    offset,
+                    length: chunk_size,
+                    artifact_id: Some(target.artifact_id.clone()),
+                    expected_revision: pinned_revision.clone(),
+                },
+            )
+            .await?;
+
+        if let Some(chunk_revision) = chunk.revision.as_deref() {
+            if let Some(expected) = pinned_revision.as_deref() {
+                if expected != chunk_revision {
+                    return Err(ArtifactError::new(
+                        ArtifactErrorKind::Changed,
+                        "Artifact revision changed while saving. Refresh and retry.",
+                    ));
+                }
+            } else {
+                pinned_revision = Some(chunk_revision.to_owned());
+            }
+        }
+        match expected_size {
+            None => expected_size = Some(chunk.size),
+            Some(total) if total != chunk.size => {
+                return Err(ArtifactError::new(
+                    ArtifactErrorKind::Changed,
+                    "Artifact size changed while saving. Refresh and retry.",
+                ));
+            }
+            Some(_) => {}
+        }
+        let total_size = chunk.size;
+        let received = chunk.data.len() as u64;
+        let next_offset = offset.checked_add(received).ok_or_else(|| {
+            ArtifactError::new(ArtifactErrorKind::Changed, "Artifact offset overflow.")
+        })?;
+        if next_offset > total_size {
+            return Err(ArtifactError::new(
+                ArtifactErrorKind::Changed,
+                "Artifact exceeded its declared size while saving.",
+            ));
+        }
+        if !chunk.data.is_empty() {
+            let data = chunk.data;
+            file = crate::runtime::spawn_blocking(move || {
+                file.write_all(&data)?;
+                Ok::<std::fs::File, std::io::Error>(file)
+            })
+            .await
+            .map_err(|_| {
+                ArtifactError::new(ArtifactErrorKind::Error, "Save task stopped unexpectedly.")
+            })?
+            .map_err(|error| map_save_io_error(&error))?;
+        } else if offset < total_size {
+            return Err(ArtifactError::new(
+                ArtifactErrorKind::Error,
+                "Artifact ended unexpectedly before all bytes were saved.",
+            ));
+        }
+        offset = next_offset;
+        if offset >= total_size {
+            break;
+        }
+    }
+
+    let commit_tmp = tmp_path.clone();
+    let commit_dest = destination;
+    crate::runtime::spawn_blocking(move || {
+        file.sync_all()?;
+        drop(file);
+        std::fs::hard_link(&commit_tmp, &commit_dest)?;
+        let _ = std::fs::remove_file(&commit_tmp);
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| ArtifactError::new(ArtifactErrorKind::Error, "Save task stopped unexpectedly."))?
+    .map_err(|error| map_save_io_error(&error))?;
+
+    guard.disarm();
+    Ok(offset)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_artifact_save(
+    workspace: &Workspace,
+    snapshot: &Snapshot,
+    view: &mut View,
+    (token, revision): (u64, u64),
+    session_id: &str,
+    name: String,
+    destination: &std::path::Path,
+    outcome: Result<u64, crate::artifact::ArtifactError>,
+) {
+    if token != view.artifact_save_request {
+        return;
+    }
+    view.artifact_save_job = None;
+    if workspace.revision() != Some(revision) || view.selected.as_deref() != Some(session_id) {
+        return;
+    }
+    let safe_name = crate::view::safe_text(&name);
+    let path_display = crate::view::safe_text(&destination.to_string_lossy());
+    let (notice, save_state) = match outcome {
+        Ok(_) => (
+            format!("Saved {safe_name}."),
+            crate::artifact::SaveState::Saved {
+                name: safe_name,
+                path: path_display,
+            },
+        ),
+        Err(error) => (
+            error.message.clone(),
+            crate::artifact::SaveState::Failed {
+                name: safe_name,
+                error,
+            },
+        ),
+    };
+    update(snapshot, |state| {
+        state.notice = Some(notice);
+        if let Some(artifact) = state.chat.artifact.as_mut()
+            && artifact.revision == revision
+            && artifact.session_id == session_id
+        {
+            artifact.save = Some(save_state);
+        }
+    });
+}
+
+fn finish_artifact_open(
+    workspace: &Workspace,
+    snapshot: &Snapshot,
+    view: &mut View,
+    (token, revision): (u64, u64),
+    session_id: &str,
+    outcome: Result<crate::artifact::LoadedTarget, crate::artifact::ArtifactError>,
+) {
+    if token != view.artifact_request {
+        return;
+    }
+    view.artifact_job = None;
+    if workspace.revision() != Some(revision) || view.selected.as_deref() != Some(session_id) {
+        return;
+    }
+    update(snapshot, |state| {
+        let Some(artifact) = state.chat.artifact.as_mut() else {
+            return;
+        };
+        if artifact.revision != revision || artifact.session_id != session_id {
+            return;
+        }
+        match outcome {
+            Ok(crate::artifact::LoadedTarget::Folder { resolved, list }) => {
+                let report_entry = list.report_entry.or_else(|| resolved.report_entry.clone());
+                artifact.title = crate::view::safe_text(&resolved.display_name);
+                artifact.resolved = Some(resolved);
+                artifact.save = None;
+                artifact.content = crate::artifact::ViewerContent::Folder {
+                    subpath: list.subpath,
+                    entries: list.items,
+                    total_count: list.total_count,
+                    directory_revision: list.revision,
+                    next_cursor: list.next_cursor,
+                    report_entry,
+                    kind_filter: String::new(),
+                    query: String::new(),
+                    loading_more: false,
+                    selected: None,
+                };
+            }
+            Ok(crate::artifact::LoadedTarget::File { resolved, preview }) => {
+                artifact.title = crate::view::safe_text(&resolved.display_name);
+                artifact.resolved = Some(resolved);
+                artifact.save = None;
+                artifact.content = crate::artifact::ViewerContent::File(preview);
+            }
+            Err(error) => {
+                artifact.save = None;
+                artifact.content = crate::artifact::ViewerContent::Error(error);
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_artifact_list(
+    workspace: &Workspace,
+    snapshot: &Snapshot,
+    view: &mut View,
+    (token, revision): (u64, u64),
+    session_id: &str,
+    subpath: String,
+    kind_filter: String,
+    query: String,
+    append: bool,
+    outcome: Result<crate::artifact::ListResult, crate::artifact::ArtifactError>,
+) {
+    if token != view.artifact_request {
+        return;
+    }
+    view.artifact_job = None;
+    if workspace.revision() != Some(revision) || view.selected.as_deref() != Some(session_id) {
+        return;
+    }
+    update(snapshot, |state| {
+        let Some(artifact) = state.chat.artifact.as_mut() else {
+            return;
+        };
+        if artifact.revision != revision || artifact.session_id != session_id {
+            return;
+        }
+        match outcome {
+            Ok(list) => {
+                let fallback_report = artifact
+                    .resolved
+                    .as_ref()
+                    .and_then(|resolved| resolved.report_entry.clone());
+                match &mut artifact.content {
+                    crate::artifact::ViewerContent::Folder {
+                        subpath: current_subpath,
+                        directory_revision,
+                        entries,
+                        total_count,
+                        next_cursor,
+                        report_entry,
+                        kind_filter: current_filter,
+                        query: current_query,
+                        loading_more,
+                        selected,
+                    } => {
+                        if append
+                            && (*directory_revision != list.revision
+                                || *current_subpath != list.subpath
+                                || *total_count != list.total_count
+                                || entries.iter().any(|entry| {
+                                    list.items.iter().any(|item| item.path == entry.path)
+                                }))
+                        {
+                            artifact.content = crate::artifact::ViewerContent::Error(
+                                crate::artifact::ArtifactError::new(
+                                    crate::artifact::ArtifactErrorKind::Changed,
+                                    "Directory changed. Refresh the preview.",
+                                ),
+                            );
+                            artifact.save = None;
+                            return;
+                        }
+                        *directory_revision = list.revision;
+                        *current_subpath = list.subpath;
+                        if append {
+                            entries.extend(list.items);
+                        } else {
+                            *entries = list.items;
+                            *selected = None;
+                            artifact.save = None;
+                        }
+                        *total_count = list.total_count;
+                        *next_cursor = list.next_cursor;
+                        *report_entry = list.report_entry.or(fallback_report);
+                        *current_filter = kind_filter;
+                        *current_query = query;
+                        *loading_more = false;
+                    }
+                    _ => {
+                        artifact.content = crate::artifact::ViewerContent::Folder {
+                            subpath: if list.subpath.is_empty() {
+                                subpath
+                            } else {
+                                list.subpath
+                            },
+                            entries: list.items,
+                            total_count: list.total_count,
+                            directory_revision: list.revision,
+                            next_cursor: list.next_cursor,
+                            report_entry: list.report_entry.or(fallback_report),
+                            kind_filter,
+                            query,
+                            loading_more: false,
+                            selected: None,
+                        };
+                    }
+                }
+            }
+            Err(error) => {
+                artifact.content = crate::artifact::ViewerContent::Error(error);
+            }
+        }
+    });
+}
+
+fn finish_artifact_read(
+    workspace: &Workspace,
+    snapshot: &Snapshot,
+    view: &mut View,
+    (token, revision): (u64, u64),
+    session_id: &str,
+    entry: crate::artifact::ArtifactEntry,
+    outcome: Result<crate::artifact::FilePreview, crate::artifact::ArtifactError>,
+) {
+    if token != view.artifact_request {
+        return;
+    }
+    view.artifact_job = None;
+    if workspace.revision() != Some(revision) || view.selected.as_deref() != Some(session_id) {
+        return;
+    }
+    update(snapshot, |state| {
+        let Some(artifact) = state.chat.artifact.as_mut() else {
+            return;
+        };
+        if artifact.revision != revision || artifact.session_id != session_id {
+            return;
+        }
+        if let crate::artifact::ViewerContent::Folder { selected, .. } = &mut artifact.content {
+            *selected = Some(match outcome {
+                Ok(preview) => crate::artifact::SelectedFileState::Ready(preview),
+                Err(error) => crate::artifact::SelectedFileState::Error { entry, error },
+            });
+        }
+    });
 }
 
 fn finish_image(
@@ -19507,6 +20912,1265 @@ mod workspace_page_tests {
             }
         }).await.unwrap();
         assert_eq!(usage_calls.load(Ordering::SeqCst), 2);
+        app.shutdown();
+    }
+
+    fn artifact_session_snapshot() -> Value {
+        let mut snapshot = transcript_snapshot(json!([]), None);
+        snapshot["data"]["sourceEpoch"] = json!("source");
+        snapshot["data"]["session"]["id"] = json!("ses_owner");
+        snapshot["data"]["session"]["location"]["directory"] = json!("/runtime-only/workspace");
+        snapshot["data"]["watermark"]["aggregateID"] = json!("ses_owner");
+        snapshot
+    }
+
+    #[compio::test]
+    async fn artifact_viewer_controller_consumes_runtime_v5_without_local_fs() {
+        use crate::client::{
+            Acquisition, Cancellation, Client, ClientError, ClientEvent, ClientFuture, Endpoint,
+            Health, ManagedRegistration,
+        };
+        use std::{
+            path::Path,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+        use ycoding_protocol::{
+            OPERATIONS,
+            domain_json::{self, Domain},
+            v5,
+        };
+
+        struct DummyBackend;
+        impl Backend for DummyBackend {
+            fn version(&self) -> &str {
+                APP_VERSION
+            }
+            fn prepare(
+                &self,
+            ) -> ClientFuture<
+                '_,
+                Result<crate::resources::VerifiedRuntime, crate::backend::BackendError>,
+            > {
+                panic!("unexpected backend prepare")
+            }
+            fn spawn(
+                &self,
+                _: &crate::resources::VerifiedRuntime,
+            ) -> Result<crate::backend::Spawned, crate::backend::BackendError> {
+                panic!("unexpected backend spawn")
+            }
+        }
+
+        fn to_domain(value: Value) -> Domain {
+            match value {
+                Value::Null => Domain::Null,
+                Value::Bool(v) => Domain::Bool(v),
+                Value::Number(n) => Domain::Number(n.as_f64().unwrap()),
+                Value::String(s) => Domain::Text(s.encode_utf16().collect()),
+                Value::Array(items) => Domain::List(items.into_iter().map(to_domain).collect()),
+                Value::Object(map) => Domain::Object(
+                    map.into_iter()
+                        .map(|(k, v)| (k.encode_utf16().collect(), to_domain(v)))
+                        .collect(),
+                ),
+            }
+        }
+
+        fn from_domain(value: Domain) -> Value {
+            match value {
+                Domain::Null | Domain::Bytes(_) => Value::Null,
+                Domain::Bool(v) => Value::Bool(v),
+                Domain::Number(n) => {
+                    if n.fract() == 0.0 && n >= 0.0 {
+                        json!(n as u64)
+                    } else {
+                        json!(n)
+                    }
+                }
+                Domain::Text(units) => Value::String(String::from_utf16(&units).unwrap()),
+                Domain::List(items) => Value::Array(items.into_iter().map(from_domain).collect()),
+                Domain::Object(entries) => Value::Object(
+                    entries
+                        .into_iter()
+                        .map(|(k, v)| (String::from_utf16(&k).unwrap(), from_domain(v)))
+                        .collect(),
+                ),
+            }
+        }
+
+        struct ArtifactTransport {
+            connected: AtomicBool,
+            recorded: Arc<Mutex<Vec<(String, Value)>>>,
+        }
+
+        impl Client for ArtifactTransport {
+            fn read_attachment<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<crate::client::AttachmentAsset, ClientError>> {
+                panic!("unexpected attachment")
+            }
+
+            fn next_event(
+                &self,
+                cancel: Cancellation,
+            ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>> {
+                if !self.connected.swap(true, Ordering::SeqCst) {
+                    return Box::pin(async {
+                        Ok(Some(ClientEvent::Connected {
+                            source_epoch: "source".into(),
+                            connection_epoch: "connection".into(),
+                        }))
+                    });
+                }
+                Box::pin(async move {
+                    cancel.cancelled().await;
+                    Err(ClientError::Cancelled)
+                })
+            }
+
+            fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn request(
+                &self,
+                request: v5::Request,
+                _: Cancellation,
+            ) -> ClientFuture<'_, Result<v5::Result, ClientError>> {
+                let recorded = self.recorded.clone();
+                Box::pin(async move {
+                    let op = OPERATIONS
+                        .iter()
+                        .find(|entry| entry.operation_id == request.operation_id)
+                        .unwrap();
+                    let decoded = domain_json::decode(&op.request_type, &request.payload).unwrap();
+                    let input = from_domain(decoded);
+                    let params = &input["params"];
+                    let encode = |type_name: &str, domain: &Domain| {
+                        domain_json::encode(
+                            type_name,
+                            domain,
+                            ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+                        )
+                        .unwrap_or_else(|error| panic!("{type_name}: {error:?}"))
+                    };
+                    let ok = |value: Value| {
+                        v5::result::Outcome::Success(v5::TypedPayload {
+                            type_name: op.result_type.clone(),
+                            payload: encode(&op.result_type, &to_domain(value)),
+                        })
+                    };
+                    let conn_err = |code: &str, message: &str| {
+                        v5::result::Outcome::Error(v5::TypedPayload {
+                            type_name: "ycoding.v5.Connector_Error".into(),
+                            payload: encode(
+                                "ycoding.v5.Connector_Error",
+                                &to_domain(json!({ "code": code, "message": message })),
+                            ),
+                        })
+                    };
+
+                    if op.diagnostic_name.starts_with("session.artifact.") {
+                        recorded
+                            .lock()
+                            .unwrap()
+                            .push((op.diagnostic_name.clone(), input.clone()));
+                    }
+
+                    let outcome = match op.diagnostic_name.as_str() {
+                        "session.artifact.resolve" => match params["path"].as_str().unwrap_or("") {
+                            "~/.ycoding/data/tasks/ses_owner/evidence-run4/" => ok(json!({
+                                "artifactID": "task:ses_owner:evidence-run4",
+                                "ownerSessionID": "ses_owner",
+                                "displayName": "evidence-run4",
+                                "resolvedPath": "/runtime-only/tasks/ses_owner/evidence-run4",
+                                "kind": "directory",
+                                "mime": "inode/directory",
+                                "size": 0,
+                                "modifiedMs": 100,
+                                "revision": "dir:v1",
+                                "status": "ready",
+                                "reportEntry": "report/summary.txt",
+                                "entryCount": 312,
+                                "actions": ["browse"]
+                            })),
+                            "~/.ycoding/data/tasks/ses_other/secret/" => {
+                                conn_err("forbidden", "Artifact path is not allowed")
+                            }
+                            "~/.ycoding/data/tasks/ses_owner/expired/" => ok(json!({
+                                "artifactID": "task:ses_owner:expired",
+                                "ownerSessionID": "ses_owner",
+                                "displayName": "expired",
+                                "resolvedPath": "/runtime-only/tasks/ses_owner/expired",
+                                "kind": "directory",
+                                "mime": "inode/directory",
+                                "size": 0,
+                                "modifiedMs": 100,
+                                "revision": "dir:expired",
+                                "status": "expired",
+                                "actions": []
+                            })),
+                            "~/.ycoding/data/tasks/ses_owner/generating/" => ok(json!({
+                                "artifactID": "task:ses_owner:generating",
+                                "ownerSessionID": "ses_owner",
+                                "displayName": "generating",
+                                "resolvedPath": "/runtime-only/tasks/ses_owner/generating",
+                                "kind": "directory",
+                                "mime": "inode/directory",
+                                "size": 0,
+                                "modifiedMs": 100,
+                                "revision": "dir:gen",
+                                "status": "generating",
+                                "actions": []
+                            })),
+                            _ => conn_err("not_found", "Artifact not found"),
+                        },
+                        "session.artifact.list" => {
+                            assert_eq!(
+                                params["artifactID"].as_str(),
+                                Some("task:ses_owner:evidence-run4")
+                            );
+                            assert_eq!(
+                                params["path"].as_str(),
+                                Some("/runtime-only/tasks/ses_owner/evidence-run4")
+                            );
+                            if params["kind"].as_str() == Some("video") {
+                                ok(json!({
+                                    "artifactID": "task:ses_owner:evidence-run4",
+                                    "revision": if params["cursor"].is_string() { "dir:v2" } else { "dir:v1" },
+                                    "nextCursor": "v1:f:video-page-1",
+                                    "subpath": "",
+                                    "totalCount": 28,
+                                    "items": [{
+                                        "path": if params["cursor"].is_string() { "videos/run-02.webm" } else { "videos/run-01.webm" },
+                                        "name": "run-01.webm",
+                                        "kind": "video",
+                                        "mime": "video/webm",
+                                        "size": 4096,
+                                        "modifiedMs": 101,
+                                        "revision": "v1:4096:101"
+                                    }],
+                                    "reportEntry": "report/summary.txt"
+                                }))
+                            } else if params["cursor"].as_str() == Some("v1:f:page-1-end") {
+                                ok(json!({
+                                    "artifactID": "task:ses_owner:evidence-run4",
+                                    "revision": "dir:v1",
+                                    "subpath": "",
+                                    "totalCount": 312,
+                                    "items": [{
+                                        "path": "report/summary.txt",
+                                        "name": "summary.txt",
+                                        "kind": "report",
+                                        "mime": "text/plain",
+                                        "size": 18,
+                                        "modifiedMs": 102,
+                                        "revision": "v1:18:102"
+                                    }],
+                                    "reportEntry": "report/summary.txt"
+                                }))
+                            } else {
+                                ok(json!({
+                                    "artifactID": "task:ses_owner:evidence-run4",
+                                    "revision": "dir:v1",
+                                    "subpath": "",
+                                    "totalCount": 312,
+                                    "items": [{
+                                        "path": "screenshots/shot-001.png",
+                                        "name": "shot-001.png",
+                                        "kind": "image",
+                                        "mime": "image/png",
+                                        "size": 128,
+                                        "modifiedMs": 100,
+                                        "revision": "v1:128:100"
+                                    }],
+                                    "nextCursor": "v1:f:page-1-end",
+                                    "reportEntry": "report/summary.txt"
+                                }))
+                            }
+                        }
+                        "session.artifact.read" => {
+                            assert_eq!(
+                                params["artifactID"].as_str(),
+                                Some("task:ses_owner:evidence-run4")
+                            );
+                            assert_eq!(
+                                params["path"].as_str(),
+                                Some("/runtime-only/tasks/ses_owner/evidence-run4")
+                            );
+                            if params["resource"].as_str() == Some("report/summary.txt")
+                                && params["expectedRevision"].as_str() == Some("v1:18:102")
+                            {
+                                let domain = Domain::Object(vec![
+                                    (
+                                        "data".encode_utf16().collect(),
+                                        Domain::Bytes(b"verified report ok".to_vec()),
+                                    ),
+                                    ("size".encode_utf16().collect(), Domain::Number(18.0)),
+                                    (
+                                        "revision".encode_utf16().collect(),
+                                        Domain::Text("v1:18:102".encode_utf16().collect()),
+                                    ),
+                                    (
+                                        "mime".encode_utf16().collect(),
+                                        Domain::Text("text/plain".encode_utf16().collect()),
+                                    ),
+                                ]);
+                                v5::result::Outcome::Success(v5::TypedPayload {
+                                    type_name: op.result_type.clone(),
+                                    payload: encode(&op.result_type, &domain),
+                                })
+                            } else if params["expectedRevision"].as_str() == Some("v1:18:stale") {
+                                conn_err(
+                                    "invalid_message",
+                                    "Artifact revision changed. Refresh the preview.",
+                                )
+                            } else {
+                                panic!("unexpected artifact.read params: {params}")
+                            }
+                        }
+                        "session.list" => ok(json!({ "data": { "data": [], "cursor": {} } })),
+                        "session.outstanding" => {
+                            ok(json!({ "data": [], "running": [], "failed": [], "lost": [] }))
+                        }
+                        "session.get" => {
+                            ok(json!({"data": artifact_session_snapshot()["data"]["session"]}))
+                        }
+                        "session.snapshot" => ok(artifact_session_snapshot()),
+                        "session.pending.list"
+                        | "permission.list"
+                        | "form.list"
+                        | "question.list"
+                        | "session.review.list"
+                        | "guardrail.request.list"
+                        | "decision.list"
+                        | "session.diff" => ok(json!({ "data": [] })),
+                        _ => return Err(ClientError::Unavailable),
+                    };
+                    Ok(v5::Result {
+                        request_id: request.request_id,
+                        operation_id: request.operation_id,
+                        settlement: op.settlement,
+                        outcome: Some(outcome),
+                    })
+                })
+            }
+        }
+
+        struct Factory(Arc<ArtifactTransport>);
+        impl ClientFactory for Factory {
+            fn acquire<'a>(
+                &'a self,
+                _: &'a Endpoint,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<Acquisition, ClientError>> {
+                Box::pin(async {
+                    Ok(Acquisition {
+                        health: Health {
+                            version: APP_VERSION.into(),
+                            pid: 77,
+                            source_epoch: "source".into(),
+                        },
+                        client: self.0.clone(),
+                    })
+                })
+            }
+            fn discover_managed<'a>(
+                &'a self,
+                _: &'a crate::resources::VerifiedRuntime,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<ManagedRegistration, ClientError>> {
+                panic!("unexpected discovery")
+            }
+            fn ensure_managed<'a>(
+                &'a self,
+                _: &'a crate::resources::VerifiedRuntime,
+                _: &'a Path,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<(), ClientError>> {
+                panic!("unexpected service start")
+            }
+        }
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let app = DesktopApplication::start(
+            Arc::new(DummyBackend),
+            Arc::new(Factory(Arc::new(ArtifactTransport {
+                connected: AtomicBool::new(false),
+                recorded: recorded.clone(),
+            }))),
+            PathBuf::from("/dev/null/preferences"),
+            None,
+        )
+        .unwrap();
+        app.submit(Intent::Connect(ui::Selection::Shared {
+            endpoint: Some("https://example.test".into()),
+        }))
+        .unwrap();
+        let revision = crate::runtime::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(rev) = app.snapshot().connection.revision() {
+                    break rev;
+                }
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        app.submit(Intent::SelectSession {
+            revision,
+            session_id: "ses_owner".into(),
+        })
+        .unwrap();
+        crate::runtime::timeout(Duration::from_secs(5), async {
+            while app.snapshot().chat.selected_session.as_deref() != Some("ses_owner") {
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        app.submit(Intent::Artifact(crate::artifact::Command::Open {
+            revision,
+            session_id: "ses_owner".into(),
+            path: "~/.ycoding/data/tasks/ses_owner/evidence-run4/".into(),
+        }))
+        .unwrap();
+        let opened = crate::runtime::timeout(Duration::from_secs(5), async {
+            loop {
+                let state = app.snapshot();
+                if matches!(
+                    state.chat.artifact.as_ref().map(|a| &a.content),
+                    Some(crate::artifact::ViewerContent::Folder { entries, .. }) if !entries.is_empty()
+                ) {
+                    break state;
+                }
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let Some(artifact) = opened.chat.artifact.as_ref() else {
+            panic!("missing opened artifact");
+        };
+        assert_eq!(
+            artifact.resolved.as_ref().unwrap().resolved_path,
+            "/runtime-only/tasks/ses_owner/evidence-run4"
+        );
+        match &artifact.content {
+            crate::artifact::ViewerContent::Folder {
+                entries,
+                total_count,
+                next_cursor,
+                ..
+            } => {
+                assert_eq!(*total_count, 312);
+                assert_eq!(entries.len(), 1);
+                assert_eq!(next_cursor.as_deref(), Some("v1:f:page-1-end"));
+            }
+            other => panic!("expected folder content, got {other:?}"),
+        }
+
+        app.submit(Intent::Artifact(crate::artifact::Command::LoadMore {
+            revision,
+            session_id: "ses_owner".into(),
+        }))
+        .unwrap();
+        let paged = crate::runtime::timeout(Duration::from_secs(5), async {
+            loop {
+                let state = app.snapshot();
+                if matches!(
+                    state.chat.artifact.as_ref().map(|a| &a.content),
+                    Some(crate::artifact::ViewerContent::Folder { entries, .. }) if entries.len() == 2
+                ) {
+                    break state;
+                }
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let report_entry = match &paged.chat.artifact.as_ref().unwrap().content {
+            crate::artifact::ViewerContent::Folder { entries, .. } => entries[1].clone(),
+            other => panic!("expected paged folder, got {other:?}"),
+        };
+
+        app.submit(Intent::Artifact(crate::artifact::Command::SelectEntry {
+            revision,
+            session_id: "ses_owner".into(),
+            entry: report_entry.clone(),
+        }))
+        .unwrap();
+        let previewed = crate::runtime::timeout(Duration::from_secs(5), async {
+            loop {
+                let state = app.snapshot();
+                if matches!(
+                    state.chat.artifact.as_ref().map(|a| &a.content),
+                    Some(crate::artifact::ViewerContent::Folder {
+                        selected: Some(crate::artifact::SelectedFileState::Ready(_)),
+                        ..
+                    })
+                ) {
+                    break state;
+                }
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        match &previewed.chat.artifact.as_ref().unwrap().content {
+            crate::artifact::ViewerContent::Folder {
+                selected: Some(crate::artifact::SelectedFileState::Ready(preview)),
+                ..
+            } => {
+                assert_eq!(preview.rel_path, "report/summary.txt");
+                assert_eq!(
+                    preview.body,
+                    crate::artifact::FileBody::Text {
+                        text: "verified report ok".into(),
+                        truncated: false,
+                    }
+                );
+            }
+            other => panic!("expected text preview, got {other:?}"),
+        }
+
+        let mut stale_entry = report_entry;
+        stale_entry.revision = "v1:18:stale".into();
+        app.submit(Intent::Artifact(crate::artifact::Command::SelectEntry {
+            revision,
+            session_id: "ses_owner".into(),
+            entry: stale_entry,
+        }))
+        .unwrap();
+        crate::runtime::timeout(Duration::from_secs(5), async {
+            loop {
+                let state = app.snapshot();
+                if matches!(
+                    state.chat.artifact.as_ref().map(|a| &a.content),
+                    Some(crate::artifact::ViewerContent::Folder {
+                        selected: Some(crate::artifact::SelectedFileState::Error { error, .. }),
+                        ..
+                    }) if error.kind == crate::artifact::ArtifactErrorKind::Changed
+                ) {
+                    break;
+                }
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        app.submit(Intent::Artifact(crate::artifact::Command::Browse {
+            revision,
+            session_id: "ses_owner".into(),
+            subpath: String::new(),
+            kind_filter: "video".into(),
+            query: String::new(),
+        }))
+        .unwrap();
+        crate::runtime::timeout(Duration::from_secs(5), async {
+            loop {
+                let state = app.snapshot();
+                if matches!(
+                    state.chat.artifact.as_ref().map(|a| &a.content),
+                    Some(crate::artifact::ViewerContent::Folder {
+                        total_count: 28,
+                        kind_filter,
+                        ..
+                    }) if kind_filter == "video"
+                ) {
+                    break;
+                }
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        app.submit(Intent::Artifact(crate::artifact::Command::LoadMore {
+            revision,
+            session_id: "ses_owner".into(),
+        }))
+        .unwrap();
+        crate::runtime::timeout(Duration::from_secs(5), async {
+            loop {
+                let state = app.snapshot();
+                match state.chat.artifact.as_ref().map(|a| &a.content) {
+                    Some(crate::artifact::ViewerContent::Error(error)) => {
+                        assert_eq!(error.kind, crate::artifact::ArtifactErrorKind::Changed);
+                        break;
+                    }
+                    Some(crate::artifact::ViewerContent::Folder { entries, .. }) => {
+                        assert_eq!(
+                            entries.len(),
+                            1,
+                            "must not append a different directory revision"
+                        );
+                    }
+                    _ => panic!("unexpected viewer state"),
+                }
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        for (path, expected_kind) in [
+            (
+                "~/.ycoding/data/tasks/ses_other/secret/",
+                crate::artifact::ArtifactErrorKind::Denied,
+            ),
+            (
+                "~/.ycoding/data/tasks/ses_owner/expired/",
+                crate::artifact::ArtifactErrorKind::Expired,
+            ),
+            (
+                "~/.ycoding/data/tasks/ses_owner/generating/",
+                crate::artifact::ArtifactErrorKind::Generating,
+            ),
+            (
+                "~/.ycoding/data/tasks/ses_owner/missing/",
+                crate::artifact::ArtifactErrorKind::Missing,
+            ),
+        ] {
+            app.submit(Intent::Artifact(crate::artifact::Command::Open {
+                revision,
+                session_id: "ses_owner".into(),
+                path: path.into(),
+            }))
+            .unwrap();
+            crate::runtime::timeout(Duration::from_secs(5), async {
+                loop {
+                    let state = app.snapshot();
+                    if matches!(
+                        state.chat.artifact.as_ref().map(|a| &a.content),
+                        Some(crate::artifact::ViewerContent::Error(err)) if err.kind == expected_kind
+                    ) {
+                        break;
+                    }
+                    crate::runtime::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        app.submit(Intent::NewChat).unwrap();
+        crate::runtime::timeout(Duration::from_secs(5), async {
+            while app.snapshot().chat.artifact.is_some() {
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let ops: Vec<String> = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(op, _)| op.clone())
+            .collect();
+        assert_eq!(
+            &ops[..5],
+            &[
+                "session.artifact.resolve",
+                "session.artifact.list",
+                "session.artifact.list",
+                "session.artifact.read",
+                "session.artifact.read",
+            ]
+        );
+        app.shutdown();
+    }
+
+    #[compio::test]
+    async fn desktop_artifact_save_original_streams_chunks_verifies_revision_and_never_overwrites()
+    {
+        use crate::client::{
+            Acquisition, Cancellation, Client, ClientError, ClientEvent, ClientFuture, Endpoint,
+            Health, ManagedRegistration,
+        };
+        use std::{
+            os::unix::fs::PermissionsExt,
+            path::Path,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+        use ycoding_protocol::{
+            OPERATIONS,
+            domain_json::{self, Domain},
+            v5,
+        };
+
+        struct DummyBackend;
+        impl Backend for DummyBackend {
+            fn version(&self) -> &str {
+                APP_VERSION
+            }
+            fn prepare(
+                &self,
+            ) -> ClientFuture<
+                '_,
+                Result<crate::resources::VerifiedRuntime, crate::backend::BackendError>,
+            > {
+                panic!("unexpected backend prepare")
+            }
+            fn spawn(
+                &self,
+                _: &crate::resources::VerifiedRuntime,
+            ) -> Result<crate::backend::Spawned, crate::backend::BackendError> {
+                panic!("unexpected backend spawn")
+            }
+        }
+
+        fn to_domain(value: Value) -> Domain {
+            match value {
+                Value::Null => Domain::Null,
+                Value::Bool(v) => Domain::Bool(v),
+                Value::Number(v) => Domain::Number(v.as_f64().unwrap()),
+                Value::String(v) => Domain::Text(v.encode_utf16().collect()),
+                Value::Array(items) => Domain::List(items.into_iter().map(to_domain).collect()),
+                Value::Object(map) => Domain::Object(
+                    map.into_iter()
+                        .map(|(k, v)| (k.encode_utf16().collect(), to_domain(v)))
+                        .collect(),
+                ),
+            }
+        }
+
+        fn from_domain(value: Domain) -> Value {
+            match value {
+                Domain::Null => Value::Null,
+                Domain::Bool(v) => Value::Bool(v),
+                Domain::Bytes(bytes) => Value::Array(bytes.into_iter().map(Value::from).collect()),
+                Domain::Number(n) => {
+                    if n.fract() == 0.0 && n >= 0.0 && n <= u64::MAX as f64 {
+                        json!(n as u64)
+                    } else {
+                        json!(n)
+                    }
+                }
+                Domain::Text(units) => Value::String(String::from_utf16(&units).unwrap()),
+                Domain::List(items) => Value::Array(items.into_iter().map(from_domain).collect()),
+                Domain::Object(entries) => Value::Object(
+                    entries
+                        .into_iter()
+                        .map(|(k, v)| (String::from_utf16(&k).unwrap(), from_domain(v)))
+                        .collect(),
+                ),
+            }
+        }
+
+        let payload: Vec<u8> = (0..(600 * 1024usize))
+            .map(|index| ((index * 31 + 17) & 0xff) as u8)
+            .collect();
+
+        type ArtifactReadLog = Arc<Mutex<Vec<(u64, u64, Option<String>)>>>;
+
+        struct SaveArtifactTransport {
+            connected: AtomicBool,
+            payload: Arc<Vec<u8>>,
+            read_calls: ArtifactReadLog,
+            mode: Arc<Mutex<String>>,
+        }
+
+        impl Client for SaveArtifactTransport {
+            fn read_attachment<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<crate::client::AttachmentAsset, ClientError>> {
+                panic!("unexpected attachment")
+            }
+
+            fn next_event(
+                &self,
+                cancel: Cancellation,
+            ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>> {
+                if !self.connected.swap(true, Ordering::SeqCst) {
+                    return Box::pin(async {
+                        Ok(Some(ClientEvent::Connected {
+                            source_epoch: "source".into(),
+                            connection_epoch: "connection".into(),
+                        }))
+                    });
+                }
+                Box::pin(async move {
+                    cancel.cancelled().await;
+                    Err(ClientError::Cancelled)
+                })
+            }
+
+            fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn request(
+                &self,
+                request: v5::Request,
+                _: Cancellation,
+            ) -> ClientFuture<'_, Result<v5::Result, ClientError>> {
+                let payload = self.payload.clone();
+                let read_calls = self.read_calls.clone();
+                let mode = self.mode.clone();
+                Box::pin(async move {
+                    let op = OPERATIONS
+                        .iter()
+                        .find(|entry| entry.operation_id == request.operation_id)
+                        .unwrap();
+                    let decoded = domain_json::decode(&op.request_type, &request.payload).unwrap();
+                    let input = from_domain(decoded);
+                    let params = &input["params"];
+                    let encode = |type_name: &str, domain: &Domain| {
+                        domain_json::encode(
+                            type_name,
+                            domain,
+                            ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+                        )
+                        .unwrap_or_else(|error| panic!("{type_name}: {error:?}"))
+                    };
+                    let ok = |value: Value| {
+                        v5::result::Outcome::Success(v5::TypedPayload {
+                            type_name: op.result_type.clone(),
+                            payload: encode(&op.result_type, &to_domain(value)),
+                        })
+                    };
+                    let conn_err = |code: &str, message: &str| {
+                        v5::result::Outcome::Error(v5::TypedPayload {
+                            type_name: "ycoding.v5.Connector_Error".into(),
+                            payload: encode(
+                                "ycoding.v5.Connector_Error",
+                                &to_domain(json!({ "code": code, "message": message })),
+                            ),
+                        })
+                    };
+                    let outcome = match op.diagnostic_name.as_str() {
+                        "session.artifact.resolve" => ok(json!({
+                            "artifactID": "task:ses_owner:evidence-run4",
+                            "ownerSessionID": "ses_owner",
+                            "displayName": "evidence-run4",
+                            "resolvedPath": "/runtime-only/tasks/ses_owner/evidence-run4",
+                            "kind": "directory",
+                            "mime": "inode/directory",
+                            "size": 0,
+                            "modifiedMs": 100,
+                            "revision": "dir:v1",
+                            "status": "ready",
+                            "entryCount": 1,
+                            "actions": ["browse"]
+                        })),
+                        "session.artifact.list" => ok(json!({
+                            "artifactID": "task:ses_owner:evidence-run4",
+                            "revision": "dir:v1",
+                            "subpath": "",
+                            "totalCount": 1,
+                            "items": [{
+                                "path": "videos/01.mp4",
+                                "name": "01.mp4",
+                                "kind": "video",
+                                "mime": "video/mp4",
+                                "size": payload.len() as u64,
+                                "modifiedMs": 101,
+                                "revision": "v1:614400:101"
+                            }]
+                        })),
+                        "session.artifact.read" => {
+                            let offset = params["offset"].as_u64().unwrap();
+                            let length = params["length"].as_u64().unwrap();
+                            let expected = params["expectedRevision"].as_str().map(str::to_owned);
+                            read_calls
+                                .lock()
+                                .unwrap()
+                                .push((offset, length, expected.clone()));
+                            let current_mode = mode.lock().unwrap().clone();
+                            if current_mode == "denied" {
+                                conn_err("forbidden", "Artifact path is not allowed")
+                            } else if current_mode == "change_second_chunk" && offset > 0 {
+                                conn_err(
+                                    "invalid_message",
+                                    "Artifact revision changed. Refresh the preview.",
+                                )
+                            } else {
+                                assert!(
+                                    length <= u64::from(crate::artifact::MAX_ARTIFACT_READ_BYTES)
+                                );
+                                let start = usize::try_from(offset).unwrap().min(payload.len());
+                                let end = start
+                                    .saturating_add(usize::try_from(length).unwrap())
+                                    .min(payload.len());
+                                let domain = Domain::Object(vec![
+                                    (
+                                        "data".encode_utf16().collect(),
+                                        Domain::Bytes(payload[start..end].to_vec()),
+                                    ),
+                                    (
+                                        "size".encode_utf16().collect(),
+                                        Domain::Number(payload.len() as f64),
+                                    ),
+                                    (
+                                        "revision".encode_utf16().collect(),
+                                        Domain::Text("v1:614400:101".encode_utf16().collect()),
+                                    ),
+                                    (
+                                        "mime".encode_utf16().collect(),
+                                        Domain::Text("video/mp4".encode_utf16().collect()),
+                                    ),
+                                ]);
+                                v5::result::Outcome::Success(v5::TypedPayload {
+                                    type_name: op.result_type.clone(),
+                                    payload: encode(&op.result_type, &domain),
+                                })
+                            }
+                        }
+                        "session.list" => ok(json!({ "data": { "data": [], "cursor": {} } })),
+                        "session.outstanding" => {
+                            ok(json!({ "data": [], "running": [], "failed": [], "lost": [] }))
+                        }
+                        "session.get" => {
+                            ok(json!({"data": artifact_session_snapshot()["data"]["session"]}))
+                        }
+                        "session.snapshot" => ok(artifact_session_snapshot()),
+                        "session.pending.list"
+                        | "permission.list"
+                        | "form.list"
+                        | "question.list"
+                        | "session.review.list"
+                        | "guardrail.request.list"
+                        | "decision.list"
+                        | "session.diff" => ok(json!({ "data": [] })),
+                        _ => return Err(ClientError::Unavailable),
+                    };
+                    Ok(v5::Result {
+                        request_id: request.request_id,
+                        operation_id: request.operation_id,
+                        settlement: op.settlement,
+                        outcome: Some(outcome),
+                    })
+                })
+            }
+        }
+
+        struct Factory(Arc<SaveArtifactTransport>);
+        impl ClientFactory for Factory {
+            fn acquire<'a>(
+                &'a self,
+                _: &'a Endpoint,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<Acquisition, ClientError>> {
+                Box::pin(async {
+                    Ok(Acquisition {
+                        health: Health {
+                            version: APP_VERSION.into(),
+                            pid: 77,
+                            source_epoch: "source".into(),
+                        },
+                        client: self.0.clone(),
+                    })
+                })
+            }
+            fn discover_managed<'a>(
+                &'a self,
+                _: &'a crate::resources::VerifiedRuntime,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<ManagedRegistration, ClientError>> {
+                panic!("unexpected discovery")
+            }
+            fn ensure_managed<'a>(
+                &'a self,
+                _: &'a crate::resources::VerifiedRuntime,
+                _: &'a Path,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<(), ClientError>> {
+                panic!("unexpected service start")
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "ycoding-desktop-artifact-save-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let read_calls = Arc::new(Mutex::new(Vec::new()));
+        let mode = Arc::new(Mutex::new(String::from("ok")));
+        let transport = Arc::new(SaveArtifactTransport {
+            connected: AtomicBool::new(false),
+            payload: Arc::new(payload.clone()),
+            read_calls: read_calls.clone(),
+            mode: mode.clone(),
+        });
+        let app = DesktopApplication::start(
+            Arc::new(DummyBackend),
+            Arc::new(Factory(transport)),
+            PathBuf::from("/dev/null/preferences"),
+            None,
+        )
+        .unwrap();
+        app.submit(Intent::Connect(ui::Selection::Shared {
+            endpoint: Some("https://example.test".into()),
+        }))
+        .unwrap();
+        let revision = crate::runtime::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(rev) = app.snapshot().connection.revision() {
+                    break rev;
+                }
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        app.submit(Intent::SelectSession {
+            revision,
+            session_id: "ses_owner".into(),
+        })
+        .unwrap();
+        crate::runtime::timeout(Duration::from_secs(5), async {
+            while app.snapshot().chat.selected_session.as_deref() != Some("ses_owner") {
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        app.submit(Intent::Artifact(crate::artifact::Command::Open {
+            revision,
+            session_id: "ses_owner".into(),
+            path: "~/.ycoding/data/tasks/ses_owner/evidence-run4/".into(),
+        }))
+        .unwrap();
+        let entry = crate::runtime::timeout(Duration::from_secs(5), async {
+            loop {
+                let state = app.snapshot();
+                if let Some(crate::artifact::ViewerContent::Folder { entries, .. }) =
+                    state.chat.artifact.as_ref().map(|a| &a.content)
+                    && let Some(first) = entries.first()
+                {
+                    break first.clone();
+                }
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        app.submit(Intent::Artifact(crate::artifact::Command::SelectEntry {
+            revision,
+            session_id: "ses_owner".into(),
+            entry,
+        }))
+        .unwrap();
+        let target = crate::runtime::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(target) = app
+                    .snapshot()
+                    .chat
+                    .artifact
+                    .as_ref()
+                    .and_then(crate::artifact::ViewerState::active_save_target)
+                {
+                    break target;
+                }
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        #[cfg(target_os = "macos")]
+        {
+            let media = app
+                .snapshot()
+                .chat
+                .artifact
+                .as_ref()
+                .unwrap()
+                .media_source()
+                .unwrap();
+            let (tx, rx) = async_channel::bounded(1);
+            let offset = payload.len() - 137;
+            app.media_range(
+                &media,
+                offset as u64,
+                2048,
+                Box::new(move |data| tx.try_send(data).unwrap()),
+            )
+            .unwrap();
+            let bytes = crate::runtime::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(bytes, payload[offset..]);
+            assert_eq!(
+                read_calls.lock().unwrap().last(),
+                Some(&(offset as u64, 137, Some("v1:614400:101".to_owned())))
+            );
+            let mut stale = media;
+            stale.revision += 1;
+            assert!(
+                app.media_range(&stale, 0, 32, Box::new(|_| panic!("stale media")))
+                    .is_none()
+            );
+        }
+        read_calls.lock().unwrap().clear();
+        let saved_dest = dir.join("01.mp4");
+        app.submit(Intent::Artifact(crate::artifact::Command::SaveOriginal {
+            revision,
+            session_id: "ses_owner".into(),
+            target: target.clone(),
+            destination: saved_dest.to_string_lossy().into_owned(),
+        }))
+        .unwrap();
+        let saved_state = crate::runtime::timeout(Duration::from_secs(2), async {
+            loop {
+                let state = app.snapshot();
+                if matches!(
+                    state.chat.artifact.as_ref().and_then(|a| a.save.as_ref()),
+                    Some(crate::artifact::SaveState::Saved { .. })
+                ) {
+                    break state;
+                }
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .expect("SaveOriginal must settle to Saved");
+        assert_eq!(std::fs::read(&saved_dest).unwrap(), payload);
+        assert_eq!(
+            std::fs::metadata(&saved_dest).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(
+            saved_state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("Saved")
+        );
+        {
+            let calls = read_calls.lock().unwrap();
+            assert_eq!(calls.len(), 3);
+            assert_eq!(calls[0].0, 0);
+            assert_eq!(calls[1].0, u64::from(crate::artifact::SAVE_CHUNK_BYTES));
+            assert_eq!(calls[2].0, 2 * u64::from(crate::artifact::SAVE_CHUNK_BYTES));
+            assert!(
+                calls
+                    .iter()
+                    .all(|(_, _, rev)| rev.as_deref() == Some("v1:614400:101"))
+            );
+        }
+
+        app.submit(Intent::Artifact(crate::artifact::Command::SaveOriginal {
+            revision,
+            session_id: "ses_owner".into(),
+            target: target.clone(),
+            destination: saved_dest.to_string_lossy().into_owned(),
+        }))
+        .unwrap();
+        crate::runtime::timeout(Duration::from_secs(2), async {
+            loop {
+                let state = app.snapshot();
+                if matches!(
+                    state.chat.artifact.as_ref().and_then(|a| a.save.as_ref()),
+                    Some(crate::artifact::SaveState::Failed { .. })
+                ) {
+                    break;
+                }
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .expect("Existing file must fail without overwriting");
+        assert_eq!(std::fs::read(&saved_dest).unwrap(), payload);
+
+        *mode.lock().unwrap() = "change_second_chunk".into();
+        let changed_dest = dir.join("changed.webm");
+        app.submit(Intent::Artifact(crate::artifact::Command::SaveOriginal {
+            revision,
+            session_id: "ses_owner".into(),
+            target: target.clone(),
+            destination: changed_dest.to_string_lossy().into_owned(),
+        }))
+        .unwrap();
+        crate::runtime::timeout(Duration::from_secs(2), async {
+            loop {
+                let state = app.snapshot();
+                if matches!(
+                    state.chat.artifact.as_ref().and_then(|a| a.save.as_ref()),
+                    Some(crate::artifact::SaveState::Failed { error, .. })
+                        if error.kind == crate::artifact::ArtifactErrorKind::Changed
+                ) {
+                    break;
+                }
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .expect("Mid-stream revision change must fail with Changed");
+        assert!(!changed_dest.exists());
+
+        *mode.lock().unwrap() = "denied".into();
+        let denied_dest = dir.join("denied.webm");
+        app.submit(Intent::Artifact(crate::artifact::Command::SaveOriginal {
+            revision,
+            session_id: "ses_owner".into(),
+            target: target.clone(),
+            destination: denied_dest.to_string_lossy().into_owned(),
+        }))
+        .unwrap();
+        crate::runtime::timeout(Duration::from_secs(2), async {
+            loop {
+                let state = app.snapshot();
+                if matches!(
+                    state.chat.artifact.as_ref().and_then(|a| a.save.as_ref()),
+                    Some(crate::artifact::SaveState::Failed { error, .. })
+                        if error.kind == crate::artifact::ArtifactErrorKind::Denied
+                ) {
+                    break;
+                }
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .expect("Revoked save must fail with Denied");
+        assert!(!denied_dest.exists());
+
+        read_calls.lock().unwrap().clear();
+        let mut wrong_target = target.clone();
+        wrong_target.artifact_id = "task:ses_other:secret".into();
+        app.submit(Intent::Artifact(crate::artifact::Command::SaveOriginal {
+            revision,
+            session_id: "ses_owner".into(),
+            target: wrong_target,
+            destination: dir.join("never.webm").to_string_lossy().into_owned(),
+        }))
+        .unwrap();
+        app.submit(Intent::Artifact(crate::artifact::Command::SaveOriginal {
+            revision,
+            session_id: "ses_owner".into(),
+            target,
+            destination: "relative.webm".into(),
+        }))
+        .unwrap();
+        crate::runtime::sleep(Duration::from_millis(50)).await;
+        assert!(read_calls.lock().unwrap().is_empty());
+        assert!(!dir.join("never.webm").exists());
+
+        let entries_in_dir: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries_in_dir, vec!["01.mp4".to_owned()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
         app.shutdown();
     }
 }

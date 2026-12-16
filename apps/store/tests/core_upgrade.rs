@@ -3268,3 +3268,290 @@ fn the_pre_prune_backup_backfills_facts_from_its_own_ledger_and_still_verifies()
     assert_eq!(run(&path).unwrap(), Outcome::Current);
     assert_eq!(bytes(&path), before);
 }
+
+fn immediate_predecessor_catalog() -> Catalog {
+    Catalog::new(
+        13,
+        Box::leak(
+            native::catalog(native::DatabaseKind::Core)
+                .tables()
+                .iter()
+                .copied()
+                .filter(|table| !ycoding_store::session::prepared::TABLES.contains(table))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        ),
+    )
+}
+
+#[test]
+fn immediate_predecessor_populated_upgrade_tracks_and_cleans_only_owned_rollback_copies_after_readiness()
+ {
+    let directory = Directory::new();
+    let path = directory.database();
+    let predecessor = immediate_predecessor_catalog();
+    let store = Store::initialize(&path, Options::core(), predecessor, identity()).unwrap();
+    seed_project(&store);
+    let mut root_session = session_row("ses_root", None);
+    root_session.title = s("immediate predecessor session");
+    let child_session = session_row("ses_child", Some("ses_root"));
+    let seeded_task = task();
+    let tx_root = root_session.clone();
+    let tx_child = child_session.clone();
+    let tx_task = seeded_task.clone();
+    store
+        .submit(move |tx| {
+            session::SessionTable::insert(tx, &tx_root)?;
+            session::SessionTable::insert(tx, &tx_child)?;
+            session::TaskTable::insert(tx, &tx_task)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        store.prepare_pruning(NOW, plenty).unwrap(),
+        backup::Status::Ready
+    );
+    store.shutdown().unwrap();
+
+    let user_backup = directory.0.join("ycoding.redb.user-backup");
+    std::fs::write(&user_backup, b"user-owned-backup").unwrap();
+
+    assert_eq!(
+        run(&path).unwrap(),
+        Outcome::Upgraded(Predecessor::DiagnosticWindows)
+    );
+
+    let target_version = native::catalog(native::DatabaseKind::Core).version;
+    let primary_backup = versioned_copy(&path, target_version);
+    let pre_prune = backup::path(&path);
+    let pre_prune_marker = backup::marker(&path);
+    let pre_prune_upgrade_backup = versioned_copy(&pre_prune, target_version);
+    let manifest = upgrade::rollback_manifest_path(&path);
+
+    // Before verified readiness: rollback copies and committed manifest remain on disk.
+    assert!(primary_backup.exists());
+    assert!(pre_prune_upgrade_backup.exists());
+    assert!(manifest.exists());
+
+    // Restart between commit and cleanup: re-running upgrade::core is a no-op and keeps rollback.
+    assert_eq!(run(&path).unwrap(), Outcome::Current);
+    assert!(primary_backup.exists());
+    assert!(pre_prune_upgrade_backup.exists());
+    assert!(manifest.exists());
+
+    let expected_reclaimed = std::fs::metadata(&primary_backup).unwrap().len()
+        + std::fs::metadata(&pre_prune_upgrade_backup).unwrap().len();
+
+    // Target reopen verifies populated rows; cleanup runs only after verified readiness.
+    let reopened = open(&path);
+    let snapshot = reopened.snapshot().unwrap();
+    let loaded_session = snapshot
+        .get::<session::SessionTable>(&session::SessionTable::primary_key(&root_session))
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded_session.title, root_session.title);
+    let loaded_task = snapshot
+        .get::<session::TaskTable>(&session::TaskTable::primary_key(&seeded_task))
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded_task.description, seeded_task.description);
+    drop(snapshot);
+
+    let report = upgrade::cleanup_verified_rollback(&path, reopened.metadata()).unwrap();
+    assert_eq!(report.reclaimed_bytes, expected_reclaimed);
+    println!(
+        "rollback reclaimed_bytes={} removed={} retained={}",
+        report.reclaimed_bytes,
+        report.removed.len(),
+        report.retained.len()
+    );
+    assert_eq!(report.removed.len(), 2);
+    assert!(report.removed.contains(&primary_backup));
+    assert!(report.removed.contains(&pre_prune_upgrade_backup));
+    assert!(report.retained.is_empty());
+    assert!(report.manifest_removed);
+
+    // Only manifest-owned rollback copies and the manifest were removed.
+    assert!(!primary_backup.exists());
+    assert!(!pre_prune_upgrade_backup.exists());
+    assert!(!manifest.exists());
+    assert!(pre_prune.exists());
+    assert!(pre_prune_marker.exists());
+    assert_eq!(std::fs::read(&user_backup).unwrap(), b"user-owned-backup");
+
+    // Idempotent repeat cleanup does nothing.
+    let repeat = upgrade::cleanup_verified_rollback(&path, reopened.metadata()).unwrap();
+    assert!(repeat.removed.is_empty());
+    assert_eq!(repeat.reclaimed_bytes, 0);
+    assert!(repeat.retained.is_empty());
+    assert!(!repeat.manifest_removed);
+    reopened.shutdown().unwrap();
+}
+
+#[test]
+fn rollback_cleanup_refuses_mismatched_symlink_unowned_unsealed_and_retries_permission_denial() {
+    let directory = Directory::new();
+    let path = directory.database();
+    let predecessor = immediate_predecessor_catalog();
+    let store = Store::initialize(&path, Options::core(), predecessor, identity()).unwrap();
+    seed_project(&store);
+    store
+        .submit(|tx| session::SessionTable::insert(tx, &session_row("ses_guard", None)))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        store.prepare_pruning(NOW, plenty).unwrap(),
+        backup::Status::Ready
+    );
+    store.shutdown().unwrap();
+
+    // Disk-full refusal creates no committed manifest and leaves store intact.
+    assert!(upgrade::core(&path, Options::core(), |_| Ok(0)).is_err());
+    assert!(!upgrade::rollback_manifest_path(&path).exists());
+
+    assert_eq!(
+        run(&path).unwrap(),
+        Outcome::Upgraded(Predecessor::DiagnosticWindows)
+    );
+    let target_version = native::catalog(native::DatabaseKind::Core).version;
+    let primary_backup = versioned_copy(&path, target_version);
+    let pre_prune = backup::path(&path);
+    let pre_prune_marker = backup::marker(&path);
+    let pre_prune_upgrade_backup = versioned_copy(&pre_prune, target_version);
+    let manifest = upgrade::rollback_manifest_path(&path);
+    let user_backup = directory.0.join("ycoding.redb.user-backup");
+    std::fs::write(&user_backup, b"keep-user-data").unwrap();
+
+    let reopened = open(&path);
+    let active_metadata = reopened.metadata().clone();
+
+    // 1) Wrong database identity / generation (e.g. rolled back or replaced store) retains all.
+    let wrong_meta = Metadata::new([0x55; 16], active_metadata.generation + 1);
+    let mismatch = upgrade::cleanup_verified_rollback(&path, &wrong_meta).unwrap();
+    assert!(mismatch.removed.is_empty());
+    assert!(!mismatch.manifest_removed);
+    assert!(
+        mismatch
+            .retained
+            .iter()
+            .all(|item| item.reason == upgrade::RetainedReason::DatabaseIdentityMismatch)
+    );
+    assert!(primary_backup.exists());
+    assert!(pre_prune_upgrade_backup.exists());
+
+    // 2) Unsealed pre-prune backup retains its pre-upgrade recovery copy.
+    let saved_marker = std::fs::read(&pre_prune_marker).unwrap();
+    std::fs::remove_file(&pre_prune_marker).unwrap();
+    let unsealed = upgrade::cleanup_verified_rollback(&path, &active_metadata).unwrap();
+    assert!(unsealed.removed.contains(&primary_backup));
+    assert!(!primary_backup.exists());
+    assert!(pre_prune_upgrade_backup.exists());
+    assert!(!unsealed.manifest_removed);
+    assert!(unsealed.retained.iter().any(|item| {
+        item.path == pre_prune_upgrade_backup
+            && item.reason == upgrade::RetainedReason::PrePruneBackupUnsealed
+    }));
+    std::fs::write(&pre_prune_marker, saved_marker).unwrap();
+    let moved = directory.0.join("preserved-snapshot");
+    std::fs::rename(&pre_prune, &moved).unwrap();
+    let missing = upgrade::cleanup_verified_rollback(&path, &active_metadata).unwrap();
+    assert!(missing.removed.is_empty());
+    assert!(pre_prune_upgrade_backup.is_file());
+    assert!(manifest.is_file());
+    std::fs::rename(moved, &pre_prune).unwrap();
+
+    // 3) Tampered manifest with non-owned path and symlinked rollback entry refuses both.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let symlink_backup = versioned_copy(&path, target_version);
+        symlink(&user_backup, &symlink_backup).unwrap();
+        let raw = std::fs::read_to_string(&manifest).unwrap();
+        let poisoned = format!(
+            "{raw}entry={}\nentry={}\nentry={}\n",
+            user_backup.file_name().unwrap().to_string_lossy(),
+            pre_prune.file_name().unwrap().to_string_lossy(),
+            symlink_backup.file_name().unwrap().to_string_lossy(),
+        );
+        std::fs::write(&manifest, &poisoned).unwrap();
+
+        // 4) Permission denial on directory preserves manifest and retries after restore.
+        std::fs::set_permissions(&directory.0, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let denied = upgrade::cleanup_verified_rollback(&path, &active_metadata).unwrap();
+        std::fs::set_permissions(&directory.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(denied.removed.is_empty());
+        assert!(!denied.manifest_removed);
+        assert!(pre_prune_upgrade_backup.exists());
+        assert!(
+            denied
+                .retained
+                .iter()
+                .any(|item| matches!(item.reason, upgrade::RetainedReason::RemoveFailed(_)))
+        );
+        assert!(
+            denied
+                .retained
+                .iter()
+                .any(|item| item.reason == upgrade::RetainedReason::PathNotOwned)
+        );
+        assert!(
+            denied
+                .retained
+                .iter()
+                .any(|item| item.reason == upgrade::RetainedReason::SymlinkOrNonRegularFile)
+        );
+        assert_eq!(std::fs::read(&user_backup).unwrap(), b"keep-user-data");
+        assert!(pre_prune.exists());
+
+        // Restore clean manifest (remaining retryable copy only) and verify retry succeeds.
+        std::fs::remove_file(&symlink_backup).unwrap();
+        std::fs::write(&manifest, raw).unwrap();
+        let retried = upgrade::cleanup_verified_rollback(&path, &active_metadata).unwrap();
+        assert_eq!(retried.removed, vec![pre_prune_upgrade_backup.clone()]);
+        assert!(retried.reclaimed_bytes > 0);
+        assert!(retried.retained.is_empty());
+        assert!(retried.manifest_removed);
+        assert!(!pre_prune_upgrade_backup.exists());
+        assert!(!manifest.exists());
+        assert_eq!(std::fs::read(&user_backup).unwrap(), b"keep-user-data");
+        assert!(pre_prune.exists());
+        assert!(pre_prune_marker.exists());
+    }
+    reopened.shutdown().unwrap();
+}
+
+#[test]
+fn rollback_cleanup_preserves_a_replacement_at_the_same_path() {
+    let directory = Directory::new();
+    let path = directory.database();
+    let store = Store::initialize(
+        &path,
+        Options::core(),
+        immediate_predecessor_catalog(),
+        identity(),
+    )
+    .unwrap();
+    store.shutdown().unwrap();
+    assert_eq!(
+        run(&path).unwrap(),
+        Outcome::Upgraded(Predecessor::DiagnosticWindows)
+    );
+    let copy = versioned_copy(&path, target().version);
+    let size = std::fs::metadata(&copy).unwrap().len();
+    std::fs::rename(&copy, directory.0.join("original")).unwrap();
+    let replacement = std::fs::File::create_new(&copy).unwrap();
+    replacement.set_len(size).unwrap();
+    drop(replacement);
+    let reopened = open(&path);
+    let report = upgrade::cleanup_verified_rollback(&path, reopened.metadata()).unwrap();
+    reopened.shutdown().unwrap();
+    assert!(
+        copy.is_file(),
+        "the upgrade did not create this replacement"
+    );
+    assert!(report.removed.is_empty());
+    assert_eq!(report.reclaimed_bytes, 0);
+    assert_eq!(report.retained.len(), 1);
+}

@@ -88,6 +88,27 @@ async function device(db: Database) {
     },
   }
   const publicKey = JSON.stringify({ kty: "EC", crv: "P-256", x: "A".repeat(43), y: "A".repeat(43) })
+  const lookups = { browser: 0, device: 0 }
+  const lookup = async (query: string, name: string) => {
+    const browser = query === "SELECT id, user_id, created_at, expires_at, revoked_at FROM browser_session WHERE id = ?"
+    if (!browser && query !== "SELECT id, user_id, name, alias, public_key_jwk, key_algorithm, created_at, last_seen_at, revoked_at FROM device WHERE id = ?")
+      throw new Error("Unexpected relay D1 operation")
+    lookups[browser ? "browser" : "device"]++
+    if (disconnected) {
+      confirmations++
+      if (!deviceActive) return { results: [], meta: { rows_read: 0, rows_written: 0 } }
+    }
+    if (browser && heldRead?.sessionID === name) {
+      const read = heldRead
+      heldRead = undefined
+      await read.wait()
+    }
+    const row = browser
+      ? { id: name, user_id: "owner", created_at: Date.now(), expires_at: Date.now() + 7_200_000, revoked_at: null }
+      : { id: "device", user_id: "owner", name: "Device", alias: null, public_key_jwk: publicKey,
+          created_at: Date.now(), last_seen_at: null, revoked_at: null }
+    return { results: [row], meta: { rows_read: 1, rows_written: 0 } }
+  }
   const env = {
     DEVICE_RELAY: {
       idFromName: () => id,
@@ -100,18 +121,7 @@ async function device(db: Database) {
         },
       }),
     },
-    DB: { prepare: (query: string) => ({ bind: (name: string) => ({ first: async () => {
-      if (disconnected) { confirmations++; if (!deviceActive) return null }
-      if (query.includes("FROM browser_session") && heldRead?.sessionID === name) {
-        const read = heldRead
-        heldRead = undefined
-        await read.wait()
-      }
-      if (query.includes("FROM browser_session"))
-        return { id: name, user_id: "owner", created_at: Date.now(), expires_at: Date.now() + 7_200_000, revoked_at: null }
-      return { id: "device", user_id: "owner", name: "Device", alias: null, public_key_jwk: publicKey,
-        created_at: Date.now(), last_seen_at: null, revoked_at: null }
-    } }) }) },
+    DB: { prepare: (query: string) => ({ bind: (name: string) => ({ all: () => lookup(query, name) }) }) },
   } as unknown as WorkerEnv
   const createRelay = (name = id.name) => new DeviceRelay({ ...ctx, id: { ...id, name } } as unknown as DurableObjectState, env)
   let adapter = createRelay()
@@ -300,6 +310,7 @@ async function device(db: Database) {
     }
   }
   return {
+    lookups,
     peer,
     agent: peer("agent"),
     client: peer("client"),

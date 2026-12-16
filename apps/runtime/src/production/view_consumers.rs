@@ -118,32 +118,31 @@ impl ViewConsumers {
             changed: Condvar::new(),
         });
         let signal = Arc::downgrade(&worker);
-        let (observation, recovery) = match lane {
-            Lane::Recovery => (None, Some(session_index
-                .on_degraded(move || signal.upgrade().is_some_and(|worker| worker.wake())))),
-            _ => (client
-                .observe_commit_batches(move |tables| {
-                    let relevant = match lane {
-                        Lane::Workspace | Lane::Usage => {
-                            tables.contains(&facts::FactTable::NAME)
-                                && tables.contains(
-                                    &ycoding_core::ycoding_store::resources::SequenceTable::NAME,
-                                )
-                        }
-                        Lane::Retirement => {
-                            tables.contains(&facts::CursorTable::NAME)
-                                || tables.contains(&facts::BackfillTable::NAME)
-                        }
-                        Lane::Recovery => false,
-                    };
-                    !relevant || signal.upgrade().is_some_and(|worker| worker.wake())
-                })
-                .inspect_err(|error| {
-                    worker.exited.trip();
-                    tracing::error!(consumer = lane.name(), %error, "view observer unavailable");
-                })
-                .ok(), None),
-        };
+        let recovery = matches!(lane, Lane::Recovery).then(|| {
+            let signal = signal.clone();
+            session_index.on_degraded(move || signal.upgrade().is_some_and(|worker| worker.wake()))
+        });
+        let observation = client
+            .observe_commit_batches(move |tables| {
+                let relevant = match lane {
+                    Lane::Workspace | Lane::Usage | Lane::Recovery => {
+                        tables.contains(&facts::FactTable::NAME)
+                            && tables.contains(
+                                &ycoding_core::ycoding_store::resources::SequenceTable::NAME,
+                            )
+                    }
+                    Lane::Retirement => {
+                        tables.contains(&facts::CursorTable::NAME)
+                            || tables.contains(&facts::BackfillTable::NAME)
+                    }
+                };
+                !relevant || signal.upgrade().is_some_and(|worker| worker.wake())
+            })
+            .inspect_err(|error| {
+                worker.exited.trip();
+                tracing::error!(consumer = lane.name(), %error, "view observer unavailable");
+            })
+            .ok();
         worker.wake();
         self.workers.push(Running {
             worker,
@@ -515,6 +514,23 @@ mod tests {
         });
         let mut consumers = ViewConsumers::start(store.client(), None);
         parked.recv_timeout(Duration::from_secs(5)).unwrap();
+        let recovery = &consumers
+            .workers
+            .iter()
+            .find(|running| matches!(running.worker.lane, super::Lane::Recovery))
+            .unwrap()
+            .worker;
+        let settled = || {
+            let state = recovery.activity.lock().unwrap();
+            let (state, _) = recovery
+                .changed
+                .wait_timeout_while(state, Duration::from_secs(3), |state| state.scheduled)
+                .unwrap();
+            assert!(!state.scheduled, "projection recovery did not settle");
+            drop(state);
+            recovery.session_index.durable_lag(&store).unwrap()
+        };
+        assert_eq!(settled().partitions_needing_rebuild, 0);
         store
             .submit(|tx| {
                 project::ProjectTable::insert(
@@ -539,6 +555,8 @@ mod tests {
             .wait()
             .unwrap();
         let progress = observed.recv_timeout(Duration::from_secs(3));
+        assert!(store.drain_observers(Duration::from_secs(3)));
+        let lag = settled();
         let snapshot = store.snapshot().unwrap();
         let position = workspace_view::position(&snapshot).unwrap();
         let rows = workspace_view::list(&snapshot, false).unwrap();
@@ -548,6 +566,11 @@ mod tests {
         store.shutdown().unwrap();
 
         progress.expect("workspace commit waited for unrelated usage validation");
+        assert_eq!(
+            lag.uningested_facts, 0,
+            "a healthy projection must follow new commits without a restart"
+        );
+        assert_eq!(lag.total_pending, 0);
         assert!(position.high_water > 0);
         assert_eq!(position.cursor, position.high_water);
         assert_eq!(rows.len(), 1);

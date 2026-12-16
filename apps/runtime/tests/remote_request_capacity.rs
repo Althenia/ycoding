@@ -245,6 +245,7 @@ async fn a_cancelled_mutation_holding_handler_capacity_refuses_only_the_next_req
             "session.interrupt",
             v5::SessionInterruptRequest {
                 params: v5::SessionInterruptRequestParams {
+                    signal_only: None,
                     session_id: support::text(missing),
                 },
             }
@@ -1104,6 +1105,7 @@ async fn critical_writes_succeed_on_authorized_session_before_ordinary_pressure_
     let interrupt_payload = |session_id: &str| {
         v5::SessionInterruptRequest {
             params: v5::SessionInterruptRequestParams {
+                signal_only: None,
                 session_id: support::text(session_id),
             },
         }

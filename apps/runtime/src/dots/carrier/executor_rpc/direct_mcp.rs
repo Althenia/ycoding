@@ -899,6 +899,7 @@ impl LocalDirectTools {
             .encode_to_vec(),
             "session_remove" => v5::SessionRemoveRequest {
                 params: v5::SessionRemoveRequestParams {
+                    command_id: None,
                     session_id: convert::text(sid),
                 },
             }

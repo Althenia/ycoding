@@ -3727,7 +3727,7 @@ describe("remote store integration", () => {
     }
   })
 
-  test("refuses a second change while one is still sending and never queues it", async () => {
+  test("coalesces rapid autonomy and execution updates without dropping independent fields", async () => {
     let release: (() => void) | undefined
     const gate = new Promise<void>((resolve) => { release = resolve })
     const test = await harness({ handler: async (request) => {
@@ -3742,12 +3742,38 @@ describe("remote store integration", () => {
       await waitFor(() => test.store.state().view?.autonomy !== undefined)
       const first = test.store.setAutonomous({ permissions: "auto" })
       await waitFor(() => test.store.state().mutations.some((mutation) => mutation.operation === "session.autonomy.set" && mutation.state === "sending"))
-      expect(await test.store.setAutonomous({ guardrails: "auto" })).toBe(false)
+      const second = test.store.setAutonomous({ guardrails: "auto" })
+      const off = test.store.setAutonomous({ permissions: "manual" })
+      const on = test.store.setAutonomous({ permissions: "auto" })
+      const full = test.store.setExecution("full_access")
+      const sandbox = test.store.setExecution("sandboxed")
+      const sent = () => test.relay.requests.filter((request) => request.operation === "session.autonomy.set").map((request) => request.input)
       release?.()
-      expect(await first).toBe(true)
-      expect(test.relay.requests.filter((request) => request.operation === "session.autonomy.set").map((request) => request.input)).toEqual([{ permissions: "auto" }])
+      expect(await Promise.all([first, second, off, on, full, sandbox])).toEqual([true, true, false, true, false, true])
+      expect(sent()).toEqual([{ permissions: "auto" }, { guardrails: "auto", permissions: "auto" }, { execution: "sandboxed" }])
     } finally {
       release?.()
+      await test.stop()
+    }
+  })
+
+  test("a rejected mode change does not drop a queued switch back to sandboxed", async () => {
+    const held = Promise.withResolvers<RelayHandlerOutcome>()
+    const test = await harness({ handler: (request) => request.operation === "session.autonomy.set" && request.input?.permissions !== undefined ? held.promise : "default" })
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().sessions.length > 0)
+      await test.store.selectSession("ses_a")
+      await waitFor(() => test.store.state().view?.autonomy !== undefined)
+      const mode = test.store.setAutonomous({ permissions: "auto" })
+      const safe = test.store.setExecution("sandboxed")
+      held.resolve({ ok: false, code: "forbidden", message: "Denied by policy" })
+      expect(await Promise.all([mode, safe])).toEqual([false, true])
+      expect(test.relay.requests.filter((r) => r.operation === "session.autonomy.set").map((r) => r.input))
+        .toEqual([{ permissions: "auto" }, { execution: "sandboxed" }])
+      expect(test.store.state().mutations.filter((m) => m.operation === "session.autonomy.set")).toMatchObject([{ state: "failed", detail: "Denied by policy" }])
+    } finally {
+      held.resolve("default")
       await test.stop()
     }
   })
@@ -4328,6 +4354,7 @@ describe("remote store integration", () => {
       await test.store.interrupt()
       await waitFor(() => test.relay.requests.some((request) => request.operation === "session.interrupt"))
       expect(test.relay.requests.filter((request) => request.operation === "session.interrupt").map((request) => request.sessionID)).toEqual(["ses_a"])
+      expect(test.relay.requests.find((request) => request.operation === "session.interrupt")?.input).toEqual({ signalOnly: true })
       held.resolve("default")
       await first
       expect(test.store.state().mutations.some((entry) => entry.kind === "interrupt" && entry.state === "sending")).toBe(false)

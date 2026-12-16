@@ -99,6 +99,11 @@ impl StagedArchive {
         self.directory.keep = true;
     }
 
+    pub(super) fn cleanup_scratch(&self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(self.directory.path.join("checksums"));
+    }
+
     #[cfg(test)]
     pub(super) fn fixture(installed: &Path) -> Self {
         let directory = StageDirectory::adjacent_to(installed).unwrap();

@@ -25,6 +25,16 @@ pub trait Application {
     ) -> Result<Box<dyn crate::voice::Conversation>, String> {
         Err("Voice is unavailable for this connection.".into())
     }
+    #[cfg(target_os = "macos")]
+    fn media_range(
+        &self,
+        _source: &crate::artifact::MediaSource,
+        _offset: u64,
+        _length: u32,
+        _reply: Box<dyn FnOnce(Option<Vec<u8>>) + Send>,
+    ) -> Option<crate::runtime::AbortHandle> {
+        None
+    }
     fn shutdown(&self);
 }
 
@@ -1018,6 +1028,7 @@ pub struct Chat {
     pub directories: Read<AtRevision<Vec<Directory>>>,
     pub outbox: Vec<OutboxMessage>,
     pub image_previews: Vec<ImagePreview>,
+    pub artifact: Option<crate::artifact::ViewerState>,
 }
 
 impl Chat {
@@ -1903,6 +1914,7 @@ pub enum Intent {
         message_id: String,
         digest: String,
     },
+    Artifact(crate::artifact::Command),
     Connect(Selection),
     RetryConnection,
     Disconnect,

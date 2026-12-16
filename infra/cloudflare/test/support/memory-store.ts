@@ -114,15 +114,18 @@ export function createMemoryAuthStore(): AuthStore {
       challenges.set(id, { ...row, consumedAt: now })
       return true
     },
-    insertCredential: async (row) => {
-      credentials.set(row.id, row)
-    },
     findCredential: async (id) => credentials.get(id),
-    rotateCredential: async (currentID, next, now) => {
-      const row = credentials.get(currentID)
-      if (!row || row.revokedAt !== undefined || now >= row.expiresAt) return false
-      credentials.set(currentID, { ...row, revokedAt: now })
-      credentials.set(next.id, next)
+    issueCredentials: async (pair, currentID) => {
+      const device = devices.get(pair.deviceID)
+      if (!device || device.revokedAt !== undefined) return false
+      if (currentID !== undefined) {
+        const row = credentials.get(currentID)
+        if (!row || row.deviceID !== pair.deviceID || row.kind !== "refresh" || row.revokedAt !== undefined || pair.issuedAt >= row.expiresAt) return false
+        credentials.set(currentID, { ...row, revokedAt: pair.issuedAt })
+      }
+      const base = { deviceID: pair.deviceID, createdAt: pair.issuedAt }
+      credentials.set(pair.accessID, { ...base, id: pair.accessID, kind: "access", expiresAt: pair.accessExpiresAt })
+      credentials.set(pair.refreshID, { ...base, id: pair.refreshID, kind: "refresh", expiresAt: pair.refreshExpiresAt })
       return true
     },
     revokeCredential: async (id, now) => {

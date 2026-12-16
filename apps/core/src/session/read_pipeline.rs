@@ -2768,6 +2768,10 @@ impl ReadPipeline {
     pub(super) fn transcript_cache(&self) -> &super::transcript::Cache {
         &self.state.transcript_cache
     }
+
+    pub fn trim_transcript_cache(&self, max_bytes: usize) -> usize {
+        self.state.transcript_cache.trim_to(max_bytes)
+    }
 }
 
 mod schedule;

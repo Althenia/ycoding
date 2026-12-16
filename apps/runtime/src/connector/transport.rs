@@ -44,6 +44,8 @@ pub struct Settings {
     pub reconnect_reset_after: Duration,
     pub conflict_delay: Duration,
     pub read_bound: Duration,
+    renewal_backoff_initial: Duration,
+    renewal_backoff_max: Duration,
     lock: Option<PathBuf>,
 }
 
@@ -56,6 +58,8 @@ impl Settings {
             reconnect_reset_after: Duration::from_secs(60),
             conflict_delay: Duration::from_secs(60),
             read_bound: crate::liveness::STALL_BOUND,
+            renewal_backoff_initial: Duration::from_secs(2),
+            renewal_backoff_max: Duration::from_secs(30),
             lock: None,
         }
     }
@@ -66,6 +70,21 @@ impl Settings {
         self.reconnect_initial
             .saturating_mul(2u32.saturating_pow(exponent))
             .min((self.reconnect_max - jitter_room).max(self.reconnect_initial))
+    }
+
+    fn renewal_backoff(&self, failure_count: u32) -> Duration {
+        let exponent = failure_count.saturating_sub(1).min(5);
+        let base = self
+            .renewal_backoff_initial
+            .saturating_mul(2u32.saturating_pow(exponent))
+            .min(self.renewal_backoff_max);
+        super::wake::jittered_delay(base).min(self.renewal_backoff_max)
+    }
+
+    pub fn with_renewal_backoff(mut self, initial: Duration, max: Duration) -> Self {
+        self.renewal_backoff_initial = initial.max(Duration::from_millis(1));
+        self.renewal_backoff_max = max.max(self.renewal_backoff_initial);
+        self
     }
 
     pub fn with_lock(mut self, path: PathBuf) -> Self {
@@ -134,6 +153,7 @@ async fn supervise(
 ) -> Result<(), Error> {
     let mut intent = control.subscribe();
     let mut attempt = 0u32;
+    let mut starts = 0u64;
     let mut lost = None;
     let mut lease = None;
     let mut monitor = None;
@@ -156,6 +176,7 @@ async fn supervise(
             break;
         }
         if !current.enabled {
+            settings.credentials.invalidate();
             monitor = None;
             lease = None;
             lost = None;
@@ -176,6 +197,10 @@ async fn supervise(
             match lock::acquire(path) {
                 Ok(lock::Acquisition::Owned(owner)) => lease = Some(owner),
                 Ok(lock::Acquisition::Contended) => {
+                    tracing::info!(
+                        operation = "remote_connector_lock_contended",
+                        "another local server owns the remote connector lock"
+                    );
                     control.publish(
                         current.generation,
                         State::Connecting,
@@ -211,6 +236,13 @@ async fn supervise(
                 }
             }
         }
+        starts = starts.saturating_add(1);
+        tracing::info!(
+            operation = "remote_connector_start",
+            starts,
+            attempt,
+            "starting remote connection attempt"
+        );
         control.publish(current.generation, State::Connecting, None);
         let wake_monitor = monitor.get_or_insert_with(super::wake::WakeMonitor::new);
         wake_monitor.drain_pending();
@@ -304,7 +336,17 @@ async fn supervise(
             _ => None,
         };
         if let Some(message) = terminal {
+            if matches!(
+                result,
+                Err(Error::Unauthorized
+                    | Error::Forbidden
+                    | Error::NotEnrolled
+                    | Error::EnrollmentStore)
+            ) {
+                settings.credentials.invalidate();
+            }
             tracing::info!(
+                operation = "remote_reconnect_suppressed",
                 cause = cause(&result),
                 "remote reconnect suppressed until the connection setting changes"
             );
@@ -323,7 +365,41 @@ async fn supervise(
             continue;
         }
         let is_conflict = result == Err(Error::Conflict);
-        let sleep_jumped = !is_conflict && wake_monitor.check_sleep_jump().is_some();
+        let cooldown = settings.credentials.cooldown();
+        let is_rate_limited = cooldown.is_some_and(|c| c.rate_limited)
+            || matches!(
+                result,
+                Err(Error::Connection(ConnectionFailure::UpgradeRefused(429)))
+            );
+        let is_credential_error = matches!(
+            result,
+            Err(Error::Connection(
+                ConnectionFailure::Credentials | ConnectionFailure::CredentialRenewal
+            ))
+        );
+        let is_handshake_failure = matches!(
+            result,
+            Err(Error::Connection(
+                ConnectionFailure::UpgradeTimedOut
+                    | ConnectionFailure::HandshakeTimedOut
+                    | ConnectionFailure::UpgradeRefused(_)
+                    | ConnectionFailure::Tls
+                    | ConnectionFailure::Open
+                    | ConnectionFailure::Closed {
+                        established: false,
+                        ..
+                    }
+                    | ConnectionFailure::EndedWithoutClose { established: false }
+            ))
+        );
+        let allow_zero_delay_wake = !is_conflict
+            && !is_rate_limited
+            && cooldown.is_none()
+            && !is_credential_error
+            && !is_handshake_failure;
+        let allow_network_wake =
+            !is_conflict && !is_rate_limited && cooldown.is_none() && !is_credential_error;
+        let sleep_jumped = allow_zero_delay_wake && wake_monitor.check_sleep_jump().is_some();
         if sleep_jumped {
             attempt = 0;
         }
@@ -331,6 +407,11 @@ async fn supervise(
             (
                 settings.conflict_delay,
                 "Another connector is online for this device. Close that connection or wait for it to expire; retrying.",
+            )
+        } else if is_rate_limited {
+            (
+                settings.reconnect_base(attempt, false),
+                "Remote relay rate limited this device; waiting before retrying.",
             )
         } else {
             (
@@ -343,18 +424,24 @@ async fn supervise(
                 },
             )
         };
-        let delay = if sleep_jumped {
+        let mut delay = if sleep_jumped {
             Duration::ZERO
         } else if is_conflict {
             super::wake::jittered_delay(base_delay)
         } else {
             super::wake::jittered_delay(base_delay).min(settings.reconnect_max)
         };
+        if let Some(cooldown) = cooldown {
+            delay = delay.max(cooldown.remaining);
+        }
         tracing::info!(
+            operation = "remote_reconnect_schedule",
             attempt,
             cause = cause(&result),
             delay_ms = delay.as_millis() as u64,
             sleep_jumped,
+            rate_limited = is_rate_limited,
+            cooldown_ms = cooldown.map(|c| c.remaining.as_millis() as u64),
             "remote reconnect scheduled"
         );
         if !sleep_jumped {
@@ -364,7 +451,7 @@ async fn supervise(
         if !delay.is_zero() {
             match wait_reconnect_backoff(
                 delay,
-                !is_conflict,
+                allow_network_wake,
                 wake_monitor,
                 &mut intent,
                 &mut stopped,
@@ -787,6 +874,7 @@ async fn connect(
     if !control.current(intent.generation) {
         return Err(Error::Transport);
     }
+    let mut credential_reused = credential.is_reused();
     let peer = credential
         .authenticate(&enrolled, ids::now_millis())
         .inspect_err(|error| startup_failure(*error, StartupStage::Credentials))?;
@@ -810,16 +898,35 @@ async fn connect(
     let mut carrier = upgrade
         .map_err(|error| match error {
             ycoding_moq::Error::Status(status) => {
-                tracing::debug!(status, "remote relay declined websocket upgrade");
+                tracing::debug!(
+                    status,
+                    reused = credential_reused,
+                    "remote relay declined websocket upgrade"
+                );
                 match status {
-                    401 | 410 => Error::Unauthorized,
-                    403 => Error::Forbidden,
+                    401 if credential_reused => {
+                        settings.credentials.invalidate();
+                        ConnectionFailure::CredentialRenewal.into()
+                    }
+                    401 | 410 => {
+                        settings.credentials.invalidate();
+                        Error::Unauthorized
+                    }
+                    403 => {
+                        settings.credentials.invalidate();
+                        Error::Forbidden
+                    }
                     status => ConnectionFailure::UpgradeRefused(status).into(),
                 }
             }
             ycoding_moq::Error::Tls => ConnectionFailure::Tls.into(),
             ycoding_moq::Error::Timeout => ConnectionFailure::UpgradeTimedOut.into(),
-            ycoding_moq::Error::Closed(code) => closed(code, false),
+            ycoding_moq::Error::Closed(code) => closed(
+                code,
+                false,
+                credential_reused,
+                settings.credentials.as_ref(),
+            ),
             ycoding_moq::Error::Subprotocol | ycoding_moq::Error::Protocol => Error::Incompatible,
             ycoding_moq::Error::Io(_) | ycoding_moq::Error::Transport(_) => {
                 ConnectionFailure::Open.into()
@@ -916,6 +1023,7 @@ async fn connect(
                 .max(0) as u64,
         );
     let mut renew_due = Instant::now() + renewal_delay(credential_expires_at, ids::now_millis());
+    let mut renewal_failures = 0u32;
     let mut renewal: Option<crate::dispatch::Boxed<Result<super::Credential, Error>>> = None;
     loop {
         if !control.current(intent.generation) {
@@ -1150,12 +1258,15 @@ async fn connect(
             driver.machine.probe().map_err(protocol_error)?;
             let now_ms = ids::now_millis();
             if now_ms >= credential_expires_at {
+                settings.credentials.invalidate();
                 return Err(ConnectionFailure::CredentialRenewal.into());
             }
             let remaining = Duration::from_millis((credential_expires_at - now_ms) as u64);
             expiry_at = Instant::now() + remaining;
-            renew_due =
-                renew_due.min(Instant::now() + renewal_delay(credential_expires_at, now_ms));
+            if renewal_failures == 0 && settings.credentials.cooldown().is_none() {
+                renew_due =
+                    renew_due.min(Instant::now() + renewal_delay(credential_expires_at, now_ms));
+            }
         }
         match event {
             Event::Expired => {
@@ -1165,16 +1276,21 @@ async fn connect(
                     expiry_at = Instant::now() + remaining;
                     continue;
                 }
+                settings.credentials.invalidate();
                 return Err(ConnectionFailure::CredentialRenewal.into());
             }
             Event::SystemWake => wake_monitor.drain_pending(),
             Event::StartRenew => {
                 let credentials = settings.credentials.clone();
+                let current_expires_at = credential_expires_at;
                 renewal = Some(Box::pin(async move {
-                    ycoding_core::exec::timeout(Duration::from_secs(30), credentials.access())
-                        .await
-                        .map_err(|_| Error::Transport)
-                        .and_then(|result| result)
+                    ycoding_core::exec::timeout(
+                        Duration::from_secs(30),
+                        credentials.renew_after(current_expires_at),
+                    )
+                    .await
+                    .map_err(|_| Error::Transport)
+                    .and_then(|result| result)
                 }));
             }
             Event::Renewed(renewed) => {
@@ -1184,15 +1300,28 @@ async fn connect(
                         let now = ids::now_millis();
                         driver.peer.renew(&enrolled, &next, now)?;
                         if next.expires_at > credential_expires_at {
+                            renewal_failures = 0;
+                            credential_reused = next.is_reused();
                             credential_expires_at = next.expires_at;
                             let remaining = Duration::from_millis(
                                 credential_expires_at.saturating_sub(now).max(0) as u64,
                             );
                             expiry_at = Instant::now() + remaining;
                             renew_due = Instant::now() + renewal_delay(credential_expires_at, now);
-                            tracing::debug!("renewed remote device credential in place");
+                            tracing::debug!(
+                                operation = "remote_in_place_renewal",
+                                "renewed remote device credential in place"
+                            );
                         } else {
-                            renew_due = Instant::now() + Duration::from_secs(1);
+                            renewal_failures = renewal_failures.saturating_add(1).min(10);
+                            let delay = settings.renewal_backoff(renewal_failures);
+                            renew_due = Instant::now() + delay;
+                            tracing::warn!(
+                                operation = "remote_in_place_renewal_unchanged",
+                                failures = renewal_failures,
+                                delay_ms = delay.as_millis() as u64,
+                                "remote device credential renewal did not advance expiry; backing off"
+                            );
                         }
                     }
                     Err(
@@ -1201,13 +1330,24 @@ async fn connect(
                         | Error::NotEnrolled
                         | Error::EnrollmentStore),
                     ) => {
+                        settings.credentials.invalidate();
                         return Err(error);
                     }
                     Err(_) => {
-                        tracing::debug!(
-                            "remote device credential renewal failed; retrying before expiry"
+                        renewal_failures = renewal_failures.saturating_add(1).min(10);
+                        let cooldown = settings.credentials.cooldown();
+                        let mut delay = settings.renewal_backoff(renewal_failures);
+                        if let Some(cooldown) = cooldown {
+                            delay = delay.max(cooldown.remaining);
+                        }
+                        renew_due = Instant::now() + delay;
+                        tracing::warn!(
+                            operation = "remote_in_place_renewal_retry",
+                            failures = renewal_failures,
+                            delay_ms = delay.as_millis() as u64,
+                            rate_limited = cooldown.is_some_and(|c| c.rate_limited),
+                            "remote device credential renewal failed; backing off before expiry"
                         );
-                        renew_due = Instant::now() + Duration::from_secs(1);
                     }
                 }
             }
@@ -1282,9 +1422,15 @@ async fn connect(
                             tracing::debug!(
                                 ?code,
                                 established = driver.established,
+                                reused = credential_reused,
                                 "remote session closed by peer"
                             );
-                            return Err(closed(code, driver.established));
+                            return Err(closed(
+                                code,
+                                driver.established,
+                                credential_reused,
+                                settings.credentials.as_ref(),
+                            ));
                         }
                         Incoming::Oversized(length) => {
                             operations::record_keyed(
@@ -1852,11 +1998,25 @@ fn renewal_delay(expires_at: i64, now: i64) -> Duration {
     Duration::from_millis(remaining.saturating_sub(lead))
 }
 
-fn closed(code: Option<u16>, established: bool) -> Error {
+fn closed(
+    code: Option<u16>,
+    established: bool,
+    reused: bool,
+    credentials: &dyn Credentials,
+) -> Error {
     match code {
-        Some(4401) if established => ConnectionFailure::CredentialRenewal.into(),
-        Some(4401) => Error::Unauthorized,
-        Some(4403) => Error::Forbidden,
+        Some(4401) if established || reused => {
+            credentials.invalidate();
+            ConnectionFailure::CredentialRenewal.into()
+        }
+        Some(4401) => {
+            credentials.invalidate();
+            Error::Unauthorized
+        }
+        Some(4403) => {
+            credentials.invalidate();
+            Error::Forbidden
+        }
         Some(4409) => Error::Conflict,
         code => ConnectionFailure::Closed { code, established }.into(),
     }

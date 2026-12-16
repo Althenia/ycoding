@@ -138,6 +138,7 @@ struct Work {
     text_only: bool,
     start_snapshot: Option<ycoding_schema::snapshot::Id>,
     queue: publication::Queue,
+    live_draft: super::draft::LiveDraft,
 }
 impl Work {
     fn new(
@@ -182,6 +183,7 @@ impl Work {
             text_only,
             start_snapshot,
             queue: publication::Queue::default(),
+            live_draft: super::draft::LiveDraft::default(),
         }
     }
 
@@ -289,7 +291,7 @@ struct Inner {
     advisory: Option<Arc<crate::tools::builtin::conversation_compact::Advisor>>,
     active: Mutex<BTreeMap<session::Id, Arc<Work>>>,
     active_acp: Mutex<BTreeMap<session::Id, AcpSlot>>,
-    ingress: Mutex<BTreeMap<ycoding_schema::LosslessString, Arc<maitake_sync::Mutex<()>>>>,
+    ingress: super::step_boundary::Registry<maitake_sync::Mutex<()>>,
 }
 type ActiveHarnessRun = Arc<maitake_sync::Mutex<HarnessRun>>;
 type ActiveAcpRun = Arc<maitake_sync::Mutex<antigravity::Run>>;
@@ -795,7 +797,7 @@ impl Local {
             advisory: None,
             active: Mutex::new(BTreeMap::new()),
             active_acp: Mutex::new(BTreeMap::new()),
-            ingress: Mutex::new(BTreeMap::new()),
+            ingress: Default::default(),
         }))
     }
 
@@ -827,7 +829,7 @@ impl Local {
             advisory,
             active: Mutex::new(BTreeMap::new()),
             active_acp: Mutex::new(BTreeMap::new()),
-            ingress: Mutex::new(BTreeMap::new()),
+            ingress: Default::default(),
         }))
     }
 
@@ -3788,7 +3790,8 @@ impl Local {
                 assistant.clone(),
                 metadata_key.clone(),
                 work.queue.clone(),
-            );
+            )
+            .with_live_draft(work.live_draft.clone());
             publisher.reject_local_tools = recovery;
             publisher.scoped_context =
                 tracked.project.is_some() || (session.parent_id.is_some() && recalled);
@@ -4434,6 +4437,7 @@ impl Local {
                         timing.retry_wait += waiting.elapsed();
                     }
                     drop(timing);
+                    work.live_draft.clear();
                     let reject_local_tools = publisher.reject_local_tools;
                     let mut replacement = publisher::Publisher::new(
                         publisher.store.clone(),
@@ -4443,7 +4447,8 @@ impl Local {
                         publisher.assistant.clone(),
                         publisher.metadata_key.clone(),
                         publisher.queue.clone(),
-                    );
+                    )
+                    .with_live_draft(work.live_draft.clone());
                     replacement.reject_local_tools = reject_local_tools;
                     replacement.scoped_context = publisher.scoped_context;
                     *publisher = Arc::new(replacement);
@@ -4589,9 +4594,37 @@ impl Local {
                 None => opening.await.map_err(AttemptError::opening)?,
             };
             loop {
+                let next_event = async {
+                    let mut next = std::pin::pin!(stream.next());
+                    while let Some(delay) = publisher.pending_flush_delay_ms(services.clock.now()) {
+                        if delay > 0 {
+                            let sleep = std::pin::pin!(crate::exec::sleep(std::time::Duration::from_millis(delay)));
+                            if let futures_util::future::Either::Left((event, _)) = futures_util::future::select(next.as_mut(), sleep).await {
+                                return Ok::<_, AttemptError>(event);
+                            }
+                        }
+                        Arc::get_mut(publisher)
+                            .expect("publisher is exclusive between diagnostics")
+                            .flush_due(services.clock.now())
+                            .await
+                            .map_err(AttemptError::Local)?;
+                    }
+                    Ok(next.await)
+                };
                 let event = match &stall {
-                    Some(stall) => match stall::Activity::new(services.clock.clone()).watch(stream.next(), stall.seconds.saturating_mul(1000), || std::future::ready(Ok(false)), None).await? { Some(result) => result, None => Err(provider_stalled().await?) },
-                    None => stream.next().await,
+                    Some(stall) => match stall::Activity::new(services.clock.clone())
+                        .watch(
+                            next_event,
+                            stall.seconds.saturating_mul(1000),
+                            || std::future::ready(Ok(false)),
+                            None,
+                        )
+                        .await?
+                    {
+                        Some(result) => result?,
+                        None => Err(provider_stalled().await?),
+                    },
+                    None => next_event.await?,
                 };
                 let reported = match &event {
                     Ok(Some(llm::Event::StepFinish { finish, .. } | llm::Event::Finish(finish))) => finish.usage.clone(),
@@ -5383,6 +5416,16 @@ impl Local {
                 message: failure.to_string().into(),
             },
         };
+        publisher::flush_live_draft(
+            &services.store,
+            &services.events,
+            &services.location,
+            id,
+            &work.assistant,
+            &work.live_draft,
+            services.clock.now(),
+        )
+        .await?;
         self.fail_unsettled(id, work, &failure).await?;
         let mut fields = self
             .snapshot_end(work, ObjectEncoder::new().field("error", &failure))

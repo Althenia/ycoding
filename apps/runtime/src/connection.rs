@@ -3034,6 +3034,7 @@ mod tests {
             session_scope("ses_missing"),
             v5::SessionInterruptRequest {
                 params: v5::SessionInterruptRequestParams {
+                    signal_only: None,
                     session_id: convert::text("ses_missing"),
                 },
             }
@@ -3324,7 +3325,7 @@ mod tests {
     }
 
     #[compio::test]
-    async fn critical_writes_decisions_bypass_a_held_model_but_send_and_interrupt_do_not() {
+    async fn critical_writes_controls_bypass_a_held_model_but_prompt_does_not() {
         let mut harness = Harness::new(Budgets::default(), Budgets::default());
         let driver = &mut harness.driver;
         let mut submit = |name: &'static str| {
@@ -3349,15 +3350,19 @@ mod tests {
         };
         let (model, selected) = submit("session.switchModel");
         let (mut prompt, sent) = submit("session.prompt");
-        let (mut interrupt, interrupted) = submit("session.interrupt");
+        let (interrupt, interrupted) = submit("session.interrupt");
+        let (remove, removed) = submit("session.remove");
         let (permission, replied) = submit("session.permission.reply");
         let (form_reply, form_replied) = submit("session.form.reply");
         let (form_cancel, form_cancelled) = submit("session.form.cancel");
         ycoding_core::exec::timeout(Duration::from_secs(2), async {
             model.await.unwrap();
+            interrupt.await.unwrap();
+            interrupted.send(()).unwrap();
+            remove.await.unwrap();
+            removed.send(()).unwrap();
             permission.await.unwrap();
             assert_eq!(prompt.try_recv(), Ok(None));
-            assert_eq!(interrupt.try_recv(), Ok(None));
             replied.send(()).unwrap();
             form_reply.await.unwrap();
             assert_eq!(prompt.try_recv(), Ok(None));
@@ -3367,10 +3372,7 @@ mod tests {
             form_cancelled.send(()).unwrap();
             selected.send(()).unwrap();
             prompt.await.unwrap();
-            assert_eq!(interrupt.try_recv(), Ok(None));
             sent.send(()).unwrap();
-            interrupt.await.unwrap();
-            interrupted.send(()).unwrap();
         })
         .await
         .unwrap();

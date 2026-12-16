@@ -65,6 +65,10 @@ pub struct RecentInput {
     pub limit: Option<i64>,
 }
 
+pub(crate) fn recover_durable_if_needed(client: &Client) -> Result<bool, ycoding_store::Error> {
+    report::Index::recover_durable_if_needed(client)
+}
+
 #[derive(Clone)]
 pub struct Service {
     client: Client,

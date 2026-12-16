@@ -40,6 +40,8 @@ export const remoteOperations = [
   "session.message.delete",
   "session.attachment.read",
   "session.artifact.read",
+  "session.artifact.resolve",
+  "session.artifact.list",
   "session.file.read",
   "session.file.open",
   "session.interaction.status",
@@ -149,6 +151,8 @@ export const remoteSessionOperations = [
   "session.message.delete",
   "session.attachment.read",
   "session.artifact.read",
+  "session.artifact.resolve",
+  "session.artifact.list",
   "session.file.read",
   "session.file.open",
   "session.interaction.status",
@@ -339,6 +343,8 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "session.message.delete": "mutation",
   "session.attachment.read": "read",
   "session.artifact.read": "read",
+  "session.artifact.resolve": "read",
+  "session.artifact.list": "read",
   "session.file.read": "read",
   "session.file.open": "mutation",
   "session.interaction.status": "read",
@@ -1051,6 +1057,8 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
     typeof input.messageID === "string" && input.messageID.length <= 128 && /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) &&
     typeof input.callID === "string" && input.callID.length >= 1 && input.callID.length <= 256 && !/[\u0000-\u001f\u007f]/.test(input.callID) &&
     typeof input.uri === "string" && input.uri.length >= 1 && input.uri.length <= 2048 && !/[\u0000-\u001f\u007f]/.test(input.uri)
+  if (operation === "session.interrupt") return input === undefined || isRecord(input) &&
+    Object.keys(input).every((key) => key === "signalOnly" && typeof input.signalOnly === "boolean")
   if (operation === "session.interaction.status") return input === undefined
   if (operation === "session.interaction.preview" || operation === "session.interaction.stop" || operation === "session.interaction.resume")
     return isRecord(input) && Object.keys(input).length === 1 && isInteractionGeneration(input.generation)
@@ -1103,11 +1111,29 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
     Object.keys(input).every((key) => ["limit", "before", "knownHead", "transcript"].includes(key)))
   if (operation === "session.file.read" || operation === "session.file.open") return isRecord(input) && typeof input.path === "string" && input.path.length > 0 && input.path.length <= 4096 && Object.keys(input).length === 1
   if (operation === "session.artifact.read") return isRecord(input) &&
-    Object.keys(input).every((key) => ["path", "resource", "offset", "length"].includes(key)) &&
+    Object.keys(input).every((key) => ["path", "resource", "offset", "length", "artifactID", "expectedRevision"].includes(key)) &&
     typeof input.path === "string" && input.path.length > 0 && input.path.length <= 4096 &&
     (input.resource === undefined || typeof input.resource === "string" && input.resource.length > 0 && input.resource.length <= 4096) &&
     typeof input.offset === "number" && Number.isSafeInteger(input.offset) && input.offset >= 0 &&
-    typeof input.length === "number" && Number.isSafeInteger(input.length) && input.length >= 0 && input.length <= 1_048_576
+    typeof input.length === "number" && Number.isSafeInteger(input.length) && input.length >= 0 && input.length <= 1_048_576 &&
+    (input.artifactID === undefined || typeof input.artifactID === "string" && input.artifactID.length > 0 && input.artifactID.length <= 512) &&
+    (input.expectedRevision === undefined || typeof input.expectedRevision === "string" && input.expectedRevision.length > 0 && input.expectedRevision.length <= 256)
+  if (operation === "session.artifact.resolve") return isRecord(input) &&
+    Object.keys(input).every((key) => ["path", "artifactID", "subpath"].includes(key)) &&
+    (input.path !== undefined || input.artifactID !== undefined) &&
+    (input.path === undefined || typeof input.path === "string" && input.path.length > 0 && input.path.length <= 4096) &&
+    (input.artifactID === undefined || typeof input.artifactID === "string" && input.artifactID.length > 0 && input.artifactID.length <= 512) &&
+    (input.subpath === undefined || typeof input.subpath === "string" && input.subpath.length > 0 && input.subpath.length <= 4096)
+  if (operation === "session.artifact.list") return isRecord(input) &&
+    Object.keys(input).every((key) => ["artifactID", "path", "subpath", "filter", "kind", "cursor", "limit"].includes(key)) &&
+    (input.path !== undefined || input.artifactID !== undefined) &&
+    (input.artifactID === undefined || typeof input.artifactID === "string" && input.artifactID.length > 0 && input.artifactID.length <= 512) &&
+    (input.path === undefined || typeof input.path === "string" && input.path.length > 0 && input.path.length <= 4096) &&
+    (input.subpath === undefined || typeof input.subpath === "string" && input.subpath.length > 0 && input.subpath.length <= 4096) &&
+    (input.filter === undefined || typeof input.filter === "string" && input.filter.length > 0 && input.filter.length <= 256) &&
+    (input.kind === undefined || typeof input.kind === "string" && input.kind.length > 0 && input.kind.length <= 32) &&
+    (input.cursor === undefined || typeof input.cursor === "string" && input.cursor.length > 0 && input.cursor.length <= 512) &&
+    (input.limit === undefined || typeof input.limit === "number" && Number.isSafeInteger(input.limit) && input.limit >= 1 && input.limit <= 200)
   if (operation === "session.attachment.read") return isRecord(input) && typeof input.digest === "string" &&
     /^[0-9a-f]{64}$/.test(input.digest) && Object.keys(input).length === 1
   if (operation === "session.pending.remove" || operation === "session.pending.steer" || operation === "session.message.delete") return isRecord(input) && typeof input.messageID === "string" &&

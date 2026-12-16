@@ -943,7 +943,9 @@ async fn every_local_operation_answers_with_a_declared_typed_outcome() {
                 "server.get",
                 "session.active",
                 "session.archive",
+                "session.artifact.list",
                 "session.artifact.read",
+                "session.artifact.resolve",
                 "session.attachment.read",
                 "session.attachment.upload",
                 "session.autonomy.get",
@@ -1692,6 +1694,7 @@ async fn a_late_mutation_completion_after_connection_replacement_reaches_nobody(
                 session_scope("ses_interrupt"),
                 v5::SessionInterruptRequest {
                     params: v5::SessionInterruptRequestParams {
+                        signal_only: None,
                         session_id: text("ses_interrupt"),
                     },
                 }
@@ -1923,6 +1926,7 @@ async fn mutations_run_in_arrival_order_per_session_and_concurrently_across_sess
         let request = |session: &str| {
             v5::SessionInterruptRequest {
                 params: v5::SessionInterruptRequestParams {
+                    signal_only: None,
                     session_id: text(session),
                 },
             }
@@ -1991,6 +1995,7 @@ async fn shutdown_closes_open_connections_with_service_restart() {
 fn interrupt_request(session: &str) -> Vec<u8> {
     v5::SessionInterruptRequest {
         params: v5::SessionInterruptRequestParams {
+            signal_only: None,
             session_id: text(session),
         },
     }

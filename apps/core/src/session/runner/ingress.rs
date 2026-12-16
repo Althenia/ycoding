@@ -14,7 +14,7 @@ use crate::{
 use futures_util::FutureExt;
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, PoisonError},
+    sync::Arc,
 };
 use ycoding_schema::{
     DomainDecode, JsonObject, JsonValue, LosslessString, ObjectEncoder, event, instruction,
@@ -175,14 +175,11 @@ impl Local {
             _ => 1,
         }
     }
-    pub(super) fn ingress_lock(&self, key: LosslessString) -> Arc<maitake_sync::Mutex<()>> {
-        self.0
-            .ingress
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(key)
-            .or_default()
-            .clone()
+    pub(super) fn ingress_lock(
+        &self,
+        key: LosslessString,
+    ) -> Arc<super::super::step_boundary::Keyed<maitake_sync::Mutex<()>>> {
+        super::super::step_boundary::Keyed::acquire(&self.0.ingress, key, Default::default)
     }
     async fn require_session(&self, id: &session::Id) -> Result<session::Info, IngressError> {
         let session = self
@@ -453,22 +450,6 @@ impl Local {
         store.publish(event).await?;
         Ok(())
     }
-    async fn at_model_boundary(
-        &self,
-        coordinator: &Coordinator,
-        id: &session::Id,
-        select: impl Future<Output = Result<model_switch::Outcome, IngressError>>,
-    ) -> Result<model_switch::Outcome, IngressError> {
-        let boundary = super::super::step_boundary::for_client(&self.0.services.store.client);
-        let _selection = boundary.selection(id);
-        let _boundary = boundary.boundary_guard(id).await;
-        let _transition = coordinator.transition(id).now_or_never().ok_or_else(|| {
-            IngressError::Invalid(
-                "Session transition in progress; retry the model selection".into(),
-            )
-        })??;
-        select.await
-    }
     pub async fn switch_model(
         &self,
         coordinator: &Coordinator,
@@ -481,188 +462,282 @@ impl Local {
                 .validate_async(&self.0.services.store, Some(id))
                 .await?;
         }
-        self.at_model_boundary(
-            coordinator,
-            id,
-            Box::pin(async {
-                if let Some(admission) = &admission {
-                    admission
-                        .validate_async(&self.0.services.store, Some(id))
-                        .await?;
+        let services = &self.0.services;
+        let boundary = super::super::step_boundary::for_client(&services.store.client);
+        let selection = boundary.selection(id);
+        let _ordered = selection.ordered().await;
+        let revision = projector::random_event_id()?;
+        let owner = id.clone();
+        let key = model_switch::intent_key(id);
+        let pending = ObjectEncoder::new()
+            .field("revision", &revision)
+            .field("requested", target)
+            .field("state", "pending")
+            .finish();
+        let intent = pending.clone();
+        let now = services.clock.now();
+        services
+            .store
+            .client
+            .submit(move |tx| {
+                if tx
+                    .get::<ycoding_store::session::SessionTable>(&crate::session::key(
+                        owner.as_lossless(),
+                    ))?
+                    .is_none()
+                {
+                    return Err(tx.reject(ycoding_store::Error::Rejected("Session not found")));
                 }
-                let current = self.require_session(id).await?;
-                let external = self.uses_antigravity_cli(target);
-                if target.provider_id.is_retired() && !external {
-                    return Err(super::model_resolution_error(
-                        target,
-                        model::Error::ProviderRetired,
-                        None,
-                    )
-                    .into());
-                }
-                if external {
-                    self.validate_antigravity(target).await?;
-                }
-                if current.model.as_ref() == Some(target) && target.profile.is_none() {
-                    return Ok(model_switch::Outcome::Switched);
-                }
-                let (binding, budget) = if external {
-                    let budget = if self
-                        .read_session(id, |store, id| {
-                            Ok(store.model_history(id)?.iter().all(|entry| {
-                                matches!(entry.message, session_message::Info::System(_))
-                            }))
-                        })
-                        .await?
-                    {
-                        None
-                    } else {
-                        let agent = self.0.services.agents.snapshot();
-                        let agent = agent.resolve(current.agent.as_ref()).ok_or_else(|| {
-                            error("agent.not-found", "Selected agent is unavailable")
-                        })?;
-                        let context = antigravity::launch_context(
-                            id,
-                            &agent.id,
-                            session_message::Id::from_event(&projector::random_event_id()?),
-                        );
-                        Some(self.antigravity_switch_budget(target, &context).await?)
-                    };
-                    (None, budget)
+                ycoding_store::resources::set_kv(
+                    tx,
+                    &key,
+                    &ycoding_store::session::Document::new(intent)?,
+                    now,
+                )
+            })?
+            .await?;
+        let result = Box::pin(async {
+            if let Some(admission) = &admission {
+                admission
+                    .validate_async(&self.0.services.store, Some(id))
+                    .await?;
+            }
+            let current = self.require_session(id).await?;
+            let external = self.uses_antigravity_cli(target);
+            if target.provider_id.is_retired() && !external {
+                return Err(super::model_resolution_error(
+                    target,
+                    model::Error::ProviderRetired,
+                    None,
+                )
+                .into());
+            }
+            if external {
+                self.validate_antigravity(target).await?;
+            }
+            let (binding, budget) = if external {
+                let budget = if self
+                    .read_session(id, |store, id| {
+                        Ok(store
+                            .model_history(id)?
+                            .iter()
+                            .all(|entry| matches!(entry.message, session_message::Info::System(_))))
+                    })
+                    .await?
+                {
+                    None
                 } else {
-                    let saved = self
-                        .read_ingress(|local| {
-                            local
-                                .0
-                                .services
-                                .credentials
-                                .all()
-                                .map_err(|error| IngressError::Invalid(error.to_string()))
-                        })
-                        .await?;
-                    let resolved = self.resolve_model(target, &saved, None).await?;
-                    if resolved
-                        .resolved
-                        .info
-                        .package
-                        .as_ref()
-                        .and_then(LosslessString::as_str)
-                        == Some(crate::resources::auth::claude::sdk::PACKAGE)
-                        && let Some(connection) = resolved.connection.as_ref()
-                        && let Some(host) = self.0.services.claude.as_ref()
-                        && let Some(sdk) = host.accounts.sdk()
-                    {
-                        let agent = self.0.services.agents.snapshot();
-                        let agent = agent.resolve(current.agent.as_ref()).ok_or_else(|| {
-                            error("agent.not-found", "Selected agent is unavailable")
-                        })?;
-                        let context = antigravity::launch_context(
-                            id,
-                            &agent.id,
-                            session_message::Id::from_event(&projector::random_event_id()?),
-                        );
-                        sdk.verify_selection(host, connection, &resolved.resolved.info, &context)
-                            .await
-                            .map_err(|err| error("model.claude", &err.to_string()))?;
-                    }
-                    let budget = context_pressure::effective_input_window(&resolved.resolved.info)
-                        - self.0.services.compaction.context_safety_margin_tokens;
-                    if budget <= 0 {
-                        return Err(IngressError::Compaction(
-                            compaction_job::CompactionError::Conflict {
-                                id: None,
-                                message: "Target model has no positive compaction input budget"
-                                    .into(),
-                            },
-                        ));
-                    }
-                    (resolved.binding, Some(budget))
+                    let agent = self.0.services.agents.snapshot();
+                    let agent = agent
+                        .resolve(current.agent.as_ref())
+                        .ok_or_else(|| error("agent.not-found", "Selected agent is unavailable"))?;
+                    let context = antigravity::launch_context(
+                        id,
+                        &agent.id,
+                        session_message::Id::from_event(&projector::random_event_id()?),
+                    );
+                    Some(self.antigravity_switch_budget(target, &context).await?)
                 };
-                if let Some(admission) = &admission {
-                    admission
-                        .validate_async(&self.0.services.store, Some(id))
-                        .await?;
+                (None, budget)
+            } else {
+                let saved = self
+                    .read_ingress(|local| {
+                        local
+                            .0
+                            .services
+                            .credentials
+                            .all()
+                            .map_err(|error| IngressError::Invalid(error.to_string()))
+                    })
+                    .await?;
+                let resolved = self.resolve_model(target, &saved, None).await?;
+                if resolved
+                    .resolved
+                    .info
+                    .package
+                    .as_ref()
+                    .and_then(LosslessString::as_str)
+                    == Some(crate::resources::auth::claude::sdk::PACKAGE)
+                    && let Some(connection) = resolved.connection.as_ref()
+                    && let Some(host) = self.0.services.claude.as_ref()
+                    && let Some(sdk) = host.accounts.sdk()
+                {
+                    let agent = self.0.services.agents.snapshot();
+                    let agent = agent
+                        .resolve(current.agent.as_ref())
+                        .ok_or_else(|| error("agent.not-found", "Selected agent is unavailable"))?;
+                    let context = antigravity::launch_context(
+                        id,
+                        &agent.id,
+                        session_message::Id::from_event(&projector::random_event_id()?),
+                    );
+                    sdk.verify_selection(host, connection, &resolved.resolved.info, &context)
+                        .await
+                        .map_err(|err| error("model.claude", &err.to_string()))?;
                 }
-                let session = self.require_session(id).await?;
-                if session.model != current.model || session.time.archived.is_some() {
-                    return Err(IngressError::Invalid(
-                        "Session changed during selection".into(),
+                let budget = context_pressure::effective_input_window(&resolved.resolved.info)
+                    - self.0.services.compaction.context_safety_margin_tokens;
+                if budget <= 0 {
+                    return Err(IngressError::Compaction(
+                        compaction_job::CompactionError::Conflict {
+                            id: None,
+                            message: "Target model has no positive compaction input budget".into(),
+                        },
                     ));
                 }
-                if let Some(budget) = budget {
-                    let checked = self.check_model_switch(&session, target, budget).await?;
-                    if matches!(checked, model_switch::Outcome::Blocked(_))
-                        && !self
-                            .compact_for_switch(&session, target, budget, admission.as_ref())
-                            .await?
-                    {
-                        return Ok(checked);
-                    }
+                (resolved.binding, Some(budget))
+            };
+            if let Some(admission) = &admission {
+                admission
+                    .validate_async(&self.0.services.store, Some(id))
+                    .await?;
+            }
+            let _boundary = boundary.boundary_guard(id).await;
+            let session = self.require_session(id).await?;
+            if session.model != current.model || session.time.archived.is_some() {
+                return Err(IngressError::Invalid(
+                    "Session changed during selection".into(),
+                ));
+            }
+            if let Some(budget) = budget {
+                let checked = self.check_model_switch(&session, target, budget).await?;
+                if matches!(checked, model_switch::Outcome::Blocked(_))
+                    && !self
+                        .compact_for_switch(&session, target, budget, admission.as_ref())
+                        .await?
+                {
+                    return Ok(checked);
                 }
-                let reloaded = self.require_session(id).await?;
-                let changed = reloaded.model.as_ref() != Some(target);
-                let selected = target.clone();
-                let attempted_id = id;
-                let id = id.clone();
-                let now = self.0.services.clock.now();
-                self.0
-                    .services
-                    .store
-                    .client
-                    .submit(move |tx| {
-                        if let Some(admission) = &admission {
-                            admission.validate_in(tx, Some(&id))?;
-                        }
+            }
+            let _transition = coordinator.transition(id).now_or_never().ok_or_else(|| {
+                IngressError::Invalid(
+                    "Session transition in progress; retry the model selection".into(),
+                )
+            })??;
+            let reloaded = self.require_session(id).await?;
+            if reloaded.model != current.model
+                || reloaded.agent != current.agent
+                || reloaded.time.archived.is_some()
+            {
+                return Err(IngressError::Invalid(
+                    "Session changed during selection".into(),
+                ));
+            }
+            let applied = ObjectEncoder::new()
+                .field("revision", &revision)
+                .field("requested", target)
+                .field("state", "applied")
+                .finish();
+            let expected = pending.clone();
+            let changed = reloaded.model.as_ref() != Some(target);
+            let selected = target.clone();
+            let attempted_id = id;
+            let id = id.clone();
+            let now = self.0.services.clock.now();
+            self.0
+                .services
+                .store
+                .client
+                .submit(move |tx| {
+                    if let Some(admission) = &admission {
+                        admission.validate_in(tx, Some(&id))?;
+                    }
+                    let key = model_switch::intent_key(&id);
+                    let row =
+                        tx.get::<ycoding_store::resources::KvTable>(&crate::session::key(&key))?;
+                    if row.is_none_or(|row| row.value.value() != &expected) {
+                        return Err(
+                            tx.reject(ycoding_store::Error::Rejected("Selection superseded"))
+                        );
+                    }
+                    ycoding_store::resources::set_kv(
+                        tx,
+                        &key,
+                        &ycoding_store::session::Document::new(applied)?,
+                        now,
+                    )?;
+                    if !changed && selected.profile.is_none() {
+                        return Ok(());
+                    }
+                    projector::append(
+                        tx,
+                        &NewEvent {
+                            id: projector::random_event_id()?.as_lossless().clone(),
+                            aggregate_id: id.as_lossless().clone(),
+                            created: now,
+                            type_: "session.model.selected.1".into(),
+                            data: ObjectEncoder::new()
+                                .field("sessionID", &id)
+                                .field("model", &selected)
+                                .finish(),
+                        },
+                    )?;
+                    if binding.is_some()
+                        || reloaded
+                            .model
+                            .as_ref()
+                            .is_some_and(|model| model.profile.is_some())
+                    {
                         projector::append(
                             tx,
                             &NewEvent {
                                 id: projector::random_event_id()?.as_lossless().clone(),
                                 aggregate_id: id.as_lossless().clone(),
                                 created: now,
-                                type_: "session.model.selected.1".into(),
+                                type_: "session.profile.bound.1".into(),
                                 data: ObjectEncoder::new()
                                     .field("sessionID", &id)
-                                    .field("model", &selected)
+                                    .optional("binding", &binding)
                                     .finish(),
                             },
                         )?;
-                        if binding.is_some()
-                            || reloaded
-                                .model
-                                .as_ref()
-                                .is_some_and(|model| model.profile.is_some())
-                        {
-                            projector::append(
-                                tx,
-                                &NewEvent {
-                                    id: projector::random_event_id()?.as_lossless().clone(),
-                                    aggregate_id: id.as_lossless().clone(),
-                                    created: now,
-                                    type_: "session.profile.bound.1".into(),
-                                    data: ObjectEncoder::new()
-                                        .field("sessionID", &id)
-                                        .optional("binding", &binding)
-                                        .finish(),
-                                },
-                            )?;
-                        }
-                        Ok(())
-                    })?
-                    .await?;
-                if changed
-                    && let Some(sdk) = self
-                        .0
-                        .services
-                        .claude
-                        .as_ref()
-                        .and_then(|host| host.accounts.sdk())
-                {
-                    sdk.cancel(attempted_id.as_lossless()).await;
-                }
-                Ok(model_switch::Outcome::Switched)
-            }),
-        )
-        .await
+                    }
+                    Ok(())
+                })?
+                .await?;
+            drop(_transition);
+            drop(_boundary);
+            if changed
+                && let Some(sdk) = self
+                    .0
+                    .services
+                    .claude
+                    .as_ref()
+                    .and_then(|host| host.accounts.sdk())
+            {
+                sdk.cancel(attempted_id.as_lossless()).await;
+            }
+            Ok(model_switch::Outcome::Switched)
+        })
+        .await;
+        if !matches!(&result, Ok(model_switch::Outcome::Switched)) {
+            let key = model_switch::intent_key(id);
+            let rejected = ObjectEncoder::new()
+                .field("revision", &revision)
+                .field("requested", target)
+                .field("state", "rejected")
+                .finish();
+            let now = services.clock.now();
+            services
+                .store
+                .client
+                .submit(move |tx| {
+                    if tx
+                        .get::<ycoding_store::resources::KvTable>(&crate::session::key(&key))?
+                        .is_some_and(|row| row.value.value() == &pending)
+                    {
+                        ycoding_store::resources::set_kv(
+                            tx,
+                            &key,
+                            &ycoding_store::session::Document::new(rejected)?,
+                            now,
+                        )?;
+                    }
+                    Ok(())
+                })?
+                .await?;
+        }
+        result
     }
     async fn check_model_switch(
         &self,

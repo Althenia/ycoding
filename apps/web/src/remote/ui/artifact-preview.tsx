@@ -1,8 +1,24 @@
-import { For, Match, Show, Switch, createEffect, createSignal, onCleanup, onMount } from "solid-js"
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js"
 import { Portal } from "solid-js/web"
 import { Icon } from "../../ui/icon"
 import { streamURL } from "../../pwa/artifact-stream"
-import { artifactBlob, artifactResponse, artifactType, chunkSize, tableRows, type ArtifactReader } from "../artifact"
+import {
+  appendArtifactPage,
+  artifactBlob,
+  artifactResponse,
+  artifactThumbnail,
+  artifactType,
+  chunkSize,
+  classifyArtifactError,
+  formatArtifactSize,
+  isTaskArtifactPath,
+  tableRows,
+  type ArtifactErrorKind,
+  type ArtifactListEntry,
+  type ArtifactListPage,
+  type ArtifactReader,
+  type ArtifactResolution,
+} from "../artifact"
 import { useRemote } from "../context"
 import { ArtifactReport } from "./artifact-report"
 import { Markdown } from "./markdown"
@@ -16,21 +32,105 @@ export type PreviewTarget = {
   generation: number
   opener: Element | null
   changed: boolean
-  chooseLocal: () => void
 }
 
-type Content = { mime: string; url?: string; text?: string; download: string }
+type Content = {
+  mime: string
+  kind: string
+  name: string
+  size: number
+  revision?: string
+  url?: string
+  text?: string
+  download: string
+}
+
+type ErrorState = {
+  kind: ArtifactErrorKind
+  message: string
+}
+
+const folderKinds = [
+  { value: "", label: "All" },
+  { value: "video", label: "Videos" },
+  { value: "trace", label: "Traces" },
+  { value: "image", label: "Images" },
+  { value: "report", label: "Reports" },
+  { value: "directory", label: "Folders" },
+  { value: "file", label: "Files" },
+] as const
+
+const pageSize = 50
+
+function isUnknownResolveError(reason: unknown): boolean {
+  const message = reason instanceof Error ? reason.message.toLowerCase() : ""
+  return message.includes("unknown_operation") || message.includes("unknown operation") || message.includes("update ycoding")
+}
+
+function statusMessage(resolved: ArtifactResolution): string {
+  if (resolved.status === "expired") return "This artifact has expired and is no longer available on the Session machine."
+  if (resolved.status === "generating") return "This artifact is still being generated. Refresh to check again."
+  return "This artifact is missing or was removed from the Session machine."
+}
+
+function parentSubpath(subpath: string): string {
+  const parts = subpath.split("/").filter(Boolean)
+  parts.pop()
+  return parts.join("/")
+}
+
+function joinRelativeResource(entryPath: string, resource: string): string {
+  const baseParts = entryPath.split("/").filter(Boolean)
+  baseParts.pop()
+  const nextParts = [...baseParts]
+  for (const part of resource.split("/")) {
+    if (!part || part === ".") continue
+    if (part === "..") return resource
+    nextParts.push(part)
+  }
+  return nextParts.join("/")
+}
+
+function isTextMime(mime: string): boolean {
+  return mime.startsWith("text/") || mime === "application/json" || mime === "application/xml" || mime === "application/javascript"
+}
+
+function entryKindLabel(kind: string): string {
+  if (kind === "directory") return "Folder"
+  if (kind === "bundle") return "Bundle"
+  if (kind === "report") return "Report"
+  if (kind === "video") return "Video"
+  if (kind === "audio") return "Audio"
+  if (kind === "image") return "Image"
+  if (kind === "trace") return "Trace"
+  if (kind === "pdf") return "PDF"
+  if (kind === "table") return "Table"
+  if (kind === "markdown") return "Markdown"
+  return "File"
+}
 
 export function ArtifactPreview(props: { target: PreviewTarget; close: () => void }) {
   const remote = useRemote()
   const target = props.target
-  const path = target.reference.resolvedPath
-  const filename = path.split(/[\\/]/).at(-1) ?? path
-  const identity = { deviceID: target.deviceID, sessionID: target.sessionID, path }
+  const rawPath = target.reference.resolvedPath
+  const normalizedPath = rawPath.replace(/\/+$/, "") || rawPath
+  const fallbackName = normalizedPath.split(/[\\/]/).at(-1) ?? normalizedPath
+  const identity = { deviceID: target.deviceID, sessionID: target.sessionID, path: rawPath }
+
   const [refresh, setRefresh] = createSignal(0)
   const [expanded, setExpanded] = createSignal(false)
+  const [resolution, setResolution] = createSignal<ArtifactResolution>()
+  const [legacyMode, setLegacyMode] = createSignal(false)
+  const [subpath, setSubpath] = createSignal("")
+  const [kindFilter, setKindFilter] = createSignal("")
+  const [textFilter, setTextFilter] = createSignal("")
+  const [listing, setListing] = createSignal<ArtifactListPage>()
+  let more: AbortController | undefined
+  const [listingLoading, setListingLoading] = createSignal(false)
+  const [loadingMore, setLoadingMore] = createSignal(false)
+  const [selectedEntry, setSelectedEntry] = createSignal<ArtifactListEntry>()
   const [content, setContent] = createSignal<Content>()
-  const [error, setError] = createSignal<string>()
+  const [error, setError] = createSignal<ErrorState>()
   const [media, setMedia] = createSignal<string>()
   const [tabMedia, setTabMedia] = createSignal<string>()
   const [popup, setPopup] = createSignal<Window>()
@@ -38,17 +138,86 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
   const [opening, setOpening] = createSignal(false)
   const [source, setSource] = createSignal(false)
   const [zoom, setZoom] = createSignal(false)
-  const html = artifactType(path) === "text/html"
-  const reader = (resource?: string): ArtifactReader => (offset, length, signal) =>
-    remote.store.readArtifact({ ...identity, resource, offset, length }, signal)
-  const message = (reason: unknown) => setError(reason instanceof Error ? reason.message : "Artifact unavailable")
+
+  const isFolderRoot = createMemo(() => {
+    const resolved = resolution()
+    return resolved !== undefined && (resolved.kind === "directory" || resolved.kind === "bundle")
+  })
+  const viewingFolder = createMemo(() => isFolderRoot() && selectedEntry() === undefined)
+
+  const activeName = createMemo(() => {
+    const entry = selectedEntry()
+    if (entry) return entry.name
+    const resolved = resolution()
+    if (resolved) return resolved.displayName
+    return fallbackName
+  })
+
+  const activeMime = createMemo(() => {
+    const entry = selectedEntry()
+    if (entry) return entry.mime || artifactType(entry.path)
+    const resolved = resolution()
+    if (resolved) return resolved.mime || artifactType(resolved.resolvedPath)
+    return artifactType(normalizedPath)
+  })
+
+  const isHtml = createMemo(() => activeMime() === "text/html")
+
+  const makeReader = (entry?: ArtifactListEntry, resolved?: ArtifactResolution) =>
+    (resource?: string): ArtifactReader => (offset, length, signal, expectedRevision) => {
+      const targetPath = resolved?.resolvedPath ?? rawPath
+      const effectiveResource = entry
+        ? (resource ? joinRelativeResource(entry.path, resource) : entry.path)
+        : resource
+      const revision = resource ? expectedRevision : (expectedRevision ?? entry?.revision ?? resolved?.revision)
+      return remote.store.readArtifact({
+        deviceID: target.deviceID,
+        sessionID: target.sessionID,
+        path: targetPath,
+        artifactID: resolved?.artifactID,
+        resource: effectiveResource,
+        offset,
+        length,
+        expectedRevision: revision,
+      }, signal)
+    }
+
+  const [hovered, setHovered] = createSignal<ArtifactListEntry>()
+  const [thumbnail, setThumbnail] = createSignal<string>()
+  let folderTop = 0
+  createEffect(() => {
+    const entry = hovered()
+    const page = listing()
+    const resolved = resolution()
+    setThumbnail(undefined)
+    if (!entry || !resolved || !viewingFolder() || !page?.items.includes(entry)) return
+    const controller = new AbortController()
+    let url: string | undefined
+    void artifactThumbnail(entry, makeReader(entry, resolved)(), controller.signal).then(blob => {
+      if (!blob || controller.signal.aborted) return
+      url = URL.createObjectURL(blob)
+      setThumbnail(url)
+    }, () => undefined)
+    onCleanup(() => {
+      controller.abort()
+      if (url) URL.revokeObjectURL(url)
+    })
+  })
+
+  const activeReader = (resource?: string) => makeReader(selectedEntry(), resolution())(resource)
+
+  const failWith = (reason: unknown) => setError(classifyArtifactError(reason))
+
   const openNative = async () => {
     if (opening()) return
     setOpening(true)
-    await remote.store.openSessionHtml(identity).then(props.close, message)
+    const resolved = resolution()
+    const pathToOpen = resolved?.resolvedPath ?? rawPath
+    await remote.store.openSessionHtml({ deviceID: target.deviceID, sessionID: target.sessionID, path: pathToOpen }).then(props.close, failWith)
     setOpening(false)
     setConfirm(false)
   }
+
   let closeButton: HTMLButtonElement | undefined
   onMount(() => {
     closeButton?.focus({ preventScroll: true })
@@ -57,6 +226,8 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
       event.stopPropagation()
       if (confirm()) { setConfirm(false); return }
       if (media()) { setMedia(undefined); return }
+      if (selectedEntry()) { setSelectedEntry(undefined); return }
+      if (subpath()) { setSubpath(parentSubpath(subpath())); return }
       props.close()
     }
     window.addEventListener("keydown", escape, true)
@@ -65,19 +236,155 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
       if (target.opener instanceof HTMLElement && target.opener.isConnected) target.opener.focus({ preventScroll: true })
     })
   })
+
   const newTab = () => {
     const tab = window.open("about:blank", "_blank")
-    if (!tab) { setError("Your browser blocked the preview tab."); return }
+    if (!tab) { setError({ kind: "error", message: "Your browser blocked the preview tab." }); return }
     tab.opener = null
-    tab.document.title = filename
+    tab.document.title = activeName()
     for (const style of document.querySelectorAll('style,link[rel="stylesheet"]')) tab.document.head.append(style.cloneNode(true))
     popup()?.close()
     setTabMedia(undefined)
     setPopup(tab)
     tab.addEventListener("pagehide", () => setPopup(current => current === tab ? undefined : current), { once: true })
   }
+
   createEffect(() => {
     refresh()
+    const controller = new AbortController()
+    const signal = controller.signal
+    setResolution(undefined)
+    setLegacyMode(false)
+    setListing(undefined)
+    setSelectedEntry(undefined)
+    setContent(undefined)
+    setMedia(undefined)
+    setError(undefined)
+    setConfirm(false)
+    setSource(false)
+    setZoom(false)
+
+    void remote.store.resolveArtifact(identity, signal).then((resolved) => {
+      if (signal.aborted) return
+      setResolution(resolved)
+      if (resolved.status === "ready" && resolved.reportEntry && !subpath()) openReportEntry()
+      if (resolved.status === "missing" || resolved.status === "expired" || resolved.status === "generating") {
+        setError({ kind: resolved.status, message: statusMessage(resolved) })
+      }
+    }, (reason: unknown) => {
+      if (signal.aborted) return
+      if (isUnknownResolveError(reason) && !rawPath.endsWith("/") && !isTaskArtifactPath(rawPath)) {
+        setLegacyMode(true)
+        return
+      }
+      failWith(reason)
+    })
+
+    onCleanup(() => controller.abort())
+  })
+
+  createEffect(() => {
+    refresh()
+    const resolved = resolution()
+    if (!resolved || (resolved.kind !== "directory" && resolved.kind !== "bundle") || resolved.status !== "ready") return
+    const currentSubpath = subpath()
+    const currentKind = kindFilter()
+    const currentFilter = textFilter().trim()
+    const controller = new AbortController()
+    const signal = controller.signal
+    setListing(undefined)
+    setLoadingMore(false)
+    folderTop = 0
+    setHovered(undefined)
+    setListingLoading(true)
+    setError(undefined)
+
+    void remote.store.listArtifact({
+      deviceID: target.deviceID,
+      sessionID: target.sessionID,
+      artifactID: resolved.artifactID,
+      path: resolved.resolvedPath,
+      subpath: currentSubpath || undefined,
+      kind: currentKind || undefined,
+      filter: currentFilter || undefined,
+      limit: pageSize,
+    }, signal).then((page) => {
+      if (signal.aborted) return
+      setListingLoading(false)
+      setListing({
+        artifactID: page.artifactID,
+        items: page.items,
+        totalCount: page.totalCount,
+        nextCursor: page.nextCursor,
+        reportEntry: page.reportEntry ?? resolved.reportEntry,
+        revision: page.revision,
+        subpath: page.subpath,
+      })
+    }, (reason: unknown) => {
+      if (signal.aborted) return
+      setListingLoading(false)
+      failWith(reason)
+    })
+
+    onCleanup(() => {
+      controller.abort()
+      more?.abort()
+    })
+  })
+
+  const loadMore = () => {
+    const resolved = resolution()
+    const current = listing()
+    if (!resolved || !current?.nextCursor || loadingMore()) return
+    const controller = new AbortController()
+    more = controller
+    setLoadingMore(true)
+    void remote.store.listArtifact({
+      deviceID: target.deviceID,
+      sessionID: target.sessionID,
+      artifactID: resolved.artifactID,
+      path: resolved.resolvedPath,
+      subpath: subpath() || undefined,
+      kind: kindFilter() || undefined,
+      filter: textFilter().trim() || undefined,
+      cursor: current.nextCursor,
+      limit: pageSize,
+    }, controller.signal).then(page => {
+      if (!controller.signal.aborted && listing() === current) setListing(appendArtifactPage(current, page))
+    }).catch((reason: unknown) => {
+      if (!controller.signal.aborted) failWith(reason)
+    }).finally(() => {
+      if (!controller.signal.aborted) setLoadingMore(false)
+    })
+  }
+
+  const openReportEntry = () => {
+    const resolved = resolution()
+    const reportPath = listing()?.reportEntry ?? resolved?.reportEntry
+    if (!resolved || !reportPath) return
+    const reportName = reportPath.split("/").at(-1) ?? reportPath
+    setSelectedEntry({
+      path: reportPath,
+      name: reportName,
+      kind: "report",
+      mime: "text/html",
+      size: 0,
+      modifiedMs: resolved.modifiedMs,
+      revision: "",
+    })
+  }
+
+  createEffect(() => {
+    refresh()
+    const resolved = resolution()
+    const entry = selectedEntry()
+    const legacy = legacyMode()
+    const shouldLoadFile = legacy || (resolved !== undefined && resolved.status === "ready" && (entry !== undefined || (resolved.kind !== "directory" && resolved.kind !== "bundle")))
+    if (!shouldLoadFile) {
+      setContent(undefined)
+      return
+    }
+
     const controller = new AbortController()
     const signal = controller.signal
     const urls: string[] = []
@@ -93,71 +400,241 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
     setConfirm(false)
     setSource(false)
     setZoom(false)
-    const read = reader()
-    const mime = artifactType(path)
+
+    const read = makeReader(entry, resolved)()
+    const initialMime = entry ? (entry.mime || artifactType(entry.path)) : (resolved?.mime || artifactType(normalizedPath))
+    const initialName = entry ? entry.name : (resolved?.displayName ?? fallbackName)
+    const initialKind = entry ? entry.kind : (resolved?.kind ?? "file")
+    const pinnedRevision = entry?.revision ? entry.revision : (entry ? undefined : resolved?.revision)
+
     const load = async (): Promise<Content> => {
-      const size = (await read(0, 0, signal)).size
+      const head = await read(0, 0, signal, pinnedRevision)
+      const size = head.size
+      const revision = head.revision ?? pinnedRevision
+      const mime = head.mime ?? initialMime
       const isMedia = /^(audio|video)\//.test(mime)
+      const isArchive = mime === "application/zip" || initialKind === "trace"
       if (size > (isMedia ? 4 : 32) * chunkSize) {
-        const stream = await streamURL(range => artifactResponse(read, size, isMedia ? mime : "application/octet-stream", range, signal), signal)
-        return { mime, url: isMedia ? stream : undefined, download: stream + "?download" }
+        const stream = await streamURL(range => artifactResponse(read, size, isMedia ? mime : "application/octet-stream", range, signal, revision), signal)
+        return { mime, kind: initialKind, name: initialName, size, revision, url: isMedia ? stream : undefined, download: stream + "?download" }
       }
-      const data = await artifactBlob(read, mime, signal, size)
+      const data = await artifactBlob(read, mime, signal, size, revision)
       const download = url(data.slice(0, size, "application/octet-stream"))
-      if (mime === "image/svg+xml") return { mime, download, url: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(await data.text())}` }
-      if (mime.startsWith("text/")) return { mime, download, text: await data.text() }
-      return { mime, download, url: url(data) }
+      if (isArchive) return { mime, kind: initialKind, name: initialName, size, revision, download }
+      if (mime === "image/svg+xml") return { mime, kind: initialKind, name: initialName, size, revision, download, url: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(await data.text())}` }
+      if (isTextMime(mime)) return { mime, kind: initialKind, name: initialName, size, revision, download, text: await data.text() }
+      return { mime, kind: initialKind, name: initialName, size, revision, download, url: url(data) }
     }
-    void load().then(result => { if (!signal.aborted) setContent(result) }, reason => { if (!signal.aborted) message(reason) })
+
+    void load().then(result => { if (!signal.aborted) setContent(result) }, reason => { if (!signal.aborted) failWith(reason) })
+
     onCleanup(() => {
       controller.abort()
       for (const value of urls) URL.revokeObjectURL(value)
       popup()?.close()
     })
   })
-  const render = (item: Content, tab?: Window) => <Switch fallback={<p>File exceeds the preview limit. Download the original instead.</p>}>
+
+  const breadcrumbs = createMemo(() => {
+    const parts = subpath().split("/").filter(Boolean)
+    return parts.map((segment, index) => ({
+      label: segment,
+      path: parts.slice(0, index + 1).join("/"),
+    }))
+  })
+
+  const renderFile = (item: Content, tab?: Window) => <Switch fallback={
+    <div class="artifact-preview__fallback">
+      <p>{item.kind === "trace" || item.mime === "application/zip"
+        ? `Trace archive (${formatArtifactSize(item.size)}). Download the archive to inspect it locally.`
+        : item.size > 32 * chunkSize
+          ? `File exceeds the in-app preview limit (${formatArtifactSize(item.size)}). Download the original instead.`
+          : `No inline preview for ${item.mime} (${formatArtifactSize(item.size)}). Download the original instead.`}</p>
+      <a class="button" href={item.download} download={item.name}>Download original</a>
+    </div>
+  }>
     <Match when={item.text !== undefined && source()}><pre tabindex="0">{item.text}</pre></Match>
-    <Match when={html && item.text !== undefined}>
-      <ArtifactReport html={item.text!} filename={filename} reader={reader} play={tab ? setTabMedia : setMedia} fail={setError} close={tab ? () => tab.close() : props.close} />
+    <Match when={item.mime === "text/html" && item.text !== undefined}>
+      <ArtifactReport
+        html={item.text!}
+        filename={item.name}
+        reader={activeReader}
+        play={tab ? setTabMedia : setMedia}
+        fail={(msg) => setError({ kind: "error", message: msg })}
+        close={tab ? () => tab.close() : props.close}
+      />
     </Match>
     <Match when={item.mime === "text/markdown" && item.text !== undefined}><Markdown text={item.text!} /></Match>
-    <Match when={item.text !== undefined}><DataTable text={item.text!} separator={item.mime === "text/csv" ? "," : "\t"} /></Match>
-    <Match when={item.url && item.mime.startsWith("image/")}><button type="button" class="artifact-preview__image" data-cursor={zoom() ? "action" : "zoom-in"} aria-label="Zoom image" aria-pressed={zoom()} on:click={() => setZoom(!zoom())}><img src={item.url} alt={filename} onError={() => setError("Cannot display this image. Download the original instead.")} /></button></Match>
-    <Match when={item.url && item.mime === "application/pdf"}><iframe title={filename} src={item.url} /></Match>
-    <Match when={item.url}><Player src={item.url!} type={item.mime} fail={setError} /></Match>
+    <Match when={(item.mime === "text/csv" || item.mime === "text/tab-separated-values") && item.text !== undefined}>
+      <DataTable text={item.text!} separator={item.mime === "text/csv" ? "," : "\t"} />
+    </Match>
+    <Match when={item.text !== undefined}><pre tabindex="0">{item.text}</pre></Match>
+    <Match when={item.url && item.mime.startsWith("image/")}>
+      <button type="button" class="artifact-preview__image" data-cursor={zoom() ? "action" : "zoom-in"} aria-label="Zoom image" aria-pressed={zoom()} on:click={() => setZoom(!zoom())}>
+        <img src={item.url} alt={item.name} onError={() => setError({ kind: "unsupported", message: "Cannot display this image. Download the original instead." })} />
+      </button>
+    </Match>
+    <Match when={item.url && item.mime === "application/pdf"}><iframe title={item.name} src={item.url} /></Match>
+    <Match when={item.url && /^(audio|video)\//.test(item.mime)}><Player src={item.url!} type={item.mime} fail={(msg) => setError({ kind: "unsupported", message: msg })} /></Match>
   </Switch>
+
+  const renderFolder = () => <div class="artifact-preview__folder" data-artifact-folder="true"
+    ref={element => queueMicrotask(() => { if (element.isConnected) element.scrollTop = folderTop })}
+    onScroll={event => { folderTop = event.currentTarget.scrollTop }}>
+    <div class="artifact-preview__toolbar">
+      <nav class="artifact-preview__breadcrumbs" aria-label="Folder path">
+        <button type="button" class="button button--ghost" aria-current={subpath() === "" ? "location" : undefined} onClick={() => setSubpath("")}>
+          {resolution()?.displayName ?? fallbackName}
+        </button>
+        <For each={breadcrumbs()}>{(crumb, index) => <>
+          <span class="artifact-preview__crumb-sep" aria-hidden="true">/</span>
+          <button
+            type="button"
+            class="button button--ghost"
+            aria-current={index() === breadcrumbs().length - 1 ? "location" : undefined}
+            onClick={() => setSubpath(crumb.path)}
+          >
+            {crumb.label}
+          </button>
+        </>}</For>
+      </nav>
+      <Show when={listing()?.reportEntry ?? resolution()?.reportEntry}>
+        <button type="button" class="button" data-artifact-open-report="true" onClick={openReportEntry}>Open report</button>
+      </Show>
+    </div>
+    <div class="artifact-preview__filters">
+      <label class="artifact-preview__search">
+        <Icon name="search" />
+        <input
+          type="search"
+          aria-label="Filter artifacts"
+          placeholder="Filter files…"
+          value={textFilter()}
+          onInput={(event) => setTextFilter(event.currentTarget.value)}
+        />
+      </label>
+      <div class="artifact-preview__chips" role="group" aria-label="Filter by kind">
+        <For each={folderKinds}>{(chip) => (
+          <button
+            type="button"
+            class="button button--ghost artifact-preview__chip"
+            aria-pressed={kindFilter() === chip.value}
+            data-artifact-kind-filter={chip.value || "all"}
+            onClick={() => setKindFilter(chip.value)}
+          >
+            {chip.label}
+          </button>
+        )}</For>
+      </div>
+    </div>
+    <Show when={listingLoading() && !listing()}><p role="status">Loading folder…</p></Show>
+    <Show when={listing()}>{(page) => <>
+      <div class="artifact-preview__summary">
+        <span>Showing {page().items.length} of {page().totalCount} {page().totalCount === 1 ? "item" : "items"}</span>
+      </div>
+      <Show when={page().items.length > 0} fallback={<p class="artifact-preview__empty">No matching artifacts in this folder.</p>}>
+        <ul class="artifact-preview__list" role="list">
+          <For each={page().items}>{(entry) => (
+            <li>
+              <button
+                type="button"
+                class="artifact-preview__row"
+                data-artifact-entry={entry.path}
+                data-artifact-kind={entry.kind}
+                title={entry.name}
+                onPointerEnter={() => setHovered(entry)}
+                onFocus={() => setHovered(entry)}
+                onPointerLeave={() => setHovered(undefined)}
+                onBlur={() => setHovered(undefined)}
+                onClick={() => {
+                  if (entry.kind === "directory") {
+                    setSubpath(entry.path)
+                    return
+                  }
+                  setSelectedEntry(entry)
+                }}
+              >
+                <span class="artifact-preview__thumbnail">
+                  <Show when={hovered() === entry && thumbnail()} fallback={<Icon name={entry.kind === "directory" ? "folder" : "file"} />}>
+                    {url => <img src={url()} alt="" />}
+                  </Show>
+                </span>
+                <span class="artifact-preview__row-name">{entry.name}</span>
+                <span class="artifact-preview__row-kind">{entryKindLabel(entry.kind)}</span>
+                <span class="artifact-preview__row-size">{entry.kind === "directory" ? "" : formatArtifactSize(entry.size)}</span>
+              </button>
+            </li>
+          )}</For>
+        </ul>
+      </Show>
+      <Show when={page().nextCursor}>
+        <div class="artifact-preview__more">
+          <button type="button" class="button button--ghost" disabled={loadingMore()} onClick={loadMore}>
+            {loadingMore() ? "Loading more…" : `Load more (${page().totalCount - page().items.length} remaining)`}
+          </button>
+        </div>
+      </Show>
+    </>}</Show>
+  </div>
+
+  const metaSummary = createMemo(() => {
+    const entry = selectedEntry()
+    if (entry) return `${entryKindLabel(entry.kind)} · ${formatArtifactSize(content()?.size ?? entry.size)}`
+    const resolved = resolution()
+    if (!resolved) return undefined
+    if (resolved.kind === "directory" || resolved.kind === "bundle") {
+      const count = listing()?.totalCount ?? resolved.entryCount
+      return count !== undefined ? `${entryKindLabel(resolved.kind)} · ${count} ${count === 1 ? "item" : "items"}` : entryKindLabel(resolved.kind)
+    }
+    return `${entryKindLabel(resolved.kind)} · ${formatArtifactSize(resolved.size)}`
+  })
+
   return <Portal>
-    <section class="artifact-preview" data-expanded={expanded()} aria-label={`Preview ${filename}`}>
+    <section class="artifact-preview" data-expanded={expanded()} aria-label={`Preview ${activeName()}`}>
       <header>
-        <strong title={path}>{filename}</strong>
+        <Show when={selectedEntry() && isFolderRoot()}>
+          <button type="button" class="button button--ghost" aria-label="Back to folder" title="Browse files" onClick={() => setSelectedEntry(undefined)}><Icon name="arrow-left" /><Show when={selectedEntry()?.kind === "report"}>Browse files</Show></button>
+        </Show>
+        <div class="artifact-preview__title">
+          <strong title={resolution()?.resolvedPath ?? rawPath}>{activeName()}</strong>
+          <Show when={metaSummary()}>{(meta) => <span class="artifact-preview__meta">{meta()}</span>}</Show>
+        </div>
         <button type="button" class="button button--ghost button--icon" aria-label="Refresh preview" title="Refresh" onClick={() => setRefresh(v => v + 1)}><Icon name="refresh" /></button>
         <button type="button" class="button button--ghost button--icon" aria-label="Open preview in new tab" title="Open in new tab" disabled={!content()} onClick={newTab}><Icon name="external" /></button>
         <button type="button" class="button button--ghost button--icon" aria-label="Full window" title="Full window" aria-pressed={expanded()} onClick={() => setExpanded(!expanded())}><Icon name="maximize" /></button>
-        <Show when={content()}>{item => <a class="button button--ghost button--icon" aria-label="Download original" title="Download original" href={item().download} download={filename}><Icon name="download" /></a>}</Show>
+        <Show when={content()}>{item => <a class="button button--ghost button--icon" aria-label="Download original" title="Download original" href={item().download} download={item().name}><Icon name="download" /></a>}</Show>
         <button type="button" ref={closeButton} class="button button--ghost button--icon" aria-label="Close preview" title="Close" onClick={props.close}><Icon name="close" /></button>
       </header>
-      <Show when={error()}>{reason => <p role="alert">{reason()}</p>}</Show>
-      <Show when={error() && !content() && target.opener?.isConnected}>
-        <button type="button" class="button button--ghost" onClick={() => { props.close(); target.chooseLocal() }}>Choose file on this device</button>
-      </Show>
+      <Show when={error()}>{(issue) => (
+        <div class="artifact-preview__alert" role="alert" data-error-kind={issue().kind}>
+          <span>{issue().message}</span>
+          <Show when={issue().kind === "changed" || issue().kind === "generating" || issue().kind === "offline"}>
+            <button type="button" class="button button--ghost" onClick={() => setRefresh(v => v + 1)}>Refresh</button>
+          </Show>
+        </div>
+      )}</Show>
       <Show when={confirm()}><div class="artifact-preview__actions"><span>The Session machine may be a different device. Interactive content can access the network and local resources under the default application's permissions.</span>
         <button class="button" type="button" disabled={opening()} onClick={() => void openNative()}>Open on Session machine</button>
         <button class="button button--ghost" type="button" disabled={opening()} onClick={() => setConfirm(false)}>Cancel</button></div></Show>
       <div class="artifact-preview__body">
-        <Show when={content()} keyed fallback={!error() && <p role="status">Loading {filename}…</p>}>{item => render(item)}</Show>
-        <Show when={media()} keyed>{resource => <ReportMedia read={reader(resource)} resource={resource} close={() => setMedia(undefined)} />}</Show>
+        <Show when={viewingFolder()} fallback={
+          <Show when={content()} keyed fallback={!error() && <p role="status">Loading {activeName()}…</p>}>{item => renderFile(item)}</Show>
+        }>
+          {renderFolder()}
+        </Show>
+        <Show when={media()} keyed>{resource => <ReportMedia read={activeReader(resource)} resource={resource} close={() => setMedia(undefined)} />}</Show>
       </div>
-      <Show when={html || target.changed || content()?.text !== undefined}><div class="artifact-preview__actions">
-        <Show when={content()?.text !== undefined}><button type="button" class="button button--ghost" aria-pressed={source()} onClick={() => setSource(!source())}>{source() ? "Rendered" : "Source"}</button></Show>
+      <Show when={!viewingFolder() && (isHtml() || target.changed || (content()?.text !== undefined && (content()?.mime === "text/html" || content()?.mime === "text/markdown" || content()?.mime === "text/csv" || content()?.mime === "text/tab-separated-values")))}><div class="artifact-preview__actions">
+        <Show when={content()?.text !== undefined && (content()?.mime === "text/html" || content()?.mime === "text/markdown" || content()?.mime === "text/csv" || content()?.mime === "text/tab-separated-values")}><button type="button" class="button button--ghost" aria-pressed={source()} onClick={() => setSource(!source())}>{source() ? "Rendered" : "Source"}</button></Show>
         <Show when={target.changed}><button type="button" class="button button--ghost" onClick={() => { props.close(); window.dispatchEvent(new CustomEvent("ycoding:open-companion", { detail: "changes" })) }}>Changes</button></Show>
-        <Show when={html}><button type="button" class="button button--ghost" onClick={() => setConfirm(true)}>Open on Session machine…</button></Show>
+        <Show when={isHtml() && (!resolution() || resolution()!.actions.includes("open_native"))}><button type="button" class="button button--ghost" onClick={() => setConfirm(true)}>Open on Session machine…</button></Show>
       </div></Show>
     </section>
     <Show when={popup()} keyed>{tab => <Portal mount={tab.document.body}>
       <div class="artifact-preview" data-expanded="true">
         <div class="artifact-preview__body">
-          <Show when={content()} keyed>{item => render(item, tab)}</Show>
-          <Show when={tabMedia()} keyed>{resource => <ReportMedia read={reader(resource)} resource={resource} close={() => setTabMedia(undefined)} />}</Show>
+          <Show when={content()} keyed>{item => renderFile(item, tab)}</Show>
+          <Show when={tabMedia()} keyed>{resource => <ReportMedia read={activeReader(resource)} resource={resource} close={() => setTabMedia(undefined)} />}</Show>
         </div>
       </div>
     </Portal>}</Show>
@@ -177,7 +654,7 @@ function ReportMedia(props: { read: ArtifactReader; resource: string; close: () 
   const signal = controller.signal
   onMount(() => {
     void props.read(0, 0, signal).then(async result => {
-      const url = await streamURL(range => artifactResponse(props.read, result.size, type, range, signal), signal)
+      const url = await streamURL(range => artifactResponse(props.read, result.size, type, range, signal, result.revision), signal)
       if (!signal.aborted) setSrc(url)
     }).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : "Media unavailable"))
   })

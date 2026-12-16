@@ -40,6 +40,20 @@ pub struct Input {
 struct Entry {
     subscribers: Arc<Mutex<Subscribers>>,
     _watcher: Option<WatcherOwner>,
+    _lifecycle: crate::exec::lifecycle::ResourceGuard,
+}
+
+impl Entry {
+    fn new(subscribers: Arc<Mutex<Subscribers>>, watcher: Option<WatcherOwner>) -> Self {
+        Self {
+            subscribers,
+            _watcher: watcher,
+            _lifecycle: crate::exec::lifecycle::ResourceGuard::new(
+                crate::exec::lifecycle::ResourceClass::Watcher,
+                0,
+            ),
+        }
+    }
 }
 
 const QUEUE_CAPACITY: usize = 1024;
@@ -189,9 +203,17 @@ fn rescan() -> io::Error {
     io::Error::other("Watcher backend lost events; rescan and resubscribe")
 }
 
-struct WatcherOwner {
-    stop: mpsc::SyncSender<()>,
-    wake_stop: Option<async_channel::WeakReceiver<io::Result<notify::Event>>>,
+enum WatcherOwner {
+    Directory {
+        stop: mpsc::SyncSender<()>,
+        wake_stop: Option<async_channel::WeakReceiver<io::Result<notify::Event>>>,
+    },
+    File {
+        backend: Mutex<Option<Box<dyn Watcher + Send>>>,
+    },
+    Poll {
+        _handle: polling::PollHandle,
+    },
 }
 
 impl WatcherOwner {
@@ -207,16 +229,15 @@ impl WatcherOwner {
                 tracing::dispatcher::with_default(&dispatch, || work(stopping));
             },
         )?;
-        Ok(Self {
+        Ok(Self::Directory {
             stop,
             wake_stop: None,
         })
     }
 
     fn file(backend: Box<dyn Watcher + Send>) -> io::Result<Self> {
-        Self::spawn(move |stopping| {
-            let _ = stopping.recv();
-            drop(backend);
+        Ok(Self::File {
+            backend: Mutex::new(Some(backend)),
         })
     }
 }
@@ -354,10 +375,7 @@ fn native(input: &Input, stop: &mpsc::Receiver<()>) -> io::Result<Arc<Entry>> {
         }
         spawn_directory_watcher(input, subscribers.clone(), setup)?
     };
-    Ok(Arc::new(Entry {
-        subscribers,
-        _watcher: Some(watcher),
-    }))
+    Ok(Arc::new(Entry::new(subscribers, Some(watcher))))
 }
 
 struct DirectorySetup {
@@ -497,19 +515,36 @@ fn spawn_directory_watcher(
             break;
         }
     })?;
-    owner.wake_stop = Some(wake_stop);
+    if let WatcherOwner::Directory {
+        wake_stop: slot, ..
+    } = &mut owner
+    {
+        *slot = Some(wake_stop);
+    }
     Ok(owner)
 }
 
 impl Drop for WatcherOwner {
     fn drop(&mut self) {
-        let _ = self.stop.try_send(());
-        if let Some(events) = self
-            .wake_stop
-            .as_ref()
-            .and_then(|receiver| receiver.upgrade())
-        {
-            events.close();
+        match self {
+            Self::Directory { stop, wake_stop } => {
+                let _ = stop.try_send(());
+                if let Some(events) = wake_stop.as_ref().and_then(|receiver| receiver.upgrade()) {
+                    events.close();
+                }
+            }
+            Self::File { backend } => {
+                let backend = backend
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(backend) = backend
+                    && let Ok(handle) = crate::exec::try_spawn_blocking(move || drop(backend))
+                {
+                    handle.detach();
+                }
+            }
+            Self::Poll { .. } => {}
         }
     }
 }
@@ -782,6 +817,8 @@ impl InventoryOutcome {
     }
 }
 
+const MAX_INVENTORY_DEPTH: usize = 64;
+
 fn inventory(
     matcher: &mut IgnoreMatcher,
     root: &Path,
@@ -791,10 +828,36 @@ fn inventory(
     stop: Option<&std::sync::mpsc::Receiver<()>>,
     snapshot_at: Option<std::time::SystemTime>,
 ) -> io::Result<InventoryOutcome> {
+    inventory_depth(
+        matcher,
+        root,
+        directory,
+        known,
+        directories,
+        stop,
+        snapshot_at,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inventory_depth(
+    matcher: &mut IgnoreMatcher,
+    root: &Path,
+    directory: &Path,
+    known: &mut HashSet<PathBuf>,
+    directories: &mut Vec<PathBuf>,
+    stop: Option<&std::sync::mpsc::Receiver<()>>,
+    snapshot_at: Option<std::time::SystemTime>,
+    depth: usize,
+) -> io::Result<InventoryOutcome> {
     let mut outcome = InventoryOutcome {
         completed: true,
         ..InventoryOutcome::default()
     };
+    if depth >= MAX_INVENTORY_DEPTH {
+        return Ok(outcome);
+    }
     if stop.is_some_and(stop_requested) {
         outcome.completed = false;
         return Ok(outcome);
@@ -833,7 +896,16 @@ fn inventory(
             if snapshot_at.is_none() {
                 directories.push(path.clone());
             }
-            let child = inventory(matcher, root, &path, known, directories, stop, snapshot_at)?;
+            let child = inventory_depth(
+                matcher,
+                root,
+                &path,
+                known,
+                directories,
+                stop,
+                snapshot_at,
+                depth + 1,
+            )?;
             outcome.missing = outcome.missing.saturating_add(child.missing);
             outcome.denied = outcome.denied.saturating_add(child.denied);
             if !child.completed {
@@ -932,19 +1004,10 @@ impl LocationWatcher {
             }) {
                 None
             } else {
-                let ignores = fs::read_dir(&canonical)
-                    .map(|entries| {
-                        entries
-                            .filter_map(Result::ok)
-                            .filter(|entry| entry.file_name() != "HEAD")
-                            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 Some(watcher.subscribe(Input {
-                    path: canonical,
-                    kind: Kind::Directory,
-                    ignore: ignores,
+                    path: canonical.join("HEAD"),
+                    kind: Kind::File,
+                    ignore: Vec::new(),
                 })?)
             }
         } else {
@@ -1033,10 +1096,7 @@ mod tests {
         let subscribers = Arc::new(Mutex::new(Subscribers::default()));
         let setup = controlled_setup(input, inventory_pending, recursive, events);
         let directory = spawn_directory_watcher(input, subscribers.clone(), setup);
-        Arc::new(super::Entry {
-            subscribers,
-            _watcher: Some(directory.unwrap()),
-        })
+        Arc::new(super::Entry::new(subscribers, Some(directory.unwrap())))
     }
 
     fn controlled_setup(
@@ -1069,10 +1129,7 @@ mod tests {
         let subscribers = Arc::new(Mutex::new(Subscribers::default()));
         let subscription = service
             .subscribe_with(input.clone(), |_| {
-                Ok(Arc::new(super::Entry {
-                    subscribers: subscribers.clone(),
-                    _watcher: None,
-                }))
+                Ok(Arc::new(super::Entry::new(subscribers.clone(), None)))
             })
             .unwrap();
         (service, input, subscribers, subscription)
@@ -1533,10 +1590,7 @@ mod tests {
                 subscribers: subscribers.clone(),
                 target: input.path.clone(),
             };
-            let entry = Arc::new(super::Entry {
-                subscribers: subscribers.clone(),
-                _watcher: None,
-            });
+            let entry = Arc::new(super::Entry::new(subscribers.clone(), None));
             let service = Service::new(true);
             let mut subscription = service.subscribe_with(input, |_| Ok(entry)).unwrap();
             if fails {
@@ -1564,10 +1618,7 @@ mod tests {
             subscribers: subscribers.clone(),
             target: std::env::temp_dir(),
         };
-        drop(super::Entry {
-            subscribers: subscribers.clone(),
-            _watcher: None,
-        });
+        drop(super::Entry::new(subscribers.clone(), None));
         drop(callback);
         assert!(subscribers.lock().unwrap().failure.is_none());
     }

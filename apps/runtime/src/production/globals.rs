@@ -412,10 +412,15 @@ impl Globals {
                 let locations = locations.get().and_then(|locations| locations.upgrade());
                 Box::pin(async move {
                     let interrupt = !matches!(lifecycle, browser::service::Lifecycle::Archived);
+                    let deleted = matches!(lifecycle, browser::service::Lifecycle::Deleted);
                     if interrupt && let Some(execution) = execution::Execution::global() {
-                        let _ = execution.request_interrupt(&session);
+                        if deleted {
+                            execution.revoke_removed(&session);
+                        } else {
+                            let _ = execution.request_interrupt(&session);
+                        }
                     }
-                    let local = match locations.filter(|_| interrupt) {
+                    let local = match locations.as_ref().filter(|_| interrupt) {
                         Some(locations) => locations.release_controls(&session).await,
                         None => Ok(()),
                     };
@@ -434,6 +439,9 @@ impl Globals {
                         .map_err(|_| unavailable("computer Session release"));
                     if interrupt && let Some(execution) = execution::Execution::global() {
                         execution.await_idle(&session).await;
+                    }
+                    if deleted && let Some(locations) = locations {
+                        locations.retire_session(&session).await;
                     }
                     local.and(browser).and(computer)
                 })

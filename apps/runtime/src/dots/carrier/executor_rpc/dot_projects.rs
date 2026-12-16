@@ -1073,6 +1073,7 @@ async fn remove_session_local(
         .ok_or_else(|| invalid("sessionID must be valid UTF-8"))?;
     let request = v5::SessionRemoveRequest {
         params: v5::SessionRemoveRequestParams {
+            command_id: None,
             session_id: convert::text(sid),
         },
     };

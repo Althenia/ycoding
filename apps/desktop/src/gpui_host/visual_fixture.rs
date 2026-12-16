@@ -13,7 +13,9 @@ mod plugins;
 pub use plugins::plugins_recovery;
 
 mod evidence;
+mod media;
 pub use evidence::{evidence_journey, sent_context_journey};
+pub use media::media_journey;
 mod history;
 pub use history::history_journey;
 mod activity;

@@ -1,9 +1,13 @@
+use crate::exec::{
+    budgets::{BudgetHandle, BudgetRegistry, EventLane, OwnedEventLease},
+    governor::{Governor, PermitError, SliceTracker},
+};
 use std::{
     collections::{HashSet, VecDeque},
-    ops::Bound,
+    ops::{Bound, Deref},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -71,6 +75,20 @@ pub struct Overflow {
     pub capacity: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GapReason {
+    QueueCapacity,
+    QueueBytes,
+    ProcessBudget,
+    FeedLag,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GapReport {
+    pub watermark: u64,
+    pub reason: GapReason,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DurableResumeError {
     #[error("invalid durable cursor or page limit")]
@@ -90,7 +108,7 @@ pub struct DurableRecovery {
     pub sequence: i64,
     session: session::Id,
     client: Client,
-    first: Mutex<Vec<Buffered>>,
+    first: Mutex<Vec<SharedItem>>,
     reserved_through: i64,
 }
 
@@ -143,6 +161,7 @@ struct Shared {
     capacity: usize,
     max_ring_bytes: usize,
     max_subscriber_bytes: usize,
+    process_budget: Option<BudgetHandle>,
     wakes: wake::Pool,
     state: Mutex<State>,
     usage: Arc<UsagePublisher>,
@@ -158,6 +177,8 @@ struct UsagePublisher {
     capacity: usize,
     state: Mutex<UsageState>,
     wake: Condvar,
+    governor: Option<Arc<Governor>>,
+    rescan_slices: AtomicU64,
 }
 
 #[derive(Default)]
@@ -209,7 +230,27 @@ impl UsagePublisher {
             capacity,
             state: Mutex::new(UsageState::default()),
             wake: Condvar::new(),
+            governor: None,
+            rescan_slices: AtomicU64::new(0),
         })
+    }
+
+    #[cfg(test)]
+    fn with_governor(capacity: usize, governor: Arc<Governor>) -> Arc<Self> {
+        Arc::new(Self {
+            capacity,
+            state: Mutex::new(UsageState::default()),
+            wake: Condvar::new(),
+            governor: Some(governor),
+            rescan_slices: AtomicU64::new(0),
+        })
+    }
+
+    fn governor(&self) -> &Governor {
+        match self.governor.as_deref() {
+            Some(governor) => governor,
+            None => Governor::global(),
+        }
     }
 
     fn enqueue(self: &Arc<Self>, shared: &Arc<Shared>, id: session::Id) {
@@ -304,6 +345,7 @@ impl UsagePublisher {
 
     fn run(self: Arc<Self>, shared: Weak<Shared>) {
         let mut consecutive_errors = 0u32;
+        let mut starved_since = None;
         loop {
             let work = {
                 let mut state = lock(&self.state);
@@ -337,7 +379,7 @@ impl UsagePublisher {
             };
             let feed = Feed(strong);
             let processed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.process(&feed, work, &mut consecutive_errors)
+                self.process(&feed, work, &mut consecutive_errors, &mut starved_since)
             }));
             match processed {
                 Ok(true) => {}
@@ -362,40 +404,27 @@ impl UsagePublisher {
     }
 
     /// Publishes one unit of usage work. Returns `false` when the worker must exit.
-    fn process(&self, feed: &Feed, work: UsageWork, consecutive_errors: &mut u32) -> bool {
-        let service = crate::session::store::Service::new(feed.0.client.clone());
-        match work {
-            UsageWork::Session(id) => match service.get(&id) {
-                Ok(Some(session)) => {
-                    *consecutive_errors = 0;
-                    if feed
-                        .emit(
-                            Data::SessionUsageUpdated(Box::new(ephemeral::Usage {
-                                session_id: id,
-                                cost: session.cost,
-                                tokens: session.tokens,
-                            })),
-                            Some(session.location),
-                        )
-                        .is_err()
-                    {
-                        eprintln!("Session usage publication failed");
-                    }
+    fn process(
+        &self,
+        feed: &Feed,
+        work: UsageWork,
+        consecutive_errors: &mut u32,
+        starved_since: &mut Option<Instant>,
+    ) -> bool {
+        let waited = starved_since.map_or(Duration::ZERO, |since| since.elapsed());
+        let permit = match self.governor().acquire_optional_cpu_or_starved(waited) {
+            Ok(permit) => {
+                *starved_since = None;
+                permit
+            }
+            Err(PermitError::Exhausted | PermitError::ReentryBlocked) => {
+                starved_since.get_or_insert_with(Instant::now);
+                let mut state = lock(&self.state);
+                if state.stopped {
+                    return false;
                 }
-                Ok(None) => {
-                    *consecutive_errors = 0;
-                }
-                Err(ycoding_store::Error::Closed) => return false,
-                Err(_) => {
-                    let retries = {
-                        let mut state = lock(&self.state);
-                        if state.stopped {
-                            return false;
-                        }
-                        *consecutive_errors = consecutive_errors.saturating_add(1);
-                        state.dropped_retries = state.dropped_retries.saturating_add(1);
-                        state.retry_after =
-                            Some(Instant::now() + Self::retry_delay(*consecutive_errors));
+                match work {
+                    UsageWork::Session(id) => {
                         if !state.pending.contains(&id) {
                             if state.queue.len() < self.capacity {
                                 state.pending.insert(id.clone());
@@ -404,14 +433,80 @@ impl UsagePublisher {
                                 state.overflow_rescan = true;
                             }
                         }
-                        state.dropped_retries
-                    };
-                    tracing::warn!(retries, "Session usage projection unavailable; retrying");
+                    }
+                    UsageWork::Rescan => {
+                        if state.rescan_after.is_none() {
+                            state.overflow_rescan = true;
+                        }
+                    }
                 }
-            },
+                state.retry_after = Some(Instant::now() + Duration::from_millis(10));
+                return true;
+            }
+        };
+        let base_batch = self.governor().current().batch;
+        let batch = if permit.is_starvation_fallback() {
+            base_batch.starvation_slice()
+        } else {
+            base_batch
+        };
+        let service = crate::session::store::Service::new(feed.0.client.clone());
+        match work {
+            UsageWork::Session(id) => {
+                let outcome = service.get(&id);
+                drop(permit);
+                match outcome {
+                    Ok(Some(session)) => {
+                        *consecutive_errors = 0;
+                        if feed
+                            .emit(
+                                Data::SessionUsageUpdated(Box::new(ephemeral::Usage {
+                                    session_id: id,
+                                    cost: session.cost,
+                                    tokens: session.tokens,
+                                })),
+                                Some(session.location),
+                            )
+                            .is_err()
+                        {
+                            eprintln!("Session usage publication failed");
+                        }
+                    }
+                    Ok(None) => {
+                        *consecutive_errors = 0;
+                    }
+                    Err(ycoding_store::Error::Closed) => return false,
+                    Err(_) => {
+                        let retries = {
+                            let mut state = lock(&self.state);
+                            if state.stopped {
+                                return false;
+                            }
+                            *consecutive_errors = consecutive_errors.saturating_add(1);
+                            state.dropped_retries = state.dropped_retries.saturating_add(1);
+                            state.retry_after =
+                                Some(Instant::now() + Self::retry_delay(*consecutive_errors));
+                            if !state.pending.contains(&id) {
+                                if state.queue.len() < self.capacity {
+                                    state.pending.insert(id.clone());
+                                    state.queue.push_front(id);
+                                } else {
+                                    state.overflow_rescan = true;
+                                }
+                            }
+                            state.dropped_retries
+                        };
+                        tracing::warn!(retries, "Session usage projection unavailable; retrying");
+                    }
+                }
+            }
             UsageWork::Rescan => {
-                let mut after = lock(&self.state).rescan_after.take();
+                let after = lock(&self.state).rescan_after.take();
                 let mut rescan_failed = false;
+                let mut emitted = Vec::new();
+                let page_limit = batch.cleanup_candidates.clamp(1, USAGE_RESCAN_PAGE);
+                let mut slice =
+                    SliceTracker::new(page_limit, batch.max_bytes, batch.max_slice, Instant::now());
                 'page: {
                     if lock(&self.state).stopped {
                         return false;
@@ -420,7 +515,7 @@ impl UsagePublisher {
                         snapshot.scan::<tables::SessionTable>(
                             after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                             Bound::Unbounded,
-                            USAGE_RESCAN_PAGE,
+                            page_limit,
                         )
                     }) {
                         Ok(rows) => rows,
@@ -431,33 +526,31 @@ impl UsagePublisher {
                         }
                     };
                     let count = rows.len();
-                    let Some(last) = rows.last() else {
+                    if count == 0 {
                         break 'page;
-                    };
-                    after = Some(tuple_key(&[KeyPart::String(&last.id)]));
+                    }
+                    let mut last_key = None;
+                    let mut has_more = false;
                     for row in rows {
                         if lock(&self.state).stopped {
                             return false;
                         }
+                        let row_bytes = std::mem::size_of_val(&row)
+                            .saturating_add(row.id.heap_bytes())
+                            .saturating_add(256);
+                        if !slice.can_admit(row_bytes, Instant::now()) {
+                            has_more = true;
+                            break;
+                        }
+                        last_key = Some(tuple_key(&[KeyPart::String(&row.id)]));
+                        slice.record(row_bytes);
                         let Ok(id) = session::Id::new(row.id) else {
                             continue;
                         };
                         match service.get(&id) {
                             Ok(Some(session)) => {
                                 *consecutive_errors = 0;
-                                if feed
-                                    .emit(
-                                        Data::SessionUsageUpdated(Box::new(ephemeral::Usage {
-                                            session_id: id,
-                                            cost: session.cost,
-                                            tokens: session.tokens,
-                                        })),
-                                        Some(session.location),
-                                    )
-                                    .is_err()
-                                {
-                                    eprintln!("Session usage publication failed");
-                                }
+                                emitted.push((id, session.cost, session.tokens, session.location));
                             }
                             Ok(None) => {
                                 *consecutive_errors = 0;
@@ -469,8 +562,25 @@ impl UsagePublisher {
                             }
                         }
                     }
-                    if !rescan_failed && count == USAGE_RESCAN_PAGE {
-                        lock(&self.state).rescan_after = after;
+                    if !rescan_failed && (has_more || count == page_limit) {
+                        lock(&self.state).rescan_after = last_key;
+                    }
+                }
+                self.rescan_slices.fetch_add(1, Ordering::Relaxed);
+                drop(permit);
+                for (id, cost, tokens, location) in emitted {
+                    if feed
+                        .emit(
+                            Data::SessionUsageUpdated(Box::new(ephemeral::Usage {
+                                session_id: id,
+                                cost,
+                                tokens,
+                            })),
+                            Some(location),
+                        )
+                        .is_err()
+                    {
+                        eprintln!("Session usage publication failed");
                     }
                 }
                 if rescan_failed {
@@ -499,13 +609,100 @@ impl UsagePublisher {
 mod budget;
 use budget::{Budget, Buffered, Resident};
 
+struct EntryItem {
+    resident: Buffered,
+    lane: EventLane,
+    replaceable: bool,
+    process_lease: Option<OwnedEventLease>,
+    process_required: bool,
+}
+
+type SharedItem = Arc<EntryItem>;
+
+impl EntryItem {
+    fn new(
+        resident: Buffered,
+        lane: EventLane,
+        replaceable: bool,
+        process_lease: Option<OwnedEventLease>,
+        process_required: bool,
+    ) -> SharedItem {
+        Arc::new(Self {
+            resident,
+            lane,
+            replaceable,
+            process_lease,
+            process_required,
+        })
+    }
+
+    #[cfg(test)]
+    fn from_buffered(resident: Buffered) -> SharedItem {
+        let lane = classify_lane(&resident);
+        let replaceable = resident.streaming || lane.budget().replaceable;
+        Self::new(resident, lane, replaceable, None, false)
+    }
+
+    fn admitted(&self) -> bool {
+        self.resident.admitted() && (!self.process_required || self.process_lease.is_some())
+    }
+
+    fn bytes(&self) -> usize {
+        self.resident.bytes
+    }
+
+    fn streaming(&self) -> bool {
+        self.resident.streaming
+    }
+
+    fn published(&self) -> Instant {
+        self.resident.published
+    }
+
+    fn item(&self) -> &Arc<Item> {
+        &self.resident.item
+    }
+}
+
+impl Deref for EntryItem {
+    type Target = Item;
+    fn deref(&self) -> &Item {
+        &self.resident
+    }
+}
+
 struct State {
     latest: u64,
     budget: Arc<Mutex<Budget>>,
-    ring: VecDeque<Buffered>,
+    ring: VecDeque<SharedItem>,
     ring_bytes: usize,
     entries: routing::Registry,
     next_entry: u64,
+}
+
+impl State {
+    fn evict_ring_for_lane(&mut self, lane: EventLane) -> bool {
+        if let Some(pos) = self.ring.iter().position(|entry| entry.replaceable)
+            && let Some(evicted) = self.ring.remove(pos)
+        {
+            self.ring_bytes = self.ring_bytes.saturating_sub(evicted.bytes());
+            drop(evicted);
+            return true;
+        }
+        if let Some(pos) = self.ring.iter().position(|entry| entry.lane == lane)
+            && let Some(evicted) = self.ring.remove(pos)
+        {
+            self.ring_bytes = self.ring_bytes.saturating_sub(evicted.bytes());
+            drop(evicted);
+            return true;
+        }
+        if let Some(evicted) = self.ring.pop_front() {
+            self.ring_bytes = self.ring_bytes.saturating_sub(evicted.bytes());
+            drop(evicted);
+            return true;
+        }
+        false
+    }
 }
 
 struct Queue {
@@ -521,20 +718,26 @@ struct Queue {
 #[derive(Default)]
 struct Backlog {
     expected: u64,
-    pending: std::collections::BTreeMap<u64, Buffered>,
+    pending: std::collections::BTreeMap<u64, SharedItem>,
     pending_bytes: usize,
     skipped: std::collections::BTreeMap<u64, u64>,
-    items: VecDeque<Buffered>,
+    items: VecDeque<SharedItem>,
     streaming_count: usize,
+    replaceable_count: usize,
     queued_bytes: usize,
     overflowed: bool,
+    gap: Option<GapReport>,
     wake_position: Option<u64>,
 }
 
 impl Backlog {
-    fn overflow(&mut self, position: u64) {
+    fn overflow(&mut self, position: u64, reason: GapReason) {
         *self = Self {
             overflowed: true,
+            gap: Some(GapReport {
+                watermark: position,
+                reason,
+            }),
             wake_position: Some(position),
             ..Self::default()
         };
@@ -552,19 +755,24 @@ impl Backlog {
         self.skipped.len() <= SUBSCRIBER_CAPACITY
     }
 
+    #[cfg(test)]
     fn deliver(&mut self, queue: &Queue, ticket: u64, item: &Buffered) -> Option<u64> {
+        self.deliver_shared(queue, ticket, &EntryItem::from_buffered(item.clone()))
+    }
+
+    fn deliver_shared(&mut self, queue: &Queue, ticket: u64, item: &SharedItem) -> Option<u64> {
         if self.overflowed {
             return None;
         }
         if ticket != self.expected {
-            if !self.make_room(queue, item) {
-                if !queue.strict && item.streaming && self.skip(ticket) {
+            if let Err(reason) = self.make_room(queue, item) {
+                if !queue.strict && item.replaceable && self.skip(ticket) {
                     return None;
                 }
-                self.overflow(item.position);
+                self.overflow(item.position, reason);
                 return self.wake_position;
             }
-            self.pending_bytes += item.bytes;
+            self.pending_bytes += item.bytes();
             self.pending.insert(ticket, item.clone());
             return None;
         }
@@ -572,70 +780,92 @@ impl Backlog {
         let mut next = Some(item.clone());
         while let Some(item) = next {
             self.expected += 1;
-            if self.make_room(queue, &item) {
-                if self.wake_position.is_none() {
-                    self.wake_position = Some(item.position);
-                    wake = self.wake_position;
+            match self.make_room(queue, &item) {
+                Ok(()) => {
+                    if self.wake_position.is_none() {
+                        self.wake_position = Some(item.position);
+                        wake = self.wake_position;
+                    }
+                    self.streaming_count += usize::from(item.streaming());
+                    self.replaceable_count += usize::from(item.replaceable);
+                    self.queued_bytes += item.bytes();
+                    self.items.push_back(item);
                 }
-                self.streaming_count += usize::from(item.streaming);
-                self.queued_bytes += item.bytes;
-                self.items.push_back(item);
-            } else if queue.strict || !item.streaming {
-                self.overflow(item.position);
-                return self.wake_position;
+                Err(reason) if queue.strict || !item.replaceable => {
+                    self.overflow(item.position, reason);
+                    return self.wake_position;
+                }
+                Err(_) => {}
             }
             if let Some(end) = self.skipped.remove(&self.expected) {
                 self.expected = end;
             }
             next = self.pending.remove(&self.expected);
             if let Some(queued) = &next {
-                self.pending_bytes -= queued.bytes;
+                self.pending_bytes -= queued.bytes();
             }
         }
         wake
     }
 
-    fn make_room(&mut self, queue: &Queue, item: &Buffered) -> bool {
-        if !item.admitted() || item.bytes > queue.max_bytes || queue.capacity == 0 {
-            return false;
+    fn make_room(&mut self, queue: &Queue, item: &SharedItem) -> Result<(), GapReason> {
+        if !item.admitted() {
+            return Err(GapReason::ProcessBudget);
         }
-        let available = queue.max_bytes - item.bytes;
+        if queue.capacity == 0 {
+            return Err(GapReason::QueueCapacity);
+        }
+        if item.bytes() > queue.max_bytes {
+            return Err(GapReason::QueueBytes);
+        }
+        let available = queue.max_bytes - item.bytes();
         let fits = |state: &Self| {
             state.items.len() + state.pending.len() < queue.capacity
                 && state.queued_bytes + state.pending_bytes <= available
         };
         if fits(self) {
-            return true;
+            return Ok(());
         }
-        if queue.strict || item.streaming {
-            return false;
+        let reason = |state: &Self| {
+            if state.queued_bytes + state.pending_bytes > available {
+                GapReason::QueueBytes
+            } else {
+                GapReason::QueueCapacity
+            }
+        };
+        if queue.strict || item.replaceable {
+            return Err(reason(self));
         }
-        if self.streaming_count > 0 {
+        if self.replaceable_count > 0 {
             let mut count = self.items.len() + self.pending.len();
             self.items.retain(|queued| {
-                if queued.streaming
+                if queued.replaceable
                     && (count >= queue.capacity
                         || self.queued_bytes + self.pending_bytes > available)
                 {
                     count -= 1;
-                    self.streaming_count -= 1;
-                    self.queued_bytes -= queued.bytes;
+                    self.streaming_count = self
+                        .streaming_count
+                        .saturating_sub(usize::from(queued.streaming()));
+                    self.replaceable_count = self.replaceable_count.saturating_sub(1);
+                    self.queued_bytes = self.queued_bytes.saturating_sub(queued.bytes());
                     return false;
                 }
                 true
             });
         }
         while !fits(self) {
-            let Some((&ticket, item)) = self.pending.iter().find(|(_, item)| item.streaming) else {
-                return false;
+            let Some((&ticket, item)) = self.pending.iter().find(|(_, item)| item.replaceable)
+            else {
+                return Err(reason(self));
             };
-            self.pending_bytes -= item.bytes;
+            self.pending_bytes = self.pending_bytes.saturating_sub(item.bytes());
             self.pending.remove(&ticket);
             if !self.skip(ticket) {
-                return false;
+                return Err(reason(self));
             }
         }
-        true
+        Ok(())
     }
 }
 
@@ -655,7 +885,15 @@ impl Feed {
         if let Some(shared) = feeds.get(&key).and_then(Weak::upgrade) {
             return Self(shared);
         }
-        let feed = Self::attach_with(client, RETAINED_ITEMS, SUBSCRIBER_CAPACITY);
+        let feed = Self::attach_internal(
+            client,
+            RETAINED_ITEMS,
+            SUBSCRIBER_CAPACITY,
+            MAX_RING_BYTES,
+            MAX_SUBSCRIBER_BYTES,
+            Some(BudgetHandle::Global),
+            UsagePublisher::new(),
+        );
         feeds.insert(key, Arc::downgrade(&feed.0));
         feed
     }
@@ -667,6 +905,24 @@ impl Feed {
             capacity,
             MAX_RING_BYTES,
             MAX_SUBSCRIBER_BYTES,
+            None,
+            UsagePublisher::new(),
+        )
+    }
+
+    pub fn attach_with_budget(
+        client: &Client,
+        retained: usize,
+        capacity: usize,
+        registry: Arc<BudgetRegistry>,
+    ) -> Self {
+        Self::attach_internal(
+            client,
+            retained,
+            capacity,
+            MAX_RING_BYTES,
+            MAX_SUBSCRIBER_BYTES,
+            Some(BudgetHandle::Shared(registry)),
             UsagePublisher::new(),
         )
     }
@@ -677,6 +933,7 @@ impl Feed {
         capacity: usize,
         max_ring_bytes: usize,
         max_subscriber_bytes: usize,
+        process_budget: Option<BudgetHandle>,
         usage: Arc<UsagePublisher>,
     ) -> Self {
         let feed = Self(Arc::new(Shared {
@@ -686,6 +943,7 @@ impl Feed {
             capacity,
             max_ring_bytes,
             max_subscriber_bytes,
+            process_budget,
             wakes: wake::Pool::new(),
             state: Mutex::new(State {
                 latest: 0,
@@ -766,7 +1024,7 @@ impl Feed {
             queue.active.store(false, Ordering::Release);
             {
                 let mut backlog = lock(&queue.state);
-                backlog.overflow(position);
+                backlog.overflow(position, GapReason::FeedLag);
             }
             operations::record(Metric::EventSubscriberOverflow, 1, Outcome::Busy);
             self.0.wakes.schedule(id, &queue, position);
@@ -922,11 +1180,27 @@ impl Feed {
                 let Some(rest) = remaining.checked_sub(bytes) else {
                     break;
                 };
+                let lane = classify_lane(&item);
+                let replaceable = lane.budget().replaceable;
+                let process_lease = match &self.0.process_budget {
+                    Some(handle) => match handle.admit_event(lane, 1, bytes as u64, bytes as u64) {
+                        Ok(lease) => Some(lease),
+                        Err(_) => break,
+                    },
+                    None => None,
+                };
                 let buffered = Resident::new(item, bytes, false, &budget);
-                if !buffered.admitted() {
+                let shared = EntryItem::new(
+                    buffered,
+                    lane,
+                    replaceable,
+                    process_lease,
+                    self.0.process_budget.is_some(),
+                );
+                if !shared.admitted() {
                     break;
                 }
-                first.push(buffered);
+                first.push(shared);
                 remaining = rest;
             }
         }
@@ -1083,8 +1357,9 @@ impl Feed {
                     && matches(&scope, item)
                     && matches_types(types.as_deref(), item)
             });
-            let bytes: usize = prefix.iter().map(|item| item.bytes).sum();
-            let streaming = prefix.iter().filter(|item| item.streaming).count();
+            let bytes: usize = prefix.iter().map(|item| item.bytes()).sum();
+            let streaming = prefix.iter().filter(|item| item.streaming()).count();
+            let replaceable = prefix.iter().filter(|item| item.replaceable).count();
             let mut backlog = lock(&queue.state);
             if backlog.overflowed
                 || prefix.len() + backlog.items.len() + backlog.pending.len() > capacity
@@ -1095,6 +1370,7 @@ impl Feed {
             prefix.append(&mut backlog.items);
             backlog.items = prefix;
             backlog.streaming_count += streaming;
+            backlog.replaceable_count += replaceable;
             backlog.queued_bytes += bytes;
         }
         Ok((subscriber, latest))
@@ -1115,6 +1391,8 @@ impl Feed {
             };
             let item_bytes = estimate_item_bytes(&event);
             let item_is_streaming = streaming(&event);
+            let lane = classify_lane(&event);
+            let replaceable = item_is_streaming || lane.budget().replaceable;
             let (item, queues) = {
                 let mut state = lock(&self.0.state);
                 state.latest += 1;
@@ -1125,12 +1403,35 @@ impl Feed {
                     let Some(evicted) = state.ring.pop_front() else {
                         break;
                     };
-                    state.ring_bytes -= evicted.bytes;
+                    state.ring_bytes -= evicted.bytes();
                 }
-                let item = Resident::new(event, item_bytes, item_is_streaming, &state.budget);
+                let process_lease = if let Some(handle) = &self.0.process_budget {
+                    loop {
+                        match handle.admit_event(lane, 1, item_bytes as u64, item_bytes as u64) {
+                            Ok(lease) => break Some(lease),
+                            Err(_) => {
+                                if !state.evict_ring_for_lane(lane) {
+                                    break None;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    None
+                };
+                let resident = Resident::new(event, item_bytes, item_is_streaming, &state.budget);
+                let item = EntryItem::new(
+                    resident,
+                    lane,
+                    replaceable,
+                    process_lease,
+                    self.0.process_budget.is_some(),
+                );
                 if !item.admitted() {
-                    state.ring.clear();
-                    state.ring_bytes = 0;
+                    if !replaceable {
+                        state.ring.clear();
+                        state.ring_bytes = 0;
+                    }
                 } else if self.0.retained > 0 && item_bytes <= self.0.max_ring_bytes {
                     state.ring.push_back(item.clone());
                     state.ring_bytes += item_bytes;
@@ -1157,7 +1458,7 @@ impl Feed {
                 }
                 let (wake, overflowed) = {
                     let mut backlog = lock(&queue.state);
-                    let wake = backlog.deliver(&queue, ticket, &item);
+                    let wake = backlog.deliver_shared(&queue, ticket, &item);
                     (wake, backlog.overflowed)
                 };
                 if let Some(position) = wake {
@@ -1254,6 +1555,10 @@ impl DurableRecovery {
 }
 
 impl Subscriber {
+    pub fn gap(&self) -> Option<GapReport> {
+        lock(&self.queue.state).gap
+    }
+
     pub fn next(&self) -> Result<Option<Arc<Item>>, Overflow> {
         let mut backlog = lock(&self.queue.state);
         if backlog.overflowed {
@@ -1263,10 +1568,13 @@ impl Subscriber {
         }
         let item = backlog.items.pop_front();
         if let Some(ref item) = item {
-            if item.streaming {
+            if item.streaming() {
                 backlog.streaming_count = backlog.streaming_count.saturating_sub(1);
             }
-            backlog.queued_bytes = backlog.queued_bytes.saturating_sub(item.bytes);
+            if item.replaceable {
+                backlog.replaceable_count = backlog.replaceable_count.saturating_sub(1);
+            }
+            backlog.queued_bytes = backlog.queued_bytes.saturating_sub(item.bytes());
         }
         if backlog.items.is_empty() {
             backlog.wake_position = None;
@@ -1279,11 +1587,11 @@ impl Subscriber {
             operations::record(Metric::EventSubscriberDepth, depth as u64, Outcome::Ok);
             operations::record(
                 Metric::EventSubscriberLagMicros,
-                item.published.elapsed().as_micros() as u64,
+                item.published().elapsed().as_micros() as u64,
                 Outcome::Ok,
             );
         }
-        Ok(item.map(|buffered| buffered.item.clone()))
+        Ok(item.map(|buffered| buffered.item().clone()))
     }
 }
 
@@ -1310,6 +1618,77 @@ fn streaming(item: &Item) -> bool {
                     | Data::SessionCompactionDelta(_)
             )
     )
+}
+
+fn classify_lane(item: &Item) -> EventLane {
+    match &item.payload {
+        Payload::Durable(event) => match event.type_.as_str() {
+            Some(kind)
+                if kind.starts_with("session.deleted.")
+                    || kind.starts_with("session.aborted.")
+                    || kind.starts_with("session.stopped.")
+                    || kind.starts_with("session.interrupted.")
+                    || kind.starts_with("session.removed.")
+                    || kind.starts_with("permission.")
+                    || kind.starts_with("guardrail.")
+                    || kind.starts_with("question.")
+                    || kind.starts_with("form.") =>
+            {
+                EventLane::Controls
+            }
+            Some(kind)
+                if kind.starts_with("session.input.admitted.")
+                    || kind.starts_with("session.prompt.") =>
+            {
+                EventLane::PromptAndWriteIntents
+            }
+            _ => EventLane::ReliableDelivery,
+        },
+        Payload::Ephemeral(event) => match event.data {
+            Data::SessionTextDelta(_)
+            | Data::SessionReasoningDelta(_)
+            | Data::SessionToolInputDelta(_)
+            | Data::SessionToolProgress(_)
+            | Data::SessionCompactionDelta(_) => EventLane::LiveDeltas,
+            Data::PermissionAsked(_)
+            | Data::PermissionReplied(_)
+            | Data::PermissionCancelled(_)
+            | Data::PermissionDeferred(_)
+            | Data::GuardrailAsked(_)
+            | Data::GuardrailCancelled(_)
+            | Data::GuardrailReplied(_)
+            | Data::GuardrailDecided(_)
+            | Data::GuardrailDeferred(_)
+            | Data::QuestionAsked(_)
+            | Data::QuestionReplied(_)
+            | Data::QuestionRejected(_)
+            | Data::QuestionTimedOut(_)
+            | Data::QuestionDeferred(_)
+            | Data::FormCreated(_)
+            | Data::FormReplied(_)
+            | Data::FormCancelled(_)
+            | Data::FormTimedOut(_)
+            | Data::FormDeferred(_)
+            | Data::FormAssessed(_)
+            | Data::CoordinationRequestEscalated(_)
+            | Data::CoordinationUpdated(_)
+            | Data::TuiCommandExecute(_)
+            | Data::TuiSessionSelect(_) => EventLane::Controls,
+            Data::TuiPromptAppend(_) => EventLane::PromptAndWriteIntents,
+            Data::SessionUsageUpdated(_)
+            | Data::SessionPredictionUpdated(_)
+            | Data::SessionDiagnosticsUpdated(_)
+            | Data::ProviderQuotaPace(_) => EventLane::AnalyticsHints,
+            Data::FilesystemChanged(_)
+            | Data::VcsBranchUpdated(_)
+            | Data::McpStatusChanged(_)
+            | Data::McpResourcesChanged(_) => EventLane::ProjectionHints,
+            Data::InstallationUpdated(_) | Data::InstallationUpdateAvailable(_) => {
+                EventLane::Maintenance
+            }
+            _ => EventLane::ReliableDelivery,
+        },
+    }
 }
 
 mod weight;
@@ -1435,6 +1814,7 @@ mod tests {
             SUBSCRIBER_CAPACITY,
             MAX_RING_BYTES,
             MAX_SUBSCRIBER_BYTES,
+            None,
             UsagePublisher::with_capacity(2),
         );
         let subscriber = feed
@@ -1557,7 +1937,15 @@ mod tests {
     #[test]
     fn rejected_subscription_leaves_no_worker_behind() {
         let store = disposable_store();
-        let feed = Feed::attach_internal(&store.client(), 10, 10, 512, 512, UsagePublisher::new());
+        let feed = Feed::attach_internal(
+            &store.client(),
+            10,
+            10,
+            512,
+            512,
+            None,
+            UsagePublisher::new(),
+        );
         assert!(matches!(
             feed.subscribe(Scope::Global, Some(20), || {}),
             Err(ResumeError::Ahead { .. })
@@ -1571,7 +1959,15 @@ mod tests {
     #[test]
     fn one_oversized_event_cannot_bypass_the_ring_or_subscriber_budget() {
         let store = disposable_store();
-        let feed = Feed::attach_internal(&store.client(), 10, 10, 512, 512, UsagePublisher::new());
+        let feed = Feed::attach_internal(
+            &store.client(),
+            10,
+            10,
+            512,
+            512,
+            None,
+            UsagePublisher::new(),
+        );
         let strict = feed
             .subscribe_durable_only(Scope::Global, None, || {})
             .unwrap();
@@ -1615,6 +2011,7 @@ mod tests {
             100,
             2_048,
             2_048,
+            None,
             UsagePublisher::new(),
         );
         let ses = session::Id::new("ses_bytes").unwrap();
@@ -1694,6 +2091,277 @@ mod tests {
             }
         }
         assert!(saw_durable);
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn feed_attach_charges_process_wide_budget_registry_once() {
+        use crate::exec::budgets::{BudgetRegistry, EventLane};
+
+        let store = disposable_store();
+        let feed = Feed::attach(&store.client());
+        let before = BudgetRegistry::global()
+            .lane_usage(EventLane::ReliableDelivery)
+            .physical_bytes;
+        let sub_a = feed.subscribe(Scope::Global, None, || {}).unwrap();
+        let sub_b = feed.subscribe(Scope::Global, None, || {}).unwrap();
+        let mut id = String::with_capacity(64 * 1024);
+        id.push_str("evt_global_budget");
+        feed.publish(Ephemeral {
+            id: id.into(),
+            created: 1,
+            session: None,
+            location: None,
+            metadata: None,
+            data: Data::ConfigUpdated(Box::new(ycoding_schema::config::Empty)),
+        });
+        let after = BudgetRegistry::global()
+            .lane_usage(EventLane::ReliableDelivery)
+            .physical_bytes;
+        assert!(
+            after >= before + 64 * 1024,
+            "Feed::attach must charge process-wide BudgetRegistry (before={before}, after={after})"
+        );
+        let item_a = sub_a.next().unwrap().unwrap();
+        let item_b = sub_b.next().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&item_a, &item_b));
+        drop(item_a);
+        drop(item_b);
+        drop(sub_a);
+        drop(sub_b);
+        drop(feed);
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn process_wide_budget_charges_shared_once_protects_controls_and_reports_typed_gap() {
+        use ycoding_schema::DomainDecode;
+
+        let registry = Arc::new(BudgetRegistry::new());
+        let store_a = disposable_store();
+        let store_b = disposable_store();
+        let feed_a = Feed::attach_with_budget(&store_a.client(), 64, 64, Arc::clone(&registry));
+        let feed_b = Feed::attach_with_budget(&store_b.client(), 64, 64, Arc::clone(&registry));
+        let ses = session::Id::new("ses_ctrl").unwrap();
+        let msg = session_message::Id::new("msg_ctrl").unwrap();
+
+        let sub_a1 = feed_a.subscribe(Scope::Global, None, || {}).unwrap();
+        let sub_a2 = feed_a.subscribe(Scope::Global, None, || {}).unwrap();
+        let controls = feed_a
+            .subscribe_types(Scope::Global, &["question.replied"], || {})
+            .unwrap();
+        let sub_b = feed_b.subscribe(Scope::Global, None, || {}).unwrap();
+
+        let mut first_id = String::with_capacity(1024 * 1024);
+        first_id.push_str("evt_shared_1");
+        feed_a.publish(Ephemeral {
+            id: first_id.into(),
+            created: 1,
+            session: None,
+            location: None,
+            metadata: None,
+            data: Data::ConfigUpdated(Box::new(ycoding_schema::config::Empty)),
+        });
+        let charged = registry.total_physical_bytes();
+        assert!((1024 * 1024..2 * 1024 * 1024).contains(&charged));
+        assert_eq!(
+            registry
+                .lane_usage(EventLane::ReliableDelivery)
+                .physical_bytes,
+            charged
+        );
+
+        let delta_chunk: LosslessString = "d".repeat(1024 * 1024).into();
+        for index in 0..10 {
+            feed_a.publish(Ephemeral {
+                id: format!("evt_delta_{index}").into(),
+                created: index,
+                session: Some(ses.clone()),
+                location: None,
+                metadata: None,
+                data: Data::SessionTextDelta(Box::new(ephemeral::Fragment {
+                    session_id: ses.clone(),
+                    assistant_message_id: msg.clone(),
+                    ordinal: NonNegativeInt::new(0).unwrap(),
+                    delta: delta_chunk.clone(),
+                })),
+            });
+        }
+        assert!(
+            registry.lane_usage(EventLane::LiveDeltas).coalesced >= 1,
+            "exhausting 8 MiB LiveDeltas must coalesce replaceable deltas"
+        );
+        assert!(
+            registry.lane_usage(EventLane::LiveDeltas).physical_bytes <= 8 * 1024 * 1024,
+            "LiveDeltas must stay within its 8 MiB envelope"
+        );
+
+        for index in 0..16 {
+            let mut id = String::with_capacity(1024 * 1024);
+            id.push_str(&format!("evt_rel_b_{index}"));
+            feed_b.publish(Ephemeral {
+                id: id.into(),
+                created: index,
+                session: None,
+                location: None,
+                metadata: None,
+                data: Data::ConfigUpdated(Box::new(ycoding_schema::config::Empty)),
+            });
+        }
+        assert!(
+            sub_b.next().is_err(),
+            "exhausting shared 16 MiB ReliableDelivery across two feeds must overflow"
+        );
+        let gap = sub_b
+            .gap()
+            .expect("overflowed subscriber must expose typed GapReport");
+        assert_eq!(gap.reason, GapReason::ProcessBudget);
+        assert!(matches!(
+            feed_b.subscribe(Scope::Global, Some(0), || {}),
+            Err(ResumeError::Gap { .. })
+        ));
+
+        let req = ycoding_schema::question::Id::decode(&ycoding_schema::JsonValue::String(
+            "que_ctrl_1".into(),
+        ))
+        .unwrap();
+        feed_a
+            .emit(
+                Data::QuestionReplied(Box::new(ycoding_schema::question::RepliedData {
+                    session_id: ses.clone(),
+                    request_id: req.clone(),
+                    answers: vec![],
+                })),
+                None,
+            )
+            .unwrap();
+        let delivered = controls
+            .next()
+            .expect("control subscriber must stay independent of bulk/delta exhaustion")
+            .expect("control event must be delivered");
+        assert!(matches!(
+            &delivered.payload,
+            Payload::Ephemeral(ev) if matches!(&ev.data, Data::QuestionReplied(data) if data.request_id == req)
+        ));
+
+        drop(delivered);
+        drop(controls);
+        drop(sub_a1);
+        drop(sub_a2);
+        drop(sub_b);
+        drop(feed_a);
+        drop(feed_b);
+        assert_eq!(registry.total_physical_bytes(), 0);
+        store_a.shutdown().unwrap();
+        store_b.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn usage_publisher_respects_governor_permits_batch_limits_and_starvation_free_progress() {
+        use crate::exec::{budgets::MIB, governor::GaugeSample};
+
+        let store = disposable_store();
+        store
+            .submit(|tx| {
+                ProjectTable::insert(
+                    tx,
+                    &Project {
+                        id: "prj_gov".into(),
+                        worktree: "/tmp/gov".into(),
+                        vcs: None,
+                        name: None,
+                        icon_url: None,
+                        icon_url_override: None,
+                        icon_color: None,
+                        time_created: 1,
+                        time_updated: 1,
+                        time_initialized: None,
+                        sandboxes: vec![],
+                        commands: None,
+                    },
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let service = crate::session::store::Service::new(store.client());
+        let project_id = project::Id::new("prj_gov").unwrap();
+        let loc = location::Ref {
+            directory: AbsolutePath::new("/tmp/gov").unwrap(),
+            workspace_id: None,
+        };
+        let mut expected = BTreeSet::new();
+        for index in 0..10 {
+            let id_str = format!("ses_gov_{index:02}");
+            expected.insert(id_str.clone());
+            let id = session::Id::new(id_str).unwrap();
+            service
+                .create(NewEvent {
+                    id: format!("evt_gov_{index}").into(),
+                    aggregate_id: id.as_lossless().clone(),
+                    created: 1_000 + index as i64,
+                    type_: "session.created.2".into(),
+                    data: ObjectEncoder::new()
+                        .field("sessionID", &id)
+                        .field("projectID", &project_id)
+                        .field("scope", &session::Scope::Bound)
+                        .field("location", &loc)
+                        .field("title", &LosslessString::from("Gov"))
+                        .field("created", &(1_000.0 + index as f64))
+                        .finish(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let governor = Arc::new(Governor::new(12));
+        governor.evaluate(
+            GaugeSample {
+                managed_bytes: 146 * MIB,
+                active_sessions: 2,
+                ..GaugeSample::default()
+            },
+            Instant::now(),
+        );
+        assert_eq!(governor.current().optional_cpu_permits, 0);
+
+        let publisher = UsagePublisher::with_governor(2, Arc::clone(&governor));
+        let feed = Feed::attach_internal(
+            &store.client(),
+            RETAINED_ITEMS,
+            SUBSCRIBER_CAPACITY,
+            MAX_RING_BYTES,
+            MAX_SUBSCRIBER_BYTES,
+            None,
+            Arc::clone(&publisher),
+        );
+        let subscriber = feed
+            .subscribe_types(Scope::Global, &["session.usage.updated"], || {})
+            .unwrap();
+        feed.0.usage.rescan(&feed.0);
+
+        let mut received = BTreeSet::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while received.len() < expected.len() && Instant::now() < deadline {
+            while let Some(item) = subscriber.next().unwrap() {
+                if let Payload::Ephemeral(event) = &item.payload
+                    && let Data::SessionUsageUpdated(usage) = &event.data
+                    && let Some(id) = usage.session_id.as_lossless().as_str()
+                {
+                    received.insert(id.to_owned());
+                }
+            }
+            if received.len() < expected.len() {
+                crate::exec::sleep(Duration::from_millis(15)).await;
+            }
+        }
+        assert_eq!(received, expected);
+        assert!(
+            publisher.rescan_slices.load(Ordering::Acquire) >= 2,
+            "10 sessions under starvation slice cap (8) must split across >= 2 cursor slices"
+        );
+        drop(subscriber);
+        drop(feed);
         store.shutdown().unwrap();
     }
 }

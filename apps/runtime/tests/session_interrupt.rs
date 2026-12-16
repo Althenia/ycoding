@@ -38,11 +38,19 @@ use ycoding_protocol::v5;
 use ycoding_runtime::{Configuration, Core, LocalAuth, SnapshotSettings, standard};
 
 const TARGET: &str = "ses_interrupt_successor";
+const SIGNAL: &str = "ses_signal_interrupt";
+const REMOVE: &str = "ses_remove_busy";
 const MASTER: &str = "ses_interrupt_master";
 const MEMBER: &str = "ses_interrupt_member";
 
 #[derive(Default)]
 struct HeldRunner {
+    signal_started: Arc<WaitQueue>,
+    signal_pending: Arc<WaitQueue>,
+    signal_release: Arc<WaitQueue>,
+    removing: Arc<WaitQueue>,
+    cancelled: Arc<WaitQueue>,
+    reap: Arc<WaitQueue>,
     original: Arc<WaitQueue>,
     settling: Arc<WaitQueue>,
     release: Arc<WaitQueue>,
@@ -51,6 +59,18 @@ struct HeldRunner {
 
 impl Runner for HeldRunner {
     fn drain(&self, mut request: DrainRequest) -> RunFuture {
+        if request.session_id.as_lossless().as_str() == Some(SIGNAL) {
+            self.signal_started.wake();
+            return Box::pin(async move {
+                Err(Error::Interrupted(request.cancellation.cancelled().await))
+            });
+        }
+        if request.session_id.as_lossless().as_str() == Some(REMOVE) {
+            self.removing.wake();
+            return Box::pin(async move {
+                Err(Error::Interrupted(request.cancellation.cancelled().await))
+            });
+        }
         assert_eq!(request.session_id.as_lossless().as_str(), Some(TARGET));
         if request.force {
             self.original.wake();
@@ -60,7 +80,33 @@ impl Runner for HeldRunner {
         Box::pin(async move { Err(Error::Interrupted(request.cancellation.cancelled().await)) })
     }
 
-    fn settled(&self, _: session::Id, outcome: Outcome) -> RunFuture {
+    fn settled(&self, id: session::Id, outcome: Outcome) -> RunFuture {
+        if id.as_lossless().as_str() == Some(SIGNAL) {
+            let pending = self.signal_pending.clone();
+            let release = self.signal_release.clone();
+            return Box::pin(async move {
+                assert!(matches!(
+                    outcome,
+                    Err(Error::Interrupted(InterruptReason::User))
+                ));
+                pending.wake();
+                let _ = release.wait().await;
+                Ok(())
+            });
+        }
+        if id.as_lossless().as_str() == Some(REMOVE) {
+            let cancelled = self.cancelled.clone();
+            let reap = self.reap.clone();
+            return Box::pin(async move {
+                assert!(matches!(
+                    outcome,
+                    Err(Error::Interrupted(InterruptReason::User))
+                ));
+                cancelled.wake();
+                let _ = reap.wait().await;
+                Ok(())
+            });
+        }
         let settling = self.settling.clone();
         let release = self.release.clone();
         Box::pin(async move {
@@ -131,7 +177,7 @@ impl Fixture {
                             commands: None,
                         },
                     )?;
-                    for id in [TARGET, MASTER, MEMBER] {
+                    for id in [TARGET, MASTER, MEMBER, REMOVE, SIGNAL] {
                         SessionTable::insert(tx, &record(id))?;
                     }
                     Ok(())
@@ -214,6 +260,7 @@ impl Fixture {
 fn interrupt(id: &str) -> Vec<u8> {
     v5::SessionInterruptRequest {
         params: v5::SessionInterruptRequestParams {
+            signal_only: None,
             session_id: text(id),
         },
     }
@@ -350,4 +397,94 @@ async fn interrupting_an_idle_project_master_persists_the_pause_before_replying(
         Some(project_domain::PausedReason::Interrupted)
     );
     assert!(!persisted.active);
+}
+
+#[compio::test]
+async fn delete_commits_and_fences_dispatch_before_a_stalled_runner_drains() {
+    let fixture = Fixture::get();
+    let id = session::Id::new(REMOVE).unwrap();
+    let server = fixture.server().await;
+    let mut client = Client::open(server.address(), &[]).await.unwrap();
+    let execution = fixture.core.execution;
+    execution.request_resume(&id).await.unwrap();
+    timeout(WAIT, fixture.runner.removing.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    let request = client
+        .send(
+            "session.remove",
+            session_scope(REMOVE),
+            v5::SessionRemoveRequest {
+                params: v5::SessionRemoveRequestParams {
+                    command_id: None,
+                    session_id: text(REMOVE),
+                },
+            }
+            .encode_to_vec(),
+        )
+        .await;
+    let (cancelled, reply) = futures_util::join!(
+        timeout(WAIT, fixture.runner.cancelled.wait()),
+        timeout(std::time::Duration::from_secs(2), client.settle(&request)),
+    );
+    cancelled.expect("runner was not cancelled").unwrap();
+    let gone = fixture.core.sessions.get(&id).unwrap().is_none();
+    let fenced = gone && execution.wake(&id).is_err();
+    fixture.runner.reap.wake();
+    timeout(WAIT, execution.await_idle(&id)).await.unwrap();
+    let _: v5::SessionRemoveResult =
+        success(reply.expect("delete receipt waited for a stalled runner"));
+    assert!(gone && fenced);
+    assert!(fixture.core.sessions.get(&id).unwrap().is_none());
+    server.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn signal_only_interrupt_acknowledges_cancellation_before_runner_exit() {
+    let fixture = Fixture::get();
+    let execution = fixture.core.execution;
+    let id = session::Id::new(SIGNAL).unwrap();
+    let server = fixture.server().await;
+    let mut client = Client::open(server.address(), &[]).await.unwrap();
+    execution.request_resume(&id).await.unwrap();
+    timeout(WAIT, fixture.runner.signal_started.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    let request = client
+        .send(
+            "session.interrupt",
+            session_scope(SIGNAL),
+            v5::SessionInterruptRequest {
+                params: v5::SessionInterruptRequestParams {
+                    session_id: text(SIGNAL),
+                    signal_only: Some(true),
+                },
+            }
+            .encode_to_vec(),
+        )
+        .await;
+    timeout(WAIT, fixture.runner.signal_pending.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    let reply = timeout(std::time::Duration::from_secs(2), client.settle(&request)).await;
+    assert!(execution.is_active(&id));
+    assert!(
+        fixture
+            .execution_events(SIGNAL, "session.execution.interrupted.1")
+            .is_empty()
+    );
+    fixture.runner.signal_release.wake();
+    timeout(WAIT, execution.await_idle(&id)).await.unwrap();
+    assert_eq!(
+        fixture
+            .execution_events(SIGNAL, "session.execution.interrupted.1")
+            .len(),
+        1
+    );
+    server.shutdown().await.unwrap();
+    let _: v5::SessionInterruptResult =
+        success(reply.expect("signal receipt waited for runner exit"));
 }

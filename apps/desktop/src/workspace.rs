@@ -758,6 +758,172 @@ impl Workspace {
         Ok(data)
     }
 
+    async fn call_artifact_domain(
+        &self,
+        revision: Revision,
+        name: &str,
+        session: &str,
+        input: Domain,
+    ) -> Result<Domain, crate::artifact::ArtifactError> {
+        use crate::artifact::{ArtifactError, ArtifactErrorKind};
+        let lease = self
+            .lease(Some(revision), false)
+            .map_err(|error| ArtifactError::new(ArtifactErrorKind::Error, error.to_string()))?;
+        let descriptor = OPERATIONS
+            .iter()
+            .find(|entry| {
+                entry.diagnostic_name == name && entry.mutation == v5::MutationClass::Read as i32
+            })
+            .ok_or_else(|| {
+                ArtifactError::new(
+                    ArtifactErrorKind::Error,
+                    "This artifact operation is not available in the native client.",
+                )
+            })?;
+        let mut request = Some(v5::Request {
+            request_id: String::new(),
+            operation_id: descriptor.operation_id,
+            scope: v5::Scope {
+                target: Some(session_scope(session)),
+            },
+            payload: domain_json::encode(
+                &descriptor.request_type,
+                &input,
+                ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+            )
+            .map_err(|_| {
+                ArtifactError::new(
+                    ArtifactErrorKind::Error,
+                    "The artifact request does not match the native operation.",
+                )
+            })?,
+        });
+        let mut in_flight = None;
+        let mut request_id = String::new();
+        let failed = |error: ClientError| match error {
+            ClientError::Authentication | ClientError::EndpointStatus(401 | 403) => {
+                ArtifactError::new(ArtifactErrorKind::Denied, error.to_string())
+            }
+            ClientError::ReadUnavailable(reason) => {
+                ArtifactError::new(ArtifactErrorKind::Error, reason)
+            }
+            _ => ArtifactError::new(ArtifactErrorKind::Error, FAILED),
+        };
+        let result = poll_fn(|cx| {
+            if let Some(request) = request.take() {
+                let mut state = self.lock();
+                if !current(&state, &lease) {
+                    return Poll::Ready(Err(ArtifactError::new(ArtifactErrorKind::Error, CHANGED)));
+                }
+                let Some(next) = state.request.checked_add(1) else {
+                    return Poll::Ready(Err(ArtifactError::new(
+                        ArtifactErrorKind::Error,
+                        "Native request identifiers are exhausted.",
+                    )));
+                };
+                state.request = next;
+                request_id = format!("desktop-{}-{next}", lease.revision);
+                let mut request = request;
+                request.request_id.clone_from(&request_id);
+                let mut future = lease.client.request(request, lease.cancel.clone());
+                let first = future.as_mut().poll(cx);
+                in_flight = Some(future);
+                first.map_err(failed)
+            } else if let Some(future) = &mut in_flight {
+                future.as_mut().poll(cx).map_err(failed)
+            } else {
+                Poll::Ready(Err(ArtifactError::new(
+                    ArtifactErrorKind::Error,
+                    "Native request was not started.",
+                )))
+            }
+        })
+        .await?;
+        if self.revision() != Some(lease.revision) {
+            return Err(ArtifactError::new(ArtifactErrorKind::Error, CHANGED));
+        }
+        let matching = result.request_id == request_id
+            && result.operation_id == descriptor.operation_id
+            && result.settlement == descriptor.settlement;
+        let success = match result.outcome {
+            Some(v5::result::Outcome::Success(success)) => success,
+            Some(v5::result::Outcome::Error(error)) if matching => {
+                let payload = domain_json::decode(&error.type_name, &error.payload)
+                    .map_err(|_| ArtifactError::new(ArtifactErrorKind::Error, FAILED))?;
+                return Err(crate::artifact::classify_server_error(
+                    &error.type_name,
+                    &payload,
+                ));
+            }
+            _ => return Err(ArtifactError::new(ArtifactErrorKind::Error, FAILED)),
+        };
+        if !matching || success.type_name != descriptor.result_type {
+            return Err(ArtifactError::new(
+                ArtifactErrorKind::Error,
+                "The backend response did not match the artifact request.",
+            ));
+        }
+        let data =
+            domain_json::decode(&descriptor.result_type, &success.payload).map_err(|_| {
+                ArtifactError::new(
+                    ArtifactErrorKind::Error,
+                    "The backend returned invalid artifact data.",
+                )
+            })?;
+        if self.revision() != Some(lease.revision) {
+            return Err(ArtifactError::new(ArtifactErrorKind::Error, CHANGED));
+        }
+        Ok(data)
+    }
+
+    pub async fn artifact_resolve(
+        &self,
+        revision: Revision,
+        request: &crate::artifact::ResolveRequest,
+    ) -> Result<crate::artifact::ResolvedArtifact, crate::artifact::ArtifactError> {
+        let domain = self
+            .call_artifact_domain(
+                revision,
+                "session.artifact.resolve",
+                &request.session_id,
+                request.to_domain(),
+            )
+            .await?;
+        crate::artifact::ResolvedArtifact::from_domain(&domain)
+    }
+
+    pub async fn artifact_list(
+        &self,
+        revision: Revision,
+        request: &crate::artifact::ListRequest,
+    ) -> Result<crate::artifact::ListResult, crate::artifact::ArtifactError> {
+        let domain = self
+            .call_artifact_domain(
+                revision,
+                "session.artifact.list",
+                &request.session_id,
+                request.to_domain(),
+            )
+            .await?;
+        crate::artifact::ListResult::from_domain(&domain)
+    }
+
+    pub async fn artifact_read(
+        &self,
+        revision: Revision,
+        request: &crate::artifact::ReadRequest,
+    ) -> Result<crate::artifact::ReadResult, crate::artifact::ArtifactError> {
+        let domain = self
+            .call_artifact_domain(
+                revision,
+                "session.artifact.read",
+                &request.session_id,
+                request.to_domain(),
+            )
+            .await?;
+        crate::artifact::ReadResult::from_domain(&domain)
+    }
+
     pub async fn sessions(
         &self,
         input: PageInput,
@@ -1517,7 +1683,7 @@ impl Workspace {
             lease,
             "session.interrupt",
             session_scope(id),
-            session_params(id),
+            json!({"params":{"sessionID":id,"signalOnly":true}}),
         )
         .await
         .map(drop)
@@ -4104,5 +4270,285 @@ mod image_tests {
         );
         assert_eq!(client.uploaded.lock().unwrap().len(), 1);
         assert_eq!(client.prompts.load(Ordering::Relaxed), 2);
+    }
+
+    #[compio::test]
+    async fn artifact_viewer_workspace_preserves_binary_bytes_and_typed_errors() {
+        struct ArtifactClient {
+            calls: Mutex<Vec<(String, Value)>>,
+        }
+
+        impl Client for ArtifactClient {
+            fn read_attachment<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<AttachmentAsset, ClientError>> {
+                panic!("unexpected attachment read")
+            }
+
+            fn next_event(
+                &self,
+                _: Cancellation,
+            ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn request(
+                &self,
+                request: v5::Request,
+                _: Cancellation,
+            ) -> ClientFuture<'_, Result<v5::Result, ClientError>> {
+                Box::pin(async move {
+                    let operation = OPERATIONS
+                        .iter()
+                        .find(|entry| entry.operation_id == request.operation_id)
+                        .unwrap();
+                    let decoded =
+                        domain_json::decode(&operation.request_type, &request.payload).unwrap();
+                    let json_input = from_domain(decoded);
+                    self.calls
+                        .lock()
+                        .unwrap()
+                        .push((operation.diagnostic_name.clone(), json_input.clone()));
+                    let params = &json_input["params"];
+                    let outcome = match operation.diagnostic_name.as_str() {
+                        "session.artifact.resolve" => {
+                            if params["path"].as_str() == Some("~/.ycoding/data/tasks/ses_other/x")
+                            {
+                                v5::result::Outcome::Error(v5::TypedPayload {
+                                    type_name: "ycoding.v5.Connector_Error".into(),
+                                    payload: domain_json::encode(
+                                        "ycoding.v5.Connector_Error",
+                                        &to_domain(json!({
+                                            "code": "forbidden",
+                                            "message": "Artifact path is not allowed"
+                                        })),
+                                        ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+                                    )
+                                    .unwrap(),
+                                })
+                            } else {
+                                v5::result::Outcome::Success(v5::TypedPayload {
+                                    type_name: operation.result_type.clone(),
+                                    payload: domain_json::encode(
+                                        &operation.result_type,
+                                        &to_domain(json!({
+                                            "artifactID": "task:ses_1:evidence-run4",
+                                            "ownerSessionID": SESSION,
+                                            "displayName": "evidence-run4",
+                                            "resolvedPath": "/runtime/tasks/ses_1/evidence-run4",
+                                            "kind": "directory",
+                                            "mime": "inode/directory",
+                                            "size": 0,
+                                            "modifiedMs": 1000,
+                                            "revision": "dir:1",
+                                            "status": "ready",
+                                            "reportEntry": "report/index.html",
+                                            "entryCount": 312,
+                                            "actions": ["list", "read"]
+                                        })),
+                                        ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+                                    )
+                                    .unwrap(),
+                                })
+                            }
+                        }
+                        "session.artifact.list" => {
+                            assert_eq!(
+                                params["artifactID"].as_str(),
+                                Some("task:ses_1:evidence-run4")
+                            );
+                            assert_eq!(
+                                params["path"].as_str(),
+                                Some("/runtime/tasks/ses_1/evidence-run4")
+                            );
+                            v5::result::Outcome::Success(v5::TypedPayload {
+                                type_name: operation.result_type.clone(),
+                                payload: domain_json::encode(
+                                    &operation.result_type,
+                                    &to_domain(json!({
+                                        "artifactID": "task:ses_1:evidence-run4",
+                                        "revision": "dir:1",
+                                        "subpath": "",
+                                        "totalCount": 312,
+                                        "items": [{
+                                            "path": "screenshots/shot-001.png",
+                                            "name": "shot-001.png",
+                                            "kind": "image",
+                                            "mime": "image/png",
+                                            "size": 8,
+                                            "modifiedMs": 1001,
+                                            "revision": "v1:8:1001"
+                                        }],
+                                        "nextCursor": "v1:f:shot-001.png",
+                                        "reportEntry": "report/index.html"
+                                    })),
+                                    ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+                                )
+                                .unwrap(),
+                            })
+                        }
+                        "session.artifact.read" => {
+                            assert_eq!(
+                                params["artifactID"].as_str(),
+                                Some("task:ses_1:evidence-run4")
+                            );
+                            assert_eq!(
+                                params["path"].as_str(),
+                                Some("/runtime/tasks/ses_1/evidence-run4")
+                            );
+                            assert_eq!(
+                                params["resource"].as_str(),
+                                Some("screenshots/shot-001.png")
+                            );
+                            if params["expectedRevision"].as_str() == Some("v1:8:stale") {
+                                v5::result::Outcome::Error(v5::TypedPayload {
+                                    type_name: "ycoding.v5.Connector_Error".into(),
+                                    payload: domain_json::encode(
+                                        "ycoding.v5.Connector_Error",
+                                        &to_domain(json!({
+                                            "code": "invalid_message",
+                                            "message": "Artifact revision changed. Refresh the preview."
+                                        })),
+                                        ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+                                    )
+                                    .unwrap(),
+                                })
+                            } else {
+                                assert_eq!(params["expectedRevision"].as_str(), Some("v1:8:1001"));
+                                let result_domain = Domain::Object(vec![
+                                    (
+                                        "data".encode_utf16().collect(),
+                                        Domain::Bytes(b"\x89PNG\r\n\x1a\n".to_vec()),
+                                    ),
+                                    ("size".encode_utf16().collect(), Domain::Number(8.0)),
+                                    (
+                                        "revision".encode_utf16().collect(),
+                                        Domain::Text("v1:8:1001".encode_utf16().collect()),
+                                    ),
+                                    (
+                                        "mime".encode_utf16().collect(),
+                                        Domain::Text("image/png".encode_utf16().collect()),
+                                    ),
+                                ]);
+                                v5::result::Outcome::Success(v5::TypedPayload {
+                                    type_name: operation.result_type.clone(),
+                                    payload: domain_json::encode(
+                                        &operation.result_type,
+                                        &result_domain,
+                                        ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+                                    )
+                                    .unwrap(),
+                                })
+                            }
+                        }
+                        other => panic!("unexpected operation {other}"),
+                    };
+                    Ok(v5::Result {
+                        request_id: request.request_id,
+                        operation_id: operation.operation_id,
+                        settlement: operation.settlement,
+                        outcome: Some(outcome),
+                    })
+                })
+            }
+        }
+
+        let client = Arc::new(ArtifactClient {
+            calls: Mutex::new(Vec::new()),
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+
+        let resolved = workspace
+            .artifact_resolve(
+                1,
+                &crate::artifact::ResolveRequest {
+                    session_id: SESSION.into(),
+                    path: Some("~/.ycoding/data/tasks/ses_1/evidence-run4/".into()),
+                    artifact_id: None,
+                    subpath: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.artifact_id, "task:ses_1:evidence-run4");
+        assert_eq!(resolved.resolved_path, "/runtime/tasks/ses_1/evidence-run4");
+
+        let list = workspace
+            .artifact_list(
+                1,
+                &crate::artifact::ListRequest {
+                    session_id: SESSION.into(),
+                    artifact_id: Some(resolved.artifact_id.clone()),
+                    path: Some(resolved.resolved_path.clone()),
+                    subpath: None,
+                    filter: None,
+                    kind: None,
+                    cursor: None,
+                    limit: Some(50),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(list.total_count, 312);
+        assert_eq!(list.items.len(), 1);
+
+        let entry = &list.items[0];
+        let read = workspace
+            .artifact_read(
+                1,
+                &crate::artifact::ReadRequest {
+                    session_id: SESSION.into(),
+                    path: resolved.resolved_path.clone(),
+                    resource: Some(entry.path.clone()),
+                    offset: 0,
+                    length: 64,
+                    artifact_id: Some(resolved.artifact_id.clone()),
+                    expected_revision: Some(entry.revision.clone()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(read.data, b"\x89PNG\r\n\x1a\n");
+        assert_eq!(read.revision.as_deref(), Some("v1:8:1001"));
+        assert_eq!(read.mime.as_deref(), Some("image/png"));
+
+        let changed = workspace
+            .artifact_read(
+                1,
+                &crate::artifact::ReadRequest {
+                    session_id: SESSION.into(),
+                    path: resolved.resolved_path.clone(),
+                    resource: Some(entry.path.clone()),
+                    offset: 0,
+                    length: 64,
+                    artifact_id: Some(resolved.artifact_id.clone()),
+                    expected_revision: Some("v1:8:stale".into()),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(changed.kind, crate::artifact::ArtifactErrorKind::Changed);
+
+        let denied = workspace
+            .artifact_resolve(
+                1,
+                &crate::artifact::ResolveRequest {
+                    session_id: SESSION.into(),
+                    path: Some("~/.ycoding/data/tasks/ses_other/x".into()),
+                    artifact_id: None,
+                    subpath: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(denied.kind, crate::artifact::ArtifactErrorKind::Denied);
     }
 }

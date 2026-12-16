@@ -1168,6 +1168,7 @@ async fn run_hosted(
         None => process_identity(config)?,
     };
     let (announce, ready) = see::sync::channel(false);
+    let store_metadata = client.metadata().clone();
     let building = build_services(owner, config, client, identity, Some(ready));
     let built = match managed.as_ref().map(|managed| managed.stopped.clone()) {
         Some(mut stopped) => {
@@ -1199,8 +1200,12 @@ async fn run_hosted(
     };
     let core = services.core.clone();
     let result = match managed {
-        Some(managed) => managed.serve(config, services, started, announce).await,
-        None => serve_until_stopped(config, services, started, announce).await,
+        Some(managed) => {
+            managed
+                .serve(config, services, started, announce, store_metadata)
+                .await
+        }
+        None => serve_until_stopped(config, services, started, announce, store_metadata).await,
     };
     let suspended = match (&core, config.mode) {
         (Some(core), Mode::Service) => core
@@ -1488,6 +1493,7 @@ impl ManagedLaunch {
         services: Services,
         started: Instant,
         announce: see::sync::Sender<bool>,
+        store_metadata: Metadata,
     ) -> Result<(), LaunchError> {
         if *self.stopped.borrow() {
             return self.close_http().await;
@@ -1518,6 +1524,7 @@ impl ManagedLaunch {
             startup_stage("listener_publication", publication_started);
             startup_stage("ready", started);
             let _ = announce.send_replace(true);
+            cleanup_store_rollback_after_readiness(config, store_metadata).await;
         }
         if !installed || *self.stopped.borrow() {
             return self.close_http().await;
@@ -1615,6 +1622,7 @@ async fn serve_until_stopped(
     services: Services,
     started: Instant,
     announce: see::sync::Sender<bool>,
+    store_metadata: Metadata,
 ) -> Result<(), LaunchError> {
     let publication_started = Instant::now();
     let identity = services.identity.clone();
@@ -1643,6 +1651,7 @@ async fn serve_until_stopped(
     startup_stage("listener_publication", publication_started);
     startup_stage("ready", started);
     let _ = announce.send_replace(true);
+    cleanup_store_rollback_after_readiness(config, store_metadata).await;
     let mut shutdown = std::pin::pin!(wait_for_shutdown(config.mode, stop, signals).fuse());
     let mut start =
         std::pin::pin!(async { start_connector(&services, &url, &config.roots.data) }.fuse());
@@ -2355,6 +2364,112 @@ fn prepare_store(config: &LaunchConfig) -> Result<bool, BootFailure> {
     Ok(existing)
 }
 
+fn cleanup_store_rollback_for_storage(
+    storage: &Storage,
+    store_metadata: &Metadata,
+) -> Option<
+    Result<
+        ycoding_core::ycoding_store::upgrade::RollbackCleanupReport,
+        ycoding_core::ycoding_store::Error,
+    >,
+> {
+    let Storage::File(storage) = storage else {
+        return None;
+    };
+    Some(
+        ycoding_core::ycoding_store::upgrade::cleanup_verified_rollback(
+            &storage.file,
+            store_metadata,
+        ),
+    )
+}
+
+#[cfg(unix)]
+fn cleanup_installer_rollback(home: &Path, version: &str) -> io::Result<()> {
+    use std::process::{Command, Stdio};
+    let directory = home.join(".ycoding/bin");
+    let manifest = directory.join(".ycoding-rollback-manifest");
+    if std::env::current_exe()? != directory.join("ycoding-runtime")
+        || !std::fs::symlink_metadata(&manifest)
+            .is_ok_and(|meta| meta.is_file() && meta.len() <= 65536)
+    {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(&manifest)?;
+    if text
+        .lines()
+        .find_map(|line| line.strip_prefix("target_version="))
+        != Some(version)
+    {
+        return Ok(());
+    }
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            include_str!("../../../script/install.sh"),
+            "install.sh",
+            "--cleanup-rollback",
+        ])
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(
+            "installer could not verify or remove rollback files",
+        ));
+    }
+    Ok(())
+}
+
+async fn cleanup_store_rollback_after_readiness(config: &LaunchConfig, store_metadata: Metadata) {
+    let storage = config.storage.clone();
+    #[cfg(unix)]
+    let (home, version) = (config.roots.os_home.clone(), config.version.clone());
+    let result = ycoding_core::exec::spawn_blocking(move || {
+        let result = cleanup_store_rollback_for_storage(&storage, &store_metadata);
+        #[cfg(unix)]
+        if matches!(&storage, Storage::File(file) if file.slot)
+            && matches!(&result, Some(Ok(report)) if report.retained.is_empty())
+            && let Err(error) = cleanup_installer_rollback(&home, &version)
+        {
+            tracing::warn!(%error, "installer rollback cleanup deferred");
+        }
+        result
+    })
+    .await;
+    match result {
+        Ok(Some(Ok(report))) => {
+            if !report.removed.is_empty() || !report.retained.is_empty() || report.manifest_removed
+            {
+                tracing::info!(
+                    removed = report.removed.len(),
+                    reclaimed_bytes = report.reclaimed_bytes,
+                    retained = report.retained.len(),
+                    manifest_removed = report.manifest_removed,
+                    "store upgrade rollback cleanup settled after verified readiness"
+                );
+            }
+        }
+        Ok(Some(Err(error))) => {
+            tracing::warn!(
+                %error,
+                "store upgrade rollback cleanup deferred after verified readiness"
+            );
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "store upgrade rollback cleanup task failed after verified readiness"
+            );
+        }
+    }
+}
+
 fn open_store(config: &LaunchConfig, existing: bool) -> Result<Store, BootFailure> {
     let catalog = native::catalog(native::DatabaseKind::Core);
     let Storage::File(storage) = &config.storage else {
@@ -2804,5 +2919,107 @@ mod frontend_launch_tests {
             parse_launch(&["--frontend-executable".into()], env),
             Err(LaunchError::Usage(_))
         ));
+    }
+
+    #[test]
+    fn readiness_rollback_cleanup_removes_only_verified_owned_copies_and_preserves_user_backups() {
+        use ycoding_core::ycoding_store::{
+            Catalog, Metadata, Options, Store, native,
+            upgrade::{self, RetainedReason, rollback_manifest_path},
+        };
+
+        struct CleanupDir(std::path::PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = format!(
+            "ycoding-launch-rollback-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = CleanupDir(std::env::temp_dir().join(unique));
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        let database = dir.0.join("ycoding.redb");
+        let target = native::catalog(native::DatabaseKind::Core);
+        let predecessor = Catalog::new(
+            target.version - 1,
+            Box::leak(
+                target
+                    .tables()
+                    .iter()
+                    .copied()
+                    .filter(|table| {
+                        !ycoding_core::ycoding_store::session::prepared::TABLES.contains(table)
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            ),
+        );
+        let store = Store::initialize(
+            &database,
+            Options::core(),
+            predecessor,
+            Metadata::new([7; 16], 1),
+        )
+        .unwrap();
+        store.shutdown().unwrap();
+
+        let user_backup = dir.0.join("ycoding.redb.user-backup");
+        std::fs::write(&user_backup, b"user-backup-bytes").unwrap();
+
+        upgrade::core(&database, Options::core(), |_| Ok(u64::MAX)).unwrap();
+
+        let owned_backup = dir.0.join(format!(
+            "ycoding.redb.pre-upgrade-v{}-backup",
+            target.version
+        ));
+        let manifest = rollback_manifest_path(&database);
+        assert!(owned_backup.exists());
+        assert!(manifest.exists());
+        let expected_reclaimed = std::fs::metadata(&owned_backup).unwrap().len();
+
+        let reopened = Store::open(&database, Options::core(), target).unwrap();
+        let active_meta = reopened.metadata().clone();
+        reopened.shutdown().unwrap();
+
+        let storage = super::Storage::File(super::FileStorage {
+            file: database.clone(),
+            lease: dir.0.join("ycoding.lock"),
+            analytics: dir.0.join("analytics"),
+            slot: false,
+        });
+
+        let wrong_meta = Metadata::new(active_meta.database_identity, active_meta.generation + 1);
+        let mismatched = super::cleanup_store_rollback_for_storage(&storage, &wrong_meta)
+            .unwrap()
+            .unwrap();
+        assert!(mismatched.removed.is_empty());
+        assert_eq!(mismatched.reclaimed_bytes, 0);
+        assert_eq!(mismatched.retained.len(), 1);
+        assert_eq!(
+            mismatched.retained[0].reason,
+            RetainedReason::DatabaseIdentityMismatch
+        );
+        assert!(owned_backup.exists());
+        assert!(manifest.exists());
+        assert!(user_backup.exists());
+
+        let verified = super::cleanup_store_rollback_for_storage(&storage, &active_meta)
+            .unwrap()
+            .unwrap();
+        assert_eq!(verified.removed, vec![owned_backup.clone()]);
+        assert_eq!(verified.reclaimed_bytes, expected_reclaimed);
+        assert!(verified.retained.is_empty());
+        assert!(verified.manifest_removed);
+        assert!(!owned_backup.exists());
+        assert!(!manifest.exists());
+        assert!(user_backup.exists());
     }
 }

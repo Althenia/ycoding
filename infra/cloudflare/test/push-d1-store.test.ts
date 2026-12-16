@@ -176,3 +176,17 @@ test("D1 push database failures remain observable and roll back preceding endpoi
     expect(await store.list("usr_1")).toEqual(before)
   } finally { sqlite.close() }
 })
+
+test("unchanged push sync succeeds without writing and still checks expiry", async () => {
+  const sqlite = await migrate()
+  try {
+    const store = createD1PushStore(sqliteD1(sqlite))
+    const registration = { endpoint: "https://fcm.googleapis.com/send/unmodified", keys: { p256dh: "pub", auth: "auth" }, categories: allOn }
+    const writes = () => sqlite.query("SELECT total_changes() AS n").get()?.n
+    expect(await store.upsert("usr_1", "bs_mac", registration, 1)).toBe(true)
+    const before = writes()
+    for (let now = 2; now <= 1001; now++) expect(await store.upsert("usr_1", "bs_mac", registration, now)).toBe(true)
+    expect(await store.upsert("usr_1", "bs_mac", registration, 10_000)).toBe(false)
+    expect(writes()).toBe(before)
+  } finally { sqlite.close() }
+})

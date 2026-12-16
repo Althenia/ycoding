@@ -24,6 +24,7 @@ It does not own Session behavior, tools, permissions, guardrails, recall or pers
 | `src/voice_media.rs` | Authenticated paired voice tracks, Session placement, handler registration and bounded duplex delivery (`tests/voice_media.rs`) |
 | `src/dispatch.rs`, `src/handlers.rs` | `Dispatcher` with role and type checks; `standard()` registers every handler |
 | `src/voice.rs`, `src/voice/` | Speech provider selection, conversational turn identity and scoped work; `--lib voice::tests::` exercises the authenticated path with synthetic peers. |
+| `src/remote_derived/artifact.rs` | Authenticate managed evidence ownership and sharing, resolve references, page entries and serve revision-bound ranges on the producing machine. |
 | `src/transcript.rs` | Aligns projected row revisions with typed snapshot segments and omits claimed bytes without changing bulk pacing |
 | `src/session_*.rs`, `src/permission.rs`, `src/question.rs`, `src/pty.rs`, `src/shell.rs` and similar | One module per operation group |
 | `src/monitoring.rs`, `src/monitoring_provider.rs` | Machine-scoped read of live health and prepared operational, provider and consented client diagnostics |

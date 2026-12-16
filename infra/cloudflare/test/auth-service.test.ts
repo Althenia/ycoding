@@ -4,6 +4,8 @@ import { base64UrlEncode, sha256Hex } from "../src/auth/crypto"
 import { createAuthService } from "../src/auth/service"
 import type { RemotePublicKey } from "../../../apps/shared/src/remote/index"
 import { deviceSignaturePayload, enrollmentCodePattern } from "../../../apps/shared/src/remote/index"
+import { migratedDatabase, sqliteD1 } from "./support/d1-sqlite"
+import { createD1AuthStore } from "../src/auth/d1-store"
 import { createMemoryAuthStore } from "./support/memory-store"
 import { cleanupLimit, expiredMetadataRetentionMs } from "../src/auth/service"
 
@@ -441,6 +443,8 @@ describe("rotation atomicity and expiry guards", () => {
     if (!winner?.ok) throw new Error("refresh failed")
     expect(await h.service.authorizeAgentToken(winner.value.accessToken)).toMatchObject({ ok: true })
     expect(results.find((result) => !result.ok)).toEqual({ ok: false, reason: "revoked_credential" })
+    h.advance(expiredMetadataRetentionMs + 31 * 24 * 60 * minute)
+    expect((await h.service.cleanup()).credentials).toBe(4)
   })
 
   test("refuses to consume an expired transaction or challenge at the store boundary", async () => {
@@ -505,4 +509,39 @@ describe("expired metadata cleanup", () => {
     expect((await store.deleteExpired(h.at(), expiredMetadataRetentionMs, 2)).browserSessions).toBe(1)
     expect(cleanupLimit).toBeGreaterThan(0)
   })
+})
+
+test("one synthetic device renews once per due generation over a virtual UTC day", async () => {
+  const sqlite = await migratedDatabase()
+  try {
+    const start = Date.UTC(2026, 11, 15)
+    let now = start
+    const service = createAuthService(createD1AuthStore(sqliteD1(sqlite)), { now: () => now })
+    const key = await deviceKey()
+    sqlite.exec(`INSERT INTO "user" (id, created_at) VALUES ('owner', 1)`)
+    sqlite.prepare(`INSERT INTO device (id, user_id, name, public_key_jwk, key_algorithm, created_at)
+      VALUES ('device', 'owner', 'Synthetic device', ?, 'P-256', 1)`).run(JSON.stringify(key.publicKey))
+    const writes = () => Number(sqlite.query("SELECT total_changes() AS n").get()?.n)
+    const before = writes()
+    const first = await service.issueCredentials("device")
+    if (!first.ok) throw new Error("initial pair unavailable")
+    let current = first.value
+    expect(writes() - before).toBe(2)
+    for (let index = 0; index < 1000; index++) expect((await service.authorizeAgentToken(current.accessToken)).ok).toBe(true)
+    expect(writes() - before).toBe(2)
+    for (let generation = 1; generation < 160; generation++) {
+      now = current.accessExpiresAt - minute
+      const next = await service.refreshCredentials({ deviceID: "device", refreshToken: current.refreshToken })
+      if (!next.ok) throw new Error("renewal unavailable")
+      expect(next.value.accessExpiresAt).toBeGreaterThan(current.accessExpiresAt)
+      current = next.value
+      expect(writes() - before).toBe(2 + generation * 3)
+    }
+    now = start + 24 * 60 * minute
+    expect((await service.cleanup()).credentials).toBe(0)
+    expect(writes() - before).toBe(479)
+    now += expiredMetadataRetentionMs + 31 * 24 * 60 * minute
+    expect((await service.cleanup()).credentials).toBe(320)
+    expect(writes() - before).toBe(799)
+  } finally { sqlite.close() }
 })

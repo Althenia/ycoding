@@ -6,6 +6,7 @@ use gpui::{
 };
 
 use crate::ui::{self, Intent, PendingDelivery, PendingInputAction, Read};
+mod artifact_viewer;
 mod composition;
 mod desk;
 mod project_page;
@@ -1246,11 +1247,15 @@ pub fn transcript(
 ) -> impl IntoElement {
     let bottom_inset = interaction.take_bottom_inset();
     interaction.begin(
+        state.connection.revision(),
+        state.chat.selected_session.as_deref(),
         state
             .chat
             .session
             .as_ref()
             .and_then(|session| session.directory.as_deref()),
+        state.chat.artifact.is_some(),
+        Some(submit.clone()),
         palette.selection,
     );
     let overlay = message_overlay(state, interaction, &submit, palette);
@@ -1277,13 +1282,16 @@ pub fn transcript(
                     presentation,
                     palette,
                     animate,
-                    submit,
+                    submit.clone(),
                     save_attachment,
                     interaction,
                 )))
                 .child(div().flex_none().h(px(bottom_inset))),
         )
         .children(overlay)
+        .children(artifact_viewer::artifact_drawer_view(
+            state, submit, palette,
+        ))
         .children(feedback_view(interaction, palette))
 }
 

@@ -269,3 +269,81 @@ for change in [dict(epoch='def'),dict(round=0),dict(start=0.95),dict(start=1.05)
     else: raise AssertionError('accepted changed epoch, overlap, gap or replay')
 `)
 })
+
+test("long-run CLI parser supports 8h mixed soak, 24h idle stability, and post-retirement settle deadline", () => {
+  python(`
+build = module.get('build_parser')
+assert build, 'missing reusable CLI parser'
+parser = build()
+soak = parser.parse_args(['/tmp/ycoding-tui', '--noise', '/tmp/noise.json', '--soak-hours', '8', '--pressure', '/tmp/p', '--relay', '/tmp/r', '--artifacts', '/tmp/art'])
+assert soak.soak_hours == 8.0 and soak.idle_hours is None and soak.idle_minutes is None
+idle = parser.parse_args(['/tmp/ycoding-tui', '--noise', '/tmp/noise.json', '--idle-hours', '24', '--artifacts', '/tmp/art'])
+assert idle.idle_hours == 24.0 and idle.soak_hours is None
+idle_min = parser.parse_args(['/tmp/ycoding-tui', '--noise', '/tmp/noise.json', '--idle-minutes', '15', '--settle-deadline-seconds', '120', '--artifacts', '/tmp/art'])
+assert idle_min.idle_minutes == 15.0 and idle_min.settle_deadline_seconds == 120
+assert module['resolve_settle_deadline'](None, 28800) >= 660
+assert module['resolve_settle_deadline'](None, 86400) >= 660
+assert module['resolve_settle_deadline'](None, 120) == 65
+assert module['resolve_settle_deadline'](90, 28800) == 90
+`)
+})
+
+test("binary identity, idle ceiling, physical drift, vmmap parser, and mixed CPU cost summary", () => {
+  python(`
+import hashlib, tempfile
+from pathlib import Path
+
+with tempfile.TemporaryDirectory() as tmp:
+    binary = Path(tmp) / 'ycoding-runtime'
+    payload = b'synthetic-binary-identity'
+    binary.write_bytes(payload)
+    ident = module['binary_identity'](binary)
+    assert ident['sha256'] == hashlib.sha256(payload).hexdigest()
+    assert ident['size_bytes'] == len(payload)
+    assert ident['realpath'] == str(binary.resolve())
+
+ceiling = module.get('check_idle_ceiling')
+assert ceiling, 'missing flat-excessive idle ceiling check'
+ceiling(dict(rss=120 * 1024 * 1024, physical=100 * 1024 * 1024, threads=24), max_rss_mib=512, max_threads=96)
+for bad in [
+    dict(rss=600 * 1024 * 1024, physical=100 * 1024 * 1024, threads=24),
+    dict(rss=100 * 1024 * 1024, physical=600 * 1024 * 1024, threads=24),
+    dict(rss=100 * 1024 * 1024, physical=100 * 1024 * 1024, threads=120),
+]:
+    try:
+        ceiling(bad, max_rss_mib=512, max_threads=96)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError('accepted flat-excessive idle baseline: ' + str(bad))
+
+check_windows = module['check_windows']
+base = dict(rss=1000, live_bytes=800, live_allocations=200, physical=900, idle_cpu_percent=0.1)
+noise = dict(rss=10, live_bytes=8, live_allocations=2, physical=10)
+check_windows([base] * 4, noise)
+try:
+    check_windows([{**base, 'physical': 900 + i * 20} for i in range(4)], noise)
+except AssertionError as err:
+    assert 'physical' in str(err), err
+else:
+    raise AssertionError('accepted sustained physical footprint growth')
+
+parse_vmmap = module.get('parse_vmmap_summary')
+assert parse_vmmap, 'missing macOS vmmap summary parser'
+vmmap_text = '''REGION TYPE                       START - END         [ VSIZE  RSDNT  DIRTY   SWAP] PRT/MAX SHRMOD PURGE REGION DETAIL
+Stack                             16d000000-16d800000  [ 8192K   256K   256K     0K] rw-/rwx SM=PRV
+TOTAL                                                  [ 1.2G    42.5M  18.0M     0K]
+'''
+parsed = parse_vmmap(vmmap_text)
+assert parsed['stack_resident_bytes'] == 256 * 1024
+assert parsed['stack_dirty_bytes'] == 256 * 1024
+
+cost = module.get('mixed_cpu_cost')
+assert cost, 'missing mixed CPU cost summary'
+rows = [dict(streams=1, tools=1, compactions=1, commands=17, analytics=16, reads=16, remote=1, slow=1, reconnects=2)] * 10
+summary = cost(start_cpu=1.0, end_cpu=6.6, rounds=rows)
+assert summary['total_ops'] == 560
+assert abs(summary['cpu_seconds'] - 5.6) < 1e-6
+assert abs(summary['cpu_ms_per_op'] - 10.0) < 1e-6
+`)
+})

@@ -133,6 +133,7 @@ async fn cancelling_a_queued_unstarted_mutation_prevents_it_from_ever_running() 
         let request = || {
             v5::SessionInterruptRequest {
                 params: v5::SessionInterruptRequestParams {
+                    signal_only: None,
                     session_id: text("ses_interrupt"),
                 },
             }

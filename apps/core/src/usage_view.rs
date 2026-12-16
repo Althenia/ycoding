@@ -1,3 +1,4 @@
+use crate::exec::governor::{BatchPolicy, Governor, OptionalCpuPermit, SliceTracker};
 use crate::resources::{catalog::Catalog, credential};
 use crate::session::{
     store,
@@ -83,6 +84,7 @@ pub struct Service {
     price_epochs: Arc<Mutex<BTreeMap<analytics::UsagePriceKey, u64>>>,
     canonical_capacity_blocked: Arc<AtomicBool>,
     last_standard_now: Arc<Mutex<Option<i64>>>,
+    governor: Option<Arc<Governor>>,
 }
 
 #[derive(Clone)]
@@ -113,6 +115,19 @@ impl Service {
             price_epochs: Arc::default(),
             canonical_capacity_blocked: Arc::default(),
             last_standard_now: Arc::default(),
+            governor: None,
+        }
+    }
+
+    pub fn with_governor(mut self, governor: Arc<Governor>) -> Self {
+        self.governor = Some(governor);
+        self
+    }
+
+    fn governor(&self) -> &Governor {
+        match self.governor.as_deref() {
+            Some(governor) => governor,
+            None => Governor::global(),
         }
     }
 
@@ -374,7 +389,7 @@ impl Service {
                 self.prepare(&handle, &build)?;
                 self.prepare_prices(&handle, &build)?;
                 self.prepare_buckets(&handle, &build)?;
-                prepare_costs(&self.sessions.client, &handle, &build)
+                prepare_costs(&self.sessions.client, &handle, &build, self.governor())
             })
             .and_then(|()| {
                 let versions = {
@@ -422,17 +437,32 @@ impl Service {
     ) -> Result<(), Error> {
         let mut after = None;
         loop {
+            let (permit, batch) = acquire_optional_slice(self.governor())?;
+            let limit = batch.analytics_facts.clamp(1, analytics::BATCH_SIZE);
+            let mut slice =
+                SliceTracker::new(limit, batch.max_bytes, batch.max_slice, Instant::now());
             let (rows, next) = {
                 let snapshot = self.sessions.client.snapshot()?;
                 let rows = snapshot.scan::<UsageAnalyticsRequestTable>(
                     after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                     Bound::Unbounded,
-                    analytics::BATCH_SIZE,
+                    limit,
                 )?;
-                let next = rows.last().map(UsageAnalyticsRequestTable::primary_key);
-                (rows, next)
+                let mut selected = Vec::with_capacity(rows.len());
+                let mut last_key = None;
+                for row in rows {
+                    let est = std::mem::size_of_val(&row).saturating_add(256);
+                    if !slice.can_admit(est, Instant::now()) {
+                        break;
+                    }
+                    last_key = Some(UsageAnalyticsRequestTable::primary_key(&row));
+                    slice.record(est);
+                    selected.push(row);
+                }
+                (selected, last_key)
             };
             if rows.is_empty() {
+                drop(permit);
                 break;
             }
             after = next;
@@ -474,6 +504,7 @@ impl Service {
                     .collect::<Result<_, Error>>()?,
                 ..Default::default()
             };
+            drop(permit);
             handle
                 .append_usage(build, page)
                 .map_err(usage_read::analytics_error)?;
@@ -481,19 +512,29 @@ impl Service {
         }
         after = None;
         loop {
+            let (permit, batch) = acquire_optional_slice(self.governor())?;
+            let limit = batch.analytics_facts.clamp(1, analytics::BATCH_SIZE);
+            let mut slice =
+                SliceTracker::new(limit, batch.max_bytes, batch.max_slice, Instant::now());
             let (page, next, empty) = {
                 let mut snapshot = self.sessions.client.snapshot()?;
                 let rows = snapshot.scan::<RequestTable>(
                     after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                     Bound::Unbounded,
-                    analytics::BATCH_SIZE,
+                    limit,
                 )?;
                 if rows.is_empty() {
                     (UsageStagePage::default(), None, true)
                 } else {
-                    let next = rows.last().map(RequestTable::primary_key);
+                    let mut next = None;
                     let mut page = UsageStagePage::default();
                     for row in rows {
+                        let est = std::mem::size_of_val(&row).saturating_add(256);
+                        if !slice.can_admit(est, Instant::now()) {
+                            break;
+                        }
+                        next = Some(RequestTable::primary_key(&row));
+                        slice.record(est);
                         let Some(_) =
                             snapshot.get::<SessionTable>(&super::session::key(&row.session_id))?
                         else {
@@ -526,6 +567,7 @@ impl Service {
                     (page, next, false)
                 }
             };
+            drop(permit);
             if empty {
                 break;
             }
@@ -537,19 +579,29 @@ impl Service {
         }
         after = None;
         loop {
+            let (permit, batch) = acquire_optional_slice(self.governor())?;
+            let limit = batch.analytics_facts.clamp(1, analytics::BATCH_SIZE);
+            let mut slice =
+                SliceTracker::new(limit, batch.max_bytes, batch.max_slice, Instant::now());
             let (page, next, empty) = {
                 let mut snapshot = self.sessions.client.snapshot()?;
                 let rows = snapshot.scan::<SessionTable>(
                     after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                     Bound::Unbounded,
-                    analytics::BATCH_SIZE,
+                    limit,
                 )?;
                 if rows.is_empty() {
                     (UsageStagePage::default(), None, true)
                 } else {
-                    let next = rows.last().map(SessionTable::primary_key);
+                    let mut next = None;
                     let mut page = UsageStagePage::default();
                     for row in rows {
+                        let est = std::mem::size_of_val(&row).saturating_add(256);
+                        if !slice.can_admit(est, Instant::now()) {
+                            break;
+                        }
+                        next = Some(SessionTable::primary_key(&row));
+                        slice.record(est);
                         for value in [&row.id, &row.project_id, &row.directory] {
                             usage_read::identity(value)?;
                         }
@@ -574,6 +626,7 @@ impl Service {
                     (page, next, false)
                 }
             };
+            drop(permit);
             if empty {
                 break;
             }
@@ -585,18 +638,31 @@ impl Service {
         }
         after = None;
         loop {
+            let (permit, batch) = acquire_optional_slice(self.governor())?;
+            let limit = batch.analytics_facts.clamp(1, analytics::BATCH_SIZE);
+            let mut slice =
+                SliceTracker::new(limit, batch.max_bytes, batch.max_slice, Instant::now());
             let (rows, next) = {
                 let snapshot = self.sessions.client.snapshot()?;
                 let rows = snapshot.scan::<ycoding_store::project::ProjectTable>(
                     after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                     Bound::Unbounded,
-                    analytics::BATCH_SIZE,
+                    limit,
                 )?;
-                let next = rows
-                    .last()
-                    .map(ycoding_store::project::ProjectTable::primary_key);
-                (rows, next)
+                let mut selected = Vec::with_capacity(rows.len());
+                let mut last_key = None;
+                for row in rows {
+                    let est = std::mem::size_of_val(&row).saturating_add(128);
+                    if !slice.can_admit(est, Instant::now()) {
+                        break;
+                    }
+                    last_key = Some(ycoding_store::project::ProjectTable::primary_key(&row));
+                    slice.record(est);
+                    selected.push(row);
+                }
+                (selected, last_key)
             };
+            drop(permit);
             if rows.is_empty() {
                 break;
             }
@@ -615,19 +681,29 @@ impl Service {
         }
         after = None;
         loop {
+            let (permit, batch) = acquire_optional_slice(self.governor())?;
+            let limit = batch.analytics_facts.clamp(1, analytics::BATCH_SIZE);
+            let mut slice =
+                SliceTracker::new(limit, batch.max_bytes, batch.max_slice, Instant::now());
             let (page, next, empty) = {
                 let mut snapshot = self.sessions.client.snapshot()?;
                 let rows = snapshot.scan::<TaskTable>(
                     after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                     Bound::Unbounded,
-                    analytics::BATCH_SIZE,
+                    limit,
                 )?;
                 if rows.is_empty() {
                     (UsageStagePage::default(), None, true)
                 } else {
-                    let next = rows.last().map(TaskTable::primary_key);
+                    let mut next = None;
                     let mut page = UsageStagePage::default();
                     for row in rows {
+                        let est = std::mem::size_of_val(&row).saturating_add(256);
+                        if !slice.can_admit(est, Instant::now()) {
+                            break;
+                        }
+                        next = Some(TaskTable::primary_key(&row));
+                        slice.record(est);
                         let hint = hint(&mut snapshot, &row.session_id, &row.input_id)?;
                         let anchor = match row.usage_anchor {
                             Some(anchor) => Some(anchor.domain()?),
@@ -644,6 +720,7 @@ impl Service {
                     (page, next, false)
                 }
             };
+            drop(permit);
             if empty {
                 break;
             }
@@ -655,25 +732,36 @@ impl Service {
         }
         after = None;
         loop {
+            let (permit, batch) = acquire_optional_slice(self.governor())?;
+            let limit = batch.analytics_facts.clamp(1, analytics::BATCH_SIZE);
+            let mut slice =
+                SliceTracker::new(limit, batch.max_bytes, batch.max_slice, Instant::now());
             let (page, next, empty) = {
                 let mut snapshot = self.sessions.client.snapshot()?;
                 let rows = snapshot.scan::<MessageTable>(
                     after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                     Bound::Unbounded,
-                    analytics::BATCH_SIZE,
+                    limit,
                 )?;
                 if rows.is_empty() {
                     (UsageStagePage::default(), None, true)
                 } else {
-                    let next = rows.last().map(MessageTable::primary_key);
+                    let mut next = None;
                     let mut page = UsageStagePage::default();
                     for row in rows {
+                        let est = std::mem::size_of_val(&row).saturating_add(128);
+                        if !slice.can_admit(est, Instant::now()) {
+                            break;
+                        }
+                        next = Some(MessageTable::primary_key(&row));
+                        slice.record(est);
                         page.hints
                             .push(hint(&mut snapshot, &row.session_id, &row.id)?);
                     }
                     (page, next, false)
                 }
             };
+            drop(permit);
             if empty {
                 break;
             }
@@ -685,25 +773,36 @@ impl Service {
         }
         after = None;
         loop {
+            let (permit, batch) = acquire_optional_slice(self.governor())?;
+            let limit = batch.analytics_facts.clamp(1, analytics::BATCH_SIZE);
+            let mut slice =
+                SliceTracker::new(limit, batch.max_bytes, batch.max_slice, Instant::now());
             let (page, next, empty) = {
                 let mut snapshot = self.sessions.client.snapshot()?;
                 let rows = snapshot.scan::<AdmissionReceiptTable>(
                     after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                     Bound::Unbounded,
-                    analytics::BATCH_SIZE,
+                    limit,
                 )?;
                 if rows.is_empty() {
                     (UsageStagePage::default(), None, true)
                 } else {
-                    let next = rows.last().map(AdmissionReceiptTable::primary_key);
+                    let mut next = None;
                     let mut page = UsageStagePage::default();
                     for row in rows {
+                        let est = std::mem::size_of_val(&row).saturating_add(128);
+                        if !slice.can_admit(est, Instant::now()) {
+                            break;
+                        }
+                        next = Some(AdmissionReceiptTable::primary_key(&row));
+                        slice.record(est);
                         page.hints
                             .push(hint(&mut snapshot, &row.session_id, &row.id)?);
                     }
                     (page, next, false)
                 }
             };
+            drop(permit);
             if empty {
                 break;
             }
@@ -724,16 +823,30 @@ impl Service {
         let mut after = None;
         let mut prices = BTreeMap::<PricingRef, Option<Pricing>>::new();
         loop {
+            let (permit, batch) = acquire_optional_slice(self.governor())?;
+            let limit = batch.rebuild_rows.clamp(1, analytics::BATCH_SIZE);
+            let mut slice =
+                SliceTracker::new(limit, batch.max_bytes, batch.max_slice, Instant::now());
             let (rows, next, complete) = {
                 let snapshot = self.sessions.client.snapshot()?;
                 let rows = snapshot.scan::<UnpricedTable>(
                     after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                     Bound::Unbounded,
-                    analytics::BATCH_SIZE,
+                    limit,
                 )?;
                 let complete = rows.is_empty();
-                let next = rows.last().map(UnpricedTable::primary_key);
-                let rows = rows
+                let mut next = None;
+                let mut bounded_rows = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let est = std::mem::size_of_val(&row).saturating_add(256);
+                    if !slice.can_admit(est, Instant::now()) {
+                        break;
+                    }
+                    next = Some(UnpricedTable::primary_key(&row));
+                    slice.record(est);
+                    bounded_rows.push(row);
+                }
+                let rows = bounded_rows
                     .into_iter()
                     .filter(|row| {
                         let dimensions = &row.cell.dimensions;
@@ -773,6 +886,7 @@ impl Service {
                 (rows, next, complete)
             };
             if complete {
+                drop(permit);
                 break;
             }
             after = next;
@@ -887,15 +1001,13 @@ impl Service {
                     },
                 ));
             }
+            drop(permit);
             handle
                 .append_usage(build, page)
                 .map_err(usage_read::analytics_error)?;
             let mut totals = totals.into_iter();
             loop {
-                let corrections = totals
-                    .by_ref()
-                    .take(analytics::BATCH_SIZE)
-                    .collect::<Vec<_>>();
+                let corrections = totals.by_ref().take(limit).collect::<Vec<_>>();
                 if corrections.is_empty() {
                     break;
                 }
@@ -938,6 +1050,10 @@ impl Service {
         let end = usage_read::upper(&tuple_key(&[KeyPart::String(&session)]));
         let mut after = None;
         loop {
+            let (permit, batch) = acquire_optional_slice(self.governor())?;
+            let limit = batch.analytics_facts.clamp(1, analytics::BATCH_SIZE);
+            let mut slice =
+                SliceTracker::new(limit, batch.max_bytes, batch.max_slice, Instant::now());
             let (rows, next) = {
                 let snapshot = self.sessions.client.snapshot()?;
                 let rows = snapshot.scan::<ycoding_store::usage_cells::CellTable>(
@@ -945,13 +1061,22 @@ impl Service {
                         .as_deref()
                         .map_or(Bound::Included(start.as_slice()), Bound::Excluded),
                     Bound::Excluded(&end),
-                    analytics::BATCH_SIZE,
+                    limit,
                 )?;
-                let next = rows
-                    .last()
-                    .map(ycoding_store::usage_cells::CellTable::primary_key);
-                (rows, next)
+                let mut selected = Vec::with_capacity(rows.len());
+                let mut last_key = None;
+                for row in rows {
+                    let est = std::mem::size_of_val(&row).saturating_add(128);
+                    if !slice.can_admit(est, Instant::now()) {
+                        break;
+                    }
+                    last_key = Some(ycoding_store::usage_cells::CellTable::primary_key(&row));
+                    slice.record(est);
+                    selected.push(row);
+                }
+                (selected, last_key)
             };
+            drop(permit);
             if rows.is_empty() {
                 break;
             }
@@ -970,25 +1095,40 @@ impl Service {
     }
 }
 
+fn acquire_optional_slice(
+    governor: &Governor,
+) -> Result<(OptionalCpuPermit<'_>, BatchPolicy), Error> {
+    governor
+        .acquire_optional_blocking(Duration::from_millis(5))
+        .map_err(|_| Error::Rejected("Usage analytics CPU permit re-entry blocked"))
+}
+
 fn prepare_costs(
     client: &ycoding_store::Client,
     handle: &analytics::Handle,
     build: &analytics::UsageBuild,
+    governor: &Governor,
 ) -> Result<(), Error> {
+    let (permit, batch) = acquire_optional_slice(governor)?;
+    let limit = batch.rebuild_rows.clamp(1, analytics::BATCH_SIZE);
     let (scopes, prompts) = handle
         .read_usage_candidate(build, |data| {
             let snapshot = client.snapshot()?;
             crate::session::usage_accounting::stage(&snapshot, data)
         })
         .map_err(usage_read::analytics_error)??;
+    drop(permit);
     let mut scopes = scopes.into_iter();
     let mut prompts = prompts.into_iter();
     loop {
+        let (permit, batch) = acquire_optional_slice(governor)?;
+        let chunk = batch.rebuild_rows.min(limit).max(1);
         let page = UsageStagePage {
-            cost_scopes: scopes.by_ref().take(analytics::BATCH_SIZE).collect(),
-            cost_prompts: prompts.by_ref().take(analytics::BATCH_SIZE).collect(),
+            cost_scopes: scopes.by_ref().take(chunk).collect(),
+            cost_prompts: prompts.by_ref().take(chunk).collect(),
             ..UsageStagePage::default()
         };
+        drop(permit);
         if page.cost_scopes.is_empty() && page.cost_prompts.is_empty() {
             return Ok(());
         }
@@ -1185,6 +1325,73 @@ mod tests {
 
         views.register_standard(day_three).unwrap();
         assert!(!engine.is_standard_presentation(&old_key).unwrap());
+
+        engine.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn usage_view_publish_respects_governor_batch_limits_and_starvation_free_progress() {
+        use crate::exec::{budgets::MIB, governor::GaugeSample};
+        use ycoding_store::{Metadata, Options, Store, analytics, native};
+
+        let active_gov = Arc::new(Governor::new(12));
+        active_gov.evaluate(
+            GaugeSample {
+                managed_bytes: 30 * MIB,
+                active_sessions: 2,
+                ..GaugeSample::default()
+            },
+            Instant::now(),
+        );
+        let (active_permit, active_batch) = acquire_optional_slice(&active_gov).unwrap();
+        assert!(!active_permit.is_starvation_fallback());
+        assert_eq!(
+            active_batch.analytics_facts,
+            BatchPolicy::PILOT.analytics_facts
+        );
+        drop(active_permit);
+
+        let critical_gov = Arc::new(Governor::new(12));
+        critical_gov.evaluate(
+            GaugeSample {
+                managed_bytes: 146 * MIB,
+                active_sessions: 2,
+                ..GaugeSample::default()
+            },
+            Instant::now(),
+        );
+        assert_eq!(critical_gov.current().optional_cpu_permits, 0);
+        let (starved_permit, starved_batch) = acquire_optional_slice(&critical_gov).unwrap();
+        assert!(starved_permit.is_starvation_fallback());
+        assert!(starved_batch.analytics_facts < BatchPolicy::PILOT.analytics_facts);
+        assert!(starved_batch.rebuild_rows < BatchPolicy::PILOT.rebuild_rows);
+        drop(starved_permit);
+
+        let _serial = ANALYTICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([78; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-usage-governor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let engine = analytics::reports::start(client.clone(), &root).unwrap();
+        while !ycoding_store::usage_cells::maintain(&client).unwrap() {}
+        let views = Service::new(store::Service::new(client.clone()), None)
+            .with_governor(Arc::clone(&critical_gov));
+        assert!(views.publish().unwrap());
 
         engine.shutdown().unwrap();
         let _ = std::fs::remove_dir_all(&root);

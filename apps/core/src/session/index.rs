@@ -4,6 +4,7 @@ use super::{
     info, key,
     list::{Background, LikePattern, Order, Parent, Query, Scope},
     review_fold::{self, Folded},
+    store::projection::journal,
 };
 use crate::coordination::runtime::Boards;
 use arc_swap::ArcSwapOption;
@@ -28,6 +29,8 @@ use ycoding_store::{
 };
 
 const PAGE: usize = 128;
+const SESSION_INDEX_CONSUMER: &str = "session_index";
+const SESSION_INDEX_SCHEMA_VERSION: u32 = 1;
 const EXECUTION_STARTED: &str = "session.execution.started.1";
 const EXECUTION_FAILED: &str = "session.execution.failed.1";
 const RESTART_LOST_PREFIX: &str = "evt_task_restart_lost_";
@@ -259,6 +262,7 @@ pub struct SessionEntry {
     pub id_text: String,
     pub goal_active: bool,
     pub normalized_directory: Option<LosslessString>,
+    pub fork_source: Option<LosslessString>,
     pub title_text: String,
     pub title_lower: String,
     pub agent_lower: String,
@@ -308,12 +312,14 @@ impl SessionEntry {
         let is_dots_unattributed = info.origin == Some(session::Origin::DotsUnattributed);
         let normalized_directory =
             ycoding_store::workspace_view::normalize(info.location.directory.as_lossless());
+        let fork_source = row.fork_session_id.clone();
         Ok(Self {
             info,
             key,
             id_text,
             goal_active: goal_active(row.autonomy.as_ref()),
             normalized_directory,
+            fork_source,
             title_text,
             title_lower,
             agent_lower,
@@ -361,6 +367,7 @@ impl SessionEntry {
             && self.archived == other.archived
             && self.is_dots_unattributed == other.is_dots_unattributed
             && self.normalized_directory == other.normalized_directory
+            && self.fork_source == other.fork_source
     }
 
     fn order_keys_differ(&self, other: &Self) -> bool {
@@ -450,6 +457,7 @@ pub struct SessionsPartition {
     pub by_id: CowBTreeMap<LosslessString, Arc<SessionEntry>>,
     pub root_by_id: CowBTreeMap<LosslessString, LosslessString>,
     pub children_by_parent: CowBTreeMap<LosslessString, CowBTreeSet<LosslessString>>,
+    pub forks_by_source: CowBTreeMap<LosslessString, CowBTreeSet<LosslessString>>,
     pub roots: CowBTreeSet<LosslessString>,
 }
 
@@ -558,13 +566,17 @@ impl ScopeOrders {
 
     fn insert(&mut self, entry: &SessionEntry) {
         self.by_updated.insert(entry.updated_key());
-        self.by_pinned.insert(entry.pinned_key());
+        if entry.pinned.is_some() {
+            self.by_pinned.insert(entry.pinned_key());
+        }
         self.by_active_time.insert(entry.active_time_key());
     }
 
     fn remove(&mut self, entry: &SessionEntry) {
         self.by_updated.remove(&entry.updated_key());
-        self.by_pinned.remove(&entry.pinned_key());
+        if entry.pinned.is_some() {
+            self.by_pinned.remove(&entry.pinned_key());
+        }
         self.by_active_time.remove(&entry.active_time_key());
     }
 }
@@ -575,11 +587,26 @@ pub struct OrdersPartition {
     pub by_project: CowBTreeMap<LosslessString, ScopeOrders>,
     pub by_directory: CowBTreeMap<LosslessString, ScopeOrders>,
     pub by_normalized_directory: CowBTreeMap<LosslessString, ScopeOrders>,
+    divergent_normalized: CowBTreeMap<LosslessString, usize>,
     pub by_workspace: CowBTreeMap<LosslessString, ScopeOrders>,
     pub by_parent: CowBTreeMap<Option<LosslessString>, ScopeOrders>,
 }
 
 impl OrdersPartition {
+    pub fn scope_orders_for_normalized_directory(
+        &self,
+        directory: &LosslessString,
+    ) -> Option<&ScopeOrders> {
+        if let Some(orders) = self.by_normalized_directory.get(directory) {
+            return Some(orders);
+        }
+        let canonical = ycoding_store::workspace_view::normalize(directory)?;
+        if &canonical != directory {
+            return None;
+        }
+        self.by_directory.get(directory)
+    }
+
     fn insert(&mut self, entry: &SessionEntry) {
         self.global.insert(entry);
         insert_scope_order(
@@ -593,7 +620,25 @@ impl OrdersPartition {
             entry,
         );
         if let Some(normalized) = &entry.normalized_directory {
-            insert_scope_order(&mut self.by_normalized_directory, normalized.clone(), entry);
+            let raw = entry.info.location.directory.as_lossless();
+            if raw != normalized {
+                let count = self
+                    .divergent_normalized
+                    .get(normalized)
+                    .copied()
+                    .unwrap_or(0);
+                if count == 0
+                    && let Some(existing) = self.by_directory.get(normalized).cloned()
+                {
+                    self.by_normalized_directory
+                        .insert(normalized.clone(), existing);
+                }
+                self.divergent_normalized
+                    .insert(normalized.clone(), count + 1);
+                insert_scope_order(&mut self.by_normalized_directory, normalized.clone(), entry);
+            } else if self.by_normalized_directory.contains_key(normalized) {
+                insert_scope_order(&mut self.by_normalized_directory, normalized.clone(), entry);
+            }
         }
         if let Some(workspace) = &entry.info.location.workspace_id {
             insert_scope_order(
@@ -623,7 +668,25 @@ impl OrdersPartition {
             entry,
         );
         if let Some(normalized) = &entry.normalized_directory {
-            remove_scope_order(&mut self.by_normalized_directory, normalized, entry);
+            let raw = entry.info.location.directory.as_lossless();
+            if raw != normalized {
+                remove_scope_order(&mut self.by_normalized_directory, normalized, entry);
+                let next_count = self
+                    .divergent_normalized
+                    .get(normalized)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(1);
+                if next_count == 0 {
+                    self.divergent_normalized.remove(normalized);
+                    self.by_normalized_directory.remove(normalized);
+                } else {
+                    self.divergent_normalized
+                        .insert(normalized.clone(), next_count);
+                }
+            } else if self.by_normalized_directory.contains_key(normalized) {
+                remove_scope_order(&mut self.by_normalized_directory, normalized, entry);
+            }
         }
         if let Some(workspace) = &entry.info.location.workspace_id {
             remove_scope_order(&mut self.by_workspace, workspace.as_lossless(), entry);
@@ -1268,8 +1331,8 @@ impl Touched {
         for normalized in self.normalized {
             if next
                 .orders
-                .by_normalized_directory
-                .contains_key(&normalized)
+                .scope_orders_for_normalized_directory(&normalized)
+                .is_some()
             {
                 revisions
                     .normalized_directory_active_revision
@@ -1472,7 +1535,35 @@ impl SessionIndexSnapshot {
         &self,
         directory: &LosslessString,
     ) -> Option<&ScopeOrders> {
-        self.orders.by_normalized_directory.get(directory)
+        self.orders.scope_orders_for_normalized_directory(directory)
+    }
+
+    pub fn family_members(&self, root_id: &LosslessString) -> Vec<LosslessString> {
+        self.sessions.family_members(root_id)
+    }
+
+    pub fn has_external_fork(&self, family: &[LosslessString]) -> bool {
+        let members: BTreeSet<&LosslessString> = family.iter().collect();
+        family.iter().any(|member| {
+            self.sessions
+                .forks_by_source
+                .get(member)
+                .is_some_and(|targets| targets.iter().any(|target| !members.contains(target)))
+        })
+    }
+
+    pub fn idle_roots_before(&self, cutoff: i64) -> Vec<LosslessString> {
+        let Some(roots) = self.scope_orders_for_parent(None) else {
+            return Vec::new();
+        };
+        let upper = UpdatedKey::lower_bound(cutoff, "");
+        let mut entries: Vec<(i64, LosslessString)> = roots
+            .by_updated
+            .range((Bound::Unbounded, Bound::Excluded(upper)))
+            .map(|key| (key.updated, key.id().clone()))
+            .collect();
+        entries.sort();
+        entries.into_iter().map(|(_, id)| id).collect()
     }
 
     pub fn scope_orders_for_workspace(&self, workspace: &LosslessString) -> Option<&ScopeOrders> {
@@ -1753,6 +1844,7 @@ pub struct SessionIndex {
     recovery_read: Mutex<Weak<Snapshot>>,
     degraded_observers: Mutex<Vec<Arc<DegradedObserver>>>,
     state: Mutex<()>,
+    journal_sync: Mutex<()>,
     live: Mutex<LiveSources>,
     projection_observation: OnceLock<ycoding_store::ProjectionObservation>,
 }
@@ -1797,6 +1889,7 @@ impl SessionIndex {
             recovery_read: Mutex::default(),
             degraded_observers: Mutex::default(),
             state: Mutex::new(()),
+            journal_sync: Mutex::new(()),
             live: Mutex::default(),
             projection_observation: OnceLock::new(),
         });
@@ -1992,24 +2085,192 @@ impl SessionIndex {
         self.needs_recovery.load(AtomicOrdering::Acquire)
     }
 
+    pub fn durable_lag(&self, client: &Client) -> Result<journal::ConsumerLag, Error> {
+        journal::consumer_lag(client, SESSION_INDEX_CONSUMER, SESSION_INDEX_SCHEMA_VERSION)
+    }
+
+    pub fn sync_durable_journal(&self, client: &Client) -> Result<journal::ReplayReport, Error> {
+        self.sync_durable_journal_with_limits(client, journal::JournalLimits::default())
+    }
+
+    pub fn sync_durable_journal_with_limits(
+        &self,
+        client: &Client,
+        limits: journal::JournalLimits,
+    ) -> Result<journal::ReplayReport, Error> {
+        if !journal::supported(client) {
+            return Err(Error::UnregisteredTable(
+                ycoding_store::resources::KvTable::NAME,
+            ));
+        }
+        let _sync = self
+            .journal_sync
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (ingested_facts, _) = journal::ingest_business_facts(client, limits)?;
+        let plan = {
+            let snapshot = client.snapshot()?;
+            journal::inspect_consumer(
+                &snapshot,
+                client.metadata(),
+                SESSION_INDEX_CONSUMER,
+                SESSION_INDEX_SCHEMA_VERSION,
+            )?
+        };
+        if plan.rebuild_partitions > 0 {
+            {
+                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                *self.backlog.lock().unwrap_or_else(PoisonError::into_inner) = Backlog::default();
+                self.hydrate_locked(&mut guard, client)?;
+                self.catch_up_locked(&mut guard, client)?;
+            }
+            journal::record_rebuild_checkpoints(
+                client,
+                SESSION_INDEX_CONSUMER,
+                SESSION_INDEX_SCHEMA_VERSION,
+                plan.next_build_epoch,
+                &plan.meta,
+            )?;
+            return Ok(journal::ReplayReport {
+                ingested_facts,
+                applied: 0,
+                duplicates_skipped: 0,
+                rebuilt_partitions: plan.rebuild_partitions,
+                held_partitions: 0,
+                build_epoch: plan.next_build_epoch,
+            });
+        }
+        let mut report = journal::ReplayReport {
+            ingested_facts,
+            applied: 0,
+            duplicates_skipped: 0,
+            rebuilt_partitions: 0,
+            held_partitions: 0,
+            build_epoch: plan.current_build_epoch,
+        };
+        for partition in plan.pending_partitions {
+            loop {
+                let outcome = journal::apply_partition_batch(
+                    client,
+                    SESSION_INDEX_CONSUMER,
+                    SESSION_INDEX_SCHEMA_VERSION,
+                    partition,
+                    journal::DEFAULT_BATCH_LIMIT,
+                    |entry| {
+                        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        self.apply_journal_entry_locked(&mut guard, client, entry)
+                    },
+                )?;
+                report.applied = report.applied.saturating_add(outcome.applied);
+                report.duplicates_skipped = report
+                    .duplicates_skipped
+                    .saturating_add(outcome.duplicates_skipped);
+                if outcome.held {
+                    report.held_partitions = report.held_partitions.saturating_add(1);
+                    break;
+                }
+                if !outcome.has_more {
+                    break;
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    fn apply_journal_entry_locked(
+        &self,
+        guard: &mut (),
+        client: &Client,
+        entry: &journal::JournalEntry,
+    ) -> Result<(), Error> {
+        if let Some(&table) = PROJECTED_TABLES
+            .iter()
+            .find(|&&name| name == entry.table.as_str())
+        {
+            return self.apply_projection_locked(
+                guard,
+                client,
+                &[(table, entry.entity_key.clone())],
+                &[],
+            );
+        }
+        if entry.table == EventTable::NAME && self.support.event {
+            let event = {
+                let snapshot = client.snapshot()?;
+                snapshot.get::<EventTable>(&entry.entity_key)?
+            };
+            if let Some(event) = event {
+                return self.apply_projection_locked(guard, client, &[], &[event]);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn publish_derived_changes(
+        &self,
+        client: &Client,
+        changed_keys: &[(&str, Vec<u8>)],
+        op: &str,
+        limits: journal::JournalLimits,
+    ) -> Result<journal::PublishResult, Error> {
+        let changes = changed_keys
+            .iter()
+            .map(|(table, raw)| {
+                let (domain, owner_key, _) = journal::route_table_change(table, raw);
+                journal::ChangeInput {
+                    table: (*table).to_owned(),
+                    entity_key: raw.clone(),
+                    owner_key,
+                    domain,
+                    op: op.to_owned(),
+                    fact_seq: None,
+                    views: vec![SESSION_INDEX_CONSUMER.to_owned()],
+                }
+            })
+            .collect();
+        journal::publish_changes(client, changes, limits)
+    }
+
     /// Rebuilds a degraded index from committed rows, then re-applies the
     /// changes committed while it rebuilt. Commands are never replayed.
     pub fn recover_if_needed(&self, client: &Client) -> Result<bool, Error> {
-        if !self.needs_recovery.load(AtomicOrdering::Acquire) && self.current.load().is_some() {
-            return Ok(false);
+        let degraded =
+            self.needs_recovery.load(AtomicOrdering::Acquire) || self.current.load().is_none();
+        let mut recovered = false;
+        if !degraded {
+            if journal::supported(client) {
+                let lag = self.durable_lag(client)?;
+                if lag.partitions_needing_rebuild > 0
+                    || lag.total_pending > 0
+                    || lag.uningested_facts > 0
+                {
+                    let report = self.sync_durable_journal(client)?;
+                    recovered |= report.rebuilt_partitions > 0 || report.applied > 0;
+                }
+            }
+        } else {
+            {
+                let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                if self.needs_recovery.load(AtomicOrdering::Acquire)
+                    || self.current.load().is_none()
+                {
+                    // Everything recorded so far committed before the rebuild snapshot.
+                    *self
+                        .backlog
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()) = Backlog::default();
+                    self.hydrate_locked(&mut guard, client)?;
+                    self.catch_up_locked(&mut guard, client)?;
+                    recovered = true;
+                }
+            }
+            if recovered && journal::supported(client) {
+                let _ = self.sync_durable_journal(client)?;
+            }
         }
-        let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if !self.needs_recovery.load(AtomicOrdering::Acquire) && self.current.load().is_some() {
-            return Ok(false);
-        }
-        // Everything recorded so far committed before the rebuild snapshot.
-        *self
-            .backlog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Backlog::default();
-        self.hydrate_locked(&mut guard, client)?;
-        self.catch_up_locked(&mut guard, client)?;
-        Ok(true)
+        recovered |= crate::session::skill_status::recover_durable_if_needed(client)?;
+        recovered |= crate::model_incident::recover_durable_if_needed(client)?;
+        Ok(recovered)
     }
 
     fn catch_up_locked(&self, guard: &mut (), client: &Client) -> Result<(), Error> {
@@ -2156,6 +2417,13 @@ impl SessionIndex {
                     insert_into_cow_set_map(
                         &mut sessions.children_by_parent,
                         parent.as_lossless().clone(),
+                        id.clone(),
+                    );
+                }
+                if let Some(source) = &entry.fork_source {
+                    insert_into_cow_set_map(
+                        &mut sessions.forks_by_source,
+                        source.clone(),
                         id.clone(),
                     );
                 }
@@ -2416,6 +2684,9 @@ impl SessionIndex {
                         let parent_changed = old
                             .as_ref()
                             .is_none_or(|o| o.info.parent_id != entry.info.parent_id);
+                        let fork_changed = old
+                            .as_ref()
+                            .is_none_or(|o| o.fork_source != entry.fork_source);
                         let archived_changed =
                             old.as_ref().is_none_or(|o| o.archived != entry.archived);
                         let goal_changed = old
@@ -2427,6 +2698,25 @@ impl SessionIndex {
 
                         let sessions = Arc::make_mut(&mut next.sessions);
                         sessions.by_id.insert(sid.clone(), Arc::clone(&entry));
+
+                        if fork_changed {
+                            if let Some(old_source) =
+                                old.as_ref().and_then(|o| o.fork_source.as_ref())
+                            {
+                                remove_from_cow_set_map(
+                                    &mut sessions.forks_by_source,
+                                    old_source,
+                                    &sid,
+                                );
+                            }
+                            if let Some(new_source) = &entry.fork_source {
+                                insert_into_cow_set_map(
+                                    &mut sessions.forks_by_source,
+                                    new_source.clone(),
+                                    sid.clone(),
+                                );
+                            }
+                        }
 
                         if parent_changed {
                             if let Some(old_parent) =
@@ -2511,6 +2801,15 @@ impl SessionIndex {
                                 remove_from_cow_set_map(
                                     &mut sessions.children_by_parent,
                                     parent.as_lossless(),
+                                    &sid,
+                                );
+                            }
+                            if let Some(o) = &removed
+                                && let Some(source) = &o.fork_source
+                            {
+                                remove_from_cow_set_map(
+                                    &mut sessions.forks_by_source,
+                                    source,
                                     &sid,
                                 );
                             }
@@ -3580,7 +3879,11 @@ mod tests {
                             snap.orders.global.by_updated.len()
                         );
                         assert_eq!(
-                            snap.sessions.by_id.len(),
+                            snap.sessions
+                                .by_id
+                                .values()
+                                .filter(|entry| entry.pinned.is_some())
+                                .count(),
                             snap.orders.global.by_pinned.len()
                         );
                         assert_eq!(
@@ -4369,6 +4672,408 @@ mod tests {
         let second_epoch = recreated.snapshot().unwrap().boot_epoch;
         assert_ne!(first_epoch, second_epoch);
         drop(recreated);
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn sparse_pinned_and_deduplicated_normalized_directory_reduce_memberships() {
+        let store = new_store();
+        let service = Service::new(store.client());
+        let dir = LosslessString::from("/tmp/cqrs-work");
+        let alias = LosslessString::from("/tmp/cqrs-work/");
+        service
+            .create(create_event("ses_sp_seed", None, "seed", 10))
+            .await
+            .unwrap();
+        store
+            .submit({
+                let dir = dir.clone();
+                let alias = alias.clone();
+                move |tx| {
+                    let seed = tx
+                        .get::<SessionTable>(&key(&"ses_sp_seed".into()))?
+                        .unwrap();
+                    tx.delete::<SessionTable>(&key(&"ses_sp_seed".into()))?;
+                    for n in 0..250_i64 {
+                        let mut row = seed.clone();
+                        row.id = format!("ses_sp_{n:04}").into();
+                        row.directory = dir.clone();
+                        row.time_updated = 1000 + n;
+                        row.time_pinned = (n < 3).then_some(500 + n);
+                        SessionTable::insert(tx, &row)?;
+                    }
+                    let mut divergent = seed;
+                    divergent.id = "ses_sp_alias".into();
+                    divergent.directory = alias;
+                    divergent.time_updated = 2000;
+                    divergent.time_pinned = None;
+                    SessionTable::insert(tx, &divergent)?;
+                    Ok(())
+                }
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        let with_alias = service.index_snapshot().unwrap();
+        assert_eq!(with_alias.sessions.by_id.len(), 251);
+        assert_eq!(
+            with_alias.orders.global.by_pinned.len(),
+            3,
+            "by_pinned must be sparse and contain only pinned sessions"
+        );
+        assert_eq!(
+            with_alias
+                .scope_orders_for_normalized_directory(&dir)
+                .map(ScopeOrders::len),
+            Some(251)
+        );
+        let rev_before = with_alias.normalized_directory_active_revision(&dir);
+        assert!(rev_before > 0);
+
+        store
+            .submit(|tx| {
+                tx.delete::<SessionTable>(&key(&"ses_sp_alias".into()))?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        let without_alias = service.index_snapshot().unwrap();
+        assert_eq!(without_alias.sessions.by_id.len(), 250);
+        assert_eq!(without_alias.orders.global.by_pinned.len(), 3);
+        assert!(
+            without_alias.orders.by_normalized_directory.is_empty(),
+            "identical raw and normalized directories must not duplicate ScopeOrders"
+        );
+        assert_eq!(
+            without_alias
+                .scope_orders_for_normalized_directory(&dir)
+                .map(ScopeOrders::len),
+            Some(250)
+        );
+        assert!(without_alias.normalized_directory_active_revision(&dir) > rev_before);
+        drop((with_alias, without_alias));
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn retention_index_tracks_idle_roots_and_external_forks() {
+        let store = new_store();
+        let service = Service::new(store.client());
+        service
+            .create(create_event("ses_ret_old", None, "old", 100))
+            .await
+            .unwrap();
+        service
+            .create(create_event(
+                "ses_ret_child",
+                Some("ses_ret_old"),
+                "child",
+                110,
+            ))
+            .await
+            .unwrap();
+        service
+            .create(create_event("ses_ret_new", None, "new", 500))
+            .await
+            .unwrap();
+        store
+            .submit(|tx| {
+                let mut fork = tx
+                    .get::<SessionTable>(&key(&"ses_ret_new".into()))?
+                    .unwrap();
+                fork.id = "ses_ret_fork".into();
+                fork.fork_session_id = Some("ses_ret_child".into());
+                fork.time_updated = 600;
+                SessionTable::insert(tx, &fork)?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        let snap = service.index_snapshot().unwrap();
+        assert_eq!(
+            snap.idle_roots_before(300),
+            vec![LosslessString::from("ses_ret_old")]
+        );
+        let family = snap.family_members(&LosslessString::from("ses_ret_old"));
+        assert!(snap.has_external_fork(&family));
+        assert!(!snap.has_external_fork(&[LosslessString::from("ses_ret_new")]));
+
+        store
+            .submit(|tx| {
+                tx.delete::<SessionTable>(&key(&"ses_ret_fork".into()))?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let after = service.index_snapshot().unwrap();
+        assert!(!after.has_external_fork(&family));
+        drop((snap, after));
+        store.shutdown().unwrap();
+    }
+
+    fn temp_index_dir(name: &str) -> std::path::PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let seq = NEXT.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ycoding-idx-journal-{name}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn seed_idx_project(store: &Store) {
+        store
+            .submit(|tx| {
+                ProjectTable::insert(
+                    tx,
+                    &Project {
+                        id: "prj_idx".into(),
+                        worktree: "/work/idx".into(),
+                        vcs: None,
+                        name: Some("idx".into()),
+                        icon_url: None,
+                        icon_url_override: None,
+                        icon_color: None,
+                        time_created: 1,
+                        time_updated: 1,
+                        time_initialized: None,
+                        sandboxes: vec![],
+                        commands: None,
+                    },
+                )
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+
+    #[compio::test]
+    async fn durable_journal_replay_and_duplicate_idempotency_across_restart() {
+        let dir = temp_index_dir("replay-idempotent");
+        let file = dir.join("core.redb");
+        let catalog = native::catalog(DatabaseKind::Core);
+
+        {
+            let store =
+                Store::initialize(&file, Options::core(), catalog, Metadata::new([51; 16], 1))
+                    .unwrap();
+            seed_idx_project(&store);
+            let client = store.client();
+            let service = Service::new(client.clone());
+            let index = SessionIndex::for_client(&client);
+
+            service
+                .create(create_event("ses_r_init", None, "Initial", 100))
+                .await
+                .unwrap();
+            let baseline = index.sync_durable_journal(&client).unwrap();
+            assert_eq!(baseline.rebuilt_partitions, journal::PARTITIONS);
+            assert_eq!(baseline.build_epoch, 1);
+            assert_eq!(index.durable_lag(&client).unwrap().total_pending, 0);
+
+            service
+                .create(create_event("ses_r_before", None, "Before Restart", 200))
+                .await
+                .unwrap();
+            drop((service, index));
+            store.shutdown().unwrap();
+        }
+
+        {
+            let store = Store::open(&file, Options::core(), catalog).unwrap();
+            let client = store.client();
+            let service = Service::new(client.clone());
+            let index = SessionIndex::for_client(&client);
+
+            let lag_before = index.durable_lag(&client).unwrap();
+            assert!(
+                lag_before.uningested_facts > 0,
+                "restart must see uningested durable business facts"
+            );
+
+            let replay = index.sync_durable_journal(&client).unwrap();
+            assert!(replay.ingested_facts > 0);
+            assert!(replay.applied >= 1);
+            assert_eq!(replay.rebuilt_partitions, 0);
+            assert_eq!(index.durable_lag(&client).unwrap().total_pending, 0);
+            assert_eq!(index.durable_lag(&client).unwrap().uningested_facts, 0);
+
+            let snap = service.index_snapshot().unwrap();
+            assert_eq!(snap.sessions.by_id.len(), 2);
+            assert_eq!(
+                snap.get(&LosslessString::from("ses_r_before"))
+                    .and_then(|e| e.info.title.as_str()),
+                Some("Before Restart")
+            );
+
+            let second = index.sync_durable_journal(&client).unwrap();
+            assert_eq!(second.applied, 0);
+            assert_eq!(second.rebuilt_partitions, 0);
+
+            let dup_key = key(&LosslessString::from("ses_r_before"));
+            let dup = index
+                .publish_derived_changes(
+                    &client,
+                    &[(SessionTable::NAME, dup_key.clone())],
+                    "put",
+                    journal::JournalLimits::default(),
+                )
+                .unwrap();
+            assert_eq!(dup.published, 1);
+            let dup_replay = index.sync_durable_journal(&client).unwrap();
+            assert_eq!(dup_replay.applied, 1);
+            let after_dup = service.index_snapshot().unwrap();
+            assert_eq!(after_dup.sessions.by_id.len(), 2);
+            assert_eq!(
+                after_dup
+                    .get(&LosslessString::from("ses_r_before"))
+                    .and_then(|e| e.info.title.as_str()),
+                Some("Before Restart")
+            );
+
+            drop((snap, after_dup, service, index));
+            store.shutdown().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn derived_journal_truncation_marks_gap_and_forces_rebuild_across_restart() {
+        let dir = temp_index_dir("truncation-gap");
+        let file = dir.join("core.redb");
+        let catalog = native::catalog(DatabaseKind::Core);
+
+        {
+            let store =
+                Store::initialize(&file, Options::core(), catalog, Metadata::new([52; 16], 1))
+                    .unwrap();
+            seed_idx_project(&store);
+            let client = store.client();
+            let service = Service::new(client.clone());
+            let index = SessionIndex::for_client(&client);
+
+            service
+                .create(create_event("ses_gap_00", None, "Seed 0", 100))
+                .await
+                .unwrap();
+            let baseline = index.sync_durable_journal(&client).unwrap();
+            assert_eq!(baseline.rebuilt_partitions, journal::PARTITIONS);
+            assert_eq!(baseline.build_epoch, 1);
+
+            for n in 1..=12_i64 {
+                let id = format!("ses_gap_{n:02}");
+                let title = format!("Gap {n}");
+                service
+                    .create(create_event(&id, None, &title, 100 + n * 10))
+                    .await
+                    .unwrap();
+            }
+
+            let tight = journal::JournalLimits {
+                max_entries: 4,
+                max_bytes: journal::DEFAULT_MAX_BYTES,
+            };
+            let (ingested, publish) = journal::ingest_business_facts(&client, tight).unwrap();
+            assert!(ingested >= 12);
+            assert!(
+                publish.truncated > 0,
+                "tight cap must truncate older derived entries"
+            );
+            assert!(
+                publish.gap_marked > 0,
+                "truncating past checkpoint must persist gap obligation"
+            );
+            assert!(
+                index
+                    .durable_lag(&client)
+                    .unwrap()
+                    .partitions_needing_rebuild
+                    > 0
+            );
+
+            drop((service, index));
+            store.shutdown().unwrap();
+        }
+
+        {
+            let store = Store::open(&file, Options::core(), catalog).unwrap();
+            let client = store.client();
+            let service = Service::new(client.clone());
+            let index = SessionIndex::for_client(&client);
+
+            let lag = index.durable_lag(&client).unwrap();
+            assert!(
+                lag.partitions_needing_rebuild > 0,
+                "persisted truncation gap must survive restart"
+            );
+
+            let recovered = index.sync_durable_journal(&client).unwrap();
+            assert!(
+                recovered.rebuilt_partitions > 0,
+                "gap must force rebuild instead of skipping business facts"
+            );
+            assert_eq!(recovered.build_epoch, 2);
+
+            let lag_after = index.durable_lag(&client).unwrap();
+            assert_eq!(lag_after.partitions_needing_rebuild, 0);
+            assert_eq!(lag_after.total_pending, 0);
+
+            let snap = service.index_snapshot().unwrap();
+            assert_eq!(snap.sessions.by_id.len(), 13);
+            for n in 0..=12_i64 {
+                let id = LosslessString::from(format!("ses_gap_{n:02}"));
+                assert!(
+                    snap.get(&id).is_some(),
+                    "missing session {id:?} after rebuild"
+                );
+            }
+
+            drop((snap, service, index));
+            store.shutdown().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn durable_journal_unsupported_catalog_returns_typed_error() {
+        use ycoding_store::{Catalog, TableDeclaration, resources::KvTable};
+
+        const MINIMAL: Catalog = Catalog::new(1, &[TableDeclaration::of::<SessionTable>()]);
+        let store =
+            Store::disposable(Options::core(), MINIMAL, Metadata::new([53; 16], 1)).unwrap();
+        let client = store.client();
+
+        assert!(!journal::supported(&client));
+        let pub_err = journal::publish_changes(
+            &client,
+            vec![journal::ChangeInput {
+                table: SessionTable::NAME.into(),
+                entity_key: b"ses_x".to_vec(),
+                owner_key: b"ses_x".to_vec(),
+                domain: journal::PartitionDomain::Session,
+                op: "put".into(),
+                fact_seq: None,
+                views: vec![SESSION_INDEX_CONSUMER.into()],
+            }],
+            journal::JournalLimits::default(),
+        );
+        assert!(matches!(
+            pub_err,
+            Err(Error::UnregisteredTable(name)) if name == KvTable::NAME
+        ));
+        let lag_err = journal::consumer_lag(&client, SESSION_INDEX_CONSUMER, 1);
+        assert!(matches!(
+            lag_err,
+            Err(Error::UnregisteredTable(name)) if name == KvTable::NAME
+        ));
         store.shutdown().unwrap();
     }
 }

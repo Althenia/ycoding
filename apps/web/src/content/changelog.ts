@@ -22,6 +22,42 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.3.2",
+    date: "2026-12-16",
+    title: "Evidence previews, session controls and remote reconnects",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "Open evidence links in Web and Desktop to browse folders, preview files and save originals. Supported audio and video can seek without downloading the entire file first.",
+      },
+      {
+        tag: "Added",
+        text: "When you leave a terminal session, YCoding prints the command to resume it.",
+      },
+      {
+        tag: "Changed",
+        text: "Stop now acknowledges the cancellation request while the session finishes stopping. Model changes take effect between steps.",
+      },
+      {
+        tag: "Changed",
+        text: "The runtime reduces background work under pressure and releases unused project resources when idle.",
+      },
+      {
+        tag: "Fixed",
+        text: "You can delete a session even if its worktree is gone. Deleting the session leaves project files untouched.",
+      },
+      {
+        tag: "Fixed",
+        text: "Remote reconnects reuse valid access, and syncing an unchanged push subscription avoids redundant writes.",
+      },
+      {
+        tag: "Fixed",
+        text: "A blank row now separates a terminal prompt from the preceding reply or activity block.",
+      },
+    ],
+  },
+  {
     version: "0.3.1",
     date: "2026-12-16",
     title: "Remote enrollment from the terminal",

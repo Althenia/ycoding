@@ -147,6 +147,9 @@ impl Control {
         if previous.0.enabled == enabled && (!enabled || previous.1.state != State::Error) {
             return Ok(previous.1);
         }
+        if !enabled || previous.1.state == State::Error {
+            self.0.device.invalidate();
+        }
         let next = {
             let next = Intent {
                 enabled,
@@ -186,6 +189,7 @@ impl Control {
     }
 
     pub(crate) fn stop(&self) {
+        self.0.device.invalidate();
         self.0.server.close();
         let next = Intent {
             enabled: false,

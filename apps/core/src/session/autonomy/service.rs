@@ -95,22 +95,59 @@ impl Notifications {
 }
 
 pub struct Changes {
+    client: Option<ycoding_store::WeakClient>,
+    family: VecDeque<session::Id>,
     pending: Arc<Mutex<Notifications>>,
     wake: mpsc::Receiver<()>,
 }
 
 impl Changes {
     pub async fn next(&mut self) -> Option<session::Id> {
+        let mut delay = 10;
         loop {
-            if let Some(id) = self
+            if let Some(id) = self.family.pop_front() {
+                return Some(id);
+            }
+            let root = self
                 .pending
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .pop()
-            {
-                return Some(id);
+                .ready
+                .front()
+                .cloned();
+            let Some(root) = root else {
+                self.wake.recv().await.ok()?;
+                continue;
+            };
+            if let Some(owner) = &self.client {
+                let client = owner.upgrade()?;
+                let id = root.clone();
+                match crate::exec::spawn_blocking(move || {
+                    Service::new(client).notification_family(&id)
+                })
+                .await
+                {
+                    Ok(Ok(family)) => self.family = family,
+                    Ok(Err(Error::Store(
+                        ycoding_store::Error::SnapshotLimit | ycoding_store::Error::QueueFull,
+                    ))) if delay <= 320 => {
+                        crate::exec::sleep(std::time::Duration::from_millis(delay)).await;
+                        delay *= 2;
+                        continue;
+                    }
+                    Err(error) if error.is_overloaded() && delay <= 320 => {
+                        crate::exec::sleep(std::time::Duration::from_millis(delay)).await;
+                        delay *= 2;
+                        continue;
+                    }
+                    _ => tracing::warn!("autonomy family notification unavailable"),
+                }
             }
-            self.wake.recv().await.ok()?;
+            return self
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .pop();
         }
     }
 }
@@ -133,7 +170,12 @@ impl Hub {
             pending: Arc::downgrade(&pending),
             wake: sender,
         });
-        Changes { pending, wake }
+        Changes {
+            pending,
+            wake,
+            client: None,
+            family: VecDeque::new(),
+        }
     }
 
     fn publish(&self, id: &session::Id) {
@@ -189,28 +231,20 @@ impl Service {
     }
 
     pub fn changes(&self) -> Changes {
-        hub(&self.client).subscribe()
+        let mut changes = hub(&self.client).subscribe();
+        changes.client = Some(self.client.downgrade());
+        changes
     }
 
-    pub(super) async fn notify_tree(&self, id: &session::Id) -> Result<(), Error> {
-        let service = self.clone();
-        let id = id.clone();
-        crate::exec::spawn_blocking(move || service.publish_tree(&id))
-            .await
-            .map_err(|error| {
-                if error.is_overloaded() {
-                    ycoding_store::Error::QueueFull
-                } else {
-                    ycoding_store::Error::Closed
-                }
-            })?
+    pub(super) fn notify_tree(&self, id: &session::Id) {
+        hub(&self.client).publish(id);
     }
 
-    fn publish_tree(&self, id: &session::Id) -> Result<(), Error> {
+    fn notification_family(&self, id: &session::Id) -> Result<VecDeque<session::Id>, Error> {
         let snapshot = self.client.snapshot()?;
         let mut members = vec![id.as_lossless().clone()];
         let mut seen = BTreeSet::new();
-        let hub = hub(&self.client);
+        let mut family = VecDeque::new();
         let mut cursor = 0;
         while cursor < members.len() {
             let member = members[cursor].clone();
@@ -218,8 +252,10 @@ impl Service {
             if !seen.insert(member.clone()) {
                 continue;
             }
-            if let Ok(id) = session::Id::new(member.clone()) {
-                hub.publish(&id);
+            if member != *id.as_lossless()
+                && let Ok(child) = session::Id::new(member.clone())
+            {
+                family.push_back(child);
             }
             let prefix = key(&member);
             let mut after = None;
@@ -257,7 +293,7 @@ impl Service {
                 members.extend(page.into_iter().map(|entry| entry.record.session_id));
             }
         }
-        Ok(())
+        Ok(family)
     }
 
     pub fn get(&self, id: &session::Id) -> Result<State, Error> {
@@ -954,7 +990,7 @@ impl Service {
             .await?
             .ok_or_else(|| Error::NotFound(id.clone()))?;
         if applied.applied {
-            self.notify_tree(id).await?;
+            self.notify_tree(id);
         }
         Ok(applied)
     }

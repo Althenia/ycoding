@@ -1,4 +1,5 @@
 use super::{history_pruning, instruction_state, key, projector::record_error};
+use crate::exec::budgets::{AllocationLease, BudgetRegistry, CacheOwner};
 use std::{
     collections::BTreeMap,
     ops::{Bound, RangeBounds},
@@ -18,7 +19,9 @@ use ycoding_store::{
     },
 };
 
-const CACHE_BYTES: usize = 64 * 1024 * 1024;
+const OWNER: CacheOwner = CacheOwner::HistoricalTranscriptWindows;
+const CACHE_BYTES: usize = OWNER.budget().hard_bytes as usize;
+const MAX_ENTRY_BYTES: usize = CACHE_BYTES / 4;
 const CACHE_WINDOWS: usize = 128;
 const RESTORE_MESSAGES: usize = 32;
 
@@ -38,6 +41,7 @@ struct Windows {
 }
 
 struct CachedWindow {
+    _lease: AllocationLease<'static>,
     page: Arc<Window>,
     stale: bool,
     used: u64,
@@ -302,7 +306,7 @@ impl Cache {
             return Ok(page);
         }
         let bytes = page.bytes();
-        if bytes > CACHE_BYTES {
+        if bytes > MAX_ENTRY_BYTES || bytes > CACHE_BYTES {
             return Ok(page);
         }
         if let Some(entry) = windows.entries.remove(&key) {
@@ -319,12 +323,18 @@ impl Cache {
             let entry = windows.entries.remove(&id).expect("resident window");
             windows.bytes -= entry.bytes;
         }
+        let Ok(lease) =
+            BudgetRegistry::global().try_reserve(OWNER, bytes as u64, bytes as u64, false)
+        else {
+            return Ok(page);
+        };
         windows.clock += 1;
         let used = windows.clock;
         windows.bytes += bytes;
         windows.entries.insert(
             key,
             CachedWindow {
+                _lease: lease,
                 page: Arc::clone(&page),
                 stale: false,
                 used,
@@ -337,6 +347,34 @@ impl Cache {
             Outcome::Ok,
         );
         Ok(page)
+    }
+
+    pub(super) fn trim_to(&self, max_bytes: usize) -> usize {
+        let mut windows = self
+            .windows
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let cap = max_bytes.min(CACHE_BYTES);
+        let mut evicted = 0;
+        while windows.bytes > cap && !windows.entries.is_empty() {
+            let id = windows
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.used)
+                .expect("nonempty window cache")
+                .0
+                .clone();
+            let entry = windows.entries.remove(&id).expect("resident window");
+            windows.bytes -= entry.bytes;
+            evicted += 1;
+        }
+        operations::record(
+            Metric::TranscriptResidentBytes,
+            windows.bytes as u64,
+            Outcome::Ok,
+        );
+        BudgetRegistry::global().record_eviction(OWNER, evicted as u64);
+        evicted
     }
 }
 
@@ -833,4 +871,101 @@ fn rebuild(tx: &mut Write<'_>) -> Result<(), Error> {
         rebuild.session_after = Some(row.id);
     }
     TranscriptRebuildTable::put(tx, &rebuild)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcript_cache_charges_the_global_owner_and_releases_on_trim() {
+        use crate::exec::budgets::{BudgetRegistry, CacheOwner};
+        use ycoding_store::{Metadata, Options, Store, native};
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([74; 16], 1),
+        )
+        .unwrap();
+        let snapshot = store.client().transcript_snapshot().unwrap();
+        let cache = Cache::default();
+        cache.observe(snapshot.projection_position().unwrap(), &[], &[]);
+        let bytes = || {
+            BudgetRegistry::global()
+                .owner_usage(CacheOwner::HistoricalTranscriptWindows)
+                .physical_bytes
+        };
+        let before = bytes();
+        let window = Arc::new(Window {
+            rows: vec![],
+            has_older: false,
+            cursors: vec![],
+            revisions: vec![],
+            messages: None,
+            checkpoint_job: None,
+        });
+        let expected = window.bytes() as u64;
+        cache
+            .finish(
+                &snapshot,
+                WindowRead {
+                    page: window,
+                    key: (vec![1], 10, None),
+                    previous: None,
+                    fresh: false,
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(bytes(), before + expected);
+        assert_eq!(cache.trim_to(0), 1);
+        assert_eq!(bytes(), before);
+    }
+
+    #[test]
+    fn transcript_cache_budget_stays_within_hard_32_mib_cap() {
+        let cap = std::hint::black_box(CACHE_BYTES);
+        assert!(
+            cap <= 32 * 1024 * 1024,
+            "historical transcript cache byte cap {} exceeds 32 MiB hard budget",
+            CACHE_BYTES
+        );
+        assert!(MAX_ENTRY_BYTES <= cap / 4);
+    }
+
+    #[test]
+    fn transcript_cache_trim_to_evicts_lru_windows_within_target() {
+        let cache = Cache::default();
+        let empty = Arc::new(Window {
+            rows: Vec::new(),
+            has_older: false,
+            cursors: Vec::new(),
+            revisions: Vec::new(),
+            messages: None,
+            checkpoint_job: None,
+        });
+        {
+            let mut windows = cache.windows.lock().unwrap();
+            for (idx, bytes) in [(1u64, 4096usize), (2, 4096), (3, 4096)] {
+                windows.bytes += bytes;
+                windows.entries.insert(
+                    (vec![idx as u8], 10, None),
+                    CachedWindow {
+                        _lease: BudgetRegistry::global()
+                            .try_reserve(OWNER, bytes as u64, bytes as u64, false)
+                            .unwrap(),
+                        page: Arc::clone(&empty),
+                        stale: false,
+                        used: idx,
+                        bytes,
+                    },
+                );
+            }
+        }
+        assert_eq!(cache.trim_to(5000), 2);
+        let windows = cache.windows.lock().unwrap();
+        assert_eq!(windows.entries.len(), 1);
+        assert_eq!(windows.bytes, 4096);
+        assert!(windows.entries.contains_key(&(vec![3u8], 10, None)));
+    }
 }

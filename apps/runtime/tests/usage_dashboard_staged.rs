@@ -597,3 +597,323 @@ async fn dashboard_waits_for_matching_accounting_while_quota_only_reads_remain_a
     }
     unprepared_store.shutdown().unwrap();
 }
+
+#[compio::test]
+async fn manual_refresh_acknowledges_promptly_with_last_good_during_lag_and_isolates_privacy_and_missing_quota()
+ {
+    let _world = WORLD_USAGE.lock().await;
+    use ycoding_core::{
+        resources::{credential, model::quota},
+        session::store::Service,
+        ycoding_schema::{location, parse_json, provider, provider_usage, schema::NonNegativeInt},
+    };
+    let store = world().store.clone();
+    let views = usage_view::Service::new(Service::new(store.clone()), None);
+    prepared_support::publish(&store, &views);
+    let quota = Arc::new(
+        quota::Service::new(
+            credential::Service::new(store.clone()),
+            quota::Endpoints::default(),
+        )
+        .unwrap()
+        .with_store(store.clone()),
+    );
+    let reference =
+        location::Ref::decode(&parse_json(r#"{"directory":"/project"}"#).unwrap()).unwrap();
+    quota
+        .observe(
+            provider_usage::Observation {
+                provider_id: provider::Id("fixture-lag".into()),
+                label: "Fixture lag".into(),
+                source: "response_stream".into(),
+                stability: "observed".into(),
+                observed_at: NonNegativeInt::new(1_000).unwrap(),
+                windows: vec![provider_usage::Window {
+                    group: None,
+                    id: "window".into(),
+                    label: "Window".into(),
+                    unit: "percent".into(),
+                    used: Some(25.0),
+                    limit: None,
+                    remaining: None,
+                    unlimited: None,
+                    reset_at: None,
+                    period_seconds: None,
+                }],
+            },
+            None,
+        )
+        .unwrap();
+    assert!(
+        quota
+            .publish(
+                &views,
+                &reference,
+                1,
+                &[provider::Id("fixture-lag".into())],
+                NonNegativeInt::new(1_000).unwrap(),
+            )
+            .await
+            .unwrap()
+    );
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let observed = wakes.clone();
+    let _obs = quota.observe_changes(move || {
+        observed.fetch_add(1, Ordering::SeqCst);
+        true
+    });
+
+    let mut configured = services(LocalAuth::disabled(), true);
+    let core = configured.core.as_mut().unwrap();
+    let _location = core
+        .locations
+        .location(reference.directory.as_lossless(), None)
+        .unwrap();
+    core.platform_default_location = Some(reference.clone());
+    core.provider_usage = Some(Arc::new({
+        let quota = quota.clone();
+        move |_| {
+            Ok(ycoding_runtime::ProviderUsageServices {
+                quota: quota.clone(),
+                generation: 1,
+            })
+        }
+    }));
+    let dashboard = usage_dashboard::Service::new(
+        views.clone(),
+        core.generation.clone(),
+        Arc::new(|| (1_000, 0)),
+    );
+    core.usage_dashboard = Some(dashboard.clone());
+    let environment = Arc::new(Environment {
+        services: configured,
+        urls: vec![],
+        subscriptions: Subscriptions::default(),
+        uploads: Staging::default(),
+    });
+    let dispatcher = standard().unwrap();
+
+    let call_dashboard = async |env: Arc<Environment>, id: &str, refresh: bool| {
+        let descriptor = operation("usage.dashboard");
+        let payload = domain_json::encode(
+            &descriptor.request_type,
+            &Domain::Object(vec![(
+                "payload".encode_utf16().collect(),
+                Domain::Object(vec![(
+                    "refresh".encode_utf16().collect(),
+                    Domain::Bool(refresh),
+                )]),
+            )]),
+            65_536,
+        )
+        .unwrap();
+        let Settled::Result(result) = dispatcher
+            .invoke(
+                env,
+                "lag-client".into(),
+                v5::Request {
+                    request_id: id.into(),
+                    operation_id: descriptor.operation_id,
+                    scope: machine(),
+                    payload,
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("dashboard must settle inline")
+        };
+        let Some(v5::result::Outcome::Success(payload)) = result.outcome else {
+            panic!("dashboard read failed")
+        };
+        let decoded = v5::UsageDashboardResult::decode(payload.payload.as_slice()).unwrap();
+        let Domain::Object(data) = domain_json::decode(
+            "ycoding.v5.UsageDashboard_Info",
+            &decoded.data.encode_to_vec(),
+        )
+        .unwrap() else {
+            panic!("dashboard object expected")
+        };
+        data
+    };
+    let field = |entries: &[(Vec<u16>, Domain)], name: &str| {
+        entries
+            .iter()
+            .find(|(key, _)| key == &name.encode_utf16().collect::<Vec<_>>())
+            .unwrap()
+            .1
+            .clone()
+    };
+
+    let standard_read = call_dashboard(environment.clone(), "dash-read", false).await;
+    assert_eq!(
+        field(&standard_read, "status"),
+        Domain::Text("ready".encode_utf16().collect())
+    );
+    let Domain::Object(standard_quota) = field(&standard_read, "quota") else {
+        panic!("quota object expected")
+    };
+    assert_eq!(
+        field(&standard_quota, "status"),
+        Domain::Text("ready".encode_utf16().collect())
+    );
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        0,
+        "standard dashboard read must not trigger refresh"
+    );
+
+    store
+        .submit(|tx| {
+            ycoding_core::ycoding_store::project::ProjectTable::insert(
+                tx,
+                &ycoding_core::ycoding_store::project::Project {
+                    id: "prj_dashboard_lag".into(),
+                    worktree: "/project-lag".into(),
+                    vcs: None,
+                    name: None,
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    time_created: 1,
+                    time_updated: 1,
+                    time_initialized: None,
+                    sandboxes: vec![],
+                    commands: None,
+                },
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+
+    let manual_refresh = call_dashboard(environment.clone(), "dash-refresh-1", true).await;
+    assert_eq!(
+        field(&manual_refresh, "status"),
+        Domain::Text("ready".encode_utf16().collect())
+    );
+    let Domain::Object(lag_quota) = field(&manual_refresh, "quota") else {
+        panic!("quota object expected")
+    };
+    assert_eq!(
+        field(&lag_quota, "status"),
+        Domain::Text("ready".encode_utf16().collect()),
+        "manual refresh during projection lag must promptly return coherent last_good quota"
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    for index in 0..3 {
+        let descriptor = operation("providerUsage.get");
+        let Settled::Result(result) = dispatcher
+            .invoke(
+                environment.clone(),
+                "lag-client".into(),
+                v5::Request {
+                    request_id: format!("quota-refresh-{index}"),
+                    operation_id: descriptor.operation_id,
+                    scope: machine(),
+                    payload: v5::ProviderUsageGetRequest {
+                        params: v5::ProviderUsageGetRequestParams {
+                            provider_id: support::text("fixture-lag"),
+                        },
+                        query: v5::ProviderUsageQuery {
+                            location: None,
+                            refresh: Some(true),
+                        },
+                    }
+                    .encode_to_vec(),
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("quota get must settle inline")
+        };
+        assert!(matches!(
+            result.outcome,
+            Some(v5::result::Outcome::Success(_))
+        ));
+    }
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        1,
+        "repeated manual refreshes must coalesce into one wake"
+    );
+
+    store
+        .submit(|tx| {
+            ycoding_core::ycoding_store::analytics::privacy_changed(tx, Vec::new(), true)
+                .map(|_| ())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+
+    let after_privacy = call_dashboard(environment.clone(), "dash-privacy", false).await;
+    assert_eq!(
+        field(&after_privacy, "status"),
+        Domain::Text("preparing".encode_utf16().collect())
+    );
+    let descriptor = operation("providerUsage.get");
+    let Settled::Result(quota_after_privacy) = dispatcher
+        .invoke(
+            environment.clone(),
+            "lag-client".into(),
+            v5::Request {
+                request_id: "quota-privacy".into(),
+                operation_id: descriptor.operation_id,
+                scope: machine(),
+                payload: v5::ProviderUsageGetRequest {
+                    params: v5::ProviderUsageGetRequestParams {
+                        provider_id: support::text("fixture-lag"),
+                    },
+                    query: v5::ProviderUsageQuery {
+                        location: None,
+                        refresh: Some(false),
+                    },
+                }
+                .encode_to_vec(),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("quota get must settle inline")
+    };
+    let Some(v5::result::Outcome::Error(error)) = quota_after_privacy.outcome else {
+        panic!("privacy change must fence last_good quota")
+    };
+    assert_eq!(error.type_name, "ycoding.v5.ServiceUnavailableError");
+
+    prepared_support::publish(&store, &views);
+    let mut missing_quota_services = services(LocalAuth::disabled(), true);
+    let missing_core = missing_quota_services.core.as_mut().unwrap();
+    let _loc = missing_core
+        .locations
+        .location(reference.directory.as_lossless(), None)
+        .unwrap();
+    missing_core.platform_default_location = Some(reference);
+    missing_core.provider_usage = None;
+    missing_core.usage_dashboard = Some(dashboard.clone());
+    let missing_env = Arc::new(Environment {
+        services: missing_quota_services,
+        urls: vec![],
+        subscriptions: Subscriptions::default(),
+        uploads: Staging::default(),
+    });
+    let isolated = call_dashboard(missing_env, "dash-missing-quota", false).await;
+    assert_eq!(
+        field(&isolated, "status"),
+        Domain::Text("ready".encode_utf16().collect())
+    );
+    let Domain::Object(missing_quota) = field(&isolated, "quota") else {
+        panic!("quota object expected")
+    };
+    assert_eq!(
+        field(&missing_quota, "status"),
+        Domain::Text("error".encode_utf16().collect())
+    );
+
+    dashboard.shutdown().await.unwrap();
+    quota.shutdown().await.unwrap();
+}

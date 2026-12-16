@@ -324,7 +324,14 @@ esac
     const version = phase === "before" ? f.version : update.version
     expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(runtimeScript(version))
     expect(await readFile(path.join(f.install, ".ycoding-native-release"), "utf8")).toContain(`${version} `)
-    expect((await readdir(f.install)).filter((name) => name.startsWith("."))).toEqual([".ycoding-native-release"])
+    if (phase === "before") {
+      expect((await readdir(f.install)).filter((name) => name.startsWith("."))).toEqual([".ycoding-native-release"])
+    } else {
+      expect(await Bun.file(path.join(f.install, ".ycoding-rollback-manifest")).exists()).toBe(true)
+      const cleaned = await runInstaller({ ...update, home: f.home }, {}, ["--cleanup-rollback"], path.join(update.fixture, "install.sh"))
+      expect(cleaned.exitCode, cleaned.stderr).toBe(0)
+      expect((await readdir(f.install)).filter((name) => name.startsWith("."))).toEqual([".ycoding-native-release"])
+    }
   })
 })
 
@@ -825,6 +832,9 @@ exec /bin/mv "$@"
     expect(await Bun.file(path.join(install, "ycoding-computer-helper")).exists()).toBe(false)
     expect(await readFile(path.join(install, "ycoding-chrome-extension/manifest.json"), "utf8")).toBe("fixture manifest.json\n")
     expect(await Bun.file(path.join(legacy, "Info.plist")).exists()).toBe(false)
+    expect(await Bun.file(path.join(install, ".ycoding-rollback-manifest")).exists()).toBe(true)
+    const cleaned = await runInstaller(fixture, {}, ["--cleanup-rollback"])
+    expect(cleaned.exitCode, cleaned.stderr).toBe(0)
     expect(await Array.fromAsync(new Bun.Glob(".ycoding*").scan({ cwd: install, dot: true, onlyFiles: false }))).toEqual([])
   })
 
@@ -844,6 +854,9 @@ exec /bin/mv "$@"
     await computerUseInstall(install)
     const result = await runInstaller(fixture)
     expect(result.exitCode, result.stderr).toBe(0)
+    expect(await Bun.file(path.join(install, ".ycoding-rollback-manifest")).exists()).toBe(true)
+    const cleaned = await runInstaller(fixture, {}, ["--cleanup-rollback"])
+    expect(cleaned.exitCode, cleaned.stderr).toBe(0)
     await expectInteractionInstall(fixture, install)
   })
 
@@ -858,6 +871,9 @@ exec /bin/mv "$@"
     await writeExecutable(path.join(install, "ycoding"), "#!/bin/sh\necho ycoding v0.12.4\n")
     const result = await runInstaller(fixture)
     expect(result.exitCode, result.stderr).toBe(0)
+    expect(await Bun.file(path.join(install, ".ycoding-rollback-manifest")).exists()).toBe(true)
+    const cleaned = await runInstaller(fixture, {}, ["--cleanup-rollback"])
+    expect(cleaned.exitCode, cleaned.stderr).toBe(0)
     await expectInteractionInstall(fixture, install)
   })
 
@@ -885,6 +901,9 @@ exec /bin/mv "$@"
     expect(result.exitCode, result.stderr).toBe(0)
     expect(await readFile(path.join(install, "ycoding-chrome-extension/manifest.json"), "utf8")).toBe("fixture manifest.json\n")
     expect(await Bun.file(path.join(install, "ycoding-chrome-extension/stale.js")).exists()).toBe(false)
+    expect(await Bun.file(path.join(install, ".ycoding-rollback-manifest")).exists()).toBe(true)
+    const cleaned = await runInstaller(fixture, {}, ["--cleanup-rollback"])
+    expect(cleaned.exitCode, cleaned.stderr).toBe(0)
     expect(await Array.fromAsync(new Bun.Glob(".ycoding*").scan({ cwd: install, dot: true, onlyFiles: false }))).toEqual([])
   })
 
@@ -1299,6 +1318,398 @@ exec /bin/mv "$@"
     expect(result.exitCode).not.toBe(0)
     expect(result.stderr).toContain("Unknown argument: --ofice")
     expect(await Bun.file(path.join(fixture.fixture, "curl-called")).exists()).toBe(false)
+  })
+
+  test("--defer-rollback-cleanup keeps manifest-owned rollback backups until --cleanup-rollback verifies the active install", async () => {
+    const first = await splitInstallFixture("valid", "0.14.0")
+    expect((await first.run()).exitCode, "initial install").toBe(0)
+    const install = path.join(first.home, ".ycoding/bin")
+    const userBackup = path.join(install, "ycoding.user-backup")
+    await writeFile(userBackup, "user-owned-backup\n")
+
+    const next = await splitInstallFixture("valid", "0.15.0")
+    const upgraded = await runInstaller(
+      { ...next, home: first.home },
+      { YCODING_VERSION: "0.15.0" },
+      ["--cli-only", "--defer-rollback-cleanup"],
+      path.join(next.fixture, "install.sh"),
+    )
+    expect(upgraded.exitCode, upgraded.stderr).toBe(0)
+
+    const manifestPath = path.join(install, ".ycoding-rollback-manifest")
+    expect(await Bun.file(manifestPath).exists()).toBe(true)
+    const manifest = await readFile(manifestPath, "utf8")
+    expect(manifest).toContain("schema=1")
+    expect(manifest).toContain("owner=ycoding-installer")
+    expect(manifest).toContain("state=committed")
+    expect(manifest).toContain("target_version=0.15.0")
+
+    const entries = manifest
+      .split("\n")
+      .filter((line) => line.startsWith("entry="))
+      .map((line) => line.slice("entry=".length))
+    expect(entries.length).toBeGreaterThanOrEqual(3)
+    for (const entry of entries) {
+      expect(await lstat(entry).then(() => true, () => false), `retained rollback ${entry}`).toBe(true)
+    }
+
+    // Cleanup removes ONLY manifest-owned rollback entries and clears manifest, preserving user backups.
+    const cleanup = await runInstaller(
+      { ...next, home: first.home },
+      { YCODING_CLEANUP_REPORT: "1" },
+      ["--cleanup-rollback"],
+      path.join(next.fixture, "install.sh"),
+    )
+    expect(cleanup.exitCode, cleanup.stderr).toBe(0)
+    expect(cleanup.stdout).toContain("reclaimed_bytes=")
+    for (const entry of entries) {
+      expect(await lstat(entry).then(() => true, () => false), `cleaned rollback ${entry}`).toBe(false)
+    }
+    expect(await Bun.file(manifestPath).exists()).toBe(false)
+    expect(await readFile(userBackup, "utf8")).toBe("user-owned-backup\n")
+
+    // Idempotent repeat cleanup succeeds cleanly with nothing left.
+    const repeat = await runInstaller(
+      { ...next, home: first.home },
+      {},
+      ["--cleanup-rollback"],
+      path.join(next.fixture, "install.sh"),
+    )
+    expect(repeat.exitCode, repeat.stderr).toBe(0)
+  })
+
+  test("--cleanup-rollback refuses removal on version mismatch, symlinks, non-owned paths, and retries after permission denial", async () => {
+    const first = await splitInstallFixture("valid", "0.14.0")
+    expect((await first.run()).exitCode).toBe(0)
+    const install = path.join(first.home, ".ycoding/bin")
+    const userBackup = path.join(install, "ycoding.user-backup")
+    await writeFile(userBackup, "keep-user-file\n")
+
+    const next = await splitInstallFixture("valid", "0.15.0")
+    const upgraded = await runInstaller(
+      { ...next, home: first.home },
+      { YCODING_VERSION: "0.15.0" },
+      ["--cli-only", "--defer-rollback-cleanup"],
+      path.join(next.fixture, "install.sh"),
+    )
+    expect(upgraded.exitCode, upgraded.stderr).toBe(0)
+
+    const manifestPath = path.join(install, ".ycoding-rollback-manifest")
+    const originalManifest = await readFile(manifestPath, "utf8")
+    const entries = originalManifest
+      .split("\n")
+      .filter((line) => line.startsWith("entry="))
+      .map((line) => line.slice("entry=".length))
+    expect(entries.length).toBeGreaterThanOrEqual(2)
+
+    // 1) Refuses if active installation no longer matches manifest target_version (e.g. rolled back or tampered).
+    const activeReceipt = await readFile(path.join(install, ".ycoding-native-release"), "utf8")
+    await writeFile(path.join(install, ".ycoding-native-release"), activeReceipt.replace("0.15.0", "0.14.0"))
+    const mismatch = await runInstaller(
+      { ...next, home: first.home },
+      {},
+      ["--cleanup-rollback"],
+      path.join(next.fixture, "install.sh"),
+    )
+    expect(mismatch.exitCode).not.toBe(0)
+    for (const entry of entries) {
+      expect(await lstat(entry).then(() => true, () => false)).toBe(true)
+    }
+    await writeFile(path.join(install, ".ycoding-native-release"), activeReceipt)
+
+    // 2) Refuses a non-allowlisted user file injected into manifest, and refuses symlinked backup entries.
+    const linked = path.join(install, ".ycoding-backup.symlinktest")
+    await symlink(userBackup, linked)
+    await writeFile(manifestPath, `${originalManifest}entry=${userBackup}\nentry=${linked}\n`)
+
+    // 3) Permission denial on install_dir leaves manifest intact so retry after chmod succeeds.
+    await chmod(install, 0o555)
+    try {
+      const denied = await runInstaller(
+        { ...next, home: first.home },
+        {},
+        ["--cleanup-rollback"],
+        path.join(next.fixture, "install.sh"),
+      )
+      expect(denied.exitCode).not.toBe(0)
+      expect(await Bun.file(manifestPath).exists()).toBe(true)
+      for (const entry of entries) {
+        expect(await lstat(entry).then(() => true, () => false)).toBe(true)
+      }
+    } finally {
+      await chmod(install, 0o755)
+    }
+
+    const retried = await runInstaller(
+      { ...next, home: first.home },
+      {},
+      ["--cleanup-rollback"],
+      path.join(next.fixture, "install.sh"),
+    )
+    expect(retried.exitCode, retried.stderr).toBe(0)
+    for (const entry of entries) {
+      expect(await lstat(entry).then(() => true, () => false)).toBe(false)
+    }
+    expect(await readFile(userBackup, "utf8")).toBe("keep-user-file\n")
+    expect((await lstat(linked)).isSymbolicLink()).toBe(true)
+  })
+
+  test("--cleanup-rollback retains same-name replaced backup files and directories and rejects tampered glob or empty-digest manifests", async () => {
+    const first = await splitInstallFixture("valid", "0.14.0")
+    expect((await first.run()).exitCode).toBe(0)
+    const install = path.join(first.home, ".ycoding/bin")
+    const userBackup = path.join(install, "ycoding.user-backup")
+    await writeFile(userBackup, "user-owned-backup\n")
+
+    const next = await splitInstallFixture("valid", "0.15.0")
+    const upgraded = await runInstaller(
+      { ...next, home: first.home },
+      { YCODING_VERSION: "0.15.0" },
+      ["--cli-only", "--defer-rollback-cleanup"],
+      path.join(next.fixture, "install.sh"),
+    )
+    expect(upgraded.exitCode, upgraded.stderr).toBe(0)
+
+    const manifestPath = path.join(install, ".ycoding-rollback-manifest")
+    const manifest = await readFile(manifestPath, "utf8")
+    const entries = manifest
+      .split("\n")
+      .filter((line) => line.startsWith("entry="))
+      .map((line) => line.slice("entry=".length))
+    const replacedFile = entries.find((entry) => path.basename(entry).startsWith(".ycoding-backup."))!
+    const replacedDir = entries.find((entry) => path.basename(entry).startsWith(".ycoding-chrome-extension-backup."))!
+    const genuineEntries = entries.filter((entry) => entry !== replacedFile && entry !== replacedDir)
+    expect(replacedFile).toBeTruthy()
+    expect(replacedDir).toBeTruthy()
+    expect(genuineEntries.length).toBeGreaterThanOrEqual(1)
+
+    // Replace one rollback file and one rollback directory with new user-owned content at the exact same paths.
+    await rm(replacedFile)
+    await writeFile(replacedFile, "user-replaced-same-name-file\n")
+    await rm(replacedDir, { recursive: true })
+    await mkdir(replacedDir)
+    await writeFile(path.join(replacedDir, "user-note.txt"), "user-replaced-same-name-dir\n")
+
+    // Empty target_cli_sha256 in a tampered manifest must fail closed instead of bypassing receipt verification.
+    const emptyDigestManifest = manifest.replace(/^target_cli_sha256=.*/m, "target_cli_sha256=")
+    await writeFile(manifestPath, emptyDigestManifest)
+    const emptyDigest = await runInstaller(
+      { ...next, home: first.home },
+      {},
+      ["--cleanup-rollback"],
+      path.join(next.fixture, "install.sh"),
+    )
+    expect(emptyDigest.exitCode).not.toBe(0)
+    for (const entry of genuineEntries) {
+      expect(await lstat(entry).then(() => true, () => false)).toBe(true)
+    }
+
+    // Glob wildcard injected into manifest must never expand to delete sibling backups.
+    const siblingWildcard = path.join(install, ".ycoding-backup.userkeep")
+    await writeFile(siblingWildcard, "must-never-expand\n")
+    await writeFile(manifestPath, `${manifest}entry=${path.join(install, ".ycoding-backup.*")}\n`)
+
+    const cleanup = await runInstaller(
+      { ...next, home: first.home },
+      { YCODING_CLEANUP_REPORT: "1" },
+      ["--cleanup-rollback"],
+      path.join(next.fixture, "install.sh"),
+    )
+    expect(cleanup.exitCode, cleanup.stderr).toBe(0)
+    expect(cleanup.stdout).toContain("skipped_untrusted=")
+    for (const entry of genuineEntries) {
+      expect(await lstat(entry).then(() => true, () => false), `genuine entry ${entry}`).toBe(false)
+    }
+    expect(await readFile(replacedFile, "utf8")).toBe("user-replaced-same-name-file\n")
+    expect(await readFile(path.join(replacedDir, "user-note.txt"), "utf8")).toBe("user-replaced-same-name-dir\n")
+    expect(await readFile(siblingWildcard, "utf8")).toBe("must-never-expand\n")
+    expect(await readFile(userBackup, "utf8")).toBe("user-owned-backup\n")
+  })
+
+  test("deferred Desktop rollback survives post-commit TERM and requires verified Desktop identity before cleanup", async () => {
+    const first = await desktopFixture("0.1.2")
+    expect((await first.run()).exitCode, "initial desktop install").toBe(0)
+    const next = await desktopFixture("0.1.3")
+    await mkdir(path.join(first.home, "Library/Application Support/Google/Chrome"), { recursive: true })
+    await writeExecutable(
+      path.join(next.path.split(":")[0]!, "mv"),
+      `#!/bin/sh
+set -eu
+/bin/mv "$@"
+case "$3" in
+  */com.ycoding.extension.json) kill -TERM "$PPID" ;;
+esac
+`,
+    )
+    const upgraded = await runInstaller(
+      { ...next, home: first.home },
+      { YCODING_VERSION: "0.1.3" },
+      ["--defer-rollback-cleanup"],
+      path.join(next.fixture, "install.sh"),
+    )
+    expect(upgraded.exitCode, upgraded.stderr).toBe(0)
+
+    const manifestPath = path.join(first.install, ".ycoding-rollback-manifest")
+    const manifest = await readFile(manifestPath, "utf8")
+    const desktopRollback = manifest
+      .split("\n")
+      .filter((line) => line.startsWith("entry="))
+      .map((line) => line.slice("entry=".length))
+      .find((entry) => entry.includes("/.ycoding-desktop."))!
+    expect(desktopRollback).toBeTruthy()
+    expect(await lstat(path.join(desktopRollback, "previous")).then(() => true, () => false)).toBe(true)
+
+    // Tampering Desktop version must block --cleanup-rollback and preserve the Desktop rollback bundle.
+    const desktopPlist = path.join(first.desktop, "Contents/Info.plist")
+    const originalPlist = await readFile(desktopPlist, "utf8")
+    await writeFile(desktopPlist, originalPlist.replace("0.1.3", "0.1.2"))
+    const mismatchedDesktop = await runInstaller(
+      { ...next, home: first.home },
+      {},
+      ["--cleanup-rollback"],
+      path.join(next.fixture, "install.sh"),
+    )
+    expect(mismatchedDesktop.exitCode).not.toBe(0)
+    expect(await lstat(path.join(desktopRollback, "previous")).then(() => true, () => false)).toBe(true)
+    await writeFile(desktopPlist, originalPlist)
+
+    const cleaned = await runInstaller(
+      { ...next, home: first.home },
+      {},
+      ["--cleanup-rollback"],
+      path.join(next.fixture, "install.sh"),
+    )
+    expect(cleaned.exitCode, cleaned.stderr).toBe(0)
+    expect(await lstat(desktopRollback).then(() => true, () => false)).toBe(false)
+    expect(await Bun.file(manifestPath).exists()).toBe(false)
+  })
+
+  test("default install defers rollback cleanup until --cleanup-rollback and carries prior CLI rollbacks across sequential upgrades", async () => {
+    const first = await splitInstallFixture("valid", "0.14.0")
+    expect((await first.run()).exitCode, "initial install").toBe(0)
+    const install = path.join(first.home, ".ycoding/bin")
+    const userBackup = path.join(install, "ycoding.user-backup")
+    await writeFile(userBackup, "user-backup-preserved\n")
+
+    const second = await splitInstallFixture("valid", "0.15.0")
+    const upgradedOnce = await runInstaller(
+      { ...second, home: first.home },
+      { YCODING_VERSION: "0.15.0" },
+      ["--cli-only"],
+      path.join(second.fixture, "install.sh"),
+    )
+    expect(upgradedOnce.exitCode, upgradedOnce.stderr).toBe(0)
+
+    const manifestPath = path.join(install, ".ycoding-rollback-manifest")
+    expect(await Bun.file(manifestPath).exists()).toBe(true)
+    const firstManifest = await readFile(manifestPath, "utf8")
+    const firstEntries = firstManifest
+      .split("\n")
+      .filter((line) => line.startsWith("entry="))
+      .map((line) => line.slice("entry=".length))
+    expect(firstEntries.length).toBeGreaterThanOrEqual(3)
+    for (const entry of firstEntries) {
+      expect(await lstat(entry).then(() => true, () => false), `first deferred rollback ${entry}`).toBe(true)
+    }
+
+    const third = await splitInstallFixture("valid", "0.16.0")
+    const upgradedTwice = await runInstaller(
+      { ...third, home: first.home },
+      { YCODING_VERSION: "0.16.0" },
+      ["--cli-only"],
+      path.join(third.fixture, "install.sh"),
+    )
+    expect(upgradedTwice.exitCode, upgradedTwice.stderr).toBe(0)
+    const secondManifest = await readFile(manifestPath, "utf8")
+    const secondEntries = secondManifest
+      .split("\n")
+      .filter((line) => line.startsWith("entry="))
+      .map((line) => line.slice("entry=".length))
+    for (const entry of firstEntries) {
+      expect(secondEntries).toContain(entry)
+    }
+
+    const cleaned = await runInstaller(
+      { ...third, home: first.home },
+      {},
+      ["--cleanup-rollback"],
+      path.join(third.fixture, "install.sh"),
+    )
+    expect(cleaned.exitCode, cleaned.stderr).toBe(0)
+    for (const entry of secondEntries) {
+      expect(await lstat(entry).then(() => true, () => false), `cleaned rollback ${entry}`).toBe(false)
+    }
+    expect(await Bun.file(manifestPath).exists()).toBe(false)
+    expect(await readFile(userBackup, "utf8")).toBe("user-backup-preserved\n")
+  })
+
+  test("concurrent --cleanup-rollback invocations serialize cleanly, recover stale locks, and refuse symlinked locks", async () => {
+    const first = await splitInstallFixture("valid", "0.14.0")
+    expect((await first.run()).exitCode).toBe(0)
+    const install = path.join(first.home, ".ycoding/bin")
+    const userBackup = path.join(install, "ycoding.user-backup")
+    await writeFile(userBackup, "keep-across-overlap\n")
+
+    const next = await splitInstallFixture("valid", "0.15.0")
+    const upgraded = await runInstaller(
+      { ...next, home: first.home },
+      { YCODING_VERSION: "0.15.0" },
+      ["--cli-only"],
+      path.join(next.fixture, "install.sh"),
+    )
+    expect(upgraded.exitCode, upgraded.stderr).toBe(0)
+    const manifestPath = path.join(install, ".ycoding-rollback-manifest")
+    const entries = (await readFile(manifestPath, "utf8"))
+      .split("\n")
+      .filter((line) => line.startsWith("entry="))
+      .map((line) => line.slice("entry=".length))
+    expect(entries.length).toBeGreaterThanOrEqual(3)
+
+    const lockPath = path.join(install, ".ycoding-rollback-lock")
+    const userDir = path.join(first.home, "user-lock-target")
+    await mkdir(userDir)
+    await writeFile(path.join(userDir, "important"), "do-not-delete\n")
+    await symlink(userDir, lockPath)
+    const symlinkRejected = await runInstaller(
+      { ...next, home: first.home },
+      {},
+      ["--cleanup-rollback"],
+      path.join(next.fixture, "install.sh"),
+    )
+    expect(symlinkRejected.exitCode).not.toBe(0)
+    expect((await lstat(lockPath)).isSymbolicLink()).toBe(true)
+    expect(await readFile(path.join(userDir, "important"), "utf8")).toBe("do-not-delete\n")
+    await rm(lockPath)
+
+    // Plant a stale lock holding a dead PID; concurrent overlapping cleanups must reclaim and succeed.
+    await mkdir(lockPath)
+    await writeFile(path.join(lockPath, "pid"), "999999\n")
+
+    const scriptContent = await readFile(path.join(next.fixture, "install.sh"), "utf8")
+    const runStrict = async () => {
+      const proc = Bun.spawn(["/bin/sh", "-c", scriptContent, "install.sh", "--cleanup-rollback"], {
+        env: { HOME: first.home, PATH: "/usr/bin:/bin:/usr/sbin:/sbin" },
+        stdout: "pipe",
+        stderr: "pipe",
+      })
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ])
+      return { stdout, stderr, exitCode }
+    }
+
+    const results = await Promise.all([runStrict(), runStrict(), runStrict(), runStrict()])
+    for (const result of results) {
+      expect(result.exitCode, result.stderr).toBe(0)
+    }
+    for (const entry of entries) {
+      expect(await lstat(entry).then(() => true, () => false), `cleaned entry ${entry}`).toBe(false)
+    }
+    expect(await Bun.file(manifestPath).exists()).toBe(false)
+    expect(await lstat(lockPath).then(() => true, () => false)).toBe(false)
+    expect(await readFile(userBackup, "utf8")).toBe("keep-across-overlap\n")
   })
 })
 

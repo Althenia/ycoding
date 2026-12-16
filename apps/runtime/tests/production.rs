@@ -1277,12 +1277,14 @@ async fn production_flow(host: &production_owner::Host) {
         let request = match operation {
             "session.interrupt" => v5::SessionInterruptRequest {
                 params: v5::SessionInterruptRequestParams {
+                    signal_only: None,
                     session_id: support::text(session),
                 },
             }
             .encode_to_vec(),
             _ => v5::SessionRemoveRequest {
                 params: v5::SessionRemoveRequestParams {
+                    command_id: None,
                     session_id: support::text(session),
                 },
             }
@@ -1338,6 +1340,7 @@ async fn production_flow(host: &production_owner::Host) {
                     support::session_scope(session),
                     v5::SessionRemoveRequest {
                         params: v5::SessionRemoveRequestParams {
+                            command_id: None,
                             session_id: support::text(session),
                         },
                     }

@@ -9,6 +9,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -446,7 +447,9 @@ def managed(profile):
         assert info["pid"] == child.pid and info["url"].startswith("http://127.0.0.1:")
         assert info["password"] == PASSWORD
         report(role="managed", pid=child.pid, executable=str(executable), version=info["version"],
-               cli=str(profile.cli), channel=profile.env["YCODING_CHANNEL"])
+               cli=str(profile.cli), channel=profile.env["YCODING_CHANNEL"],
+               cli_identity=binary_identity(profile.cli),
+               runtime_identity=binary_identity(executable))
         try:
             profile.run("service", "start", contains="already running", watchdog=45)
             yield runtime
@@ -457,14 +460,64 @@ def managed(profile):
             assert not profile.registration.exists(), "service registration survived exit"
 
 
-def process_sample(runtime, inspect_heap):
+def binary_identity(path):
+    resolved = Path(path).resolve(strict=True)
+    digest = hashlib.sha256()
+    with resolved.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    stat = resolved.stat()
+    return dict(realpath=str(resolved), sha256=digest.hexdigest(), size_bytes=stat.st_size)
+
+
+def _parse_vmmap_size(token):
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([BKMGT]?)", token.strip())
+    if not match:
+        raise ValueError(f"UNVERIFIED: invalid vmmap size {token!r}")
+    scale = {"": 1, "B": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}[match[2]]
+    return int(round(float(match[1]) * scale))
+
+
+def parse_vmmap_summary(text):
+    stack_resident = 0
+    stack_dirty = 0
+    total_resident = None
+    total_dirty = None
+    for line in text.splitlines():
+        match = re.search(r"\[\s*([0-9.]+[BKMGT]?)\s+([0-9.]+[BKMGT]?)\s+([0-9.]+[BKMGT]?)\s+([0-9.]+[BKMGT]?)\s*\]", line)
+        if not match:
+            continue
+        label = line[:match.start()].strip()
+        resident = _parse_vmmap_size(match[2])
+        dirty = _parse_vmmap_size(match[3])
+        if label.startswith("Stack"):
+            stack_resident += resident
+            stack_dirty += dirty
+        elif label == "TOTAL":
+            total_resident = resident
+            total_dirty = dirty
+    result = dict(stack_resident_bytes=stack_resident, stack_dirty_bytes=stack_dirty)
+    if total_resident is not None:
+        result["total_resident_bytes"] = total_resident
+        result["total_dirty_bytes"] = total_dirty
+    return result
+
+
+def process_sample(runtime, inspect_heap, inspect_vmmap=False):
 
     cpu = runtime.cpu_times()
     switches = runtime.num_ctx_switches()
+    children = runtime.children(recursive=True)
+    child_rss = 0
+    for child in children:
+        try:
+            child_rss += child.memory_info().rss
+        except Exception:
+            pass
     sample = dict(rss=runtime.memory_info().rss, threads=runtime.num_threads(),
                   cpu=cpu.user + cpu.system, descriptors=runtime.num_fds(),
                   sockets=len(runtime.net_connections(kind="inet")),
-                  children=len(runtime.children()),
+                  children=len(children), child_rss=child_rss,
                   switches=switches.voluntary + switches.involuntary)
     if sys.platform == "darwin":
         import ctypes
@@ -483,6 +536,9 @@ def process_sample(runtime, inspect_heap):
                 raise ValueError("UNVERIFIED: missing live heap totals")
             sample.update(live_allocations=int(match[1]), live_bytes=int(match[2]),
                           profiler_seconds=time.monotonic() - started)
+        if inspect_vmmap:
+            vmmap_output = subprocess.check_output(["vmmap", "-summary", str(runtime.pid)], text=True, timeout=60)
+            sample.update(parse_vmmap_summary(vmmap_output))
     else:
         sample["private_bytes"] = runtime.memory_full_info().uss
     return sample
@@ -513,11 +569,43 @@ def check_retirement(warm, settled):
     assert settled["children"] == 0, ("children", settled)
 
 
+def check_idle_ceiling(sample, *, max_rss_mib=512.0, max_threads=96):
+    max_bytes = int(max_rss_mib * 1024 * 1024)
+    rss = metric(sample, "rss")
+    assert rss <= max_bytes, ("idle_rss_ceiling", rss, max_bytes)
+    if "physical" in sample:
+        physical = metric(sample, "physical")
+        assert physical <= max_bytes, ("idle_physical_ceiling", physical, max_bytes)
+    threads = metric(sample, "threads")
+    assert threads <= max_threads, ("idle_threads_ceiling", threads, max_threads)
+
+
+def resolve_settle_deadline(explicit, duration_seconds):
+    if explicit is not None:
+        if explicit < 0:
+            raise ValueError("UNVERIFIED: negative settle deadline")
+        return int(explicit)
+    return 660 if duration_seconds >= 3600 else 65
+
+
+def mixed_cpu_cost(start_cpu, end_cpu, rounds):
+    cpu_seconds = end_cpu - start_cpu
+    if not math.isfinite(cpu_seconds) or cpu_seconds < 0:
+        raise ValueError("UNVERIFIED: invalid mixed CPU delta")
+    total_ops = sum(sum(metric(row, key) for key in LOADS) for row in rounds)
+    cpu_ms_per_op = (cpu_seconds * 1000.0 / total_ops) if total_ops > 0 else 0.0
+    return dict(cpu_seconds=cpu_seconds, total_ops=total_ops, cpu_ms_per_op=cpu_ms_per_op,
+                rounds=len(rounds))
+
+
 def noise_bounds(trials):
     if len(trials) < 2 or any(len(samples) < 4 for samples in trials):
         raise ValueError("UNVERIFIED: need two warmed controls of four idle samples")
+    keys = list(TREND)
+    if all("physical" in sample for samples in trials for sample in samples):
+        keys.append("physical")
     bounds = {}
-    for key in TREND:
+    for key in keys:
         runs = [[metric(s, key) for s in samples] for samples in trials]
         bounds[key] = max(max(run) - min(run) for run in runs)
     return bounds
@@ -528,7 +616,10 @@ def check_windows(samples, noise):
         raise ValueError("UNVERIFIED: fewer than four equivalent settled windows")
     for sample in samples:
         assert metric(sample, "idle_cpu_percent") < 1, ("idle_cpu_percent", sample)
-    for key in TREND:
+    keys = list(TREND)
+    if "physical" in noise and all("physical" in s for s in samples):
+        keys.append("physical")
+    for key in keys:
         values = [metric(s, key) for s in samples]
         slopes = [(b - a) / (j - i) for i, a in enumerate(values)
                   for j, b in enumerate(values) if i < j]
@@ -647,13 +738,13 @@ class Measurement:
         self.epoch = profile.info()["id"]
         self.publications = []
 
-    def sample(self, stage, count, heap=True, idle=False):
+    def sample(self, stage, count, heap=True, idle=False, vmmap=False):
         profile = self.profile
         runtime = self.runtime
         info = profile.info()
         assert (info["pid"], info["id"]) == (runtime.pid, self.epoch) and runtime.is_running()
         values = quiet(runtime) if idle else {}
-        values.update(process_sample(runtime, heap))
+        values.update(process_sample(runtime, heap, inspect_vmmap=vmmap))
         sizes = {p.relative_to(profile.data).as_posix(): p.stat().st_size
                  for p in profile.data.rglob("*") if p.suffix in (".redb", ".duckdb", ".wal") and p.exists()}
         if not any(path.endswith('.redb') and size > 0 for path, size in sizes.items()):
@@ -678,11 +769,17 @@ class Measurement:
             check_gauges(publication)
         return values
 
-    def settle(self, count):
+    def settle(self, count, settle_deadline=65, vmmap=False):
         self.sample("drained", count)
-        time.sleep(65)
+        first_wait = min(65, settle_deadline)
+        if first_wait > 0:
+            time.sleep(first_wait)
         self.sample("retired", count)
-        return self.sample("settled", count, idle=True)
+        settled = self.sample("settled", count, idle=True, vmmap=vmmap)
+        if settle_deadline > 65:
+            time.sleep(settle_deadline - 65)
+            settled = self.sample("post_retirement_settled", count, idle=True, vmmap=vmmap)
+        return settled
 
 
 def create_session(profile, title):
@@ -865,8 +962,58 @@ def sustained_pressure(binary, seconds, profile, directory):
         metric(stages["settled"][0], key)
 
 
-def mixed_soak(cli, root, minutes, pressure, relay, noise, directory):
-    seconds = minutes * 60
+def idle_stability(cli, root, seconds, noise, directory, *, sample_interval=None,
+                   max_rss_mib=512.0, max_threads=96, inspect_vmmap=False):
+    interval = sample_interval if sample_interval is not None else (300 if seconds >= 3600 else 30)
+    if interval <= 0:
+        raise ValueError("UNVERIFIED: --sample-interval-seconds must be positive")
+    profile = Profile(cli, root / "idle")
+    checkpoints = directory / "idle-samples.jsonl"
+    with managed(profile) as runtime:
+        measurement = Measurement(profile, runtime)
+        warm = warmup(measurement)
+        check_idle_ceiling(warm, max_rss_mib=max_rss_mib, max_threads=max_threads)
+        started = time.monotonic()
+        deadline = started + seconds
+        samples = []
+        index = 0
+        with checkpoints.open("a") as log:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                sleep_for = min(interval, remaining)
+                if sleep_for > 30:
+                    time.sleep(sleep_for - 30)
+                index += 1
+                sample = measurement.sample("idle", index, heap=True, idle=True,
+                                            vmmap=inspect_vmmap and index % 12 == 0)
+                check_retirement(warm, sample)
+                check_idle_ceiling(sample, max_rss_mib=max_rss_mib, max_threads=max_threads)
+                samples.append(sample)
+                log.write(json.dumps(dict(index=index, elapsed=time.monotonic() - started,
+                                          **sample), allow_nan=False) + "\n")
+                log.flush()
+        settled = [measurement.sample("settled", index, idle=True, vmmap=inspect_vmmap)
+                   for _ in range(4)]
+        for window in settled:
+            check_retirement(warm, window)
+            check_idle_ceiling(window, max_rss_mib=max_rss_mib, max_threads=max_threads)
+        check_windows(settled, noise)
+        summary = dict(mode="idle_stability", duration_seconds=seconds,
+                       actual_seconds=time.monotonic() - started,
+                       sample_interval_seconds=interval,
+                       pid=runtime.pid, epoch=measurement.epoch,
+                       cli_identity=binary_identity(cli),
+                       runtime_identity=binary_identity(cli.with_name("ycoding-runtime")),
+                       samples_collected=len(samples),
+                       warm=warm, settled_final=settled[-1])
+        (directory / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False))
+        report(idle_stability_summary=summary)
+
+
+def mixed_soak(cli, root, seconds, pressure, relay, noise, directory, *,
+               settle_deadline=65, max_rss_mib=512.0, max_threads=96, inspect_vmmap=False):
     profile = Profile(cli, root / "soak")
     for binary, case in [(pressure, "combined_pressure"),
                          (relay, "real_workerd_enrollment_snapshot_events_and_release_are_driven_by_the_rust_connector")]:
@@ -899,6 +1046,8 @@ def mixed_soak(cli, root, minutes, pressure, relay, noise, directory):
                    YCODING_TEST_PID=str(runtime.pid), YCODING_TEST_PROVIDER_PORT=str(port),
                    YCODING_TEST_SESSIONS=",".join(sessions), YCODING_TEST_MIXED_SECONDS=str(seconds))
         started = time.monotonic()
+        start_cpu_times = runtime.cpu_times()
+        start_cpu = start_cpu_times.user + start_cpu_times.system
         next_sample = started + 30
         first = len(measurement.publications)
 
@@ -909,17 +1058,23 @@ def mixed_soak(cli, root, minutes, pressure, relay, noise, directory):
                 measurement.sample("active", index, index % 20 == 0)
                 next_sample += 30
 
-        log = measured_workload(pressure, "managed_mixed_load", directory, env, seconds + 240, observe, True)
+        watchdog_margin = max(240, int(seconds * 0.05))
+        log = measured_workload(pressure, "managed_mixed_load", directory, env,
+                                int(seconds) + watchdog_margin, observe, True)
         finished = time.monotonic()
+        end_cpu_times = runtime.cpu_times()
+        end_cpu = end_cpu_times.user + end_cpu_times.system
         active = measurement.publications[first:]
         rounds = [json.loads(line.removeprefix("mixed ")) for line in log.splitlines() if line.startswith("mixed ")]
         check_mixed(rounds, runtime.pid, seconds, measurement.epoch)
+        cpu_cost = mixed_cpu_cost(start_cpu, end_cpu, rounds)
         report(mixed_seconds=rounds[-1]["end"], pid=runtime.pid, rounds=len(rounds),
-               totals={key: sum(row[key] for row in rounds) for key in LOADS})
+               totals={key: sum(row[key] for row in rounds) for key in LOADS},
+               cpu_cost=cpu_cost)
         monitoring_coverage(active, started, finished)
-        windows = [measurement.settle(len(rounds))]
+        windows = [measurement.settle(len(rounds), settle_deadline=settle_deadline, vmmap=inspect_vmmap)]
         for _ in range(3):
-            windows.append(measurement.sample("settled", len(rounds), idle=True))
+            windows.append(measurement.sample("settled", len(rounds), idle=True, vmmap=inspect_vmmap))
         times = [dict(re.findall(r"(\w+)=(\d+)", line)) for line in log.splitlines() if line.startswith('mixed_us ')]
         attachments = re.findall(r'^mixed_attachment_us ready=\d+ read=(\d+)$', log, re.M)
         remote = [json.loads(line.removeprefix('mixed_remote ')) for line in log.splitlines() if line.startswith('mixed_remote ')]
@@ -931,10 +1086,20 @@ def mixed_soak(cli, root, minutes, pressure, relay, noise, directory):
             latencies(key, [int(t[key]) / 1000 for t in times], sum(row['reads'] for row in rounds))
         for window in windows:
             check_retirement(warm, window)
+            check_idle_ceiling(window, max_rss_mib=max_rss_mib, max_threads=max_threads)
         check_windows(windows, noise)
+        summary = dict(mode="mixed_soak", duration_seconds=seconds,
+                       actual_seconds=finished - started,
+                       settle_deadline_seconds=settle_deadline,
+                       pid=runtime.pid, epoch=measurement.epoch,
+                       cli_identity=binary_identity(cli),
+                       runtime_identity=binary_identity(cli.with_name("ycoding-runtime")),
+                       rounds=len(rounds), cpu_cost=cpu_cost,
+                       warm=warm, settled_final=windows[-1])
+        (directory / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False))
 
 
-if __name__ == "__main__":
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", type=Path)
     mode = parser.add_mutually_exclusive_group()
@@ -942,20 +1107,46 @@ if __name__ == "__main__":
     mode.add_argument("--growth-cycles", type=int, help="Retain one rename event per cycle, then retire the Session")
     mode.add_argument("--pressure-seconds", type=int, help="Measure the separate sustained pressure fixture")
     mode.add_argument("--soak-minutes", type=int, help="Mixed load with psutil and release-mode test executables")
+    mode.add_argument("--soak-hours", type=float, help="Mixed load in hours (e.g. 8) with release-mode test executables")
+    mode.add_argument("--idle-minutes", type=float, help="Long idle stability check in minutes on an isolated host")
+    mode.add_argument("--idle-hours", type=float, help="Long idle stability check in hours (e.g. 24) on an isolated host")
     mode.add_argument("--fixed-cycles", type=int, help="Create, read and retire Sessions on one managed service")
     parser.add_argument("--noise", type=Path, help="Use the reviewed release's --calibrate output")
     parser.add_argument("--pressure", type=Path)
     parser.add_argument("--relay", type=Path)
     parser.add_argument("--artifacts", type=Path, help="New attempt directory for fixture logs")
+    parser.add_argument("--settle-deadline-seconds", type=int, default=None,
+                        help="Post-retirement settle wait in seconds (default 660 for >=1h runs, 65 otherwise)")
+    parser.add_argument("--sample-interval-seconds", type=int, default=None,
+                        help="Idle stability sample interval in seconds (default 300 for >=1h runs, 30 otherwise)")
+    parser.add_argument("--max-idle-rss-mib", type=float, default=512.0,
+                        help="Flat-excessive idle RSS/physical footprint ceiling in MiB")
+    parser.add_argument("--max-idle-threads", type=int, default=96,
+                        help="Flat-excessive idle thread ceiling")
+    parser.add_argument("--vmmap", action="store_true",
+                        help="Collect macOS vmmap -summary stack/resident metrics on settled/idle windows")
+    return parser
+
+
+if __name__ == "__main__":
+    parser = build_parser()
     args = parser.parse_args()
     if not __debug__:
         parser.error("validation requires Python assertions")
     cli = args.cli.resolve(strict=True)
-    if args.soak_minutes is not None or args.pressure_seconds is not None:
+    soak_seconds = (args.soak_minutes * 60 if args.soak_minutes is not None else
+                    int(round(args.soak_hours * 3600)) if args.soak_hours is not None else None)
+    idle_seconds = (int(round(args.idle_minutes * 60)) if args.idle_minutes is not None else
+                    int(round(args.idle_hours * 3600)) if args.idle_hours is not None else None)
+    if soak_seconds is not None or args.pressure_seconds is not None:
         if not args.pressure or not args.artifacts:
             parser.error("sustained load requires --pressure and a new --artifacts path")
         args.artifacts.mkdir()
-    if any(value is not None for value in (args.fixed_cycles, args.growth_cycles, args.soak_minutes)):
+    if idle_seconds is not None:
+        if not args.artifacts:
+            parser.error("idle stability requires a new --artifacts path")
+        args.artifacts.mkdir()
+    if any(value is not None for value in (args.fixed_cycles, args.growth_cycles, soak_seconds, idle_seconds)):
         if not args.noise:
             parser.error("UNVERIFIED: supply baseline --noise before measuring")
         baseline = json.loads(args.noise.read_text())
@@ -964,7 +1155,7 @@ if __name__ == "__main__":
         assert noise == baseline["noise"]
         report(noise=noise, source=str(args.noise.resolve()))
     measured = any(value is not None for value in (args.calibrate, args.fixed_cycles, args.growth_cycles,
-                                                   args.pressure_seconds, args.soak_minutes))
+                                                   args.pressure_seconds, soak_seconds, idle_seconds))
     with (quiet_host() if measured else nullcontext()), tempfile.TemporaryDirectory(prefix="ycoding-lifecycle-") as tmp:
         root = Path(tmp).resolve()
         if args.calibrate:
@@ -984,11 +1175,21 @@ if __name__ == "__main__":
                 parser.error("--pressure-seconds must be positive")
             sustained_pressure(args.pressure.resolve(), args.pressure_seconds,
                                Profile(cli, root / "pressure"), args.artifacts)
-        elif args.soak_minutes is not None:
-            if args.soak_minutes < 1 or not args.pressure or not args.relay:
-                parser.error("a positive --soak-minutes requires --pressure and --relay")
-            mixed_soak(cli, root, args.soak_minutes, args.pressure.resolve(), args.relay.resolve(), noise,
-                       args.artifacts)
+        elif soak_seconds is not None:
+            if soak_seconds < 60 or not args.pressure or not args.relay:
+                parser.error("a positive soak duration (>= 60s) requires --pressure and --relay")
+            mixed_soak(cli, root, soak_seconds, args.pressure.resolve(), args.relay.resolve(), noise,
+                       args.artifacts,
+                       settle_deadline=resolve_settle_deadline(args.settle_deadline_seconds, soak_seconds),
+                       max_rss_mib=args.max_idle_rss_mib, max_threads=args.max_idle_threads,
+                       inspect_vmmap=args.vmmap)
+        elif idle_seconds is not None:
+            if idle_seconds < 60:
+                parser.error("a positive idle duration (>= 60s) is required")
+            idle_stability(cli, root, idle_seconds, noise, args.artifacts,
+                           sample_interval=args.sample_interval_seconds,
+                           max_rss_mib=args.max_idle_rss_mib, max_threads=args.max_idle_threads,
+                           inspect_vmmap=args.vmmap)
         else:
             lifecycle(cli, root)
             existing_versions(cli, root)

@@ -145,6 +145,7 @@ pub struct ServiceSet {
     reviews: Reviews,
     loaded: u64,
     directory_lease: Arc<DirectoryLease>,
+    _lifecycle: ycoding_core::exec::lifecycle::ResourceGuard,
 }
 
 #[derive(Clone)]
@@ -483,6 +484,17 @@ impl Locations {
     }
 
     pub(crate) fn evict_idle(&self, now: Instant) -> Result<usize, Failure> {
+        let policy = ycoding_core::exec::governor::Governor::global()
+            .current()
+            .retirement;
+        self.evict_idle_with_policy(now, policy)
+    }
+
+    pub(crate) fn evict_idle_with_policy(
+        &self,
+        now: Instant,
+        policy: ycoding_core::exec::governor::RetirementPolicy,
+    ) -> Result<usize, Failure> {
         let mut cache = self
             .0
             .services
@@ -493,7 +505,13 @@ impl Locations {
             .keys()
             .filter(|key| {
                 let cached = &cache[*key];
+                let ttl = if cached.services.production.is_some() {
+                    policy.heavy_location
+                } else {
+                    policy.light_metadata
+                };
                 !(Arc::strong_count(&cached.services) > 1
+                    || cached.services.pending().in_use()
                     || cached
                         .services
                         .production
@@ -504,7 +522,7 @@ impl Locations {
                             .released
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner),
-                    ) < Duration::from_secs(60 * 60))
+                    ) < ttl)
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -522,6 +540,7 @@ impl Locations {
             .unwrap_or_else(PoisonError::into_inner);
         removed.extend(retired.extract_if(.., |services| {
             Arc::strong_count(services) == 1
+                && !services.pending().in_use()
                 && !services
                     .production
                     .as_ref()
@@ -1785,6 +1804,10 @@ impl Locations {
             reviews,
             loaded: 0,
             directory_lease,
+            _lifecycle: ycoding_core::exec::lifecycle::ResourceGuard::new(
+                ycoding_core::exec::lifecycle::ResourceClass::LocationService,
+                0,
+            ),
         };
         let sessions = &self.0.sessions;
         services
@@ -1917,6 +1940,37 @@ impl Locations {
             info.directory.as_lossless(),
             info.workspace_id.as_ref().map(WorkspaceId::as_lossless),
         )
+    }
+
+    pub(crate) async fn autonomy_consumers(
+        &self,
+        id: &session::Id,
+    ) -> Result<Option<Vec<Arc<ServiceSet>>>, Failure> {
+        let Some(entry) = self
+            .0
+            .sessions
+            .get_cached_async(id)
+            .await
+            .map_err(unavailable)?
+        else {
+            return Ok(None);
+        };
+        let info = &entry.info;
+        if info.time.archived.is_some()
+            || info.scope == ycoding_core::ycoding_schema::session_scope::Scope::Standalone
+        {
+            return Ok(None);
+        }
+        let directory = canonical(info.location.directory.as_lossless())?;
+        Ok(Some(
+            self.policy_sets_for_key(
+                &directory,
+                info.location
+                    .workspace_id
+                    .as_ref()
+                    .map(WorkspaceId::as_lossless),
+            ),
+        ))
     }
 
     pub(crate) async fn session_policy_sets(
@@ -2994,17 +3048,68 @@ mod tests {
         let released = Instant::now();
         assert_eq!(
             locations
-                .evict_idle(released + Duration::from_secs(3599))
+                .evict_idle(released + Duration::from_secs(599))
                 .unwrap(),
             0
         );
         assert_eq!(
             locations
-                .evict_idle(released + Duration::from_secs(3601))
+                .evict_idle(released + Duration::from_secs(601))
                 .unwrap(),
             1,
             "TTL must start at release, not at the next sweep"
         );
+    }
+
+    #[test]
+    fn pressure_tightens_location_retirement_without_evicting_busy_leases() {
+        use ycoding_core::exec::governor::{PressureBand, RetirementPolicy};
+
+        let (_store, locations, active_path) = fixture();
+        let active_lease = locations.location(&active_path, None).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-pressure-evict-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let idle_a = root.join("idle-a");
+        let idle_b = root.join("idle-b");
+        std::fs::create_dir_all(&idle_a).unwrap();
+        std::fs::create_dir_all(&idle_b).unwrap();
+        let path_a: LosslessString = idle_a.to_str().unwrap().into();
+        let path_b: LosslessString = idle_b.to_str().unwrap().into();
+
+        drop(locations.location(&path_a, None).unwrap());
+        let released_a = Instant::now();
+        let high = RetirementPolicy::for_pressure(PressureBand::High);
+        assert_eq!(
+            locations
+                .evict_idle_with_policy(released_a + Duration::from_secs(59), high)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            locations
+                .evict_idle_with_policy(released_a + Duration::from_secs(61), high)
+                .unwrap(),
+            1
+        );
+        assert_eq!(locations.cached().len(), 1);
+
+        drop(locations.location(&path_b, None).unwrap());
+        let released_b = Instant::now();
+        let critical = RetirementPolicy::for_pressure(PressureBand::Critical);
+        assert_eq!(
+            locations
+                .evict_idle_with_policy(released_b, critical)
+                .unwrap(),
+            1
+        );
+        assert_eq!(locations.cached().len(), 1);
+
+        drop(active_lease);
+        locations.close().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     struct NoLocations;
@@ -3265,5 +3370,40 @@ mod tests {
         drop(initial);
         locations.close().unwrap();
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn twenty_opened_and_closed_worktrees_retire_within_ten_minutes_while_active_project_stays_warm()
+     {
+        let (_store, locations, active_path) = fixture();
+        let active_lease = locations.location(&active_path, None).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-worktree-churn-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut worktrees = Vec::new();
+        for index in 0..20 {
+            let dir = root.join(format!("wt-{index:02}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let lossless: LosslessString = dir.to_str().unwrap().into();
+            let lease = locations.location(&lossless, None).unwrap();
+            drop(lease);
+            worktrees.push(dir);
+        }
+        assert_eq!(locations.cached().len(), 21);
+        let released = Instant::now();
+        assert_eq!(
+            locations
+                .evict_idle(released + Duration::from_secs(601))
+                .unwrap(),
+            20,
+            "all 20 closed worktrees must retire after the 10-minute light metadata deadline"
+        );
+        assert_eq!(locations.cached().len(), 1);
+        drop(active_lease);
+        locations.close().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

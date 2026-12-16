@@ -261,6 +261,7 @@ impl Pane {
                             "This deletes the Session and its history. It cannot be undone.",
                         ),
                         Write::DeleteSession {
+                            command: None,
                             session: member.session.clone(),
                             reopen: (Some(member.session.as_str()) == view.current)
                                 .then(|| project.master.session.clone()),

@@ -958,7 +958,9 @@ impl Client {
     }
 
     pub async fn send(&mut self, name: &str, scope: v5::Scope, payload: Vec<u8>) -> String {
-        self.try_send(name, scope, payload).await.unwrap()
+        self.try_send(name, scope, payload)
+            .await
+            .unwrap_or_else(|error| panic!("{name} request rejected: {error:?}"))
     }
 
     pub async fn try_send(

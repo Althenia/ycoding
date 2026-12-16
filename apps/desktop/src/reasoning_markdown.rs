@@ -281,7 +281,32 @@ fn has_file_extension(segment: &str) -> bool {
 }
 
 fn is_valid_path_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-' | '~' | '+' | '@')
+    ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-' | '~' | '+' | '@' | '%')
+}
+
+fn decode_percent_path(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_owned();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
 }
 
 fn parse_file_candidate(raw: &str) -> Option<LinkTarget> {
@@ -293,36 +318,46 @@ fn parse_file_candidate(raw: &str) -> Option<LinkTarget> {
     {
         return None;
     }
-    let (path, line, column) = split_line_col(raw);
-    if path.is_empty()
-        || path.contains(':')
-        || !path.chars().all(is_valid_path_char)
-        || path.ends_with('/')
-    {
+    let (raw_path, line, column) = split_line_col(raw);
+    if raw_path.is_empty() || raw_path.contains(':') || !raw_path.chars().all(is_valid_path_char) {
         return None;
     }
-    let last_segment = path.rsplit('/').next().unwrap_or(path);
+    let decoded = decode_percent_path(raw_path);
+    let path = decoded.as_str();
+    let trailing_dir = path.ends_with('/') && path.len() > 1;
+    let trimmed = if trailing_dir {
+        path.trim_end_matches('/')
+    } else {
+        path
+    };
+    if trimmed.is_empty() {
+        return None;
+    }
+    let last_segment = trimmed.rsplit('/').next().unwrap_or(trimmed);
     if last_segment.is_empty() || last_segment == "." || last_segment == ".." {
         return None;
     }
-    let plausible = if path.starts_with('/') {
-        let segments = path.split('/').filter(|s| !s.is_empty()).count();
-        segments >= 2 || (segments == 1 && has_file_extension(last_segment))
-    } else if path.starts_with("./") || path.starts_with("../") {
+    let plausible = if trimmed.starts_with('/') || trimmed.starts_with("~/") {
+        let segments = trimmed
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != "~")
+            .count();
+        segments >= 2 || (segments == 1 && (has_file_extension(last_segment) || trailing_dir))
+    } else if trimmed.starts_with("./") || trimmed.starts_with("../") {
         true
-    } else if path.contains('/') {
-        let first = path.split('/').next().unwrap_or("");
+    } else if trimmed.contains('/') {
+        let first = trimmed.split('/').next().unwrap_or("");
         !first.is_empty()
             && !first.chars().all(|c| c.is_ascii_digit())
-            && (has_file_extension(last_segment) || line.is_some())
+            && (has_file_extension(last_segment) || line.is_some() || trailing_dir)
     } else {
-        line.is_some() && has_file_extension(last_segment)
+        !trailing_dir && line.is_some() && has_file_extension(last_segment)
     };
     if !plausible {
         return None;
     }
     Some(LinkTarget::File {
-        path: path.to_owned(),
+        path: decoded,
         line,
         column,
     })
@@ -1232,5 +1267,43 @@ mod tests {
         assert_eq!(Some(language.as_str()), fixture["language"].as_str());
         assert_eq!(Some(code.as_str()), fixture["code"].as_str());
         assert_eq!(html.trim(), "<span>literal</span>");
+    }
+
+    #[test]
+    fn transcript_links_preserve_evidence_directories_and_percent_encoded_paths() {
+        let (_, links) = plain_text_links(
+            "Inspect ~/.ycoding/data/tasks/ses_abc/evidence-run4-xyz/ and ./evidence-run4/ now.",
+        );
+        assert_eq!(
+            links
+                .into_iter()
+                .map(|link| link.target)
+                .collect::<Vec<_>>(),
+            vec![
+                LinkTarget::File {
+                    path: "~/.ycoding/data/tasks/ses_abc/evidence-run4-xyz/".into(),
+                    line: None,
+                    column: None,
+                },
+                LinkTarget::File {
+                    path: "./evidence-run4/".into(),
+                    line: None,
+                    column: None,
+                },
+            ]
+        );
+        let (_, encoded) =
+            plain_text_links("Open ~/.ycoding/data/tasks/ses_abc/evidence%20run4%20%E2%9C%93/");
+        assert_eq!(
+            encoded
+                .into_iter()
+                .map(|link| link.target)
+                .collect::<Vec<_>>(),
+            vec![LinkTarget::File {
+                path: "~/.ycoding/data/tasks/ses_abc/evidence run4 ✓/".into(),
+                line: None,
+                column: None,
+            }]
+        );
     }
 }

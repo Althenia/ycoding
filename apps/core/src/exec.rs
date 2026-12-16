@@ -1,3 +1,7 @@
+pub mod budgets;
+pub mod governor;
+pub mod lifecycle;
+
 use futures_channel::oneshot;
 use futures_util::{
     FutureExt, Stream, StreamExt,
@@ -535,12 +539,16 @@ impl CoreState {
 
 struct ActiveTaskGuard {
     state: Arc<CoreState>,
+    _lifecycle: lifecycle::ResourceGuard,
 }
 
 impl ActiveTaskGuard {
     fn new(state: Arc<CoreState>) -> Self {
         state.in_flight.fetch_add(1, Ordering::Release);
-        Self { state }
+        Self {
+            state,
+            _lifecycle: lifecycle::ResourceGuard::new(lifecycle::ResourceClass::Task, 0),
+        }
     }
 }
 
@@ -1966,6 +1974,20 @@ pub fn read_blocking_pool_stalled(bound: Duration) -> bool {
     LazyLock::get(&READ_BLOCKING).is_some_and(|pool| pool.stalled(bound))
 }
 
+pub fn blocking_oldest_wait_ms() -> u64 {
+    [
+        LazyLock::get(&BLOCKING),
+        LazyLock::get(&PROJECTIONS),
+        LazyLock::get(&COMPOSITION_BLOCKING),
+        LazyLock::get(&READ_BLOCKING),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|pool| pool.oldest_wait_ms())
+    .max()
+    .unwrap_or(0)
+}
+
 impl BlockingPool {
     fn diagnostics(&self) -> BlockingPoolDiagnostics {
         let queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
@@ -2033,6 +2055,15 @@ impl BlockingPool {
         self.oldest_queued_ms.store(oldest, Ordering::Release);
     }
 
+    fn oldest_wait_ms(&self) -> u64 {
+        let oldest = self.oldest_queued_ms.load(Ordering::Acquire);
+        if oldest == 0 {
+            return 0;
+        }
+        let now = self.mark(Instant::now());
+        now.saturating_sub(oldest)
+    }
+
     fn stalled(&self, bound: Duration) -> bool {
         let bound = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX);
         let now = self.mark(Instant::now());
@@ -2046,12 +2077,18 @@ impl BlockingPool {
 
     fn remove(&self, id: u64) -> bool {
         let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
-        let removed = queue.jobs.iter_mut().any(|jobs| jobs.remove(&id).is_some());
+        let removed_item = queue.jobs.iter_mut().find_map(|jobs| jobs.remove(&id));
+        let removed = removed_item.is_some();
         if removed {
             self.publish_oldest(&queue);
             self.rejecting_since_ms.store(0, Ordering::Release);
+            lifecycle::Registry::global()
+                .record_cancel_requested(lifecycle::ResourceClass::BlockingJob);
+            lifecycle::Registry::global()
+                .record_cancel_completed(lifecycle::ResourceClass::BlockingJob);
         }
         drop(queue);
+        drop(removed_item);
         removed
     }
 
@@ -2090,7 +2127,12 @@ impl BlockingPool {
         }
         let id = queue.next;
         queue.next = id.checked_add(1).ok_or(DispatchError::Closed)?;
-        queue.jobs[priority as usize].insert(id, (now, job));
+        let guard = lifecycle::ResourceGuard::new(lifecycle::ResourceClass::BlockingJob, 0);
+        let tracked: BlockingJob = Box::new(move || {
+            let _guard = guard;
+            job();
+        });
+        queue.jobs[priority as usize].insert(id, (now, tracked));
         self.publish_oldest(&queue);
         let eligible_idle: usize = queue.idle[..=(priority as usize)].iter().sum();
         let wake = |queue: &BlockingQueue| {
@@ -2426,6 +2468,7 @@ struct CancelState {
     cancelled: AtomicBool,
     waiters: WaitQueue,
     children: Mutex<Vec<Weak<CancelState>>>,
+    _lifecycle: lifecycle::ResourceGuard,
 }
 
 impl CancelState {
@@ -2438,6 +2481,10 @@ impl CancelState {
             cancelled: AtomicBool::new(cancelled),
             waiters,
             children: Mutex::new(Vec::new()),
+            _lifecycle: lifecycle::ResourceGuard::new(
+                lifecycle::ResourceClass::CancellationScope,
+                0,
+            ),
         })
     }
 
@@ -2445,6 +2492,8 @@ impl CancelState {
         if self.cancelled.swap(true, Ordering::AcqRel) {
             return;
         }
+        lifecycle::Registry::global()
+            .record_cancel_requested(lifecycle::ResourceClass::CancellationScope);
         self.waiters.close();
         let children = std::mem::take(
             &mut *self
@@ -2457,6 +2506,8 @@ impl CancelState {
                 child.cancel();
             }
         }
+        lifecycle::Registry::global()
+            .record_cancel_completed(lifecycle::ResourceClass::CancellationScope);
     }
 }
 

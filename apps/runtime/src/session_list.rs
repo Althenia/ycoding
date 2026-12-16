@@ -704,44 +704,126 @@ fn paginate_pinned(
     };
     let backward = anchor.is_some_and(|anchor| anchor.previous);
     let mut collected = Vec::with_capacity((limit + 1).min(256));
-    let anchor_key = anchor
-        .map(|anchor| PinnedKey::bound(anchor.key.pinned, anchor.key.updated, &anchor.key.id));
     if !backward {
-        let lower = match &anchor_key {
-            None => Bound::Unbounded,
-            Some(key) => Bound::Included(key.clone()),
-        };
-        for key in scope.by_pinned.range((lower, Bound::Unbounded)) {
-            if let Some(anchor_key) = &anchor_key
-                && cmp_pinned_position(key, anchor_key) != Ordering::Greater
-            {
-                continue;
+        let mut scan_unpinned = true;
+        match anchor {
+            None => {
+                for key in scope.by_pinned.iter() {
+                    let Some(entry) = index.get(key.id()) else {
+                        continue;
+                    };
+                    if filter.matches(entry, index, classification) {
+                        collected.push(Arc::clone(entry));
+                        if collected.len() > limit {
+                            scan_unpinned = false;
+                            break;
+                        }
+                    }
+                }
             }
-            let Some(entry) = index.get(key.id()) else {
-                continue;
+            Some(anchor) if anchor.key.pinned.is_some() => {
+                let anchor_key =
+                    PinnedKey::bound(anchor.key.pinned, anchor.key.updated, &anchor.key.id);
+                for key in scope
+                    .by_pinned
+                    .range((Bound::Included(anchor_key.clone()), Bound::Unbounded))
+                {
+                    if cmp_pinned_position(key, &anchor_key) != Ordering::Greater {
+                        continue;
+                    }
+                    let Some(entry) = index.get(key.id()) else {
+                        continue;
+                    };
+                    if filter.matches(entry, index, classification) {
+                        collected.push(Arc::clone(entry));
+                        if collected.len() > limit {
+                            scan_unpinned = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+        if scan_unpinned {
+            let upper = match anchor {
+                Some(anchor) if anchor.key.pinned.is_none() => {
+                    Bound::Excluded(UpdatedKey::lower_bound(anchor.key.updated, &anchor.key.id))
+                }
+                _ => Bound::Unbounded,
             };
-            if filter.matches(entry, index, classification) {
-                collected.push(Arc::clone(entry));
-                if collected.len() > limit {
-                    break;
+            for key in scope.by_updated.range((Bound::Unbounded, upper)).rev() {
+                let Some(entry) = index.get(key.id()) else {
+                    continue;
+                };
+                if entry.pinned.is_some() {
+                    continue;
+                }
+                if filter.matches(entry, index, classification) {
+                    collected.push(Arc::clone(entry));
+                    if collected.len() > limit {
+                        break;
+                    }
                 }
             }
         }
     } else {
-        let upper = match &anchor_key {
-            None => Bound::Unbounded,
-            Some(key) => Bound::Excluded(key.clone()),
-        };
-        for key in scope.by_pinned.range((Bound::Unbounded, upper)).rev() {
-            let Some(entry) = index.get(key.id()) else {
-                continue;
-            };
-            if filter.matches(entry, index, classification) {
-                collected.push(Arc::clone(entry));
-                if collected.len() > limit {
-                    break;
+        match anchor {
+            Some(anchor) if anchor.key.pinned.is_some() => {
+                let anchor_key =
+                    PinnedKey::bound(anchor.key.pinned, anchor.key.updated, &anchor.key.id);
+                for key in scope
+                    .by_pinned
+                    .range((Bound::Unbounded, Bound::Excluded(anchor_key)))
+                    .rev()
+                {
+                    let Some(entry) = index.get(key.id()) else {
+                        continue;
+                    };
+                    if filter.matches(entry, index, classification) {
+                        collected.push(Arc::clone(entry));
+                        if collected.len() > limit {
+                            break;
+                        }
+                    }
                 }
             }
+            Some(anchor) => {
+                let lower =
+                    Bound::Included(UpdatedKey::lower_bound(anchor.key.updated, &anchor.key.id));
+                for key in scope.by_updated.range((lower, Bound::Unbounded)) {
+                    if (key.updated, key.id_text()) <= (anchor.key.updated, anchor.key.id.as_str())
+                    {
+                        continue;
+                    }
+                    let Some(entry) = index.get(key.id()) else {
+                        continue;
+                    };
+                    if entry.pinned.is_some() {
+                        continue;
+                    }
+                    if filter.matches(entry, index, classification) {
+                        collected.push(Arc::clone(entry));
+                        if collected.len() > limit {
+                            break;
+                        }
+                    }
+                }
+                if collected.len() <= limit {
+                    for key in scope.by_pinned.iter().rev() {
+                        let Some(entry) = index.get(key.id()) else {
+                            continue;
+                        };
+                        if filter.matches(entry, index, classification) {
+                            collected.push(Arc::clone(entry));
+                            if collected.len() > limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            None => {}
         }
     }
     finalize_page(collected, anchor, limit, |entry| {
@@ -1531,5 +1613,111 @@ mod tests {
             index_failure(Error::SnapshotLimit),
             Failure::Unavailable("Session store unavailable".into())
         );
+    }
+
+    #[compio::test]
+    async fn sparse_pinned_pagination_preserves_order_and_cursors_across_boundary() {
+        use ycoding_core::ycoding_store::{KeyPart, session::SessionTable, tuple_key};
+
+        let fixture = crate::production::tests::fixture("{}", "{}");
+        let sessions = fixture.sessions();
+        fixture
+            .client()
+            .submit(|tx| {
+                let template = tx
+                    .get::<SessionTable>(&tuple_key(&[KeyPart::String(&"ses_one".into())]))?
+                    .unwrap();
+                tx.delete::<SessionTable>(&tuple_key(&[KeyPart::String(&"ses_one".into())]))?;
+                let specs = [
+                    ("ses_pin_a", Some(10), 100),
+                    ("ses_pin_b", Some(10), 200),
+                    ("ses_pin_c", Some(20), 50),
+                    ("ses_unpin_a", None, 400),
+                    ("ses_unpin_b", None, 400),
+                    ("ses_unpin_c", None, 300),
+                    ("ses_unpin_d", None, 200),
+                ];
+                for (id, pinned, updated) in specs {
+                    let mut row = template.clone();
+                    row.id = id.into();
+                    row.time_pinned = pinned;
+                    row.time_updated = updated;
+                    row.time_active = Some(updated);
+                    SessionTable::insert(tx, &row)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        let index = sessions.index_snapshot().unwrap();
+        let filter = Filter {
+            workspace: WorkspaceFilter::Any,
+            directory: None,
+            project: None,
+            parent: ParentFilter::Any,
+            background: Background::Include,
+            status: None,
+            needle: None,
+            summary: false,
+        };
+        let classification = Classification::default();
+        assert_eq!(
+            index.orders.global.by_pinned.len(),
+            3,
+            "sparse by_pinned must hold only the 3 pinned sessions"
+        );
+
+        let expected = vec![
+            "ses_pin_b",
+            "ses_pin_a",
+            "ses_pin_c",
+            "ses_unpin_b",
+            "ses_unpin_a",
+            "ses_unpin_c",
+            "ses_unpin_d",
+        ];
+        let ids = |page: &Page| {
+            page.items
+                .iter()
+                .map(|row| row.id_text.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let mut forward = Vec::new();
+        let mut cursor = None;
+        let last = loop {
+            let mut page = paginate_pinned(&index, &filter, &classification, cursor.as_ref(), 2);
+            forward.extend(ids(&page));
+            let Some(key) = page.next.take() else {
+                break page;
+            };
+            cursor = Some(Anchor {
+                key,
+                previous: false,
+                epoch: None,
+            });
+        };
+        assert_eq!(forward, expected);
+
+        let mut backward = ids(&last);
+        let mut prev_cursor = last.previous.map(|key| Anchor {
+            key,
+            previous: true,
+            epoch: None,
+        });
+        while let Some(anchor) = prev_cursor {
+            let page = paginate_pinned(&index, &filter, &classification, Some(&anchor), 2);
+            let mut page_ids = ids(&page);
+            page_ids.extend(backward);
+            backward = page_ids;
+            prev_cursor = page.previous.map(|key| Anchor {
+                key,
+                previous: true,
+                epoch: None,
+            });
+        }
+        assert_eq!(backward, expected);
     }
 }

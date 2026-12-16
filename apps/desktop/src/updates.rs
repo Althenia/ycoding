@@ -21,6 +21,12 @@ mod install;
 mod staging;
 #[cfg(all(test, unix))]
 mod transaction;
+#[cfg(all(
+    target_os = "macos",
+    target_arch = "aarch64",
+    not(feature = "local-bundle")
+))]
+pub(crate) use install::cleanup_verified_rollback;
 pub(crate) use install::{install, supported};
 
 use compio::{buf::BufResult, io::AsyncReadExt as _, process::Command};

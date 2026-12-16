@@ -13,6 +13,7 @@ use ycoding_runtime::{LocalAuth, standard};
 fn remove_request(session: &str) -> Vec<u8> {
     v5::SessionRemoveRequest {
         params: v5::SessionRemoveRequestParams {
+            command_id: None,
             session_id: text(session),
         },
     }
@@ -194,4 +195,60 @@ async fn session_remove_succeeds_beside_more_unrelated_settings_than_one_transac
     })
     .await
     .expect("test exceeded its time bound");
+}
+
+#[compio::test]
+async fn deletion_receipt_is_durable_and_scoped_to_its_command_and_session() {
+    const ID: &str = "ses_retry_removal";
+    insert_session(ID, "/project", None).await;
+    let payload = |id: &str, command: &str| {
+        v5::SessionRemoveRequest {
+            params: v5::SessionRemoveRequestParams {
+                command_id: Some(text(command)),
+                session_id: text(id),
+            },
+        }
+        .encode_to_vec()
+    };
+    for _ in 0..2 {
+        let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let _: v5::SessionRemoveResult = success(
+            client
+                .call("session.remove", session_scope(ID), payload(ID, "delete-1"))
+                .await,
+        );
+        drop(client);
+        server.shutdown().await.unwrap();
+    }
+    let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+    let mut client = Client::open(server.address(), &[]).await.unwrap();
+    rejected(
+        client
+            .call(
+                "session.remove",
+                session_scope(ID),
+                payload(ID, "different"),
+            )
+            .await,
+    );
+    insert_session("ses_retry_neighbor", "/project", None).await;
+    rejected(
+        client
+            .call(
+                "session.remove",
+                session_scope("ses_retry_neighbor"),
+                payload("ses_retry_neighbor", "delete-1"),
+            )
+            .await,
+    );
+    assert!(
+        world()
+            .core
+            .sessions
+            .get(&session::Id::new("ses_retry_neighbor").unwrap())
+            .unwrap()
+            .is_some()
+    );
+    server.shutdown().await.unwrap();
 }

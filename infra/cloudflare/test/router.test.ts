@@ -1015,7 +1015,7 @@ describe("router: sign-in allowlist", () => {
 })
 
 describe("router: expired metadata cleanup", () => {
-  test("sweeps at most once per interval and keeps serving requests", async () => {
+  test("leaves expiry sweeps to cron unless lazy cleanup is explicitly configured", async () => {
     const store = createMemoryAuthStore()
     let sweeps = 0
     const counting = {
@@ -1028,11 +1028,11 @@ describe("router: expired metadata cleanup", () => {
     const h = await harness({ service: createAuthService(counting, { now: () => Date.now() }) })
     await h.router(new Request(`${origin}/api/me`))
     await h.router(new Request(`${origin}/api/me`))
-    expect(sweeps).toBe(1)
+    expect(sweeps).toBe(0)
 
     h.advance(cleanupIntervalMs + 1)
     await h.router(new Request(`${origin}/api/me`))
-    expect(sweeps).toBe(2)
+    expect(sweeps).toBe(0)
   })
 
   test("clamps an operator sweep cadence to the bounded range", () => {
@@ -1071,7 +1071,7 @@ describe("router: expired metadata cleanup", () => {
         throw new Error("database unavailable")
       },
     }
-    const h = await harness({ service: createAuthService(failing, { now: () => Date.now() }) })
+    const h = await harness({ service: createAuthService(failing, { now: () => Date.now() }), cleanupEveryMs: cleanupIntervalMs })
     expect((await h.router(new Request(`${origin}/health`))).status).toBe(200)
     const session = await h.service.signIn({ provider: "google", subject: "s" })
     expect((await h.router(new Request(`${origin}/api/me`, { headers: sessionCookie(session.token) }))).status).toBe(200)
@@ -1593,4 +1593,31 @@ describe("router: retired MCP events authorization", () => {
     expect(refreshed.status).toBe(200)
   })
 
+})
+
+test("a daily D1 block fails closed, reports the UTC reset and does not replay the request", async () => {
+  const store = createMemoryAuthStore()
+  const attempts: number[] = []
+  const now = 1_700_000_000_000
+  const reset = (Math.floor(now / 86_400_000) + 1) * 86_400_000
+  const service = createAuthService({
+    ...store,
+    async listDevices(id) {
+      attempts.push(h.at())
+      if (h.at() < reset) throw new Error("D1_ERROR: exceeded the daily limit for rows read")
+      return store.listDevices(id)
+    },
+  }, { now: () => now })
+  const h = await harness({ service })
+  const session = await service.signIn({ provider: "google", subject: "daily-block" })
+  const read = () => h.router(new Request(`${origin}/api/me`, { headers: sessionCookie(session.token) }))
+  const blocked = await read()
+  expect(blocked.status).toBe(429)
+  expect(blocked.headers.get("retry-after")).toBe(String((reset - now) / 1000))
+  expect(await blocked.json()).toMatchObject({ error: { code: "rate_limited" } })
+  expect(h.relayCalls).toEqual([])
+  h.advance(reset - now)
+  expect(attempts).toEqual([now])
+  expect((await read()).status).toBe(200)
+  expect(attempts).toEqual([now, reset])
 })

@@ -114,7 +114,7 @@ export function createRouter(deps: RouterDeps) {
   const limiter = createRateLimiter({ limit: 30, windowMs: 60_000 })
   const rateLimit = deps.rateLimit ?? limiter.take
   const now = deps.now ?? Date.now
-  const cleanupEveryMs = deps.cleanupEveryMs ?? cleanupIntervalMs
+  const cleanupEveryMs = deps.cleanupEveryMs
   let lastCleanupAt = 0
 
   const keysFor = (endpoints: GoogleEndpoints) => {
@@ -132,9 +132,7 @@ export function createRouter(deps: RouterDeps) {
    */
   const handle = async (request: Request): Promise<Response> => {
     const url = new URL(request.url)
-    // Bounded cleanup of expired metadata runs before any route so a liveness
-    // probe is not a way to skip maintenance. A failure never breaks a request.
-    if (now() - lastCleanupAt >= cleanupEveryMs) {
+    if (cleanupEveryMs !== undefined && now() - lastCleanupAt >= cleanupEveryMs) {
       lastCleanupAt = now()
       await deps.service.cleanup().catch(() => undefined)
     }
@@ -282,6 +280,11 @@ export function createRouter(deps: RouterDeps) {
     try {
       return await handle(request)
     } catch (error) {
+      if (error instanceof Error && /^D1_ERROR:.*(?:daily (?:limit|quota)|(?:limit|quota).*per day)/i.test(error.message)) {
+        const response = apiError(429, "rate_limited", "Remote storage reached its daily limit. Retry after the UTC reset.")
+        response.headers.set("retry-after", String(Math.ceil((86_400_000 - now() % 86_400_000) / 1000)))
+        return response
+      }
       const credentials = [
         ...request.headers.values(),
         request.headers.get("authorization")?.split(/\s+/, 2)[1],

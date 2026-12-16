@@ -5,13 +5,12 @@ use crate::{
 };
 use std::{
     fs::File,
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read},
     path::{Component, Path},
 };
 use ycoding_protocol::v5;
 
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_SAFE_SIZE: u64 = 9_007_199_254_740_991;
 
 pub async fn open(
     invocation: Invocation,
@@ -131,114 +130,6 @@ pub async fn read(
         _ => target::error(1, "File could not be opened"),
     })?;
     Ok(v5::SessionFileReadResult { data })
-}
-
-pub async fn artifact(
-    invocation: Invocation,
-    request: v5::SessionArtifactReadRequest,
-) -> Result<v5::SessionArtifactReadResult, Failure> {
-    let params = request.params;
-    invocation.session(&params.session_id)?;
-    let info = target::session_recorded_async(&invocation).await?;
-    let path_text = |value: &v5::LosslessString| {
-        convert::domain(value)?
-            .to_utf8()
-            .map_err(|_| target::error(1, "Invalid artifact path"))
-    };
-    let path = path_text(&params.path)?;
-    let resource = params.resource.as_ref().map(path_text).transpose()?;
-    let directory = info
-        .location
-        .directory
-        .as_lossless()
-        .to_utf8()
-        .map_err(|_| target::error(1, "Invalid Session directory"))?;
-    ycoding_core::exec::spawn_read_blocking(move || {
-        let file = open_artifact(Path::new(&directory), Path::new(&path), resource.as_deref())?;
-        read_range(file, params.offset, params.length)
-    })
-    .await
-    .map_err(|_| target::error(10, "Artifact read worker failed"))?
-    .map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound => target::error(7, "Artifact not found"),
-        io::ErrorKind::PermissionDenied => target::error(12, "Artifact path is not allowed"),
-        io::ErrorKind::InvalidData => target::error(2, "Artifact size exceeds the supported range"),
-        io::ErrorKind::Unsupported => target::error(
-            10,
-            "Session artifact reads are unavailable on this platform",
-        ),
-        _ => target::error(1, "Artifact could not be read"),
-    })
-}
-
-fn open_artifact(directory: &Path, path: &Path, resource: Option<&str>) -> io::Result<File> {
-    let relative = relative_file(directory, path)?;
-    let Some(resource) = resource else {
-        return open_file(directory, relative);
-    };
-    let invalid = || io::Error::new(io::ErrorKind::PermissionDenied, "Invalid report companion");
-    let parent = relative
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or_else(invalid)?;
-    let static_path = |path: &str| {
-        !path.contains(['\\', '\0'])
-            && path
-                .split('/')
-                .all(|part| !part.is_empty() && !part.starts_with('.'))
-    };
-    let entry = Path::new(relative.file_name().ok_or_else(invalid)?);
-    let companion = Path::new(resource);
-    if !relative.to_str().is_some_and(static_path)
-        || !is_html(entry)
-        || !static_path(resource)
-        || !is_static_resource(companion)
-    {
-        return Err(invalid());
-    }
-    let parent = open_file(directory, parent)?;
-    if !open_relative(&parent, entry)?.metadata()?.is_file() {
-        return Err(invalid());
-    }
-    open_relative(&parent, companion)
-}
-
-fn is_static_resource(path: &Path) -> bool {
-    let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
-        return false;
-    };
-    [
-        "html", "htm", "js", "mjs", "css", "json", "avif", "bmp", "gif", "ico", "jpeg", "jpg",
-        "png", "svg", "webp", "otf", "ttf", "woff", "woff2", "aac", "flac", "m4a", "mp3", "oga",
-        "ogg", "opus", "wav", "m4v", "mov", "mp4", "ogv", "webm", "vtt", "zip",
-    ]
-    .iter()
-    .any(|allowed| extension.eq_ignore_ascii_case(allowed))
-}
-
-fn read_range(
-    mut file: File,
-    offset: u64,
-    length: u32,
-) -> io::Result<v5::SessionArtifactReadResult> {
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(io::Error::other("Not a regular file"));
-    }
-    let size = metadata.len();
-    if size > MAX_SAFE_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Artifact size exceeds safe integer range",
-        ));
-    }
-    let length = u64::from(length).min(size.saturating_sub(offset));
-    let mut data = Vec::with_capacity(length as usize);
-    if length != 0 {
-        file.seek(SeekFrom::Start(offset))?;
-        file.take(length).read_to_end(&mut data)?;
-    }
-    Ok(v5::SessionArtifactReadResult { data, size })
 }
 
 fn relative_file<'a>(directory: &Path, path: &'a Path) -> io::Result<&'a Path> {

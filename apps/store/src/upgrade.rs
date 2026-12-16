@@ -65,6 +65,37 @@ pub enum Outcome {
     Upgraded(Predecessor),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RetainedReason {
+    VersionOrManifestMismatch,
+    DatabaseIdentityMismatch,
+    PrePruneBackupUnsealed,
+    PathNotOwned,
+    SymlinkOrNonRegularFile,
+    OwnerMismatch,
+    RemoveFailed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetainedArtifact {
+    pub path: std::path::PathBuf,
+    pub reason: RetainedReason,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RollbackCleanupReport {
+    pub removed: Vec<std::path::PathBuf>,
+    pub reclaimed_bytes: u64,
+    pub retained: Vec<RetainedArtifact>,
+    pub manifest_removed: bool,
+}
+
+pub fn rollback_manifest_path(database: &Path) -> std::path::PathBuf {
+    let mut name = database.as_os_str().to_owned();
+    name.push(".upgrade-rollback-manifest");
+    name.into()
+}
+
 const BEFORE_ANALYTICS: &str = "843dd129682457a44d2a4ed4cb82f6e701a4d5a202cb2fb8073a6e1bd52dc097";
 const BEFORE_INCIDENTS: &str = "1f4a70c9d374ab7c72c2c008b215b0a2ffa311998c8642852d21a561293e01a4";
 const BEFORE_MCP_EVENTS: &str = "eae73fc56ca9922bb834c6dc96fc72fafce5b2daf9c948f087edacdb727ae15b";
@@ -209,20 +240,30 @@ fn upgrade_open(
         return Ok(Outcome::Current);
     }
     storage.admit()?;
+    let mut owned_backups = Vec::new();
     if !current {
+        let primary_backup = predecessor.backup_path(path, target.version);
+        let newly_owned = !primary_backup.try_exists()?;
         backup::preserve(
             &read,
             source,
-            &predecessor.backup_path(path, target.version),
+            &primary_backup,
             predecessor.catalog()?,
             &metadata,
             free_bytes,
             storage,
         )?;
+        if newly_owned {
+            owned_backups.push(primary_backup);
+        }
     }
     drop(read);
     drop(database);
-    pruned.upgrade(path, options, &metadata, free_bytes, storage, budget)?;
+    if let Some(pre_prune_backup) =
+        pruned.upgrade(path, options, &metadata, free_bytes, storage, budget)?
+    {
+        owned_backups.push(pre_prune_backup);
+    }
     if !current {
         migrate(
             &storage.open(
@@ -232,6 +273,14 @@ fn upgrade_open(
             predecessor,
             decimals,
         )?;
+    }
+    if !owned_backups.is_empty()
+        && let Err(error) = write_rollback_manifest(path, &target, &metadata, &owned_backups)
+    {
+        tracing::warn!(
+            %error,
+            "failed to persist committed upgrade rollback manifest; retaining rollback backups"
+        );
     }
     Ok(Outcome::Upgraded(outcome))
 }
@@ -469,16 +518,19 @@ impl Pruned {
         free_bytes: FreeBytes<'_>,
         storage: &Budget,
         budget: decimal::Budget,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<std::path::PathBuf>, Error> {
         let backup = backup::path(database);
         match self {
-            Self::Absent | Self::UnsealedFirst | Self::Upgraded { sealed: true } => Ok(()),
-            Self::Upgraded { sealed: false } => backup::reseal(
-                database,
-                native::catalog(DatabaseKind::Core),
-                metadata,
-                storage,
-            ),
+            Self::Absent | Self::UnsealedFirst | Self::Upgraded { sealed: true } => Ok(None),
+            Self::Upgraded { sealed: false } => {
+                backup::reseal(
+                    database,
+                    native::catalog(DatabaseKind::Core),
+                    metadata,
+                    storage,
+                )?;
+                Ok(None)
+            }
             Self::InterruptedMigration => {
                 repair_prune_migration(&backup, metadata, storage, options, budget)?;
                 backup::reseal(
@@ -486,19 +538,22 @@ impl Pruned {
                     native::catalog(DatabaseKind::Core),
                     metadata,
                     storage,
-                )
+                )?;
+                Ok(None)
             }
             Self::Predecessor {
                 predecessor,
                 decimals,
             } => {
+                let copy =
+                    predecessor.backup_path(&backup, native::catalog(DatabaseKind::Core).version);
+                let newly_owned = !copy.try_exists()?;
                 {
                     let file = ReadOnlyDatabase::open(&backup)?;
                     backup::preserve(
                         &file.begin_read()?,
                         &backup,
-                        &predecessor
-                            .backup_path(&backup, native::catalog(DatabaseKind::Core).version),
+                        &copy,
                         predecessor.catalog()?,
                         metadata,
                         free_bytes,
@@ -518,10 +573,445 @@ impl Pruned {
                     native::catalog(DatabaseKind::Core),
                     metadata,
                     storage,
-                )
+                )?;
+                Ok(newly_owned.then_some(copy))
             }
         }
     }
+}
+
+const MAX_ROLLBACK_MANIFEST_BYTES: u64 = 16 * 1024;
+const MAX_ROLLBACK_ENTRIES: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RollbackKind {
+    Primary,
+    PrePrune,
+}
+
+struct ParsedRollbackManifest {
+    target_version: u64,
+    target_manifest: [u8; 32],
+    database_identity: [u8; 16],
+    generation: u64,
+    entries: Vec<(String, String)>,
+}
+
+fn rollback_identity(meta: &std::fs::Metadata) -> std::io::Result<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(format!(
+            "{}:{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(format!(
+            "{:?}:{:?}:{}",
+            meta.created()?,
+            meta.modified()?,
+            meta.len()
+        ))
+    }
+}
+
+fn classify_rollback_filename(database: &Path, filename: &str) -> Option<RollbackKind> {
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+    {
+        return None;
+    }
+    let db_name = database.file_name()?.to_str()?;
+    let rest = filename.strip_prefix(db_name)?;
+    let check_upgrade_suffix = |suffix: &str| -> bool {
+        let Some(middle) = suffix
+            .strip_prefix(".pre-upgrade-v")
+            .and_then(|value| value.strip_suffix("-backup"))
+        else {
+            return false;
+        };
+        !middle.is_empty()
+            && middle.bytes().all(|byte| byte.is_ascii_digit())
+            && middle.parse::<u64>().is_ok()
+    };
+    if check_upgrade_suffix(rest) {
+        return Some(RollbackKind::Primary);
+    }
+    if let Some(pre_prune_rest) = rest.strip_prefix(".pre-prune-backup")
+        && check_upgrade_suffix(pre_prune_rest)
+    {
+        return Some(RollbackKind::PrePrune);
+    }
+    None
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    if text.len() != N * 2 || !text.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (index, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn sync_directory(directory: &Path) {
+    #[cfg(unix)]
+    if let Ok(file) = std::fs::File::open(directory) {
+        let _ = file.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = directory;
+}
+
+fn parse_rollback_manifest(text: &str) -> Result<ParsedRollbackManifest, Error> {
+    let mut schema = None;
+    let mut owner = None;
+    let mut state = None;
+    let mut target_version = None;
+    let mut target_manifest = None;
+    let mut database_identity = None;
+    let mut generation = None;
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(Error::Rejected("invalid rollback manifest line"));
+        };
+        match key {
+            "schema" => schema = Some(value),
+            "owner" => owner = Some(value),
+            "state" => state = Some(value),
+            "target_version" => {
+                target_version = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| Error::Rejected("invalid rollback manifest version"))?,
+                );
+            }
+            "target_manifest" => {
+                target_manifest = Some(
+                    decode_hex::<32>(value)
+                        .ok_or(Error::Rejected("invalid rollback manifest digest"))?,
+                );
+            }
+            "database_identity" => {
+                database_identity = Some(decode_hex::<16>(value).ok_or(Error::Rejected(
+                    "invalid rollback manifest database identity",
+                ))?);
+            }
+            "generation" => {
+                generation = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| Error::Rejected("invalid rollback manifest generation"))?,
+                );
+            }
+            "entry" => {
+                if entries.len() >= MAX_ROLLBACK_ENTRIES {
+                    return Err(Error::Rejected("rollback manifest exceeds entry limit"));
+                }
+                let (identity, name) = value.split_once('\t').unwrap_or(("", value));
+                entries.push((name.to_owned(), identity.to_owned()));
+            }
+            _ => return Err(Error::Rejected("unknown rollback manifest field")),
+        }
+    }
+    if schema != Some("1")
+        || owner != Some("ycoding-store-upgrade")
+        || state != Some("committed")
+        || entries.is_empty()
+    {
+        return Err(Error::Rejected("uncommitted or invalid rollback manifest"));
+    }
+    Ok(ParsedRollbackManifest {
+        target_version: target_version
+            .ok_or(Error::Rejected("missing rollback manifest version"))?,
+        target_manifest: target_manifest
+            .ok_or(Error::Rejected("missing rollback manifest digest"))?,
+        database_identity: database_identity.ok_or(Error::Rejected(
+            "missing rollback manifest database identity",
+        ))?,
+        generation: generation.ok_or(Error::Rejected("missing rollback manifest generation"))?,
+        entries,
+    })
+}
+
+fn write_rollback_manifest(
+    database: &Path,
+    target: &Catalog,
+    metadata: &Metadata,
+    owned_backups: &[std::path::PathBuf],
+) -> Result<(), Error> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let manifest_path = rollback_manifest_path(database);
+    let parent = database
+        .parent()
+        .ok_or(Error::Rejected("database has no parent directory"))?;
+    let mut names = BTreeMap::new();
+    if let Ok(meta) = std::fs::symlink_metadata(&manifest_path) {
+        if !meta.is_file() || meta.len() > MAX_ROLLBACK_MANIFEST_BYTES {
+            return Err(Error::Rejected("untrusted rollback manifest"));
+        }
+        let existing = parse_rollback_manifest(&std::fs::read_to_string(&manifest_path)?)?;
+        if existing.database_identity != metadata.database_identity
+            || existing.generation != metadata.generation
+        {
+            return Err(Error::Rejected("rollback manifest has another owner"));
+        }
+        for (name, identity) in existing.entries {
+            if classify_rollback_filename(database, &name).is_some()
+                && !identity.is_empty()
+                && let Ok(meta) = std::fs::symlink_metadata(parent.join(&name))
+                && meta.is_file()
+                && rollback_identity(&meta)? == identity
+            {
+                names.insert(name, identity);
+            }
+        }
+    }
+    for backup_path in owned_backups {
+        let Some(name) = backup_path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let meta = std::fs::symlink_metadata(backup_path)?;
+        if classify_rollback_filename(database, name).is_some()
+            && meta.is_file()
+            && !name.contains(['\n', '\r', '\t'])
+        {
+            names.insert(name.to_owned(), rollback_identity(&meta)?);
+        }
+    }
+    if names.is_empty() {
+        return Ok(());
+    }
+    let mut contents = String::new();
+    contents.push_str("schema=1\n");
+    contents.push_str("owner=ycoding-store-upgrade\n");
+    contents.push_str("state=committed\n");
+    contents.push_str(&format!("target_version={}\n", target.version));
+    contents.push_str(&format!(
+        "target_manifest={}\n",
+        encode_hex(&Digest::of(&target.manifest()))
+    ));
+    contents.push_str(&format!(
+        "database_identity={}\n",
+        encode_hex(&metadata.database_identity)
+    ));
+    contents.push_str(&format!("generation={}\n", metadata.generation));
+    for (name, identity) in names.into_iter().take(MAX_ROLLBACK_ENTRIES) {
+        contents.push_str(&format!("entry={identity}\t{name}\n"));
+    }
+
+    let mut temp_name = manifest_path.as_os_str().to_owned();
+    temp_name.push(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let temp = std::path::PathBuf::from(temp_name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = options.open(&temp)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temp, &manifest_path)?;
+        sync_directory(parent);
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    write_result.map_err(Error::Io)
+}
+
+pub fn cleanup_verified_rollback(
+    database: &Path,
+    active_metadata: &Metadata,
+) -> Result<RollbackCleanupReport, Error> {
+    let manifest_path = rollback_manifest_path(database);
+    let manifest_meta = match std::fs::symlink_metadata(&manifest_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok(RollbackCleanupReport::default());
+        }
+        Err(error) => return Err(Error::Io(error)),
+    };
+    let parent = database
+        .parent()
+        .ok_or(Error::Rejected("database has no parent directory"))?;
+    let parent_meta = std::fs::symlink_metadata(parent)?;
+    let db_meta = std::fs::symlink_metadata(database)?;
+    if !parent_meta.file_type().is_dir()
+        || !db_meta.file_type().is_file()
+        || !manifest_meta.file_type().is_file()
+        || manifest_meta.len() > MAX_ROLLBACK_MANIFEST_BYTES
+    {
+        return Err(Error::Rejected("untrusted rollback manifest or directory"));
+    }
+    #[cfg(unix)]
+    let expected_uid = {
+        use std::os::unix::fs::MetadataExt;
+        let uid = db_meta.uid();
+        if parent_meta.uid() != uid || manifest_meta.uid() != uid {
+            return Err(Error::Rejected("rollback manifest owner mismatch"));
+        }
+        uid
+    };
+
+    let raw = std::fs::read_to_string(&manifest_path)?;
+    let parsed = parse_rollback_manifest(&raw)?;
+    let target = native::catalog(DatabaseKind::Core);
+
+    let mut report = RollbackCleanupReport::default();
+    if parsed.target_version != target.version
+        || parsed.target_manifest != Digest::of(&target.manifest())
+    {
+        for (entry, _) in parsed.entries {
+            report.retained.push(RetainedArtifact {
+                path: parent.join(entry),
+                reason: RetainedReason::VersionOrManifestMismatch,
+            });
+        }
+        return Ok(report);
+    }
+    if parsed.database_identity != active_metadata.database_identity
+        || parsed.generation != active_metadata.generation
+    {
+        for (entry, _) in parsed.entries {
+            report.retained.push(RetainedArtifact {
+                path: parent.join(entry),
+                reason: RetainedReason::DatabaseIdentityMismatch,
+            });
+        }
+        return Ok(report);
+    }
+
+    let pre_prune_sealed = std::fs::symlink_metadata(backup::path(database))
+        .is_ok_and(|meta| meta.is_file())
+        && std::fs::symlink_metadata(backup::marker(database)).is_ok_and(|meta| meta.is_file())
+        && backup::sealed(database, active_metadata)? == Some(true);
+    for (entry, identity) in parsed.entries {
+        let candidate = parent.join(&entry);
+        let Some(kind) = classify_rollback_filename(database, &entry) else {
+            report.retained.push(RetainedArtifact {
+                path: candidate,
+                reason: RetainedReason::PathNotOwned,
+            });
+            continue;
+        };
+        if kind == RollbackKind::PrePrune && !pre_prune_sealed {
+            report.retained.push(RetainedArtifact {
+                path: candidate,
+                reason: RetainedReason::PrePruneBackupUnsealed,
+            });
+            continue;
+        }
+        let meta = match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => {
+                report.retained.push(RetainedArtifact {
+                    path: candidate,
+                    reason: RetainedReason::RemoveFailed(error.to_string()),
+                });
+                continue;
+            }
+        };
+        if !meta.file_type().is_file() {
+            report.retained.push(RetainedArtifact {
+                path: candidate,
+                reason: RetainedReason::SymlinkOrNonRegularFile,
+            });
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.uid() != expected_uid {
+                report.retained.push(RetainedArtifact {
+                    path: candidate,
+                    reason: RetainedReason::OwnerMismatch,
+                });
+                continue;
+            }
+        }
+        if identity.is_empty() || rollback_identity(&meta)? != identity {
+            report.retained.push(RetainedArtifact {
+                path: candidate,
+                reason: RetainedReason::PathNotOwned,
+            });
+            continue;
+        }
+        let size = meta.len();
+        match std::fs::remove_file(&candidate) {
+            Ok(()) => {
+                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(size);
+                report.removed.push(candidate);
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                report.retained.push(RetainedArtifact {
+                    path: candidate,
+                    reason: RetainedReason::RemoveFailed(error.to_string()),
+                });
+            }
+        }
+    }
+
+    if !report.removed.is_empty() {
+        sync_directory(parent);
+    }
+
+    if report.retained.is_empty() {
+        match std::fs::remove_file(&manifest_path) {
+            Ok(()) => {
+                sync_directory(parent);
+                report.manifest_removed = true;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                report.manifest_removed = true;
+            }
+            Err(error) => {
+                report.retained.push(RetainedArtifact {
+                    path: manifest_path,
+                    reason: RetainedReason::RemoveFailed(error.to_string()),
+                });
+            }
+        }
+    }
+
+    Ok(report)
 }
 
 impl Predecessor {

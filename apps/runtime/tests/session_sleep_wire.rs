@@ -139,7 +139,7 @@ async fn defer_is_family_wide_and_persists_through_user_prompts_and_archive() {
                     set(
                         CHILD,
                         v5::session_autonomy_set::Kind::Value2(v5::SessionAutonomySetValue2 {
-                            permissions: 2,
+                            permissions: 4,
                             guardrails: None,
                             answers: None,
                         }),
@@ -159,7 +159,7 @@ async fn defer_is_family_wide_and_persists_through_user_prompts_and_archive() {
                 selected.data.guardrails,
                 selected.data.answers
             ),
-            (2, 1, 1)
+            (4, 1, 1)
         );
 
         let _: v5::SessionSyntheticResult = success(
@@ -256,6 +256,7 @@ async fn defer_is_family_wide_and_persists_through_user_prompts_and_archive() {
                     session_scope(SPARE),
                     v5::SessionRemoveRequest {
                         params: v5::SessionRemoveRequestParams {
+                            command_id: None,
                             session_id: text(SPARE),
                         },
                     }

@@ -59,6 +59,8 @@ Use native wheel, touch, keyboard, or jump controls to leave latest-follow befor
 
 ## Transcript selection, copy, overlay and links
 
+The [runtime connector test](../runtime/README.md) can run the transcript evidence journey against a synthetic producer through a real local relay.
+
 `verify/transcript-interactions.integration.test.ts` drives native mouse drag, wheel, copy command, Escape and clicks against the remote fixture. Run it after changing `src/remote/ui/{virtual-rows,transcript-nav,transcript-copy,markdown,transcript-links,conversation}` or `verify/cdp.ts` (`bun test --cwd apps/web verify/transcript-interactions.integration.test.ts` with `YCODING_WEB_CHROME` set).
 
 `src/remote/ui/artifact-preview.tsx` owns Session previews above virtual rows. Keep report code in the opaque `artifact-report.tsx` frame, never in the application document. `src/pwa/artifact-stream.ts` passes private ranges between the active page and service worker without storing bytes. Run `bun test src/remote/artifact.test.ts src/pwa/offline.test.ts src/service-worker.push.test.ts` and the transcript browser check above for this path.

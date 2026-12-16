@@ -25,6 +25,7 @@ pub(crate) mod coordination_model;
 pub mod cow_btree;
 pub(crate) mod data_housekeeping;
 pub mod diagnostics;
+pub(crate) mod draft;
 pub(crate) mod effort;
 pub mod execution;
 pub mod family;

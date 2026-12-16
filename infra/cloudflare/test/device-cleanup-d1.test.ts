@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import { Database } from "bun:sqlite"
+import { migratedDatabase, sqliteD1 } from "./support/d1-sqlite"
 import { createD1AuthStore } from "../src/auth/d1-store"
 
 function databasePort(sqlite: Database): D1Database {
@@ -84,5 +85,42 @@ test("device revocation preserves retired MCP rows and only revokes owned creden
     expect(sqlite.prepare("SELECT COUNT(*) AS n FROM mcp_grant").get()?.n).toBe(1)
     expect(sqlite.prepare("SELECT COUNT(*) AS n FROM mcp_token").get()?.n).toBe(1)
     expect(sqlite.prepare("SELECT enabled FROM mcp_device").get()?.enabled).toBe(1)
+  } finally { sqlite.close() }
+})
+
+test("D1 issues both credentials or neither and a lost rotation writes no rows", async () => {
+  const sqlite = await migratedDatabase()
+  try {
+    sqlite.exec(`INSERT INTO "user" (id, created_at) VALUES ('owner', 1);
+      INSERT INTO device (id, user_id, name, public_key_jwk, key_algorithm, created_at)
+        VALUES ('device', 'owner', 'Synthetic device', '{}', 'P-256', 1)`)
+    const store = createD1AuthStore(sqliteD1(sqlite))
+    const pair = (n: number) => ({ deviceID: "device", issuedAt: n, accessID: `a${n}`, refreshID: `r${n}`, accessExpiresAt: n + 10, refreshExpiresAt: n + 100 })
+    const changes = () => sqlite.query("SELECT total_changes() AS n").get()?.n
+    expect(await store.issueCredentials(pair(1))).toBe(true)
+    expect(await store.issueCredentials(pair(2), "r1")).toBe(true)
+    const committed = changes()
+    expect(await store.issueCredentials(pair(3), "r1")).toBe(false)
+    expect(await store.issueCredentials(pair(3), "a2")).toBe(false)
+    expect(await store.issueCredentials(pair(102), "r2")).toBe(false)
+    expect(changes()).toBe(committed)
+    sqlite.exec("CREATE TRIGGER refuse_rotation BEFORE UPDATE ON device_credential BEGIN SELECT RAISE(ABORT, 'storage failure'); END")
+    await expect(store.issueCredentials(pair(4), "r2")).rejects.toThrow("storage failure")
+    expect(sqlite.query("SELECT id FROM device_credential WHERE revoked_at IS NULL ORDER BY id").all()).toEqual([{ id: "a1" }, { id: "a2" }, { id: "r2" }])
+    sqlite.exec("UPDATE device SET revoked_at = 5")
+    expect(await store.issueCredentials(pair(6), "r2")).toBe(false)
+    expect(await store.issueCredentials(pair(6))).toBe(false)
+    expect(sqlite.query("SELECT COUNT(*) AS n FROM device_credential").get()?.n).toBe(4)
+  } finally { sqlite.close() }
+})
+
+test("operation accounting separates missing D1 metadata from known zero and never records arguments", async () => {
+  const sqlite = await migratedDatabase()
+  try {
+    const costs: unknown[] = []
+    const store = createD1AuthStore(sqliteD1(sqlite), (cost) => costs.push(cost))
+    expect(await store.findCredential("synthetic-private-value")).toBeUndefined()
+    expect(costs).toEqual([{ operation: "credential.lookup", calls: 1, statements: 1, errors: 0 }])
+    expect(JSON.stringify(costs)).not.toContain("synthetic-private-value")
   } finally { sqlite.close() }
 })

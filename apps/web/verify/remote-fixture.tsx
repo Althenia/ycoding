@@ -27,7 +27,7 @@ import type {
   RemoteTransportHandlers,
   RemoteTransportStatus,
 } from "../src/remote/transport"
-import { RemoteLimits, isRemoteLatencySample, noticePageValue, noticeSequence, type RemoteCapturedChangesPage, type RemoteDeviceInfo, type RemoteLatencySample, type RemoteNotice, type RemoteNoticeFrame } from "@ycoding-ai/remote"
+import { RemoteLimits, isRemoteLatencySample, noticePageValue, noticeSequence, type RemoteCapturedChangesPage, type RemoteDeviceInfo, type RemoteErrorCode, type RemoteLatencySample, type RemoteNotice, type RemoteNoticeFrame } from "@ycoding-ai/remote"
 import { remoteScenario, type WireSession } from "./remote-scenarios"
 import { createProviderAuthFixture } from "./provider-auth-fixture"
 import { ATELIER_VIEW_KEY } from "../src/remote/ui/atelier-view"
@@ -1277,13 +1277,42 @@ function createFixtureStore(): Fixture {
       return { placementMessageID: "msg_ledger_assistant", ...file, status: "modified", files: [{ ...file, status: "modified", diff }] }
     }) } }
     if (acceptedPreview && operation === "session.capturedChanges.list") return { status: "ok", value: { data: [{ placementMessageID: "msg_assistant", path: "src/remote/store.ts", additions: 2, deletions: 1, status: "modified", files: [{ path: "src/remote/store.ts", diff: "@@ -1 +1,2 @@\n-const old = 1\n+const next = 2\n+export { next }", additions: 2, deletions: 1, status: "modified" }] }] } }
-    if (transcriptProbe && operation === "session.artifact.read") {
-      const inputPath = input?.path
-      const offset = input?.offset
-      const length = input?.length
-      const denied = { status: "failed", error: { code: "invalid_message", message: "Artifact unavailable" } } as const
-      if (targetSessionID !== sessionID || typeof offset !== "number" || typeof length !== "number" || length < 0 || length > 1048576) return denied
-      const files = new Map([
+    if (transcriptProbe && (operation === "session.artifact.resolve" || operation === "session.artifact.list" || operation === "session.artifact.read")) {
+      const inputPath = typeof input?.path === "string" ? input.path : ""
+      const endpoint = Reflect.get(window, "runtimeEvidence")
+      if (typeof endpoint === "string" && /^http:\/\/127\.0\.0\.1:\d+\/evidence-[a-f0-9-]+$/.test(endpoint) && targetSessionID === sessionID) {
+        return fetch(`${endpoint}?operation=${operation}`, { method: "POST", body: JSON.stringify(input), credentials: "omit" }).then(async response => {
+          if (!response.ok) throw new Error(`Runtime fixture failed: ${response.status}`)
+          const metadata = response.headers.get("X-Evidence")
+          const value: unknown = metadata === null ? await response.json() : { ...JSON.parse(metadata), data: new Uint8Array(await response.arrayBuffer()) }
+          return { status: "ok" as const, value }
+        })
+      }
+      const normalizedPath = inputPath.replace(/\/+$/, "")
+      const denied = (code: RemoteErrorCode, message: string) => ({ status: "failed", error: { code, message } }) as const
+      const pngBytes = new Uint8Array([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+        0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+        0x44, 0xae, 0x42, 0x60, 0x82,
+      ])
+      const evidenceRoot = "~/.ycoding/data/tasks/ses_fixture/evidence-run4"
+      const evidenceItems = [
+        ...Array.from({ length: 28 }, (_, i) => {
+          const n = String(i + 1).padStart(2, "0")
+          return { path: `videos/case-${n}.webm`, name: `case-${n}.webm`, kind: "video", mime: "video/webm", size: 2048, modifiedMs: 1_700_000_000_000 + i, revision: `rev_vid_${n}` }
+        }),
+        ...Array.from({ length: 28 }, (_, i) => {
+          const n = String(i + 1).padStart(2, "0")
+          return { path: `traces/trace-${n}.zip`, name: `trace-${n}.zip`, kind: "trace", mime: "application/zip", size: 4096, modifiedMs: 1_700_000_000_100 + i, revision: `rev_tr_${n}` }
+        }),
+        ...Array.from({ length: 256 }, (_, i) => {
+          const n = String(i + 1).padStart(3, "0")
+          return { path: `screenshots/shot-${n}.png`, name: `shot-${n}.png`, kind: "image", mime: "image/png", size: pngBytes.length, modifiedMs: 1_700_000_000_200 + i, revision: `rev_img_${n}`, thumbnail: true }
+        }),
+      ]
+      const reportFiles = new Map([
         ["index.html", `<link rel="stylesheet" href="style.css"><h1>Report</h1><button id="result">Results</button><script src="app.js"></script>`],
         ["style.css", "h1 { color: rgb(18, 52, 86) }"],
         ["app.js", `document.querySelector('#result').onclick = async () => {
@@ -1293,8 +1322,198 @@ function createFixtureStore(): Fixture {
         }; document.querySelector('#result').click()`],
         ["data/summary.json", '{"passed":true}'],
       ])
-      const source = inputPath === "/workspace/ycoding/results/index.html" ? files.get(typeof input?.resource === "string" ? input.resource : "index.html") : undefined
-      if (inputPath === "/workspace/ycoding/results/sound.wav" && !input?.resource) {
+      if (targetSessionID !== sessionID) return denied("forbidden", "Artifact access denied")
+
+      if (operation === "session.artifact.resolve") {
+        if (normalizedPath === evidenceRoot || input?.artifactID === "art_evidence_run4") {
+          return {
+            status: "ok",
+            value: {
+              artifactID: "art_evidence_run4",
+              ownerSessionID: sessionID,
+              displayName: "evidence-run4",
+              resolvedPath: evidenceRoot,
+              kind: "directory",
+              mime: "inode/directory",
+              size: 0,
+              modifiedMs: 1_700_000_000_000,
+              revision: "rev_evidence_312",
+              status: "ready",
+              reportEntry: "report/index.html",
+              entryCount: evidenceItems.length,
+              actions: ["list", "preview"],
+            },
+          }
+        }
+        if (normalizedPath === "~/.ycoding/data/tasks/ses_fixture/expired-run") {
+          return {
+            status: "ok",
+            value: {
+              artifactID: "art_expired",
+              ownerSessionID: sessionID,
+              displayName: "expired-run",
+              resolvedPath: normalizedPath,
+              kind: "directory",
+              mime: "inode/directory",
+              size: 0,
+              modifiedMs: 1_700_000_000_000,
+              revision: "rev_expired",
+              status: "expired",
+              actions: [],
+            },
+          }
+        }
+        if (normalizedPath === "~/.ycoding/data/tasks/ses_fixture/generating-run") {
+          return {
+            status: "ok",
+            value: {
+              artifactID: "art_generating",
+              ownerSessionID: sessionID,
+              displayName: "generating-run",
+              resolvedPath: normalizedPath,
+              kind: "directory",
+              mime: "inode/directory",
+              size: 0,
+              modifiedMs: 1_700_000_000_000,
+              revision: "rev_gen",
+              status: "generating",
+              actions: [],
+            },
+          }
+        }
+        if (normalizedPath === "~/.ycoding/data/tasks/ses_fixture/missing-run") {
+          return {
+            status: "ok",
+            value: {
+              artifactID: "art_missing",
+              ownerSessionID: sessionID,
+              displayName: "missing-run",
+              resolvedPath: normalizedPath,
+              kind: "directory",
+              mime: "inode/directory",
+              size: 0,
+              modifiedMs: 1_700_000_000_000,
+              revision: "rev_missing",
+              status: "missing",
+              actions: [],
+            },
+          }
+        }
+        if (normalizedPath === "~/.ycoding/data/tasks/ses_fixture/denied-other/secret.txt") {
+          return denied("forbidden", "Artifact access denied")
+        }
+        if (normalizedPath === "~/.ycoding/data/tasks/ses_fixture/mutated-file.txt") {
+          return {
+            status: "ok",
+            value: {
+              artifactID: "art_mutated",
+              ownerSessionID: sessionID,
+              displayName: "mutated-file.txt",
+              resolvedPath: normalizedPath,
+              kind: "file",
+              mime: "text/plain",
+              size: 2 * 1024 * 1024,
+              modifiedMs: 1_700_000_000_000,
+              revision: "rev_v1",
+              status: "ready",
+              actions: ["preview", "download"],
+            },
+          }
+        }
+        if (normalizedPath === "/workspace/ycoding/results/index.html") {
+          const bytes = new TextEncoder().encode(reportFiles.get("index.html")!)
+          return {
+            status: "ok",
+            value: {
+              artifactID: "art_report",
+              ownerSessionID: sessionID,
+              displayName: "index.html",
+              resolvedPath: normalizedPath,
+              kind: "report",
+              mime: "text/html",
+              size: bytes.length,
+              modifiedMs: 1_700_000_000_000,
+              revision: "rev_report",
+              status: "ready",
+              actions: ["preview", "download", "open_native"],
+            },
+          }
+        }
+        if (normalizedPath === "/workspace/ycoding/results/sound.wav") {
+          return {
+            status: "ok",
+            value: {
+              artifactID: "art_sound",
+              ownerSessionID: sessionID,
+              displayName: "sound.wav",
+              resolvedPath: normalizedPath,
+              kind: "audio",
+              mime: "audio/wav",
+              size: 6 * 1024 * 1024,
+              modifiedMs: 1_700_000_000_000,
+              revision: "rev_sound",
+              status: "ready",
+              actions: ["preview", "download"],
+            },
+          }
+        }
+        return denied("invalid_message", "Artifact unavailable")
+      }
+
+      if (operation === "session.artifact.list") {
+        if (normalizedPath !== evidenceRoot && input?.artifactID !== "art_evidence_run4") return denied("invalid_message", "Artifact unavailable")
+        const subpath = typeof input?.subpath === "string" ? input.subpath.replace(/^\/+|\/+$/g, "") : ""
+        const kind = typeof input?.kind === "string" ? input.kind : ""
+        const filter = typeof input?.filter === "string" ? input.filter.toLowerCase() : ""
+        const cursor = typeof input?.cursor === "string" ? Number.parseInt(input.cursor, 10) : 0
+        const start = Number.isFinite(cursor) && cursor > 0 ? cursor : 0
+        const limit = typeof input?.limit === "number" && input.limit > 0 ? Math.min(200, input.limit) : 50
+        const matched = evidenceItems.filter((item) => {
+          if (subpath && !item.path.startsWith(`${subpath}/`)) return false
+          if (kind && item.kind !== kind) return false
+          if (filter && !item.path.toLowerCase().includes(filter) && !item.name.toLowerCase().includes(filter)) return false
+          return true
+        })
+        const slice = matched.slice(start, start + limit)
+        const nextOffset = start + slice.length
+        return {
+          status: "ok",
+          value: {
+            artifactID: "art_evidence_run4",
+            revision: "rev_evidence_312",
+            subpath,
+            totalCount: matched.length,
+            items: slice,
+            ...(nextOffset < matched.length ? { nextCursor: String(nextOffset) } : {}),
+            reportEntry: "report/index.html",
+          },
+        }
+      }
+
+      const offset = input?.offset
+      const length = input?.length
+      if (typeof offset !== "number" || typeof length !== "number" || length < 0 || length > 1048576) return denied("invalid_message", "Artifact unavailable")
+      if (normalizedPath === "~/.ycoding/data/tasks/ses_fixture/mutated-file.txt" || input?.artifactID === "art_mutated") {
+        const size = 2 * 1024 * 1024
+        const chunkLen = Math.max(0, Math.min(length, size - offset))
+        const revision = offset > 0 ? "rev_v2" : "rev_v1"
+        return { status: "ok", value: { size, data: new Uint8Array(chunkLen).fill(65), revision, mime: "text/plain" } }
+      }
+      if (normalizedPath === evidenceRoot || input?.artifactID === "art_evidence_run4") {
+        const resource = typeof input?.resource === "string" ? input.resource : ""
+        if (resource.startsWith("report/")) {
+          const source = reportFiles.get(resource.slice("report/".length))
+          if (source === undefined) return denied("invalid_message", "Artifact unavailable")
+          const bytes = new TextEncoder().encode(source)
+          return { status: "ok", value: { size: bytes.length, data: bytes.slice(offset, offset + length), revision: "rev_report_in_folder", mime: resource.endsWith(".html") ? "text/html" : "text/plain" } }
+        }
+        const entry = evidenceItems.find((item) => item.path === resource)
+        if (!entry) return denied("invalid_message", "Artifact unavailable")
+        const raw = entry.kind === "image" ? pngBytes : new Uint8Array(entry.size).fill(entry.kind === "trace" ? 0x50 : 0x1a)
+        return { status: "ok", value: { size: raw.length, data: raw.slice(offset, offset + length), revision: entry.revision, mime: entry.mime } }
+      }
+      const source = normalizedPath === "/workspace/ycoding/results/index.html" ? reportFiles.get(typeof input?.resource === "string" ? input.resource : "index.html") : undefined
+      if (normalizedPath === "/workspace/ycoding/results/sound.wav" && !input?.resource) {
         const size = 6 * 1024 * 1024
         const data = new Uint8Array(Math.max(0, Math.min(length, size - offset))).fill(128)
         if (offset === 0 && data.length >= 44) {
@@ -1303,11 +1522,11 @@ function createFixtureStore(): Fixture {
           data.set(new TextEncoder().encode("data"), 36)
           for (const [at, value] of [[4, size - 8], [16, 16], [20, 65537], [24, 44100], [28, 44100], [32, 524289], [40, size - 44]] as const) view.setUint32(at, value, true)
         }
-        return { status: "ok", value: { size, data } }
+        return { status: "ok", value: { size, data, revision: "rev_sound", mime: "audio/wav" } }
       }
-      if (source === undefined) return denied
+      if (source === undefined) return denied("invalid_message", "Artifact unavailable")
       const data = new TextEncoder().encode(source)
-      return { status: "ok", value: { size: data.length, data: data.slice(offset, offset + length) } }
+      return { status: "ok", value: { size: data.length, data: data.slice(offset, offset + length), revision: "rev_report", mime: "text/html" } }
     }
     if (transcriptProbe && operation === "session.file.read") return input?.path === "/workspace/ycoding/docs/missing.md"
       ? { status: "ok", value: { data: new TextEncoder().encode("Synthetic file content") } }

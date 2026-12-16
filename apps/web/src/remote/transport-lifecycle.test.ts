@@ -1203,3 +1203,84 @@ test("resume triggers a single-flight wake probe when idle without an in-flight 
     f.transport.close()
   }
 })
+
+
+test("interrupt bypasses a held model selection on the same session", async () => {
+  const f = transportFixture({ mode: "legacy" })
+  const socket = f.sockets[0]!
+  const sessionID = "ses_control"
+  try {
+    const model = f.transport.request("session.switchModel", {
+      sessionID,
+      input: { model: { providerID: "fixture", id: "small" } },
+    })
+    const interrupt = f.transport.request("session.interrupt", { sessionID })
+    expect(socket.dispatches.map((item) => item.operation.diagnosticName)).toEqual(["session.switchModel", "session.interrupt"])
+    socket.result(socket.dispatches[1]!, { data: {} })
+    expect((await interrupt).status).toBe("ok")
+    f.transport.close()
+    await model
+  } finally { f.transport.close() }
+})
+
+test.each([1, 32])("%i slots honor one withdrawal deadline in both callback orders", async (slots) => {
+  for (const elapsed of [99, 100, 101]) for (const timerFirst of [true, false]) {
+    const f = transportFixture({ mode: "legacy", maxInFlight: slots })
+    const socket = f.sockets[0]!
+    try {
+      const subscribing = subscribe(f, "ses_test")
+      socket.result(socket.dispatches[0]!, { subscription_id: "sub_test" })
+      const target = await subscribing
+      const pending = f.transport.request("event.unsubscribe", { ...target, timeoutMs: 100 })
+      expect(socket.dispatches).toHaveLength(2)
+      socket.holdMessages = true
+      socket.result(socket.dispatches[1]!, { data: {} })
+      if (timerFirst) f.advance(elapsed)
+      if (!timerFirst) f.clock.now = elapsed
+      socket.releaseMessages()
+      f.advance(1)
+      expect(await pending).toMatchObject(elapsed < 100 ? { status: "ok" } : { status: "failed", error: { code: "timeout" } })
+      expect(socket.dispatches).toHaveLength(2)
+      expect(socket.closes).toEqual([])
+      expect(socket.failures).toEqual([])
+    } finally { f.transport.close() }
+    expect(activeTimers(f)).toHaveLength(0)
+  }
+})
+
+test.each([1, 32])("%i slots return to full capacity after 1000 log and withdrawal cycles", async (slots) => {
+  const f = transportFixture({ mode: "legacy", maxInFlight: slots })
+  const socket = f.sockets[0]!
+  try {
+    for (let i = 0; i < 1000; i++) {
+      const sessionID = `ses_log_${i}`
+      const subscription = `sub_${i}`
+      f.advance(Math.ceil(WireLimit.RATE_WINDOW_MS * 2 / (WireLimit.CLIENT_RATE - 4)))
+      expect(socket.connection.advance(f.clock.now).some((d) => d.type === "closed")).toBe(false)
+      socket.flush()
+      const pending = log(f, sessionID)
+      expect(socket.dispatches.at(-1)!.operation.diagnosticName).toBe("session.log")
+      socket.result(socket.dispatches.at(-1)!, { subscription_id: subscription })
+      const withdrawal = f.transport.request("event.unsubscribe", {
+        sessionID: "ses_other", input: { subscription_id: `other_${i}` }, timeoutMs: 100,
+      })
+      const sent = socket.dispatches.at(-1)!
+      expect(sent.operation.diagnosticName).toBe("event.unsubscribe")
+      if (i % 2 === 0) socket.result(sent, { data: {} })
+      socket.log(sessionID, subscription, [], 3)
+      if (i % 2 !== 0) socket.result(sent, { data: {} })
+      f.advance(50)
+      expect((await withdrawal).status).toBe("ok")
+      expect(await pending).toEqual({ status: "ok", value: { watermark: 3 } })
+    }
+    f.advance(WireLimit.RATE_WINDOW_MS)
+    const start = socket.dispatches.length
+    const requests = Array.from({ length: slots }, (_, i) => f.transport.request("session.interrupt", { sessionID: `ses_capacity_${i}` }))
+    expect(socket.dispatches.length - start).toBe(slots)
+    for (const sent of socket.dispatches.slice(start)) socket.result(sent, { data: {} })
+    expect((await Promise.all(requests)).every((result) => result.status === "ok")).toBe(true)
+    expect(socket.failures).toEqual([])
+    expect(socket.closes).toEqual([])
+  } finally { f.transport.close() }
+  expect(activeTimers(f)).toHaveLength(0)
+})

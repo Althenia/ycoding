@@ -203,6 +203,8 @@ const EXCLUDED: &[&str] = &[
     "meeting.leave",
     "meeting.intelligence",
     "session.message",
+    "session.artifact.resolve",
+    "session.artifact.list",
     "session.artifact.read",
     "session.file.read",
     "session.file.open",

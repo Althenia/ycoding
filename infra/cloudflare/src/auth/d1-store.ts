@@ -6,6 +6,7 @@
  * worker. Only hashed credential material is stored.
  */
 
+import { measureD1, recordCost, type CostSink } from "../d1-cost"
 import { parsePublicKey } from "../../../../apps/shared/src/remote/index"
 import { randomToken } from "./crypto"
 import type {
@@ -78,7 +79,7 @@ type ChallengeRecord = {
   readonly consumed_at: number | null
 }
 
-export function createD1AuthStore(db: D1Database): AuthStore {
+export function createD1AuthStore(db: D1Database, sink: CostSink = recordCost): AuthStore {
   const changed = (result: D1Result) => result.meta.changes === 1
 
   return {
@@ -124,10 +125,11 @@ export function createD1AuthStore(db: D1Database): AuthStore {
     },
 
     async findBrowserSession(id) {
-      const row = await db
+      const result = await measureD1(sink, "browser.lookup", db
         .prepare("SELECT id, user_id, created_at, expires_at, revoked_at FROM browser_session WHERE id = ?")
         .bind(id)
-        .first<SessionRecord>()
+        .all<SessionRecord>())
+      const row = result.results[0]
       return row ? toBrowserSession(row) : undefined
     },
 
@@ -189,12 +191,13 @@ export function createD1AuthStore(db: D1Database): AuthStore {
     },
 
     async findDevice(id) {
-      const row = await db
+      const result = await measureD1(sink, "device.lookup", db
         .prepare(
           "SELECT id, user_id, name, alias, public_key_jwk, key_algorithm, created_at, last_seen_at, revoked_at FROM device WHERE id = ?",
         )
         .bind(id)
-        .first<DeviceRecord>()
+        .all<DeviceRecord>())
+      const row = result.results[0]
       return row ? toDevice(row) : undefined
     },
 
@@ -295,39 +298,38 @@ export function createD1AuthStore(db: D1Database): AuthStore {
       return changed(result)
     },
 
-    async insertCredential(row) {
-      await db
-        .prepare(
-          "INSERT INTO device_credential (id, device_id, kind, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(row.id, row.deviceID, row.kind, row.createdAt, row.expiresAt)
-        .run()
+    async issueCredentials(pair, currentID) {
+      const insert = db.prepare(`
+        WITH pair(id, kind, expires_at) AS (VALUES (?, 'access', ?), (?, 'refresh', ?))
+        INSERT INTO device_credential (id, device_id, kind, created_at, expires_at)
+        SELECT pair.id, device.id, pair.kind, ?, pair.expires_at FROM pair CROSS JOIN device
+        WHERE device.id = ? AND device.revoked_at IS NULL AND (? IS NULL OR EXISTS (
+          SELECT 1 FROM device_credential WHERE id = ? AND device_id = device.id
+            AND kind = 'refresh' AND revoked_at IS NULL AND expires_at > ?
+        ))
+      `).bind(pair.accessID, pair.accessExpiresAt, pair.refreshID, pair.refreshExpiresAt,
+        pair.issuedAt, pair.deviceID, currentID ?? null, currentID ?? null, pair.issuedAt)
+      if (currentID === undefined) return (await measureD1(sink, "credential.issue", insert.run())).meta.changes === 2
+      const results = await measureD1(sink, "credential.rotate", db.batch([
+        insert,
+        db.prepare(`
+          UPDATE device_credential SET revoked_at = ?, rotated_to = ?
+          WHERE id = ? AND device_id = ? AND kind = 'refresh' AND revoked_at IS NULL AND expires_at > ?
+            AND EXISTS (SELECT 1 FROM device WHERE id = ? AND revoked_at IS NULL)
+        `).bind(pair.issuedAt, pair.refreshID, currentID, pair.deviceID, pair.issuedAt, pair.deviceID),
+      ]))
+      return results[0]?.meta.changes === 2 && results[1]?.meta.changes === 1
     },
 
     async findCredential(id) {
-      const row = await db
+      const result = await measureD1(sink, "credential.lookup", db
         .prepare(
           "SELECT id, device_id, kind, created_at, expires_at, revoked_at FROM device_credential WHERE id = ?",
         )
         .bind(id)
-        .first<CredentialRecord>()
+        .all<CredentialRecord>())
+      const row = result.results[0]
       return row ? toCredential(row) : undefined
-    },
-
-    async rotateCredential(currentID, next, now) {
-      const [inserted, revoked] = await db.batch([
-        db
-          .prepare(
-            "INSERT INTO device_credential (id, device_id, kind, created_at, expires_at) SELECT ?, device_id, ?, ?, ? FROM device_credential WHERE id = ? AND revoked_at IS NULL AND expires_at > ?",
-          )
-          .bind(next.id, next.kind, next.createdAt, next.expiresAt, currentID, now),
-        db
-          .prepare(
-            "UPDATE device_credential SET revoked_at = ?, rotated_to = ? WHERE id = ? AND revoked_at IS NULL AND expires_at > ?",
-          )
-          .bind(now, next.id, currentID, now),
-      ])
-      return inserted !== undefined && revoked !== undefined && changed(inserted) && changed(revoked)
     },
 
     async revokeCredential(id, now) {
@@ -339,7 +341,7 @@ export function createD1AuthStore(db: D1Database): AuthStore {
 
     async deleteExpired(now, retentionMs, limit) {
       const before = now - retentionMs
-      const results = await db.batch([
+      const results = await measureD1(sink, "auth.cleanup", db.batch([
         db
           .prepare(
             "DELETE FROM oauth_transaction WHERE id IN (SELECT id FROM oauth_transaction WHERE expires_at < ? OR consumed_at < ? LIMIT ?)",
@@ -361,7 +363,7 @@ export function createD1AuthStore(db: D1Database): AuthStore {
         db
           .prepare("DELETE FROM device_credential WHERE id IN (SELECT id FROM device_credential WHERE expires_at < ? LIMIT ?)")
           .bind(before, limit),
-      ])
+      ]))
       const removed = (index: number) => results[index]?.meta.changes ?? 0
       return {
         oauthTransactions: removed(0),

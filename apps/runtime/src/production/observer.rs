@@ -10,7 +10,8 @@ use ycoding_core::{
 
 pub(super) struct Owner {
     stop: watch::Sender<bool>,
-    task: ycoding_core::exec::TaskHandle<Result<(), Failure>>,
+    task: Option<ycoding_core::exec::TaskHandle<Result<(), Failure>>>,
+    _lifecycle: ycoding_core::exec::lifecycle::ResourceGuard,
 }
 
 impl Owner {
@@ -119,13 +120,31 @@ impl Owner {
                 .map_err(|_| unavailable("Location branch publication"))?;
             }
         });
-        Ok(Some(Self { stop, task }))
+        Ok(Some(Self {
+            stop,
+            task: Some(task),
+            _lifecycle: ycoding_core::exec::lifecycle::ResourceGuard::new(
+                ycoding_core::exec::lifecycle::ResourceClass::LocationActor,
+                0,
+            ),
+        }))
     }
 
-    pub async fn close(self) -> Result<(), Failure> {
+    pub async fn close(mut self) -> Result<(), Failure> {
         let _ = self.stop.send_replace(true);
-        self.task
-            .await
+        let Some(task) = self.task.take() else {
+            return Ok(());
+        };
+        task.await
             .map_err(|_| unavailable("Location observer worker"))?
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let _ = self.stop.send_replace(true);
+        if let Some(mut task) = self.task.take() {
+            task.abort();
+        }
     }
 }

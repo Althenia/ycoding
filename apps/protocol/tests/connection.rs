@@ -6485,6 +6485,7 @@ fn priority_requests_bypass_local_smoothing_while_respecting_peer_rate_cap() {
     };
     let interrupt_payload = v5::SessionInterruptRequest {
         params: v5::SessionInterruptRequestParams {
+            signal_only: None,
             session_id: lossless("ses_a"),
         },
     }
@@ -6523,33 +6524,45 @@ fn priority_requests_bypass_local_smoothing_while_respecting_peer_rate_cap() {
             &mut server,
             prompt_op.operation_id,
             session_scope.clone(),
-            prompt_payload,
+            prompt_payload.clone(),
             now,
         )
         .is_some(),
         "Intent must bypass post-burst local smoothing"
     );
-    let same_lane_interrupt = client
+    let mut dependent = v5::SessionPromptRequest::decode(prompt_payload.as_slice()).unwrap();
+    dependent.params.session_id = lossless("session");
+    let waiting = client
         .request(
-            interrupt_op.operation_id,
+            prompt_op.operation_id,
             stop_scope.clone(),
-            v5::SessionInterruptRequest {
-                params: v5::SessionInterruptRequestParams {
-                    session_id: lossless("session"),
-                },
-            }
-            .encode_to_vec(),
+            dependent.encode_to_vec(),
             now,
         )
         .unwrap();
     assert!(
-        client
-            .poll(now)
-            .into_iter()
-            .all(|d| !matches!(d, Decision::Send(f) if matches!(f.body, Some(v5::frame::Body::Request(_))))),
-        "same-lane priority mutation must not overtake earlier queued ordinary mutation"
+        client.poll(now).into_iter().all(|d| !matches!(d, Decision::Send(f) if matches!(f.body, Some(v5::frame::Body::Request(_))))),
+        "a dependent prompt must not overtake the earlier ordinary mutation"
     );
-    client.cancel_request(&same_lane_interrupt, now).unwrap();
+    assert!(
+        send_and_settle(
+            &mut client,
+            &mut server,
+            interrupt_op.operation_id,
+            stop_scope.clone(),
+            v5::SessionInterruptRequest {
+                params: v5::SessionInterruptRequestParams {
+                    signal_only: Some(true),
+                    session_id: lossless("session")
+                },
+            }
+            .encode_to_vec(),
+            now
+        )
+        .is_some(),
+        "the independent interrupt must pass both held requests"
+    );
+    client.cancel_request(&waiting, now).unwrap();
     let perm_op = OPERATIONS
         .iter()
         .find(|op| op.diagnostic_name == "session.permission.reply")
@@ -6609,7 +6622,7 @@ fn priority_requests_bypass_local_smoothing_while_respecting_peer_rate_cap() {
         Some("global-form")
     );
     client.cancel_request(&ordinary_id, now).unwrap();
-    let remaining = cap - (burst + 3);
+    let remaining = cap - (burst + 4);
     for _ in 0..remaining {
         assert!(
             send_and_settle(

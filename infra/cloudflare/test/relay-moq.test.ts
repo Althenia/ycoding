@@ -30,6 +30,8 @@ import {
   event_subscribe_RequestSchema,
   event_subscribe_ResultSchema,
   operations,
+  session_artifact_read_RequestSchema,
+  session_artifact_read_ResultSchema,
   session_list_RequestSchema,
   session_list_ResultSchema,
   session_log_RequestSchema,
@@ -2331,5 +2333,39 @@ test("a held browser track subscribe is refused with agent-unavailable once the 
     )
     expect(browser.closes).toEqual([])
     expect(browser.connection.state).toBe("established")
+  })
+})
+
+test("1000 revision-bound artifact seeks use read-only D1 operations on an established relay", async () => {
+  await withDevice(async (d) => {
+    await d.agent.open(600_000)
+    await d.client.open(600_000)
+    const initial = { ...d.lookups }
+    const operation = "session.artifact.read"
+    const revision = encodeLossless("revision-4")
+    for (let i = 0; i < 1000; i++) {
+      jest.advanceTimersByTime(125)
+      const offset = BigInt(i * 97 % 1000)
+      const payload = encodeStrict(session_artifact_read_RequestSchema, create(session_artifact_read_RequestSchema, {
+        params: { sessionID: encodeLossless("ses_moq"), path: encodeLossless("run4/movie.mp4"), offset, length: 1, expectedRevision: revision },
+      }))
+      const requestID = request(d.client, operation, sessionScope, payload)
+      await d.client.exchange()
+      await d.agent.exchange()
+      const dispatched = take(d.agent, "dispatch", operation)
+      expect(dispatched.request.payload).toEqual(payload)
+      const response = encodeStrict(session_artifact_read_ResultSchema, create(session_artifact_read_ResultSchema, {
+        data: Uint8Array.of(Number(offset % 256n)), size: 1000n, revision,
+      }))
+      await d.agent.send(result(dispatched, response))
+      await d.client.settle(2)
+      const settled = d.client.decisions.splice(0).find((decision) => decision.type === "settled")
+      expect(settled).toMatchObject({ requestID, status: "success" })
+      expect(settled?.type === "settled" && settled.payload?.payload).toEqual(response)
+    }
+    expect(d.closed).toEqual([])
+    expect(d.lookups.browser).toBeGreaterThan(initial.browser)
+    expect(d.lookups.device).toBeGreaterThan(initial.device)
+    console.info("artifact-seeks", { browserReads: d.lookups.browser - initial.browser, deviceReads: d.lookups.device - initial.device })
   })
 })

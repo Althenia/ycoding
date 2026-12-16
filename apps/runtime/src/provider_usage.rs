@@ -140,6 +140,14 @@ async fn resolve(
     query: &v5::ProviderUsageQuery,
     dashboard: bool,
 ) -> Result<Option<ResolvedQuota>, Failure> {
+    if invocation
+        .cancelled
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(Failure::Unavailable(
+            "Provider usage request cancelled".into(),
+        ));
+    }
     if invocation.remote && query.location.is_some() {
         return Err(Failure::Forbidden(
             "Remote input cannot select a Location".into(),
@@ -174,17 +182,34 @@ async fn resolve(
     };
     // The prepared read checks accounting coherence against a store snapshot
     // and the analytics root, so it leaves the `compio` worker.
+    if invocation
+        .cancelled
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(Failure::Unavailable(
+            "Provider usage request cancelled".into(),
+        ));
+    }
     let quota = usage.quota.clone();
     let generation = usage.generation;
+    let cancelled = invocation.cancelled.clone();
     let published = ycoding_core::exec::spawn_read_blocking(move || {
-        if refresh {
-            quota.request_refresh(&reference, generation)?;
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Failure::Unavailable(
+                "Provider usage request cancelled".into(),
+            ));
         }
-        quota.read_prepared(&reference, generation)
+        if refresh {
+            quota
+                .request_refresh(&reference, generation)
+                .map_err(|_| unavailable())?;
+        }
+        quota
+            .read_prepared(&reference, generation)
+            .map_err(|_| unavailable())
     })
     .await
-    .map_err(|_| unavailable())?
-    .map_err(|_| unavailable())?;
+    .map_err(|_| unavailable())??;
     if !invocation.core()?.locations.is_current(&location) {
         return Err(unavailable());
     }
@@ -481,4 +506,184 @@ fn wire(snapshot: &provider_usage::Snapshot) -> Result<v5::ProviderUsageSnapshot
         },
         message: snapshot.message.as_ref().map(convert::wire),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use ycoding_core::{
+        process::guardrails::{Limits, Settings},
+        resources::{
+            agent, credential,
+            model::quota::{Endpoints, Service as QuotaService},
+        },
+        session::{execution, run_coordinator, store::Service as SessionStore},
+        ycoding_schema::{location, schema::AbsolutePath, session},
+        ycoding_store::{Metadata, Options, Store, native},
+    };
+
+    struct NoLocations;
+
+    impl execution::Locations for NoLocations {
+        fn get(
+            &self,
+            _: &session::Info,
+        ) -> Result<Arc<dyn execution::Runner>, run_coordinator::Error> {
+            Err(run_coordinator::Error::Closed)
+        }
+    }
+
+    fn test_core() -> (crate::Core, Store) {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([84; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let execution = execution::Execution::global().unwrap_or_else(|| {
+            execution::Execution::install(
+                SessionStore::new(client.clone()),
+                Arc::new(NoLocations),
+                ycoding_core::job::Jobs::new(),
+                None,
+            )
+            .unwrap_or_else(|_| execution::Execution::global().unwrap())
+        });
+        let configuration = crate::Configuration {
+            agents: Arc::new(agent::Service::new(vec![])),
+            publisher: Arc::new(|_| Ok(())),
+            helpers: None,
+            guardrails: Settings {
+                workdir: "/synthetic".into(),
+                custom: Arc::new(Vec::new),
+                enabled: true,
+                limits: Limits::default(),
+            },
+            snapshots: crate::SnapshotSettings {
+                git: Arc::new(ycoding_core::platform::git::Service::new(1024)),
+                data: PathBuf::from("/synthetic"),
+                enabled: false,
+            },
+        };
+        let core = crate::Core::new(
+            client,
+            execution,
+            configuration,
+            ycoding_core::generation_activity::Service::new(0, 0),
+            PathBuf::from("/synthetic"),
+        );
+        (core, store)
+    }
+
+    #[compio::test]
+    async fn cancelled_manual_refresh_does_not_enqueue_quota_refresh_or_cold_location() {
+        let (mut core, store) = test_core();
+        let directory = crate::filesystem_fixture::Fixture::new();
+        let locations = core.locations.clone();
+        let reference = location::Ref {
+            directory: AbsolutePath::new(directory.0.to_str().unwrap()).unwrap(),
+            workspace_id: None,
+        };
+        core.platform_default_location = Some(reference.clone());
+        let quota = Arc::new(
+            QuotaService::new(
+                credential::Service::new(store.client()),
+                Endpoints::default(),
+            )
+            .unwrap(),
+        );
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let observed = wakes.clone();
+        let _obs = quota.observe_changes(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        core.provider_usage = Some(Arc::new({
+            let quota = quota.clone();
+            move |_| {
+                Ok(crate::ProviderUsageServices {
+                    quota: quota.clone(),
+                    generation: 3,
+                })
+            }
+        }));
+        let environment = Arc::new(crate::Environment {
+            services: crate::Services {
+                identity: crate::Identity {
+                    version: "test".into(),
+                    pid: 1,
+                    source_epoch: "test".into(),
+                },
+                auth: crate::LocalAuth::disabled(),
+                cors: vec![],
+                budgets: Default::default(),
+                core: Some(core),
+            },
+            urls: vec![],
+            subscriptions: Default::default(),
+            uploads: Default::default(),
+        });
+        let cancelled_invocation = || crate::Invocation {
+            environment: environment.clone(),
+            scope: v5::Scope {
+                target: Some(v5::scope::Target::Machine(v5::Empty {})),
+            },
+            connection_id: "cancelled".into(),
+            request_id: "cancelled-refresh".into(),
+            remote: false,
+            mcp: None,
+            external: None,
+            cancelled: Arc::new(AtomicBool::new(true)),
+        };
+
+        let cold = resolve(
+            &cancelled_invocation(),
+            &v5::ProviderUsageQuery {
+                location: None,
+                refresh: Some(true),
+            },
+            true,
+        )
+        .await;
+        assert!(cold.is_err());
+        let queued = ycoding_core::exec::spawn_blocking({
+            let locations = locations.clone();
+            move || locations.prepare_usage_locations()
+        })
+        .await
+        .unwrap();
+        assert!(
+            queued.is_empty(),
+            "cancelled refresh must not queue cold Location preparation"
+        );
+
+        let _loaded = locations
+            .location(reference.directory.as_lossless(), None)
+            .unwrap();
+        let loaded = resolve(
+            &cancelled_invocation(),
+            &v5::ProviderUsageQuery {
+                location: None,
+                refresh: Some(true),
+            },
+            false,
+        )
+        .await;
+        assert!(loaded.is_err());
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            0,
+            "cancelled refresh must not enqueue quota refresh"
+        );
+        assert!(!quota.requested(&reference, 3));
+
+        quota.shutdown().await.unwrap();
+        store.shutdown().unwrap();
+    }
 }

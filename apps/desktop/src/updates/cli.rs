@@ -17,6 +17,38 @@ pub(super) async fn install(version: &str, cli_sha256: &str, runtime_sha256: &st
     .await
 }
 
+#[cfg(all(
+    target_os = "macos",
+    target_arch = "aarch64",
+    not(feature = "local-bundle")
+))]
+pub(super) fn rollback_manifest_present() -> bool {
+    let Some(home) = std::env::var_os("HOME").filter(|home| Path::new(home).is_absolute()) else {
+        return false;
+    };
+    std::fs::symlink_metadata(Path::new(&home).join(".ycoding/bin/.ycoding-rollback-manifest"))
+        .is_ok()
+}
+
+#[cfg(all(
+    target_os = "macos",
+    target_arch = "aarch64",
+    not(feature = "local-bundle")
+))]
+pub(super) async fn cleanup_rollback() -> bool {
+    let Some(home) = std::env::var_os("HOME").filter(|home| Path::new(home).is_absolute()) else {
+        return false;
+    };
+    let manifest = Path::new(&home).join(".ycoding/bin/.ycoding-rollback-manifest");
+    if matches!(
+        std::fs::symlink_metadata(&manifest),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return true;
+    }
+    run(cleanup_command(Path::new(&home)), Duration::from_secs(60)).await
+}
+
 fn command(home: &Path, version: &str, cli_sha256: &str, runtime_sha256: &str) -> Command {
     let mut command = Command::new("/bin/sh");
     command
@@ -25,6 +57,7 @@ fn command(home: &Path, version: &str, cli_sha256: &str, runtime_sha256: &str) -
             include_str!("../../../../script/install.sh"),
             "install.sh",
             "--cli-only",
+            "--defer-rollback-cleanup",
         ])
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
@@ -32,6 +65,22 @@ fn command(home: &Path, version: &str, cli_sha256: &str, runtime_sha256: &str) -
         .env("YCODING_VERSION", version)
         .env("YCODING_EXPECTED_CLI_SHA256", cli_sha256)
         .env("YCODING_EXPECTED_RUNTIME_SHA256", runtime_sha256)
+        .current_dir("/");
+    command
+}
+
+fn cleanup_command(home: &Path) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            include_str!("../../../../script/install.sh"),
+            "install.sh",
+            "--cleanup-rollback",
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", home)
         .current_dir("/");
     command
 }
@@ -105,7 +154,8 @@ mod tests {
                 "-c",
                 include_str!("../../../../script/install.sh"),
                 "install.sh",
-                "--cli-only"
+                "--cli-only",
+                "--defer-rollback-cleanup",
             ]
         );
         let env = command
@@ -120,6 +170,32 @@ mod tests {
                 ("YCODING_VERSION", "0.1.2"),
                 ("YCODING_EXPECTED_CLI_SHA256", cli.as_str()),
                 ("YCODING_EXPECTED_RUNTIME_SHA256", runtime.as_str()),
+            ])
+        );
+    }
+
+    #[test]
+    fn rollback_cleanup_uses_embedded_installer_without_version_pins() {
+        let command = cleanup_command(Path::new("/fixture home"));
+        assert_eq!(command.get_program(), "/bin/sh");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                "-c",
+                include_str!("../../../../script/install.sh"),
+                "install.sh",
+                "--cleanup-rollback",
+            ]
+        );
+        let env = command
+            .get_envs()
+            .map(|(key, value)| (key.to_str().unwrap(), value.unwrap().to_str().unwrap()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            env,
+            BTreeMap::from([
+                ("HOME", "/fixture home"),
+                ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
             ])
         );
     }

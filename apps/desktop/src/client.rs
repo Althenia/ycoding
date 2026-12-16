@@ -1445,7 +1445,8 @@ fn workspace_outcome(
         Err(SharedError::Server { type_name, payload })
             if operation.diagnostic_name == "session.snapshot"
                 || operation.diagnostic_name.starts_with("meeting.")
-                || operation.diagnostic_name == "session.switchAgent" =>
+                || operation.diagnostic_name == "session.switchAgent"
+                || operation.diagnostic_name.starts_with("session.artifact.") =>
         {
             let payload =
                 domain_json::encode(&type_name, &payload, limits::BULK_MESSAGE_BYTES as usize)
@@ -2271,6 +2272,47 @@ mod tests {
         futures_util::select_biased! {
             _ = later => {},
             _ = ready => panic!("later waiter missed cancellation"),
+        }
+    }
+
+    #[test]
+    fn artifact_viewer_client_forwards_typed_server_errors_for_all_artifact_operations() {
+        let error_payload = Domain::Object(vec![
+            (
+                "code".encode_utf16().collect(),
+                Domain::Text("forbidden".encode_utf16().collect()),
+            ),
+            (
+                "message".encode_utf16().collect(),
+                Domain::Text("Artifact path is not allowed".encode_utf16().collect()),
+            ),
+        ]);
+        for name in [
+            "session.artifact.resolve",
+            "session.artifact.list",
+            "session.artifact.read",
+        ] {
+            let descriptor = OPERATIONS
+                .iter()
+                .find(|entry| entry.diagnostic_name == name)
+                .unwrap();
+            let outcome = workspace_outcome(
+                descriptor,
+                Err(SharedError::Server {
+                    type_name: "ycoding.v5.Connector_Error".into(),
+                    payload: error_payload.clone(),
+                }),
+            )
+            .unwrap();
+            match outcome {
+                v5::result::Outcome::Error(typed) => {
+                    assert_eq!(typed.type_name, "ycoding.v5.Connector_Error");
+                    let decoded = domain_json::decode(&typed.type_name, &typed.payload).unwrap();
+                    let err = crate::artifact::classify_server_error(&typed.type_name, &decoded);
+                    assert_eq!(err.kind, crate::artifact::ArtifactErrorKind::Denied);
+                }
+                other => panic!("expected typed error for {name}, got {other:?}"),
+            }
         }
     }
 }

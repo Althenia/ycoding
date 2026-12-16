@@ -134,10 +134,11 @@ export function ArtifactReport(props: {
       if (event.data.action === "navigate" && resource === props.filename) return setPage({ path: props.filename, html: props.html })
       if (event.data.action !== "read" && !(event.data.action === "navigate" && type === "text/html")) throw new Error("Unsupported report link")
       const read = props.reader(resource)
-      const size = (await read(0, 0, signal)).size
+      const head = await read(0, 0, signal)
+      const size = head.size
       if (size > remaining) throw new Error("Report resources exceed 64 MiB")
       remaining -= size
-      const file = await artifactBlob(read, type, signal, size)
+      const file = await artifactBlob(read, type, signal, size, head.revision)
       signal.throwIfAborted()
       if (event.data.action === "navigate") return setPage({ path: resource, html: await file.text() })
       event.ports[0]?.postMessage(file)

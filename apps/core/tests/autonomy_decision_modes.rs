@@ -540,3 +540,32 @@ async fn approve_for_me_round_trips_and_follows_auto_over_approve_for_me_over_ma
     assert_eq!(grand.effective.answers, Auto);
     assert_eq!(source(&grand.inherited.answers), Some("ses_root"));
 }
+
+#[compio::test]
+async fn committed_policy_survives_a_full_notification_snapshot_pool() {
+    let store = family(3);
+    let client = store.client();
+    let service = Service::new(client.clone());
+    let mut changes = service.changes();
+    let mut held = Vec::new();
+    loop {
+        match client.snapshot() {
+            Ok(snapshot) => held.push(snapshot),
+            Err(ycoding_store::Error::SnapshotLimit) => break,
+            Err(error) => panic!("unexpected snapshot failure: {error}"),
+        }
+    }
+    let change = DecisionChange::new(Some(Auto), Some(Manual), Some(Auto)).unwrap();
+    let receipt = service.set_decisions(&id("ses_root"), change).await;
+    drop(held);
+    assert_eq!(service.effective(&id("ses_grand")).unwrap().answers, Auto);
+    assert!(receipt.is_ok(), "commit reported as failed: {receipt:?}");
+    for member in ["ses_root", "ses_child", "ses_grand"] {
+        assert_eq!(
+            ycoding_core::exec::timeout(std::time::Duration::from_secs(2), changes.next())
+                .await
+                .unwrap(),
+            Some(id(member))
+        );
+    }
+}

@@ -753,6 +753,8 @@ async fn artifact_ranges_and_html_companions_are_confined_to_the_recorded_sessio
                     resource: resource.map(text),
                     offset,
                     length,
+                    artifact_id: None,
+                    expected_revision: None,
                 },
             }
             .encode_to_vec(),

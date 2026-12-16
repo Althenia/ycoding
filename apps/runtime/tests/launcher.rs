@@ -2157,6 +2157,33 @@ mod store_path {
     }
 
     #[compio::test]
+    async fn remove_with_missing_recorded_directory() {
+        let directory = Directory::new();
+        let location = mkdir(&directory.0.join("member"), 0o700);
+        let (runtime, url, password, _) = serve(&directory, "local", &[]);
+        let id = create_session(&url, &password, &location).await;
+        stop(runtime);
+        std::fs::remove_dir(&location).unwrap();
+        let (runtime, url, password, _) = serve(&directory, "local", &[]);
+        let mut client = client(&url, &password).await;
+        let _: v5::SessionRemoveResult = support::wire::ask(
+            &mut client,
+            "session.remove",
+            support::session_scope(&id),
+            v5::SessionRemoveRequest {
+                params: v5::SessionRemoveRequestParams {
+                    command_id: None,
+                    session_id: support::text(&id),
+                },
+            },
+        )
+        .await;
+        assert!(!location.exists());
+        drop(client);
+        stop(runtime);
+    }
+
+    #[compio::test]
     async fn archive_with_missing_recorded_directory() {
         let directory = Directory::new();
         let location = mkdir(&directory.0.join("member"), 0o700);
@@ -3229,4 +3256,64 @@ async fn damaged_prepared_histogram_serves_session_inventory_and_recovers_dashbo
     drop(client);
     drop(runtime.child.stdin.take());
     assert!(runtime.wait().success());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn only_the_ready_installed_runtime_retires_its_deferred_installer_backup() {
+    use std::os::unix::fs::MetadataExt;
+    use ycoding_core::session::prompt_cache::sha256;
+    let directory = Directory::new();
+    let install = directory.0.join("home/.ycoding/bin");
+    std::fs::create_dir_all(&install).unwrap();
+    let runtime = install.join("ycoding-runtime");
+    std::fs::copy(launcher::runtime_binary(), &runtime).unwrap();
+    let hash = Command::new("/usr/bin/shasum")
+        .args(["-a", "256"])
+        .arg(&runtime)
+        .output()
+        .unwrap();
+    assert!(hash.status.success());
+    let runtime_hash = &std::str::from_utf8(&hash.stdout).unwrap()[..64];
+    let cli_hash = sha256("frontend");
+    std::fs::write(install.join("ycoding"), "frontend").unwrap();
+    std::fs::write(
+        install.join(".ycoding-native-release"),
+        format!("1.0.0 {cli_hash} {runtime_hash}\n"),
+    )
+    .unwrap();
+    let backup = install.join(".ycoding-backup.Abc123");
+    std::fs::write(&backup, "rollback").unwrap();
+    let meta = backup.metadata().unwrap();
+    let identity = format!(
+        "file:{}:{}:{}:{}:{}:{}",
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.ctime(),
+        sha256("rollback")
+    );
+    let manifest = install.join(".ycoding-rollback-manifest");
+    std::fs::write(&manifest,format!("schema=1\nowner=ycoding-installer\nstate=committed\ntarget_version=1.0.0\ntarget_cli_sha256={cli_hash}\ntarget_runtime_sha256={runtime_hash}\nentry={}\nentry_id={identity}\n",backup.display())).unwrap();
+    for installed in [false, true] {
+        let original = directory.isolated("1.0.0", "latest");
+        let mut command = Command::new(if installed {
+            runtime.clone()
+        } else {
+            launcher::runtime_binary()
+        });
+        for (key, value) in original.get_envs() {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+        let mut serving = Runtime::spawn(command, &["--stdio", "--port", "0"]);
+        serving.ready();
+        drop(serving.child.stdin.take());
+        assert!(serving.wait().success());
+        assert_eq!(backup.exists(), !installed);
+        assert_eq!(manifest.exists(), !installed);
+    }
 }

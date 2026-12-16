@@ -52,7 +52,11 @@ Archiving does not start a deletion timer. [Automatic Session retention](../docs
 
 ## Deletion
 
-`DELETE /api/session/:sessionID` deletes the Session and every descendant, publishes `session.deleted` for each, and returns `204 No Content`. Deletion succeeds when the Session's stored directory no longer exists: it does not create that directory, and file reads and mutations at that Location fail without creating it.
+`session.interrupt` with `params.signalOnly: true` acknowledges the stop request after signalling cancellation. It does not assert that the runner or its jobs have finished. Interactive clients use this mode and follow execution events for settlement. Without this option the response waits for the interrupted execution’s durable settlement, not a later successor.
+
+`session.remove` checks the authenticated Session scope against `params.sessionID` without opening the recorded directory. The writer rechecks the covered family before committing `session.deleted.2` for each descendant and the target, in child-first order. A changed family requires a new set of execution reservations. Deletion removes Session records, not project files. Archive, detach and Project deletion are distinct operations.
+
+`params.commandID` is optional (1–128 UTF-16 units). Reuse it only to reconcile the same deletion. The root deletion event is the durable receipt: a matching retry succeeds without deleting again, including after reconnect, while a different target with the same command ID conflicts. Unknown Sessions without a matching receipt return `SessionNotFoundError`. A connection-local request number is not a command ID. Success signals cancellation, not completion of runner teardown or reversal of external effects.
 
 ## Pin Is Shared Session State
 
@@ -143,6 +147,12 @@ The durable `Prompt.FileAttachment` contract is `{ content: { type: "managed", d
 At model-request assembly, PNG, JPEG, GIF, and WebP attachments become transient `Uint8Array` media. All non-provider-image attachments, including PDF, XLS, XLSX, and SVG, become text metadata containing the MIME, byte count, SHA-256, and internally resolved absolute managed path, which it identifies as a read-only snapshot. An attachment whose stored copy fails verification becomes an in-order text notice with its name, MIME, SHA-256, and the failure reason instead of media or a path; request assembly logs a Session-scoped warning and continues. Attachment bytes never enter persisted provider-request diagnostics.
 
 The `managed-attachments-v1` application migration rewrites legacy attachment copies in `session.input.admitted.1` event data, user `session_pending` rows, and user `session_message` rows. It imports legacy base64 payloads, verifies preexisting managed references, commits every rewrite and the migration marker atomically, and remains retryable without a marker when any row fails.
+
+## Published task evidence
+
+A Session-scoped `session.artifact.resolve` request treats the path as a lookup hint. The runtime resolves a task against its recorded owner and `artifacts.json`. Sharing with the recorded parent requires explicit opt-in. A manifest that is present but invalid or excludes the path is not a legacy grant. With no manifest, the owning Session may resolve recorded file changes and completed tool outputs, never free-form message text. A file record does not grant its siblings. The Session worktree need not still exist for a task output.
+
+`session.artifact.list` pages at most 200 entries. The client must restart a listing if its directory revision changes. `session.artifact.read` accepts at most 1 MiB per request. Bind successive ranges to the selected file's revision; discard an incomplete result on a mismatch or ownership change. The relay transports these results and does not store the files.
 
 ## Execution Is Process-Local
 
@@ -263,7 +273,7 @@ Preflight resolves the target binding and connection identity without refreshing
 
 Antigravity ACP inference and capacity probes for model changes and compaction use the [native provider launch boundary](../docs/acp-agent-backends-plan.md#antigravity-acp-isolation). They do not request shell sandbox escalation or grant access to an executable path. Connection permissions, ceilings and guardrails still apply. A rejected probe cannot commit the selection.
 
-`session.switchModel` reserves the Session's next safe Step boundary. A running Step retains its model selection through physical attempts, configured fallbacks, tool execution and decision waits. The operation neither interrupts nor restarts work. It waits without holding the coordinator transition so active tools can settle. At the boundary it acquires that transition without waiting; a conflict rejects selection rather than waiting on a transition that may itself need the drain to finish.
+`session.switchModel` records a private revision and requested model independently of the effective model. Availability validation runs before the next safe Step boundary. A running Step retains its selection through physical attempts, configured fallbacks, tool execution and decision waits. Selection does not interrupt or restart work. No coordinator transition is held across validation or context compaction. The final transition rechecks placement, agent, prior model and archive state. The writer checks the pending revision and commits the applied disposition with the selection. Rejection leaves the effective model unchanged; deletion removes the intent.
 
 The runner resolves the target provider, model, profile and variant at the Session's Location. It estimates the active summary and recent model-visible messages against the target effective input window minus `compaction.context_safety_margin_tokens` (default 4096). Nonpositive budgets are refused. A fitting change appends `session.model.selected.1` with any required private binding update in the same transaction, without a compaction helper call. Success returns `null`. The next Step reads the committed selection under the existing per-input override and cache rules.
 

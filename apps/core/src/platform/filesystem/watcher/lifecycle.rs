@@ -136,10 +136,7 @@ fn permanent_stalls_bound_native_workers_and_handles_across_retries() {
                     },
                     |_, _| Ok(()),
                 )?;
-                Ok(Arc::new(Entry {
-                    subscribers: Default::default(),
-                    _watcher: None,
-                }))
+                Ok(Arc::new(Entry::new(Default::default(), None)))
             })
             .unwrap();
         if index == 0 {
@@ -539,10 +536,7 @@ fn check_retirement(kind: Kind) {
                     spawn_directory_watcher(input, subscribers.clone(), setup)?
                 }
             };
-            Ok(Arc::new(Entry {
-                subscribers,
-                _watcher: Some(owner),
-            }))
+            Ok(Arc::new(Entry::new(subscribers, Some(owner))))
         })
         .unwrap();
     if kind == Kind::Directory {

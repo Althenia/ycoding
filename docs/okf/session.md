@@ -23,10 +23,9 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-15T14:57:02Z'
+  at: '2026-12-16T10:40:08Z'
 verified: []
 ---
-
 
 ## Durable Admission
 
@@ -40,6 +39,8 @@ YCoding admits a prompt in one store transaction that appends the durable event 
 
 `Execution::wake` hands a YCoding Session to the run coordinator, which keeps one drain entry per Session ID and pins that Session deterministically onto one `compio` core in `CorePool` by FNV-1a Session-ID hash (`apps/core/src/exec.rs`), so that a second wake for a running Session sets a pending-wake flag while different Sessions drain concurrently across cores.[^arch-doc] YCoding Session execution ownership is process-local, and every runtime that opens a store file takes its lock file so a second runtime cannot open the same store.[^arch-doc]
 
+Deleting a Session does not require a live worktree. A deletion command ID identifies the committed root deletion event for retries. Cancellation is signalled before the receipt, but retiring the runner can finish later.[^spec-v2] Web keeps the latest pending settings in separate wire-compatible groups while a request is in flight.[^runtime-doc]
+
 ## Prompt Delivery and Promotion
 
 YCoding prompts steer by default, and a `queue` input stays pending until its Session would go idle.[^arch-doc] At a Step boundary the YCoding runner promotes every `steer` input plus at most one `queue` input, and promotion inserts the message row and deletes the pending row in the same write.[^arch-doc] YCoding records `session.input.consumed` as a separate fact after the first provider stream event.[^arch-doc]
@@ -48,7 +49,7 @@ YCoding prompts steer by default, and a `queue` input stays pending until its Se
 
 One YCoding Step is one logical model call with one provider stream call per physical attempt, and every Step that records a start records exactly one end or failure.[^agents]
 
-`session.switchModel` waits for the current logical Step, including fallbacks and tool settlement, without interrupting the request or waking an idle Session. Pending decisions can settle on the same connection during a switch or its capacity check without reordering ordinary Session writes. The next Step reads the saved model after selection and context-fit checks settle.[^runtime-doc][^spec-v2]
+`session.switchModel` records the requested model and validates availability before activation. Activation waits for the current logical Step, including fallbacks and tool settlement, without interrupting the request or waking an idle Session. Pending decisions can settle on the same connection during a switch or its capacity check without reordering ordinary Session writes. The next Step reads the saved model after selection and context-fit checks settle.[^runtime-doc][^spec-v2]
 
 A silent `stop` can finish a handback, progress or TeamView observation without another reply. A tool follow-up can do the same while a child or Session shell is outstanding. Co-promoted user input still needs an answer.[^runtime-doc][^spec-v2]
 
@@ -100,6 +101,8 @@ The YCoding `shell` tool waits in the foreground by default. Explicit background
 
 YCoding presents a bounded current view of running shell work to the owning agent, including after compaction, and updates that view as work changes.[^runtime-doc]
 
+Visible text streams immediately, then in small batches. Incremental draft checkpoints preserve the verified prefix of an interrupted answer without resuming inference. Compaction checkpoints serve a different purpose.[^runtime-doc]
+
 ## Data Directory Housekeeping
 
 Startup and hourly `session::cleanups::Cleanups` maintenance reclaims expired or orphaned `Roots.data` artifacts (`tasks/`, `tasks/decision-follow/`, `shell/`, `tool-output/`, `snapshot/`, `computer-history/`) using `session_retention.days` (default `7`, strict boundary, operator-owned non-symlink containment checks on `ycoding-blocking`), and limits work per pass. Managed Git worktree removal checks linked metadata, tracked content, ignored files, merge ancestry, activity and references outside the writer. Directory leases exclude removal during Location initialization and Session movement through write settlement. Large reference scans resume across passes. Changed versions, uncertain directory identities or more than 512 distinct directory anchors defer removal. If Git reports a failure, the sweep checks the checkout and its metadata before settling the copy record. Non-force removal never prunes unrelated worktree metadata.[^runtime-doc]
@@ -119,5 +122,5 @@ An authenticated conversation binds an ordinary bound root Session or active Pro
 
 [^runtime-doc]: repo:///docs/runtime.md
 [^arch-doc]: repo:///docs/architecture.md
-[^agents]: repo:///AGENTS.md
 [^spec-v2]: repo:///specs/session.md
+[^agents]: repo:///AGENTS.md

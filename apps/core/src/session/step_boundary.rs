@@ -9,15 +9,77 @@ use ycoding_schema::{LosslessString, session};
 struct Entry {
     lock: Arc<maitake_sync::Mutex<()>>,
     selections: watch::Sender<usize>,
+    validators: maitake_sync::Mutex<()>,
+}
+
+pub(super) type Registry<T> = Arc<Mutex<BTreeMap<LosslessString, Weak<Keyed<T>>>>>;
+
+pub(super) struct Keyed<T> {
+    entries: Weak<Mutex<BTreeMap<LosslessString, Weak<Self>>>>,
+    key: LosslessString,
+    value: T,
+}
+
+impl<T> Keyed<T> {
+    pub(super) fn acquire(
+        entries: &Registry<T>,
+        key: LosslessString,
+        create: impl FnOnce() -> T,
+    ) -> Arc<Self> {
+        let mut map = entries.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(entry) = map.get(&key).and_then(Weak::upgrade) {
+            return entry;
+        }
+        let entry = Arc::new(Self {
+            entries: Arc::downgrade(entries),
+            key: key.clone(),
+            value: create(),
+        });
+        map.insert(key, Arc::downgrade(&entry));
+        entry
+    }
+}
+
+impl<T> std::ops::Deref for Keyed<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T> Drop for Keyed<T> {
+    fn drop(&mut self) {
+        let Some(entries) = self.entries.upgrade() else {
+            return;
+        };
+        let mut map = entries.lock().unwrap_or_else(|error| error.into_inner());
+        if map
+            .get(&self.key)
+            .is_some_and(|current| std::ptr::eq(current.as_ptr(), self))
+        {
+            map.remove(&self.key);
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct Boundary {
-    entries: Mutex<BTreeMap<LosslessString, Arc<Entry>>>,
+    entries: Registry<Entry>,
 }
 
 pub struct Selection {
-    entry: Arc<Entry>,
+    entry: Arc<Keyed<Entry>>,
+}
+
+pub struct Guard {
+    _lock: OwnedMutexGuard<(), DefaultMutex>,
+    _entry: Arc<Keyed<Entry>>,
+}
+
+impl Selection {
+    pub(super) async fn ordered(&self) -> maitake_sync::MutexGuard<'_, ()> {
+        self.entry.validators.lock().await
+    }
 }
 
 impl Drop for Selection {
@@ -29,21 +91,15 @@ impl Drop for Selection {
 }
 
 impl Boundary {
-    fn entry(&self, id: &session::Id) -> Arc<Entry> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .entry(id.as_lossless().clone())
-            .or_insert_with(|| {
-                Arc::new(Entry {
-                    lock: Arc::new(maitake_sync::Mutex::new(())),
-                    selections: watch::channel(0).0,
-                })
-            })
-            .clone()
+    fn entry(&self, id: &session::Id) -> Arc<Keyed<Entry>> {
+        Keyed::acquire(&self.entries, id.as_lossless().clone(), || Entry {
+            lock: Arc::new(maitake_sync::Mutex::new(())),
+            selections: watch::channel(0).0,
+            validators: maitake_sync::Mutex::new(()),
+        })
     }
 
-    pub async fn step_guard(&self, id: &session::Id) -> OwnedMutexGuard<(), DefaultMutex> {
+    pub async fn step_guard(&self, id: &session::Id) -> Guard {
         let entry = self.entry(id);
         let mut selections = entry.selections.subscribe();
         loop {
@@ -54,7 +110,10 @@ impl Boundary {
             }
             let guard = entry.lock.clone().lock_owned().await;
             if *entry.selections.borrow() == 0 {
-                return guard;
+                return Guard {
+                    _lock: guard,
+                    _entry: entry,
+                };
             }
             drop(guard);
         }
@@ -66,8 +125,12 @@ impl Boundary {
         Selection { entry }
     }
 
-    pub async fn boundary_guard(&self, id: &session::Id) -> OwnedMutexGuard<(), DefaultMutex> {
-        self.entry(id).lock.clone().lock_owned().await
+    pub async fn boundary_guard(&self, id: &session::Id) -> Guard {
+        let entry = self.entry(id);
+        Guard {
+            _lock: entry.lock.clone().lock_owned().await,
+            _entry: entry,
+        }
     }
 }
 
@@ -89,4 +152,21 @@ pub fn for_client(client: &ycoding_store::Client) -> Arc<Boundary> {
     let retained = state.clone();
     client.observe_shutdown(move || drop(retained)).detach();
     state
+}
+
+#[compio::test]
+async fn inactive_boundary_keys_retire_without_splitting_busy_locks() {
+    use futures_util::FutureExt;
+    let boundary = Boundary::default();
+    let busy = session::Id::new("ses_busy").unwrap();
+    let guard = boundary.step_guard(&busy).await;
+    for index in 0..10000 {
+        let id = session::Id::new(format!("ses_idle_{index}")).unwrap();
+        drop(boundary.selection(&id));
+        drop(boundary.boundary_guard(&id).await);
+    }
+    assert!(boundary.boundary_guard(&busy).now_or_never().is_none());
+    assert_eq!(boundary.entries.lock().unwrap().len(), 1);
+    drop(guard);
+    assert_eq!(boundary.entries.lock().unwrap().len(), 0);
 }

@@ -27,10 +27,10 @@ use ycoding_store::{
     backup::Status,
     model_incident,
     session::{
-        CLEANUP_BATCH, CLEANUP_ROWS, CleanupCursor, Projection, cleanup_batch, cleanup_sessions,
-        delete_expired_external_invocations, delete_expired_facts, delete_expired_quota_samples,
-        has_cleanup_rows, has_expired_external_invocations, has_expired_facts,
-        has_expired_quota_samples,
+        CLEANUP_BATCH, CLEANUP_ROWS, CLEANUP_SCAN_BUDGET, CleanupCursor, Projection, cleanup_batch,
+        cleanup_sessions, delete_expired_external_invocations_batch, delete_expired_facts,
+        delete_expired_quota_samples, has_cleanup_rows, has_expired_external_invocations,
+        has_expired_facts, has_expired_quota_samples,
     },
 };
 
@@ -285,13 +285,23 @@ impl Cleanups {
             .await?
             && self.backup_ready().await?
         {
+            let mut cursor: Option<Vec<u8>> = None;
             loop {
-                let removed = self
+                let after = cursor.take();
+                let batch = self
                     .client
-                    .submit_background(move |tx| delete_expired_external_invocations(tx, cutoff))?
+                    .submit_background(move |tx| {
+                        delete_expired_external_invocations_batch(
+                            tx,
+                            cutoff,
+                            after.as_deref(),
+                            CLEANUP_SCAN_BUDGET,
+                        )
+                    })?
                     .await?;
-                deleted += removed;
-                if removed < CLEANUP_ROWS {
+                deleted += batch.deleted;
+                cursor = batch.cursor;
+                if cursor.is_none() {
                     break;
                 }
                 crate::exec::yield_now().await;

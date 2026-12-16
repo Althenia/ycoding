@@ -92,7 +92,7 @@ for (const [index, [operation, input]] of decisions.entries()) {
 }
 
 for (const mode of ["legacy", "tracks"] as const) {
-  test(`paced ${mode} writes serve ordinary and intent after four decisions and keep Session FIFO`, async () => {
+  test(`paced ${mode} writes serve ordinary and intent after four decisions and keep dependent prompts behind model changes`, async () => {
     const f = transportFixture({ mode })
     const socket = f.sockets[0]!
     try {
@@ -108,14 +108,14 @@ for (const mode of ["legacy", "tracks"] as const) {
       expect(socket.requests().slice(offset).map((r) => r.operation)).toEqual(Array(3).fill("session.interrupt"))
       f.advance(WireLimit.RATE_WINDOW_MS / 4)
       expect(socket.requests().slice(offset).filter((r) => r.sessionID === sessionID).map((r) => r.operation))
-        .toEqual(["session.switchModel"])
+        .toEqual(["session.interrupt", "session.switchModel"])
       socket.result(socket.dispatches.find((d) => d.operation.diagnosticName === "session.switchModel")!, { data: {} })
       const sent = socket.requests().slice(offset)
       expect(sent.slice(0, 6).map((r) => r.operation)).toEqual([
         ...Array(4).fill("session.interrupt"), "session.list", "session.switchModel",
       ])
       expect(sent.filter((r) => r.sessionID === sessionID).map((r) => r.operation))
-        .toEqual(["session.switchModel", "session.prompt", "session.interrupt"])
+        .toEqual(["session.interrupt", "session.switchModel", "session.prompt"])
       expect(sent).toHaveLength(10)
     } finally { f.transport.close() }
   })
@@ -168,7 +168,7 @@ test("large paced prompts leave byte capacity for a decision without dropping th
   } finally { f.transport.close() }
 })
 
-test("cancelling a held command unblocks the next same-Session decision, without replay on confirmation", async () => {
+test("interrupt bypasses a held command and is not replayed after cancellation or confirmation", async () => {
   const f = transportFixture()
   const socket = f.sockets[0]!
   try {
@@ -176,7 +176,7 @@ test("cancelling a held command unblocks the next same-Session decision, without
     void f.transport.request("session.switchAgent", { sessionID, input: { agent: "reviewer" } })
     const command = f.transport.request("session.command", { sessionID, input: { command: "build", arguments: "" }, signal: controller.signal })
     void f.transport.request("session.interrupt", { sessionID })
-    expect(socket.dispatches).toHaveLength(1)
+    expect(socket.requests().map((r) => r.operation)).toEqual(["session.switchAgent", "session.interrupt"])
     controller.abort()
     expect(await command).toEqual({ status: "unavailable", reason: "cancelled" })
     expect(socket.requests().map((r) => r.operation)).toEqual(["session.switchAgent", "session.interrupt"])
@@ -216,6 +216,7 @@ test("independent same-Session decisions bypass switch-fenced prompts and satura
     void f.transport.request("session.interaction.stop", { sessionID, input: { generation: "gen_1" } })
     expect(socket.requests().map((r) => r.operation)).toEqual([
       "session.switchModel",
+      "session.interrupt",
       "session.permission.reply",
       "session.review.decide",
       "session.interaction.stop",

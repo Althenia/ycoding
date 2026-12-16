@@ -102,12 +102,22 @@ impl Service {
                     if let Some(step) = step
                         && step.seq > lifecycle.seq
                         && closed.is_none_or(|closed| closed.seq <= step.seq)
-                        && !settle_open_step(tx, &aggregate_id, &step, now, &error)?
                     {
-                        error = ObjectEncoder::new()
-                            .field("type", "recovery_invalid")
-                            .field("message", INVALID_STEP)
-                            .finish();
+                        match settle_open_step(tx, &aggregate_id, &step, now, &error)? {
+                            StepSettlement::Settled => {}
+                            StepSettlement::SettledWithPartialDraft(partial_error) => {
+                                error = partial_error;
+                            }
+                            StepSettlement::Invalid => {
+                                crate::session::draft::retire_session(tx, &aggregate_id)?;
+                                error = ObjectEncoder::new()
+                                    .field("type", "recovery_invalid")
+                                    .field("message", INVALID_STEP)
+                                    .finish();
+                            }
+                        }
+                    } else {
+                        crate::session::draft::retire_session(tx, &aggregate_id)?;
                     }
                     projector::append(
                         tx,
@@ -133,13 +143,19 @@ impl Service {
     }
 }
 
+enum StepSettlement {
+    Settled,
+    SettledWithPartialDraft(JsonValue),
+    Invalid,
+}
+
 fn settle_open_step(
     tx: &mut Write<'_>,
     session: &LosslessString,
     step: &Event,
     now: i64,
     error: &JsonValue,
-) -> Result<bool, Error> {
+) -> Result<StepSettlement, Error> {
     let JsonValue::Object(data) = &step.data else {
         return Err(Error::Rejected("interrupted step ownership is unknown"));
     };
@@ -149,18 +165,31 @@ fn settle_open_step(
         return Err(Error::Rejected("interrupted step ownership is unknown"));
     }
     let Ok(record) = projector::decode(step) else {
-        return Ok(false);
+        return Ok(StepSettlement::Invalid);
     };
     let Some(JsonValue::String(assistant)) = record.0.data.0.get(&"assistantMessageID".into())
     else {
-        return Ok(false);
+        return Ok(StepSettlement::Invalid);
     };
     let Some(row) = tx.get::<MessageTable>(&key(assistant))? else {
-        return Ok(false);
+        return Ok(StepSettlement::Invalid);
     };
     if &row.session_id != session || row.type_.as_str() != Some("assistant") {
-        return Ok(false);
+        return Ok(StepSettlement::Invalid);
     }
+    let recovered =
+        crate::session::draft::recover_open_step(tx, session, assistant, step.seq, now)?;
+    let step_error = if recovered {
+        ObjectEncoder::new()
+            .field("type", "interrupted")
+            .field(
+                "message",
+                "The server stopped before this run finished; partial assistant text was recovered from the last durable checkpoint and no provider or tool call was retried.",
+            )
+            .finish()
+    } else {
+        error.clone()
+    };
     settle_unfinished_tools(tx, &row, session, assistant, now)?;
     projector::append(
         tx,
@@ -172,11 +201,15 @@ fn settle_open_step(
             data: ObjectEncoder::new()
                 .field("sessionID", session)
                 .field("assistantMessageID", assistant)
-                .field("error", error)
+                .field("error", &step_error)
                 .finish(),
         },
     )?;
-    Ok(true)
+    Ok(if recovered {
+        StepSettlement::SettledWithPartialDraft(step_error)
+    } else {
+        StepSettlement::Settled
+    })
 }
 
 fn settle_unfinished_tools(

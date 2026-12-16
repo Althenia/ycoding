@@ -63,7 +63,7 @@ import { DecisionGrades, DecisionProvenance } from "./decision-grades"
 import { ProjectEscalationNote } from "./project-escalation"
 import { guardrailWaiting } from "../guardrail-wait"
 import { LinkifiedText, Markdown, MarkdownClipboard, MarkdownLinkContext } from "./markdown"
-import { previewable } from "../artifact"
+import { isManagedArtifactLink } from "../artifact"
 import type { PreviewTarget } from "./artifact-preview"
 import { matchesCapturedFile, previewImageMime, type ResolvedFileReference } from "./transcript-links"
 import { copyText as copyToClipboard } from "./clipboard"
@@ -663,15 +663,11 @@ export function MessageRow(props: { readonly preview?: (target: PreviewTarget) =
       matchesCapturedFile(reference, file.path, sessionDirectory())) ?? false
     const directory = sessionDirectory()?.replace(/\/+$/, "")
     const state = remote.state()
-    if (props.preview && previewable(reference.path, reference.line) && state.activeDeviceID && state.activeSessionID &&
-      directory !== undefined && reference.resolvedPath.startsWith(`${directory}/`)) {
+    if (props.preview && isManagedArtifactLink(reference, directory) && state.activeDeviceID && state.activeSessionID) {
       clearFilePreview()
       setLinkNotice(undefined)
       props.preview({ reference, deviceID: state.activeDeviceID, sessionID: state.activeSessionID,
-        generation: state.generation, opener: document.activeElement, changed, chooseLocal: () => {
-          setLocalFileRequest(reference)
-          filePicker?.click()
-        } })
+        generation: state.generation, opener: document.activeElement, changed })
       return
     }
     if (/\.html?$/i.test(reference.path)) {

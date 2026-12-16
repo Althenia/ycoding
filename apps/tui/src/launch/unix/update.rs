@@ -120,7 +120,7 @@ fn run_interactive(
     mut run: impl FnMut(Command) -> io::Result<std::process::Output>,
 ) -> io::Result<crate::updates::Outcome> {
     use crate::updates::Outcome;
-    let check = run(installer(None, "--check"))?;
+    let check = run(installer(None, &["--check"]))?;
     if !check.status.success() {
         return Err(io::Error::other("Release check failed. Try /update again."));
     }
@@ -136,9 +136,12 @@ fn run_interactive(
             "Release changed. Check again with /update.",
         ));
     }
-    if !run(installer(Some(version), "--cli-only"))?
-        .status
-        .success()
+    if !run(installer(
+        Some(version),
+        &["--cli-only", "--defer-rollback-cleanup"],
+    ))?
+    .status
+    .success()
     {
         return Err(io::Error::other(
             "Installation failed. Run `ycoding update` for details.",
@@ -151,7 +154,7 @@ fn update(options: &Options) -> io::Result<ExitCode> {
     let target_install = install_directory()?;
     let mut progress = ProgressBar::stderr("Checking ycoding release");
     progress.update(10, "Checking release");
-    let check = installer(options.version.as_deref(), "--check")
+    let check = installer(options.version.as_deref(), &["--check"])
         .stdout(Stdio::piped())
         .output()?;
     if !check.status.success() {
@@ -176,7 +179,10 @@ fn update(options: &Options) -> io::Result<ExitCode> {
     let same_version = selected.core == current.core && selected.pre == current.pre;
     if !target_install.migrating && !options.force && same_version {
         progress.clear();
-        if cfg!(target_os = "macos") && !installer(None, "--repair-chrome-host").status()?.success()
+        if cfg!(target_os = "macos")
+            && !installer(None, &["--repair-chrome-host"])
+                .status()?
+                .success()
         {
             eprintln!("ycoding update: warning: Chrome host registration was not repaired");
         }
@@ -229,7 +235,7 @@ fn update(options: &Options) -> io::Result<ExitCode> {
 }
 
 fn run_installer_with_progress(target: &str, progress: &mut ProgressBar) -> io::Result<()> {
-    let mut child = installer(Some(target), "--cli-only")
+    let mut child = installer(Some(target), &["--cli-only", "--defer-rollback-cleanup"])
         .env("YCODING_PROGRESS", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -326,9 +332,12 @@ fn install_directory() -> io::Result<InstallTarget> {
     )))
 }
 
-fn installer(version: Option<&str>, mode: &str) -> Command {
+fn installer(version: Option<&str>, args: &[&str]) -> Command {
     let mut command = Command::new("/bin/sh");
-    command.arg("-c").arg(INSTALLER).arg("install.sh").arg(mode);
+    command.arg("-c").arg(INSTALLER).arg("install.sh");
+    for arg in args {
+        command.arg(arg);
+    }
     match version {
         Some(version) => command.env("YCODING_VERSION", version),
         None => command.env_remove("YCODING_VERSION"),
@@ -377,10 +386,62 @@ fn sessions(count: usize) -> &'static str {
     if count == 1 { "Session" } else { "Sessions" }
 }
 
+fn cleanup_deferred_rollback(mut run: impl FnMut(Command) -> io::Result<std::process::Output>) {
+    match run(installer(None, &["--cleanup-rollback"])) {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            let detail = String::from_utf8_lossy(&output.stderr);
+            let detail = detail.trim();
+            if !detail.is_empty() {
+                eprintln!(
+                    "ycoding update: warning: deferred rollback cleanup did not complete ({}); backups remain for retry",
+                    crate::terminal::safe(detail)
+                );
+            } else {
+                eprintln!(
+                    "ycoding update: warning: deferred rollback cleanup exited {}; backups remain for retry",
+                    output.status
+                );
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "ycoding update: warning: deferred rollback cleanup could not run ({}); backups remain for retry",
+                crate::terminal::safe(&error.to_string())
+            );
+        }
+    }
+}
+
 fn restart(directory: &Path, version: &str, force: bool, progress: &mut ProgressBar) -> ExitCode {
     progress.update(92, "Checking server");
     let running = compio::runtime::Runtime::new()
         .and_then(|runtime| runtime.block_on(running_sessions(directory)));
+    finish_restart(
+        version,
+        force,
+        running,
+        progress,
+        || {
+            Command::new(directory.join("ycoding"))
+                .args(["service", "restart"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+        },
+        |mut command| command.output(),
+    )
+}
+
+fn finish_restart(
+    version: &str,
+    force: bool,
+    running: io::Result<Option<usize>>,
+    progress: &mut ProgressBar,
+    mut run_restart: impl FnMut() -> io::Result<std::process::Output>,
+    mut run_cleanup: impl FnMut(Command) -> io::Result<std::process::Output>,
+) -> ExitCode {
     let interrupted = match running {
         Ok(None) if !force => {
             progress.finish(format!("Updated to {version}"));
@@ -424,12 +485,7 @@ fn restart(directory: &Path, version: &str, force: bool, progress: &mut Progress
         None => println!("Restarting the background server..."),
     }
     progress.update(95, "Restarting server");
-    let output = Command::new(directory.join("ycoding"))
-        .args(["service", "restart"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
+    let output = run_restart();
     let failure = match output {
         Ok(output) => {
             progress.clear();
@@ -442,6 +498,7 @@ fn restart(directory: &Path, version: &str, force: bool, progress: &mut Progress
                 let _ = io::stderr().flush();
             }
             if output.status.success() {
+                cleanup_deferred_rollback(&mut run_cleanup);
                 progress.finish(format!("Updated to {version}"));
                 match interrupted {
                     Some(count) => println!(
@@ -520,7 +577,7 @@ mod tests {
                     assert_eq!(args, ["-c", INSTALLER, "install.sh", "--check"]);
                     assert!(pin.is_none());
                 } else {
-                    assert_eq!(&args[3..], ["--cli-only"]);
+                    assert_eq!(&args[3..], ["--cli-only", "--defer-rollback-cleanup"]);
                     assert_eq!(&args[..3], ["-c", INSTALLER, "install.sh"]);
                     assert_eq!(pin.unwrap(), "1.1.0");
                 }
@@ -598,5 +655,139 @@ mod tests {
             Some((100, "Installing release"))
         );
         assert_eq!(parse_progress("Installed ycoding 0.15.2"), None);
+    }
+
+    #[test]
+    fn deferred_rollback_cleanup_invokes_cleanup_flag_only_without_pinning_version() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut called = 0;
+        cleanup_deferred_rollback(|command| {
+            called += 1;
+            assert_eq!(command.get_program(), "/bin/sh");
+            let args = command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(args, ["-c", INSTALLER, "install.sh", "--cleanup-rollback"]);
+            let pin = command
+                .get_envs()
+                .find(|(key, _)| *key == "YCODING_VERSION")
+                .unwrap()
+                .1;
+            assert!(pin.is_none());
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: vec![],
+                stderr: vec![],
+            })
+        });
+        assert_eq!(called, 1);
+    }
+
+    #[test]
+    fn idle_update_without_running_server_keeps_rollback_until_verified_readiness() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut progress = ProgressBar::stderr("test");
+        let mut restart_calls = 0;
+        let mut cleanup_calls = 0;
+        let idle = finish_restart(
+            "0.15.0",
+            false,
+            Ok(None),
+            &mut progress,
+            || {
+                restart_calls += 1;
+                panic!("restart should not run when no server is running without --force")
+            },
+            |_| {
+                cleanup_calls += 1;
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: vec![],
+                    stderr: vec![],
+                })
+            },
+        );
+        assert_eq!(idle, ExitCode::SUCCESS);
+        assert_eq!(restart_calls, 0);
+        assert_eq!(
+            cleanup_calls, 0,
+            "idle --version alone must not prove runtime readiness or trigger rollback cleanup"
+        );
+
+        let mut active_cleanup_calls = 0;
+        let deferred = finish_restart(
+            "0.15.0",
+            false,
+            Ok(Some(2)),
+            &mut progress,
+            || panic!("restart should not run while sessions are active"),
+            |_| {
+                active_cleanup_calls += 1;
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: vec![],
+                    stderr: vec![],
+                })
+            },
+        );
+        assert_eq!(deferred, ExitCode::SUCCESS);
+        assert_eq!(active_cleanup_calls, 0);
+
+        let mut failed_cleanup_calls = 0;
+        let failed = finish_restart(
+            "0.15.0",
+            false,
+            Ok(Some(0)),
+            &mut progress,
+            || {
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(256),
+                    stdout: vec![],
+                    stderr: vec![],
+                })
+            },
+            |_| {
+                failed_cleanup_calls += 1;
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: vec![],
+                    stderr: vec![],
+                })
+            },
+        );
+        assert_eq!(failed, ExitCode::FAILURE);
+        assert_eq!(failed_cleanup_calls, 0);
+
+        let mut ready_cleanup_calls = 0;
+        let restarted = finish_restart(
+            "0.15.0",
+            false,
+            Ok(Some(0)),
+            &mut progress,
+            || {
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: vec![],
+                    stderr: vec![],
+                })
+            },
+            |command| {
+                ready_cleanup_calls += 1;
+                let args = command
+                    .get_args()
+                    .map(|arg| arg.to_str().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(args, ["-c", INSTALLER, "install.sh", "--cleanup-rollback"]);
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: vec![],
+                    stderr: vec![],
+                })
+            },
+        );
+        assert_eq!(restarted, ExitCode::SUCCESS);
+        assert_eq!(ready_cleanup_calls, 1);
     }
 }

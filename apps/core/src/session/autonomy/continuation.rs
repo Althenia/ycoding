@@ -806,9 +806,7 @@ impl PreparedContinuation {
             })?
             .await?;
         if admitted.is_some() {
-            Service::new(sessions.client.clone())
-                .notify_tree(session_id)
-                .await?;
+            Service::new(sessions.client.clone()).notify_tree(session_id);
         }
         Ok(admitted)
     }

@@ -542,3 +542,5 @@ impl Drop for WindowServices {
         msg!(self.menu_target, c"release");
     }
 }
+
+pub(crate) mod media;

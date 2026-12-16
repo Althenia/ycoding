@@ -81,7 +81,11 @@ struct Model {
     confirmed_edit: Option<String>,
     feedback: Option<Feedback>,
     feedback_sequence: u64,
+    revision: Option<u64>,
+    session_id: Option<String>,
     directory: Option<String>,
+    has_artifact: bool,
+    submit: Option<Rc<dyn Fn(Intent)>>,
     selection: u32,
 }
 
@@ -106,7 +110,11 @@ impl Default for Model {
             confirmed_edit: None,
             feedback: None,
             feedback_sequence: 0,
+            revision: None,
+            session_id: None,
             directory: None,
+            has_artifact: false,
+            submit: None,
             selection: crate::presentation::shell_palette("dark", true).selection,
         }
     }
@@ -542,9 +550,21 @@ impl TranscriptUi {
         self.studio.dismiss();
     }
 
-    pub(crate) fn begin(&self, directory: Option<&str>, selection: u32) {
+    pub(crate) fn begin(
+        &self,
+        revision: Option<u64>,
+        session_id: Option<&str>,
+        directory: Option<&str>,
+        has_artifact: bool,
+        submit: Option<Rc<dyn Fn(Intent)>>,
+        selection: u32,
+    ) {
         let mut model = self.model.borrow_mut();
+        model.revision = revision;
+        model.session_id = session_id.map(str::to_owned);
         model.directory = directory.map(str::to_owned);
+        model.has_artifact = has_artifact;
+        model.submit = submit;
         model.selection = selection;
     }
 
@@ -643,7 +663,18 @@ impl TranscriptUi {
     }
 
     pub(crate) fn close_overlay(&self) -> bool {
-        self.model.borrow_mut().overlay.take().is_some()
+        let (step_back, submit) = {
+            let mut model = self.model.borrow_mut();
+            if model.overlay.take().is_some() {
+                return true;
+            }
+            (model.has_artifact, model.submit.clone())
+        };
+        if step_back && let Some(submit) = submit {
+            submit(Intent::Artifact(crate::artifact::Command::StepBack));
+            return true;
+        }
+        false
     }
 
     pub fn observe(&self, state: &ui::State) {
@@ -893,7 +924,33 @@ fn check_openable(path: &std::path::Path) -> Result<std::path::PathBuf, String> 
 }
 
 pub(crate) fn open_link(ui: &TranscriptUi, target: &LinkTarget, cx: &mut App) {
-    let directory = ui.model.borrow().directory.clone();
+    let (revision, session_id, directory, submit) = {
+        let model = ui.model.borrow();
+        (
+            model.revision,
+            model.session_id.clone(),
+            model.directory.clone(),
+            model.submit.clone(),
+        )
+    };
+    if let LinkTarget::File { path, line, .. } = target
+        && crate::artifact::is_managed_artifact_link(path, *line, directory.as_deref())
+    {
+        if let (Some(revision), Some(session_id), Some(submit)) = (revision, session_id, submit) {
+            submit(Intent::Artifact(crate::artifact::Command::Open {
+                revision,
+                session_id,
+                path: path.clone(),
+            }));
+        } else {
+            ui.notify(
+                cx,
+                "Connect to a Session to inspect this artifact.".to_owned(),
+                true,
+            );
+        }
+        return;
+    }
     match crate::view::resolve_link(target, directory.as_deref()) {
         ResolvedLink::ExternalUrl(url) => cx.open_url(&url),
         ResolvedLink::Unresolved(display) => ui.notify(

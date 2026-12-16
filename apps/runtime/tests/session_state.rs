@@ -117,7 +117,8 @@ async fn lifecycle_archiving_a_running_session_preserves_its_current_drain() {
 }
 
 #[compio::test]
-async fn lifecycle_removing_a_subtree_joins_every_descendant_before_publishing_deletions() {
+async fn lifecycle_removing_a_subtree_revokes_every_descendant_before_publication_and_drains_after()
+{
     bounded(async {
         let _execution = EXECUTION_TEST.lock().await;
         let family = [
@@ -176,6 +177,7 @@ async fn lifecycle_removing_a_subtree_joins_every_descendant_before_publishing_d
                     session_scope("ses_remove_running_root"),
                     v5::SessionRemoveRequest {
                         params: v5::SessionRemoveRequestParams {
+                            command_id: None,
                             session_id: text("ses_remove_running_root"),
                         },
                     }
@@ -192,15 +194,16 @@ async fn lifecycle_removing_a_subtree_joins_every_descendant_before_publishing_d
         let active_at_delete = observed.lock().unwrap().clone();
         let deleted = deletions.next().unwrap().is_some();
 
-        for running in family.iter().chain(std::iter::once(&unrelated)) {
-            core.execution
-                .coordinator()
-                .request_interrupt(running, InterruptReason::User)
-                .unwrap();
-        }
-        for running in family.iter().chain(std::iter::once(&unrelated)) {
+        for running in &family {
             core.execution.await_idle(running).await;
+            assert!(!core.execution.coordinator().is_active(running));
+            assert!(core.execution.wake(running).is_err());
         }
+        core.execution
+            .coordinator()
+            .request_interrupt(&unrelated, InterruptReason::User)
+            .unwrap();
+        core.execution.await_idle(&unrelated).await;
         server.shutdown().await.unwrap();
 
         assert_eq!(response.data, v5::Empty {});
@@ -208,14 +211,14 @@ async fn lifecycle_removing_a_subtree_joins_every_descendant_before_publishing_d
         assert!(unrelated_retained && active_after.contains(&unrelated));
         assert!(
             family.iter().all(|member| !active_after.contains(member)),
-            "removed descendants must have completed cancellation and settlement"
+            "removed descendants must no longer be visible as active"
         );
         assert!(deleted && !active_at_delete.is_empty());
         assert!(
             active_at_delete
                 .iter()
                 .all(|active| family.iter().all(|member| !active.contains(member))),
-            "deletion must not commit while any descendant drain is active"
+            "deleted descendants must not be visible to a deletion subscriber"
         );
     })
     .await;

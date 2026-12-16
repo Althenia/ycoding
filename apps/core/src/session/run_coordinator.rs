@@ -405,6 +405,21 @@ impl Coordinator {
         }
     }
 
+    pub(super) fn revoke_removed(&self, id: &session::Id) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        stop(&mut state, id, InterruptReason::User);
+        if let Some(entry) = state.entries.get_mut(id) {
+            entry.pending_wake = false;
+        }
+        if let Some(transition) = state.transitions.get_mut(id) {
+            transition.doorbell = false;
+        }
+    }
+
     pub fn request_interrupt(&self, id: &session::Id, reason: InterruptReason) -> Outcome {
         let mut state = self
             .0

@@ -103,6 +103,26 @@ impl Drop for QuotaObservation {
     }
 }
 
+type FlightKey = (LosslessString, Option<LosslessString>, u64, u64);
+
+struct PublishFlight {
+    publication: Arc<Mutex<PublicationState>>,
+    entry: Option<FlightKey>,
+}
+
+impl Drop for PublishFlight {
+    fn drop(&mut self) {
+        let Some(entry) = self.entry.take() else {
+            return;
+        };
+        let mut state = self
+            .publication
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.in_flight.remove(&entry);
+    }
+}
+
 #[derive(Default)]
 struct PublicationState {
     next_observer: u64,
@@ -113,7 +133,8 @@ struct PublicationState {
     values: BTreeMap<(LosslessString, Option<LosslessString>), Published>,
     last_good: BTreeMap<(LosslessString, Option<LosslessString>), GoodPublication>,
     refresh: BTreeSet<(LosslessString, Option<LosslessString>, u64)>,
-    requests: u64,
+    next_flight: u64,
+    in_flight: BTreeSet<FlightKey>,
     polled: BTreeMap<(LosslessString, Option<LosslessString>), Polled>,
     demands: BTreeMap<(LosslessString, Option<LosslessString>), Demand>,
 }
@@ -158,6 +179,7 @@ struct Published {
 #[derive(Clone)]
 struct Accounting {
     versions: Option<ycoding_store::Versions>,
+    privacy: Option<ycoding_store::AnalyticsPrivacyFence>,
     revision: Option<LosslessString>,
 }
 
@@ -186,12 +208,15 @@ fn accounting_tables(store: &ycoding_store::Client) -> Vec<&'static str> {
 
 impl Accounting {
     fn capture(store: Option<&ycoding_store::Client>) -> Self {
+        let snapshot = store.and_then(|store| store.snapshot().ok());
         Self {
             versions: store.and_then(|store| {
-                let snapshot = store.snapshot().ok()?;
                 let tables = accounting_tables(store);
-                snapshot.versions(&tables)
+                snapshot.as_ref()?.versions(&tables)
             }),
+            privacy: snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.analytics_privacy_fence()),
             revision: store.and_then(|store| {
                 store
                     .analytics()
@@ -203,6 +228,15 @@ impl Accounting {
         }
     }
 
+    fn privacy_current(&self, store: Option<&ycoding_store::Client>) -> bool {
+        match (&self.privacy, store) {
+            (Some(fence), Some(store)) => store.analytics_privacy_current(fence),
+            (None, Some(store)) => store.snapshot().is_err(),
+            (None, None) => true,
+            (Some(_), None) => false,
+        }
+    }
+
     fn current(&self, store: Option<&ycoding_store::Client>) -> bool {
         let versions = match (&self.versions, store) {
             (Some(versions), Some(store)) => store.versions_current(versions),
@@ -211,6 +245,7 @@ impl Accounting {
             (Some(_), None) => false,
         };
         versions
+            && self.privacy_current(store)
             && self.revision
                 == store.and_then(|store| {
                     store
@@ -220,6 +255,21 @@ impl Accounting {
                         .ok()
                         .flatten()
                 })
+    }
+
+    fn last_good_coherent(&self, store: Option<&ycoding_store::Client>) -> bool {
+        if !self.privacy_current(store) {
+            return false;
+        }
+        match (&self.revision, store) {
+            (Some(_), Some(store)) => store
+                .analytics()
+                .ok()
+                .and_then(|analytics| analytics.prepared_revision_latest().ok().flatten())
+                .is_some(),
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
     }
 }
 
@@ -632,6 +682,7 @@ impl Service {
         state.values.clear();
         state.last_good.clear();
         state.refresh.clear();
+        state.in_flight.clear();
         state.polled.clear();
         state.demands.clear();
         state.revision = state.revision.wrapping_add(1);
@@ -662,6 +713,14 @@ impl Service {
                 key.0 == *directory && key.1 == *workspace && generation == requested
             })
         });
+        state
+            .in_flight
+            .retain(|(directory, workspace, generation, _)| {
+                locations.iter().any(|(location, kept)| {
+                    let key = publication_key(location);
+                    key.0 == *directory && key.1 == *workspace && kept == generation
+                })
+            });
         state.polled.retain(|key, value| {
             locations.iter().any(|(location, generation)| {
                 publication_key(location) == *key && *generation == value.generation
@@ -712,9 +771,6 @@ impl Service {
             && state
                 .refresh
                 .insert((key.0.clone(), key.1.clone(), generation));
-        if refresh {
-            state.requests = state.requests.wrapping_add(1);
-        }
         state.demands.insert(
             key,
             Demand {
@@ -724,7 +780,7 @@ impl Service {
             },
         );
         drop(state);
-        if wake || expired || refresh {
+        if wake || (!pending && expired) || refresh {
             self.notify_changes();
         }
         Ok(())
@@ -890,7 +946,7 @@ impl Service {
                     .credentials
                     .as_ref()
                     .is_none_or(|versions| self.credentials.versions_current(versions))
-                && good.accounting.current(self.store.as_ref()),
+                && good.accounting.last_good_coherent(self.store.as_ref()),
         )
     }
 
@@ -1093,7 +1149,7 @@ impl Service {
         self.hydrate_history(now.get()).await;
         let started = Instant::now();
         let credentials = self.credentials.versions().map_err(|_| Error::Storage);
-        let (requests, poll) = {
+        let (flight_key, mut flight, poll) = {
             let mut state = self.publication.lock().map_err(|_| Error::Worker)?;
             if state.closed {
                 return Err(Error::Closed);
@@ -1106,16 +1162,21 @@ impl Service {
             {
                 return Ok(false);
             }
-            state
-                .refresh
-                .remove(&(key.0.clone(), key.1.clone(), generation));
+            let flight_id = state.next_flight;
+            state.next_flight = state.next_flight.wrapping_add(1);
+            let flight_key = (key.0.clone(), key.1.clone(), generation, flight_id);
+            state.in_flight.insert(flight_key.clone());
+            let flight = PublishFlight {
+                publication: self.publication.clone(),
+                entry: Some(flight_key.clone()),
+            };
             let poll = self.poll_due(&state, &key, generation, now.get())
                 || state.polled.get(&key).is_none_or(|value| {
                     value.generation != generation
                         || value.providers.as_slice() != providers
                         || !self.credentials.versions_current(&value.credentials)
                 });
-            (state.requests, poll)
+            (flight_key, flight, poll)
         };
         if poll && let Ok(credentials) = &credentials {
             let snapshots = self.bound_list(providers, false, now.get()).await;
@@ -1130,10 +1191,11 @@ impl Service {
             if state.closed {
                 return Err(Error::Closed);
             }
-            if state
-                .demands
-                .get(&publication_key(location))
-                .is_some_and(|owner| owner.generation > generation)
+            if !state.in_flight.contains(&flight_key)
+                || state
+                    .demands
+                    .get(&publication_key(location))
+                    .is_some_and(|owner| owner.generation > generation)
             {
                 return Ok(false);
             }
@@ -1320,12 +1382,12 @@ impl Service {
             return Err(Error::Closed);
         }
         let key = publication_key(location);
-        if state
-            .demands
-            .get(&key)
-            .is_some_and(|owner| owner.generation > generation)
+        if !state.in_flight.contains(&flight_key)
+            || state
+                .demands
+                .get(&key)
+                .is_some_and(|owner| owner.generation > generation)
             || state.revision != observation
-            || state.requests != requests
             || *epoch.lock().map_err(|_| Error::Worker)? != expected_epoch
             || credentials
                 .as_ref()
@@ -1334,6 +1396,11 @@ impl Service {
         {
             return Ok(false);
         }
+        state
+            .refresh
+            .remove(&(key.0.clone(), key.1.clone(), generation));
+        state.in_flight.remove(&flight_key);
+        flight.entry = None;
         let terminal = Instant::now() < expires
             && value
                 .as_ref()
@@ -3650,5 +3717,144 @@ mod pure_read_tests {
         );
         service.shutdown().await.unwrap();
         store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn privacy_change_fences_quota_values_and_last_good_even_without_analytics() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([78; 16], 1),
+        )
+        .unwrap();
+        let credentials = crate::resources::credential::Service::new(store.client());
+        let service = Service::new(credentials, Endpoints::default())
+            .unwrap()
+            .with_store(store.client());
+        let views = crate::usage_view::Service::new(
+            crate::session::store::Service::new(store.client()),
+            None,
+        );
+        let location =
+            location::Ref::decode(&parse_json(r#"{"directory":"/synthetic"}"#).unwrap()).unwrap();
+
+        assert!(
+            service
+                .publish(&views, &location, 5, &[], NonNegativeInt::new(1).unwrap())
+                .await
+                .unwrap()
+        );
+        assert!(service.read_prepared(&location, 5).unwrap().is_some());
+
+        store
+            .submit(|tx| {
+                ycoding_store::analytics::privacy_changed(tx, Vec::new(), true).map(|_| ())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+
+        assert!(service.read_prepared(&location, 5).unwrap().is_none());
+        assert!(service.needs_publish(&location, 5).unwrap());
+
+        assert!(
+            service
+                .publish(&views, &location, 5, &[], NonNegativeInt::new(2).unwrap())
+                .await
+                .unwrap()
+        );
+        assert!(service.read_prepared(&location, 5).unwrap().is_some());
+
+        service.shutdown().await.unwrap();
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn read_prepared_serves_coherent_last_good_during_accounting_projection_lag() {
+        let _serial = crate::usage_view::ANALYTICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let store = Store::disposable(
+                Options::core(),
+                native::catalog(native::DatabaseKind::Core),
+                Metadata::new([79; 16], 1),
+            )
+            .unwrap();
+            let client = store.client();
+            let root = std::env::temp_dir().join(format!(
+                "ycoding-quota-lag-{}",
+                crate::meeting::store::uuid().unwrap()
+            ));
+            let engine = ycoding_store::analytics::reports::start(client.clone(), &root).unwrap();
+            while !ycoding_store::usage_cells::maintain(&client).unwrap() {}
+            let views = crate::usage_view::Service::new(
+                crate::session::store::Service::new(client.clone()),
+                None,
+            );
+            assert!(views.publish().unwrap());
+            engine.prepare_presentations().unwrap();
+
+            let credentials = crate::resources::credential::Service::new(client.clone());
+            let service = Service::new(credentials, Endpoints::default())
+                .unwrap()
+                .with_store(client.clone());
+            let location =
+                location::Ref::decode(&parse_json(r#"{"directory":"/synthetic"}"#).unwrap())
+                    .unwrap();
+            assert!(
+                service
+                    .publish(&views, &location, 6, &[], NonNegativeInt::new(1).unwrap())
+                    .await
+                    .unwrap()
+            );
+            let first = service.read_prepared(&location, 6).unwrap().unwrap();
+            assert!(first.accounting_revision.is_some());
+
+            client
+                .submit(|tx| {
+                    ycoding_store::project::ProjectTable::insert(
+                        tx,
+                        &ycoding_store::project::Project {
+                            id: "prj_quota_lag".into(),
+                            worktree: "/synthetic-lag".into(),
+                            vcs: None,
+                            name: None,
+                            icon_url: None,
+                            icon_url_override: None,
+                            icon_color: None,
+                            time_created: 1,
+                            time_updated: 1,
+                            time_initialized: None,
+                            sandboxes: vec![],
+                            commands: None,
+                        },
+                    )
+                })
+                .unwrap()
+                .wait()
+                .unwrap();
+
+            assert!(service.needs_publish(&location, 6).unwrap());
+            let during_lag = service
+                .read_prepared(&location, 6)
+                .unwrap()
+                .expect("coherent last_good must stay readable during accounting projection lag");
+            assert!(Arc::ptr_eq(&first, &during_lag));
+
+            client
+                .submit(|tx| {
+                    ycoding_store::analytics::privacy_changed(tx, Vec::new(), true).map(|_| ())
+                })
+                .unwrap()
+                .wait()
+                .unwrap();
+            assert!(service.read_prepared(&location, 6).unwrap().is_none());
+
+            service.shutdown().await.unwrap();
+            engine.shutdown().unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            store.shutdown().unwrap();
+        });
     }
 }

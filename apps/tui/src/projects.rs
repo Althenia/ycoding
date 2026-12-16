@@ -1101,6 +1101,7 @@ pub(crate) enum Write {
         session: String,
     },
     DeleteSession {
+        command: Option<String>,
         session: String,
         reopen: Option<String>,
     },
@@ -1658,13 +1659,18 @@ pub(crate) async fn execute(client: &Client, write: &mut Write) -> Result<Option
             Ok(None)
         }
         Write::DeleteSession {
-            session, reopen, ..
+            session,
+            reopen,
+            command,
         } => {
+            if command.is_none() {
+                *command = Some(crate::session::new_id("remove").map_err(|err| err.to_string())?);
+            }
             read(
                 client,
                 "session.remove",
                 Scope::Session(session.clone()),
-                json!({"params":{"sessionID":session}}),
+                json!({"params":{"sessionID":session, "commandID":command}}),
             )
             .await?;
             Ok(reopen.clone())

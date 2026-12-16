@@ -114,6 +114,12 @@ pub(crate) fn normal_response_headroom(priority: RequestPriority) -> u64 {
     }
 }
 
+pub(crate) fn governor_wake() -> &'static maitake_sync::WaitQueue {
+    static DEMAND: std::sync::LazyLock<maitake_sync::WaitQueue> =
+        std::sync::LazyLock::new(maitake_sync::WaitQueue::new);
+    &DEMAND
+}
+
 pub(crate) async fn run_mutation<F>(
     session: Option<&str>,
     operation: &str,
@@ -125,8 +131,19 @@ where
     let priority = match request_priority(operation) {
         RequestPriority::Ordinary => WritePriority::Ordinary,
         RequestPriority::Intent => WritePriority::Session,
-        RequestPriority::Decision => WritePriority::Decision,
+        RequestPriority::Decision => {
+            exec::governor::Governor::global().signal_control_input(std::time::Instant::now());
+            WritePriority::Decision
+        }
     };
+    if priority != WritePriority::Ordinary
+        && matches!(
+            exec::governor::Governor::global().current().mode,
+            exec::governor::Mode::Idle | exec::governor::Mode::Interactive
+        )
+    {
+        governor_wake().wake();
+    }
     match CorePool::global() {
         Some(pool) => {
             let core = session.map_or_else(
@@ -1646,7 +1663,10 @@ async fn session_exists(
         Ok(Some(entry)) => {
             if mutation
                 && operation.starts_with("session.")
-                && operation != "session.archive"
+                && !matches!(
+                    operation,
+                    "session.archive" | "session.remove" | "session.interrupt"
+                )
                 && entry.info.scope
                     != ycoding_core::ycoding_schema::session_scope::Scope::Standalone
             {
@@ -1654,6 +1674,7 @@ async fn session_exists(
             }
             Ok(())
         }
+        Ok(None) if operation == "session.remove" => Ok(()),
         Ok(None) => Err(Failure::SessionNotFound(id.clone())),
         Err(_) => Err(Failure::Unavailable("Session store unavailable".into())),
     }
@@ -2268,6 +2289,26 @@ mod read_deadline_tests {
         write.try_send(8).unwrap();
         assert_eq!(results.recv_available(false, true).await.unwrap(), 8);
         assert_eq!(results.recv_available(true, false).await.unwrap(), 7);
+    }
+
+    #[compio::test]
+    async fn interrupt_preempts_optional_cpu_before_its_handler_runs() {
+        use ycoding_core::exec::governor::{GaugeSample, Governor};
+        let governor = Governor::global();
+        let demand = GaugeSample {
+            active_sessions: 3,
+            burst_demand: true,
+            ..Default::default()
+        };
+        governor.evaluate(demand, std::time::Instant::now());
+        let before = governor.current().revision;
+        super::run_mutation(Some("ses_control"), "session.interrupt", async move {
+            let policy = Governor::global().current();
+            assert!(policy.revision > before);
+            assert!(policy.optional_cpu_permits <= 1);
+        })
+        .await
+        .unwrap();
     }
 
     #[compio::test]

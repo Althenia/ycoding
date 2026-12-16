@@ -1,13 +1,15 @@
 use crate::resources::mcp::skills::encode_base64;
 use futures_util::StreamExt;
-use http::header::CONTENT_TYPE;
+use http::header::{CONTENT_TYPE, RETRY_AFTER};
 use ring::{
     rand::{SecureRandom, SystemRandom},
     signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair},
 };
 use serde_json::{Map, Value, json};
 use std::{
+    collections::hash_map::RandomState,
     ffi::OsString,
+    hash::{BuildHasher as _, Hasher as _},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -77,6 +79,54 @@ pub struct Access {
     pub expires_at: u64,
     pub device_id: String,
     pub relay_origin: String,
+    reused: bool,
+}
+
+impl Access {
+    pub fn is_reused(&self) -> bool {
+        self.reused
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CooldownPolicy {
+    pub transient_base: Duration,
+    pub transient_max: Duration,
+    pub rate_limit_base: Duration,
+    pub rate_limit_max: Duration,
+}
+
+impl Default for CooldownPolicy {
+    fn default() -> Self {
+        Self {
+            transient_base: Duration::from_secs(2),
+            transient_max: Duration::from_secs(30),
+            rate_limit_base: Duration::from_secs(15),
+            rate_limit_max: Duration::from_secs(300),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cooldown {
+    pub remaining: Duration,
+    pub rate_limited: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AccessMetrics {
+    pub cache_hits: u64,
+    pub shared_results: u64,
+    pub issuances: u64,
+    pub renewals_due: u64,
+    pub forced_rotations: u64,
+    pub confirmed_rotations: u64,
+    pub rejected_outcomes: u64,
+    pub uncertain_outcomes: u64,
+    pub retries: u64,
+    pub cooldown_skips: u64,
+    pub rate_limited_errors: u64,
+    pub invalidations: u64,
 }
 
 #[derive(Clone)]
@@ -86,7 +136,158 @@ struct Inner {
     path: PathBuf,
     http: crate::exec::HttpClient,
     writer: maitake_sync::Mutex<()>,
-    revoked: Mutex<Option<String>>,
+    policy: CooldownPolicy,
+    state: Mutex<AccessState>,
+}
+
+#[derive(Default)]
+struct AccessState {
+    revoked: Option<String>,
+    epoch: u64,
+    next_flight_id: u64,
+    cached: Option<CachedAccess>,
+    in_flight: Option<InFlight>,
+    cooldown: Option<ActiveCooldown>,
+    failure_streak: u32,
+    metrics: AccessMetrics,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Binding {
+    device_id: String,
+    relay_origin: String,
+    enrolled_at: u64,
+    public_key: Value,
+}
+
+impl Binding {
+    fn from_identity(identity: &Identity) -> Self {
+        Self {
+            device_id: identity.device_id.clone(),
+            relay_origin: identity.relay_origin.clone(),
+            enrolled_at: identity.enrolled_at,
+            public_key: identity.public_key.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedAccess {
+    binding: Binding,
+    epoch: u64,
+    token: String,
+    expires_at: u64,
+    renew_at_ms: u64,
+    renew_at_instant: Instant,
+    expires_at_instant: Instant,
+}
+
+impl CachedAccess {
+    fn new(
+        binding: Binding,
+        epoch: u64,
+        token: String,
+        expires_at: u64,
+        now_ms: u64,
+        now_instant: Instant,
+    ) -> Option<Self> {
+        if expires_at <= now_ms {
+            return None;
+        }
+        let ttl = expires_at - now_ms;
+        let lead = (ttl / 4).min(60_000);
+        let renew_at_ms = expires_at.saturating_sub(lead);
+        let renew_delay = Duration::from_millis(renew_at_ms.saturating_sub(now_ms));
+        let expiry_delay = Duration::from_millis(ttl);
+        Some(Self {
+            binding,
+            epoch,
+            token,
+            expires_at,
+            renew_at_ms,
+            renew_at_instant: now_instant + renew_delay,
+            expires_at_instant: now_instant + expiry_delay,
+        })
+    }
+
+    fn reusable(&self, binding: &Binding, epoch: u64, now_ms: u64, now_instant: Instant) -> bool {
+        self.epoch == epoch
+            && self.binding == *binding
+            && now_ms < self.renew_at_ms
+            && now_ms < self.expires_at
+            && now_instant < self.renew_at_instant
+            && now_instant < self.expires_at_instant
+    }
+
+    fn unexpired(&self, binding: &Binding, epoch: u64, now_ms: u64, now_instant: Instant) -> bool {
+        self.epoch == epoch
+            && self.binding == *binding
+            && now_ms < self.expires_at
+            && now_instant < self.expires_at_instant
+    }
+
+    fn into_access(self, reused: bool) -> Access {
+        Access {
+            token: self.token,
+            expires_at: self.expires_at,
+            device_id: self.binding.device_id,
+            relay_origin: self.binding.relay_origin,
+            reused,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum FlightOutcome {
+    Pending,
+    Ready(Box<CachedAccess>),
+    Failed(Error),
+    Cancelled,
+}
+
+struct InFlight {
+    id: u64,
+    binding: Binding,
+    epoch: u64,
+    outcome: see::sync::Sender<FlightOutcome>,
+}
+
+struct ActiveCooldown {
+    binding: Binding,
+    until: Instant,
+    rate_limited: bool,
+}
+
+struct FlightGuard {
+    inner: Arc<Inner>,
+    id: u64,
+    outcome: see::sync::Sender<FlightOutcome>,
+    settled: bool,
+}
+
+impl FlightGuard {
+    fn settle(&mut self, state: &mut AccessState, outcome: FlightOutcome) {
+        if state.in_flight.as_ref().is_some_and(|f| f.id == self.id) {
+            state.in_flight = None;
+        }
+        self.settled = true;
+        let _ = self.outcome.send_replace(outcome);
+    }
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        if let Ok(mut state) = self.inner.state.lock() {
+            if state.in_flight.as_ref().is_some_and(|f| f.id == self.id) {
+                state.in_flight = None;
+            }
+            state.metrics.uncertain_outcomes = state.metrics.uncertain_outcomes.saturating_add(1);
+        }
+        let _ = self.outcome.send_replace(FlightOutcome::Cancelled);
+    }
 }
 
 struct Identity {
@@ -133,18 +334,67 @@ impl Drop for Rotation {
 enum Posted {
     Accepted(Value),
     Unauthorized(u16),
+    RateLimited(Option<Duration>),
     Rejected,
     Unavailable,
 }
 
+enum RotateError {
+    Revoked,
+    RateLimited(Option<Duration>),
+    Unavailable,
+    Store,
+}
+
 impl Device {
     pub fn new(state: &Path) -> Result<Self, Error> {
+        Self::with_cooldown_policy(state, CooldownPolicy::default())
+    }
+
+    pub fn with_cooldown_policy(state: &Path, policy: CooldownPolicy) -> Result<Self, Error> {
         Ok(Self(Arc::new(Inner {
             path: state.join(FILE),
             http: crate::exec::HttpClient::no_redirect(),
             writer: maitake_sync::Mutex::new(()),
-            revoked: Mutex::new(None),
+            policy,
+            state: Mutex::new(AccessState::default()),
         })))
+    }
+
+    pub fn invalidate(&self) {
+        if let Ok(mut state) = self.0.state.lock() {
+            state.cached = None;
+            state.epoch = state.epoch.wrapping_add(1);
+            state.metrics.invalidations = state.metrics.invalidations.saturating_add(1);
+            tracing::debug!(
+                operation = "remote_access_invalidate",
+                epoch = state.epoch,
+                "invalidated cached remote device access"
+            );
+        }
+    }
+
+    pub fn cooldown(&self) -> Option<Cooldown> {
+        let now = Instant::now();
+        let mut state = self.0.state.lock().ok()?;
+        let active = state.cooldown.as_ref()?;
+        if now < active.until {
+            Some(Cooldown {
+                remaining: active.until.saturating_duration_since(now),
+                rate_limited: active.rate_limited,
+            })
+        } else {
+            state.cooldown = None;
+            None
+        }
+    }
+
+    pub fn metrics(&self) -> AccessMetrics {
+        self.0
+            .state
+            .lock()
+            .map(|state| state.metrics)
+            .unwrap_or_default()
     }
 
     pub async fn summary(&self, now: u64) -> Result<Option<Summary>, Error> {
@@ -172,47 +422,360 @@ impl Device {
     }
 
     pub async fn access(&self, now: u64) -> Result<Access, Error> {
-        let _writer = self.0.writer.lock().await;
-        let rotation = Rotation(Arc::new(Authentication {
-            live: Mutex::new(true),
-            deadline: Instant::now() + DEADLINE,
-        }));
-        let mut identity = self.read().await?.ok_or(Error::NotEnrolled)?;
-        let tokens = match crate::exec::timeout_at(
-            rotation.0.deadline,
-            self.rotate(&identity, now, &rotation.0),
-        )
-        .await
-        {
-            Ok(Ok(tokens)) => tokens,
-            Ok(Err(Error::Revoked)) => {
-                tracing::warn!("remote relay no longer authorizes this device");
-                *self.0.revoked.lock().map_err(|_| Error::Store)? =
-                    Some(identity.device_id.clone());
-                return Err(Error::Revoked);
-            }
-            Ok(Err(error)) => return Err(error),
-            Err(_) => return Err(Error::Relay),
-        };
-        identity.refresh_token = Some(tokens.refresh_token);
-        identity.refresh_expires_at = Some(tokens.refresh_expires_at);
-        write(
-            self.0.path.clone(),
-            encode(&identity),
-            false,
-            Some(rotation.0.clone()),
-        )
-        .await?;
-        let mut revoked = self.0.revoked.lock().map_err(|_| Error::Store)?;
-        if revoked.as_deref() == Some(identity.device_id.as_str()) {
-            *revoked = None;
+        self.resolve(now, false, None).await
+    }
+
+    pub async fn renew(&self, now: u64) -> Result<Access, Error> {
+        self.resolve(now, true, None).await
+    }
+
+    pub async fn renew_after(&self, now: u64, current_expires_at: u64) -> Result<Access, Error> {
+        self.resolve(now, false, Some(current_expires_at)).await
+    }
+
+    async fn resolve(
+        &self,
+        now: u64,
+        force: bool,
+        min_expires_at: Option<u64>,
+    ) -> Result<Access, Error> {
+        enum Action {
+            Return(Access),
+            Wait {
+                rx: see::sync::Receiver<FlightOutcome>,
+                binding: Binding,
+                expected_epoch: u64,
+                same_flight: bool,
+            },
+            Lead {
+                flight_id: u64,
+                flight_epoch: u64,
+                binding: Binding,
+                outcome: see::sync::Sender<FlightOutcome>,
+            },
         }
-        Ok(Access {
-            token: tokens.access_token,
-            expires_at: tokens.access_expires_at,
-            device_id: identity.device_id,
-            relay_origin: identity.relay_origin,
-        })
+
+        loop {
+            let identity = match self.read().await {
+                Ok(Some(identity)) => identity,
+                Ok(None) => {
+                    if let Ok(mut state) = self.0.state.lock() {
+                        state.cached = None;
+                        state.epoch = state.epoch.wrapping_add(1);
+                    }
+                    return Err(Error::NotEnrolled);
+                }
+                Err(error) => {
+                    if let Ok(mut state) = self.0.state.lock() {
+                        state.cached = None;
+                        state.epoch = state.epoch.wrapping_add(1);
+                    }
+                    return Err(error);
+                }
+            };
+            let binding = Binding::from_identity(&identity);
+            let now_instant = Instant::now();
+            let action = {
+                let mut state_guard = self.0.state.lock().map_err(|_| Error::Store)?;
+                let state = &mut *state_guard;
+                if state.revoked.as_deref() == Some(binding.device_id.as_str()) {
+                    state.cached = None;
+                    return Err(Error::Revoked);
+                }
+                if state
+                    .cached
+                    .as_ref()
+                    .is_some_and(|cached| cached.binding != binding)
+                {
+                    state.cached = None;
+                    state.epoch = state.epoch.wrapping_add(1);
+                }
+                if state
+                    .cooldown
+                    .as_ref()
+                    .is_some_and(|cooldown| cooldown.binding != binding)
+                {
+                    state.cooldown = None;
+                    state.failure_streak = 0;
+                }
+                if !force
+                    && let Some(cached) = &state.cached
+                    && cached.reusable(&binding, state.epoch, now, now_instant)
+                    && min_expires_at.is_none_or(|min| cached.expires_at > min)
+                {
+                    let access = cached.clone().into_access(true);
+                    state.metrics.cache_hits = state.metrics.cache_hits.saturating_add(1);
+                    Action::Return(access)
+                } else if let Some(flight) = &state.in_flight {
+                    let same_flight = flight.binding == binding && flight.epoch == state.epoch;
+                    Action::Wait {
+                        rx: flight.outcome.subscribe(),
+                        binding: binding.clone(),
+                        expected_epoch: state.epoch,
+                        same_flight,
+                    }
+                } else if let Some(cooldown) = &state.cooldown
+                    && now_instant < cooldown.until
+                {
+                    let remaining_ms = cooldown
+                        .until
+                        .saturating_duration_since(now_instant)
+                        .as_millis() as u64;
+                    let reason = if cooldown.rate_limited {
+                        "rate_limited_cooldown"
+                    } else {
+                        "upstream_cooldown"
+                    };
+                    state.metrics.cooldown_skips = state.metrics.cooldown_skips.saturating_add(1);
+                    tracing::warn!(
+                        operation = "remote_access_cooldown_skip",
+                        reason,
+                        remaining_ms,
+                        "remote device credential renewal skipped during shared cooldown"
+                    );
+                    return Err(Error::Relay);
+                } else {
+                    state.cooldown = None;
+                    if force || min_expires_at.is_some() {
+                        state.metrics.forced_rotations =
+                            state.metrics.forced_rotations.saturating_add(1);
+                    } else if identity.refresh_token.is_none()
+                        || identity.refresh_expires_at.is_none_or(|exp| exp <= now)
+                    {
+                        state.metrics.issuances = state.metrics.issuances.saturating_add(1);
+                    } else {
+                        state.metrics.renewals_due = state.metrics.renewals_due.saturating_add(1);
+                    }
+                    state.next_flight_id = state.next_flight_id.wrapping_add(1);
+                    let flight_id = state.next_flight_id;
+                    let flight_epoch = state.epoch;
+                    let (outcome, _) = see::sync::channel(FlightOutcome::Pending);
+                    state.in_flight = Some(InFlight {
+                        id: flight_id,
+                        binding: binding.clone(),
+                        epoch: flight_epoch,
+                        outcome: outcome.clone(),
+                    });
+                    Action::Lead {
+                        flight_id,
+                        flight_epoch,
+                        binding,
+                        outcome,
+                    }
+                }
+            };
+
+            match action {
+                Action::Return(access) => return Ok(access),
+                Action::Wait {
+                    mut rx,
+                    binding,
+                    expected_epoch,
+                    same_flight,
+                } => {
+                    let ready = rx
+                        .wait_for(|outcome| !matches!(outcome, FlightOutcome::Pending))
+                        .await
+                        .ok()
+                        .map(|guard| guard.clone());
+                    let waited = ready.unwrap_or_else(|| rx.borrow().clone());
+                    if !same_flight {
+                        continue;
+                    }
+                    match waited {
+                        FlightOutcome::Ready(cached) => {
+                            let now_instant = Instant::now();
+                            let mut state = self.0.state.lock().map_err(|_| Error::Store)?;
+                            if state.epoch == expected_epoch
+                                && state.revoked.as_deref() != Some(binding.device_id.as_str())
+                                && cached.unexpired(&binding, state.epoch, now, now_instant)
+                                && min_expires_at.is_none_or(|min| cached.expires_at > min)
+                            {
+                                state.metrics.shared_results =
+                                    state.metrics.shared_results.saturating_add(1);
+                                return Ok((*cached).into_access(true));
+                            }
+                            continue;
+                        }
+                        FlightOutcome::Failed(error) => return Err(error),
+                        FlightOutcome::Cancelled | FlightOutcome::Pending => continue,
+                    }
+                }
+                Action::Lead {
+                    flight_id,
+                    flight_epoch,
+                    binding,
+                    outcome,
+                } => {
+                    let mut guard = FlightGuard {
+                        inner: self.0.clone(),
+                        id: flight_id,
+                        outcome,
+                        settled: false,
+                    };
+                    let _writer = self.0.writer.lock().await;
+                    let rotation = Rotation(Arc::new(Authentication {
+                        live: Mutex::new(true),
+                        deadline: Instant::now() + DEADLINE,
+                    }));
+                    let mut identity = match self.read().await {
+                        Ok(Some(identity)) => identity,
+                        Ok(None) => {
+                            let mut state = self.0.state.lock().map_err(|_| Error::Store)?;
+                            state.cached = None;
+                            state.epoch = state.epoch.wrapping_add(1);
+                            guard.settle(&mut state, FlightOutcome::Failed(Error::NotEnrolled));
+                            return Err(Error::NotEnrolled);
+                        }
+                        Err(error) => {
+                            let mut state = self.0.state.lock().map_err(|_| Error::Store)?;
+                            state.cached = None;
+                            state.epoch = state.epoch.wrapping_add(1);
+                            guard.settle(&mut state, FlightOutcome::Failed(error));
+                            return Err(error);
+                        }
+                    };
+                    let current_binding = Binding::from_identity(&identity);
+                    let binding_changed = {
+                        let mut state = self.0.state.lock().map_err(|_| Error::Store)?;
+                        if current_binding != binding || state.epoch != flight_epoch {
+                            guard.settle(&mut state, FlightOutcome::Cancelled);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if binding_changed {
+                        continue;
+                    }
+
+                    let rotated = match crate::exec::timeout_at(
+                        rotation.0.deadline,
+                        self.rotate(&identity, now, &rotation.0),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => Err(RotateError::Unavailable),
+                    };
+
+                    let tokens = match rotated {
+                        Ok(tokens) => tokens,
+                        Err(RotateError::Revoked) => {
+                            tracing::warn!("remote relay no longer authorizes this device");
+                            let mut state = self.0.state.lock().map_err(|_| Error::Store)?;
+                            state.cached = None;
+                            state.epoch = state.epoch.wrapping_add(1);
+                            state.revoked = Some(identity.device_id.clone());
+                            state.metrics.rejected_outcomes =
+                                state.metrics.rejected_outcomes.saturating_add(1);
+                            guard.settle(&mut state, FlightOutcome::Failed(Error::Revoked));
+                            return Err(Error::Revoked);
+                        }
+                        Err(RotateError::RateLimited(retry_after)) => {
+                            let mut state = self.0.state.lock().map_err(|_| Error::Store)?;
+                            state.failure_streak = state.failure_streak.saturating_add(1).min(10);
+                            state.metrics.rate_limited_errors =
+                                state.metrics.rate_limited_errors.saturating_add(1);
+                            state.metrics.retries = state.metrics.retries.saturating_add(1);
+                            let delay =
+                                rate_limit_delay(&self.0.policy, state.failure_streak, retry_after);
+                            state.cooldown = Some(ActiveCooldown {
+                                binding,
+                                until: Instant::now() + delay,
+                                rate_limited: true,
+                            });
+                            tracing::warn!(
+                                operation = "remote_access_rate_limited",
+                                streak = state.failure_streak,
+                                cooldown_ms = delay.as_millis() as u64,
+                                "remote device credential renewal rate limited"
+                            );
+                            guard.settle(&mut state, FlightOutcome::Failed(Error::Relay));
+                            return Err(Error::Relay);
+                        }
+                        Err(RotateError::Unavailable) => {
+                            let mut state = self.0.state.lock().map_err(|_| Error::Store)?;
+                            state.failure_streak = state.failure_streak.saturating_add(1).min(10);
+                            state.metrics.uncertain_outcomes =
+                                state.metrics.uncertain_outcomes.saturating_add(1);
+                            state.metrics.retries = state.metrics.retries.saturating_add(1);
+                            if state.failure_streak >= 2 {
+                                let delay = transient_delay(&self.0.policy, state.failure_streak);
+                                state.cooldown = Some(ActiveCooldown {
+                                    binding,
+                                    until: Instant::now() + delay,
+                                    rate_limited: false,
+                                });
+                                tracing::warn!(
+                                    operation = "remote_access_upstream_cooldown",
+                                    streak = state.failure_streak,
+                                    cooldown_ms = delay.as_millis() as u64,
+                                    "remote device credential renewal entered transient cooldown"
+                                );
+                            }
+                            guard.settle(&mut state, FlightOutcome::Failed(Error::Relay));
+                            return Err(Error::Relay);
+                        }
+                        Err(RotateError::Store) => {
+                            let mut state = self.0.state.lock().map_err(|_| Error::Store)?;
+                            state.metrics.uncertain_outcomes =
+                                state.metrics.uncertain_outcomes.saturating_add(1);
+                            guard.settle(&mut state, FlightOutcome::Failed(Error::Store));
+                            return Err(Error::Store);
+                        }
+                    };
+
+                    identity.refresh_token = Some(tokens.refresh_token);
+                    identity.refresh_expires_at = Some(tokens.refresh_expires_at);
+                    if let Err(error) = write(
+                        self.0.path.clone(),
+                        encode(&identity),
+                        false,
+                        Some(rotation.0.clone()),
+                    )
+                    .await
+                    {
+                        let mut state = self.0.state.lock().map_err(|_| Error::Store)?;
+                        state.metrics.uncertain_outcomes =
+                            state.metrics.uncertain_outcomes.saturating_add(1);
+                        guard.settle(&mut state, FlightOutcome::Failed(error));
+                        return Err(error);
+                    }
+
+                    let mut state = self.0.state.lock().map_err(|_| Error::Store)?;
+                    state.failure_streak = 0;
+                    state.cooldown = None;
+                    state.metrics.confirmed_rotations =
+                        state.metrics.confirmed_rotations.saturating_add(1);
+                    if state.epoch != flight_epoch {
+                        guard.settle(&mut state, FlightOutcome::Failed(Error::Relay));
+                        return Err(Error::Relay);
+                    }
+                    let access = Access {
+                        token: tokens.access_token.clone(),
+                        expires_at: tokens.access_expires_at,
+                        device_id: identity.device_id,
+                        relay_origin: identity.relay_origin,
+                        reused: false,
+                    };
+                    if let Some(cached) = CachedAccess::new(
+                        binding,
+                        flight_epoch,
+                        tokens.access_token,
+                        tokens.access_expires_at,
+                        now,
+                        Instant::now(),
+                    ) {
+                        state.cached = Some(cached.clone());
+                        guard.settle(&mut state, FlightOutcome::Ready(Box::new(cached)));
+                    } else {
+                        guard.settle(&mut state, FlightOutcome::Cancelled);
+                    }
+                    return Ok(access);
+                }
+            }
+        }
     }
 
     async fn register(&self, input: Enrollment, now: u64) -> Result<Summary, EnrollError> {
@@ -254,7 +817,9 @@ impl Device {
                 .ok_or(EnrollError::RelayUnavailable)?
                 .to_owned(),
             Posted::Unauthorized(_) | Posted::Rejected => return Err(EnrollError::RelayRejected),
-            Posted::Unavailable => return Err(EnrollError::RelayUnavailable),
+            Posted::RateLimited(_) | Posted::Unavailable => {
+                return Err(EnrollError::RelayUnavailable);
+            }
         };
         let identity = Identity {
             device_id,
@@ -266,7 +831,6 @@ impl Device {
             refresh_expires_at: None,
             enrolled_at: now,
         };
-        let summary = self.summarize(&identity, now);
         write(
             self.0.path.clone(),
             encode(&identity),
@@ -274,8 +838,15 @@ impl Device {
             None,
         )
         .await
-        .map_err(|_| EnrollError::Partial(summary.clone()))?;
-        Ok(summary)
+        .map_err(|_| EnrollError::Partial(self.summarize(&identity, now)))?;
+        if let Ok(mut state) = self.0.state.lock() {
+            state.cached = None;
+            state.revoked = None;
+            state.cooldown = None;
+            state.failure_streak = 0;
+            state.epoch = state.epoch.wrapping_add(1);
+        }
+        Ok(self.summarize(&identity, now))
     }
 
     async fn rotate(
@@ -283,7 +854,7 @@ impl Device {
         identity: &Identity,
         now: u64,
         authentication: &Authentication,
-    ) -> Result<Tokens, Error> {
+    ) -> Result<Tokens, RotateError> {
         if let (Some(refresh_token), Some(expires_at)) =
             (&identity.refresh_token, identity.refresh_expires_at)
             && expires_at > now
@@ -309,9 +880,10 @@ impl Device {
             )
             .await,
         )?;
-        let challenge_id = text(&challenge, "challengeID").ok_or(Error::Relay)?;
-        let nonce = text(&challenge, "nonce").ok_or(Error::Relay)?;
-        let signature = sign(&identity.private_key, challenge_id, nonce).ok_or(Error::Store)?;
+        let challenge_id = text(&challenge, "challengeID").ok_or(RotateError::Unavailable)?;
+        let nonce = text(&challenge, "nonce").ok_or(RotateError::Unavailable)?;
+        let signature =
+            sign(&identity.private_key, challenge_id, nonce).ok_or(RotateError::Store)?;
         let posted = self
             .post(
                 &identity.relay_origin,
@@ -357,13 +929,46 @@ impl Device {
         if !authentication.is_none_or(Authentication::current) {
             return Posted::Unavailable;
         }
-        match response.status().as_u16() {
+        let status = response.status().as_u16();
+        let retry_after = parse_retry_after(&response);
+        match status {
             200..=299 => {}
             status @ (401 | 403 | 410) => {
                 tracing::debug!(status, operation, "remote device authorization rejected");
                 return Posted::Unauthorized(status);
             }
-            408 | 429 | 500..=599 => return Posted::Unavailable,
+            429 => {
+                tracing::warn!(
+                    status,
+                    operation,
+                    retry_after_ms = retry_after.map(|d| d.as_millis() as u64),
+                    "remote device request rate limited"
+                );
+                return Posted::RateLimited(retry_after);
+            }
+            503 => {
+                let mut bytes = Vec::new();
+                while let Some(Ok(chunk)) = response.next().await {
+                    if bytes.len() + chunk.len() > LIMIT {
+                        break;
+                    }
+                    bytes.extend(chunk);
+                    if !authentication.is_none_or(Authentication::current) {
+                        return Posted::Unavailable;
+                    }
+                }
+                if is_quota_or_rate_limit_body(&bytes) {
+                    tracing::warn!(
+                        status,
+                        operation,
+                        retry_after_ms = retry_after.map(|d| d.as_millis() as u64),
+                        "remote device request blocked by upstream quota"
+                    );
+                    return Posted::RateLimited(retry_after);
+                }
+                return Posted::Unavailable;
+            }
+            408 | 500..=599 => return Posted::Unavailable,
             _ => return Posted::Rejected,
         }
         let mut bytes = Vec::new();
@@ -396,9 +1001,9 @@ impl Device {
     fn summarize(&self, identity: &Identity, now: u64) -> Summary {
         let revoked = self
             .0
-            .revoked
+            .state
             .lock()
-            .is_ok_and(|revoked| revoked.as_deref() == Some(identity.device_id.as_str()));
+            .is_ok_and(|state| state.revoked.as_deref() == Some(identity.device_id.as_str()));
         let expires_at = identity
             .refresh_token
             .as_ref()
@@ -460,21 +1065,106 @@ fn enroll_reason(error: &EnrollError) -> &'static str {
     }
 }
 
-fn accepted(posted: Posted) -> Result<Value, Error> {
+fn accepted(posted: Posted) -> Result<Value, RotateError> {
     match posted {
         Posted::Accepted(value) => Ok(value),
-        Posted::Unauthorized(_) => Err(Error::Revoked),
-        Posted::Rejected | Posted::Unavailable => Err(Error::Relay),
+        Posted::Unauthorized(_) => Err(RotateError::Revoked),
+        Posted::RateLimited(retry_after) => Err(RotateError::RateLimited(retry_after)),
+        Posted::Rejected | Posted::Unavailable => Err(RotateError::Unavailable),
     }
 }
 
-fn tokens(value: Value) -> Result<Tokens, Error> {
+fn tokens(value: Value) -> Result<Tokens, RotateError> {
     Ok(Tokens {
-        access_token: text(&value, "accessToken").ok_or(Error::Relay)?.to_owned(),
-        access_expires_at: safe(value.get("accessExpiresAt")).ok_or(Error::Relay)?,
-        refresh_token: text(&value, "refreshToken").ok_or(Error::Relay)?.to_owned(),
-        refresh_expires_at: safe(value.get("refreshExpiresAt")).ok_or(Error::Relay)?,
+        access_token: text(&value, "accessToken")
+            .ok_or(RotateError::Unavailable)?
+            .to_owned(),
+        access_expires_at: safe(value.get("accessExpiresAt")).ok_or(RotateError::Unavailable)?,
+        refresh_token: text(&value, "refreshToken")
+            .ok_or(RotateError::Unavailable)?
+            .to_owned(),
+        refresh_expires_at: safe(value.get("refreshExpiresAt")).ok_or(RotateError::Unavailable)?,
     })
+}
+
+const MAX_RETRY_AFTER_SECS: u64 = 86_400;
+
+fn parse_retry_after(response: &cyper::Response) -> Option<Duration> {
+    let raw = response.headers().get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(seconds) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(seconds.min(MAX_RETRY_AFTER_SECS)));
+    }
+    let until = chrono::DateTime::parse_from_rfc2822(raw)
+        .ok()?
+        .timestamp_millis();
+    let now = chrono::Utc::now().timestamp_millis();
+    let delta = until.saturating_sub(now).max(0) as u64;
+    Some(Duration::from_millis(
+        delta.min(MAX_RETRY_AFTER_SECS * 1_000),
+    ))
+}
+
+fn is_quota_or_rate_limit_body(bytes: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    let code = value
+        .get("error")
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_str)
+        .or_else(|| value.get("code").and_then(Value::as_str));
+    matches!(
+        code,
+        Some("quota_exceeded" | "d1_quota_exceeded" | "rate_limited" | "daily_quota_exceeded")
+    )
+}
+
+fn rate_limit_delay(
+    policy: &CooldownPolicy,
+    streak: u32,
+    retry_after: Option<Duration>,
+) -> Duration {
+    if let Some(after) = retry_after
+        && !after.is_zero()
+    {
+        let bounded = after.min(Duration::from_secs(MAX_RETRY_AFTER_SECS));
+        let extra = (bounded / 10).min(Duration::from_secs(5));
+        let jitter = if extra.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            let max_ms = extra.as_millis() as u64;
+            let min_ms = (max_ms / 5).max(1);
+            let span = max_ms.saturating_sub(min_ms);
+            let hash = RandomState::new().build_hasher().finish();
+            Duration::from_millis(min_ms + (hash % (span.saturating_add(1))))
+        };
+        return bounded.saturating_add(jitter);
+    }
+    let exp = streak.saturating_sub(1).min(5);
+    let base = policy
+        .rate_limit_base
+        .saturating_mul(2u32.saturating_pow(exp));
+    jittered_duration(base, policy.rate_limit_max)
+}
+
+fn transient_delay(policy: &CooldownPolicy, streak: u32) -> Duration {
+    let exp = streak.saturating_sub(2).min(5);
+    let base = policy
+        .transient_base
+        .saturating_mul(2u32.saturating_pow(exp));
+    jittered_duration(base, policy.transient_max)
+}
+
+fn jittered_duration(base: Duration, max: Duration) -> Duration {
+    let clamped = base.min(max);
+    let millis = clamped.as_millis() as u64;
+    if millis <= 1 {
+        return clamped;
+    }
+    let quarter = (millis / 4).max(1);
+    let hash = RandomState::new().build_hasher().finish();
+    let offset = hash % (quarter + 1);
+    Duration::from_millis(millis.saturating_sub(quarter).saturating_add(offset)).min(max)
 }
 
 fn text<'a>(value: &'a Value, field: &str) -> Option<&'a str> {

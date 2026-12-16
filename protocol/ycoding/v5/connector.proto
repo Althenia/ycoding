@@ -27,6 +27,8 @@ message session_artifact_read_Request_params {
   optional LosslessString resource = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
   required uint64 offset = 4 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
   required uint32 length = 5 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "1048576" }];
+  optional LosslessString artifactID = 6 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 512 }];
+  optional LosslessString expectedRevision = 7 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
 }
 
 message session_artifact_read_Request {
@@ -36,6 +38,72 @@ message session_artifact_read_Request {
 message session_artifact_read_Result {
   required bytes data = 1 [(ycoding.v5.constraints) = { count_max: 1048576 }];
   required uint64 size = 2 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional LosslessString revision = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  optional LosslessString mime = 4 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+}
+
+message session_artifact_resolve_Request_params {
+  required LosslessString sessionID = 1;
+  optional LosslessString path = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+  optional LosslessString artifactID = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 512 }];
+  optional LosslessString subpath = 4 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+}
+
+message session_artifact_resolve_Request {
+  required session_artifact_resolve_Request_params params = 1;
+}
+
+message session_artifact_resolve_Result {
+  required LosslessString artifactID = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 512 }];
+  required LosslessString ownerSessionID = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional LosslessString runID = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  required LosslessString displayName = 4 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 512 }];
+  required LosslessString resolvedPath = 5 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+  required LosslessString kind = 6 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
+  required LosslessString mime = 7 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  required uint64 size = 8 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required uint64 modifiedMs = 9 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required LosslessString revision = 10 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  required LosslessString status = 11 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
+  optional LosslessString reportEntry = 12 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+  optional uint32 entryCount = 13 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "1000000" }];
+  repeated LosslessString actions = 14 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 64 count_max: 16 }];
+}
+
+message session_artifact_list_Request_params {
+  required LosslessString sessionID = 1;
+  optional LosslessString artifactID = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 512 }];
+  optional LosslessString path = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+  optional LosslessString subpath = 4 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+  optional LosslessString filter = 5 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  optional LosslessString kind = 6 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
+  optional LosslessString cursor = 7 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 512 }];
+  optional uint32 limit = 8 [(ycoding.v5.constraints) = { integer_min: "1" integer_max: "200" }];
+}
+
+message session_artifact_list_Request {
+  required session_artifact_list_Request_params params = 1;
+}
+
+message Connector_ArtifactEntry {
+  required LosslessString path = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+  required LosslessString name = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 512 }];
+  required LosslessString kind = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
+  required LosslessString mime = 4 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  required uint64 size = 5 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required uint64 modifiedMs = 6 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required LosslessString revision = 7 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  optional bool thumbnail = 8;
+}
+
+message session_artifact_list_Result {
+  required LosslessString artifactID = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 512 }];
+  required LosslessString revision = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  required LosslessString subpath = 3 [(ycoding.v5.constraints) = { utf16_max: 4096 }];
+  required uint32 totalCount = 4 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "1000000" }];
+  repeated Connector_ArtifactEntry items = 5 [(ycoding.v5.constraints) = { count_max: 200 }];
+  optional LosslessString nextCursor = 6 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 512 }];
+  optional LosslessString reportEntry = 7 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
 }
 
 message session_file_open_Request_params {
@@ -889,6 +957,38 @@ message Connector_McpResponse {
 
 
 service connector {
+  rpc session_artifact_list(session_artifact_list_Request) returns (session_artifact_list_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 5060
+      diagnostic_name: "session.artifact.list"
+      error_types: "ycoding.v5.Connector_Error"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: SESSION
+      mutation: READ
+      settlement: COMPLETED
+      paging: CURSOR
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc session_artifact_resolve(session_artifact_resolve_Request) returns (session_artifact_resolve_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 5059
+      diagnostic_name: "session.artifact.resolve"
+      error_types: "ycoding.v5.Connector_Error"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: SESSION
+      mutation: READ
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
   rpc session_artifact_read(session_artifact_read_Request) returns (session_artifact_read_Result) {
     option (ycoding.v5.operation) = {
       operation_id: 5056

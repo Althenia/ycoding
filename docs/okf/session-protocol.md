@@ -52,7 +52,7 @@ A YCoding client sends `session.prompt` with text, attachments and a delivery of
 
 The connector’s status control and `session.status` use the same bounded root sets from one published Session index revision. Live request kinds and open reviews determine attention without loading Locations or enumerating idle Sessions.[^arch-doc]
 
-`session.artifact.read` reads bounded byte ranges under a YCoding Session’s recorded directory without following symlinks. Static companion reads stay inside the non-root parent of a regular HTML entry; the runtime reads bytes without executing them.[^artifact-ranges]
+`session.artifact.resolve` and `session.artifact.list` locate files and page directories on the producing runtime. `session.artifact.read` returns revision-bound ranges up to 1 MiB. Task evidence requires recorded ownership and a scoped grant; paths in messages grant nothing. Unix traversal refuses symlinks.[^artifact-ranges]
 
 `session.subagent.list` reports the active count for all direct children of the requested parent, not just the current page. Web and Desktop report running shells separately, qualifying incomplete owner coverage or a truncated list without treating missing data as zero.[^spec-session]
 

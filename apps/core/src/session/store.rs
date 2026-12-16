@@ -18,7 +18,7 @@ pub(crate) mod projection;
 #[derive(Clone)]
 pub struct Service {
     pub(crate) client: Client,
-    index: Arc<SessionIndex>,
+    pub(super) index: Arc<SessionIndex>,
     pub(super) pipeline: Arc<ReadPipeline>,
 }
 

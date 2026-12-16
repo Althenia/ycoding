@@ -16,6 +16,15 @@ fn main() -> Result<(), String> {
     {
         return Err("--allow-foreground is restricted to native sheets, scroll measurement and Review screen capture".into());
     }
+    if scene == "--media-journey" {
+        let path = args
+            .next()
+            .ok_or("expected synthetic 24-second MP4 fixture")?;
+        if args.next().is_some() {
+            return Err("unexpected argument".into());
+        }
+        return ycoding_desktop::gpui_host::visual_fixture::media_journey(path.into());
+    }
     if scene == "--goal-journey" {
         let port = args
             .next()

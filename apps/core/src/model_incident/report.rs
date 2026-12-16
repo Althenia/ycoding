@@ -111,10 +111,18 @@ pub(super) struct Index {
     agents: Groups,
 }
 
+static INDEXES: projection::Registry<Index> = projection::Registry::new();
+
 impl Index {
     pub(super) fn attach(client: &Client) -> Arc<Projection<Self>> {
-        static INDEXES: projection::Registry<Index> = projection::Registry::new();
         INDEXES.attach(client)
+    }
+
+    pub(super) fn recover_durable_if_needed(client: &Client) -> Result<bool, Error> {
+        let Some(projection) = INDEXES.attached(client) else {
+            return Ok(false);
+        };
+        projection.recover_durable_if_needed()
     }
 
     fn groups(&self, by_agent: bool) -> &Groups {

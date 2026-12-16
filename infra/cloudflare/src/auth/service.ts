@@ -122,29 +122,28 @@ export function createAuthService(store: AuthStore, options: { readonly now?: ()
     return { ok: true, value: device }
   }
 
-  const issueCredentials = async (deviceID: string): Promise<Outcome<DeviceTokenResponse>> => {
-    const device = await requireActiveDevice(deviceID)
-    if (!device.ok) return device
+  const issuePair = async (deviceID: string, currentID?: string): Promise<Outcome<DeviceTokenResponse>> => {
     const issuedAt = now()
     const accessToken = randomToken(32)
     const refreshToken = randomToken(32)
     const accessExpiresAt = issuedAt + accessCredentialTtlMs
     const refreshExpiresAt = issuedAt + refreshCredentialTtlMs
-    await store.insertCredential({
-      id: await sha256Hex(accessToken),
+    const issued = await store.issueCredentials({
       deviceID,
-      kind: "access",
-      createdAt: issuedAt,
-      expiresAt: accessExpiresAt,
-    })
-    await store.insertCredential({
-      id: await sha256Hex(refreshToken),
-      deviceID,
-      kind: "refresh",
-      createdAt: issuedAt,
-      expiresAt: refreshExpiresAt,
-    })
+      issuedAt,
+      accessID: await sha256Hex(accessToken),
+      accessExpiresAt,
+      refreshID: await sha256Hex(refreshToken),
+      refreshExpiresAt,
+    }, currentID)
+    if (!issued) return { ok: false, reason: currentID ? "revoked_credential" : "unknown_device" }
     return { ok: true, value: { accessToken, accessExpiresAt, refreshToken, refreshExpiresAt } }
+  }
+
+  const issueCredentials = async (deviceID: string): Promise<Outcome<DeviceTokenResponse>> => {
+    const device = await requireActiveDevice(deviceID)
+    if (!device.ok) return device
+    return issuePair(deviceID)
   }
 
   return {
@@ -338,33 +337,7 @@ export function createAuthService(store: AuthStore, options: { readonly now?: ()
       const validated = validateCredentialRow(row, "refresh")
       if (!validated.ok) return validated
 
-      const issuedAt = now()
-      const accessToken = randomToken(32)
-      const refreshToken = randomToken(32)
-      const accessExpiresAt = issuedAt + accessCredentialTtlMs
-      const refreshExpiresAt = issuedAt + refreshCredentialTtlMs
-      // Issue the replacement access credential before consuming the refresh
-      // credential so a failed rotation never strands the device.
-      await store.insertCredential({
-        id: await sha256Hex(accessToken),
-        deviceID: input.deviceID,
-        kind: "access",
-        createdAt: issuedAt,
-        expiresAt: accessExpiresAt,
-      })
-      const rotated = await store.rotateCredential(
-        row.id,
-        {
-          id: await sha256Hex(refreshToken),
-          deviceID: input.deviceID,
-          kind: "refresh",
-          createdAt: issuedAt,
-          expiresAt: refreshExpiresAt,
-        },
-        issuedAt,
-      )
-      if (!rotated) return { ok: false, reason: "revoked_credential" }
-      return { ok: true, value: { accessToken, accessExpiresAt, refreshToken, refreshExpiresAt } }
+      return issuePair(input.deviceID, row.id)
     },
 
     async setDeviceAlias(input: { readonly deviceID: string; readonly userID: string; readonly alias: string | null }): Promise<Outcome<{ readonly deviceID: string; readonly alias: string | null }>> {

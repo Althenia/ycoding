@@ -288,6 +288,7 @@ struct Desktop {
     completion_keys: Rc<RefCell<CompletionKeys>>,
     update_relaunch: ui::UpdateRelaunch,
     draft: DraftEditor,
+    media_player: Option<appkit::media::Player>,
     thumbnails: Vec<atelier_image::Thumbnail>,
     drafts: DraftSlots,
     dot_question_choices: HashMap<(String, String), Vec<String>>,
@@ -667,6 +668,7 @@ impl Desktop {
             inputs: HashMap::new(),
             update_relaunch: ui::UpdateRelaunch::default(),
             draft: DraftEditor::default(),
+            media_player: None,
             thumbnails: Vec::new(),
             drafts,
             dot_question_choices: HashMap::new(),
@@ -1091,6 +1093,13 @@ impl Desktop {
             .flatten();
         let outbox_grew = snapshot.chat.outbox.len() > self.state.chat.outbox.len();
         self.sync_meeting(&snapshot, window, cx);
+        if self
+            .media_player
+            .as_ref()
+            .is_some_and(|player| !player.source.current(&snapshot))
+        {
+            self.media_player = None;
+        }
         self.state = snapshot;
         self.sync_voice_scope(window, cx);
         if outbox_grew {
@@ -2046,6 +2055,21 @@ impl Desktop {
                         }
                     },
                 );
+            }
+            Action::Intent(Intent::Artifact(crate::artifact::Command::Play(source))) => {
+                self.media_player = appkit::media::Player::open(source, self.application.clone());
+                if self.media_player.is_none() {
+                    self.notice = Some(
+                        "Playback unavailable. Reopen the preview or save the original.".into(),
+                    );
+                }
+            }
+            Action::Intent(Intent::Artifact(crate::artifact::Command::PromptSaveOriginal {
+                revision,
+                session_id,
+                target,
+            })) => {
+                self.save_artifact(revision, session_id, target, window, cx);
             }
             Action::Intent(intent) => {
                 if matches!(&intent, Intent::InstallDesktopUpdate(_)) {
@@ -3206,6 +3230,80 @@ impl Desktop {
                                 digest,
                                 path: path.into(),
                             });
+                        } else {
+                            root.notice =
+                                Some("Choose a file path that can be saved as UTF-8.".into());
+                        }
+                    }
+                    root.update_inputs();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save_artifact(
+        &mut self,
+        revision: u64,
+        session_id: String,
+        target: crate::artifact::SaveTarget,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
+        if self.dialog
+            || self.state.connection.revision() != Some(revision)
+            || self
+                .state
+                .chat
+                .session
+                .as_ref()
+                .is_none_or(|row| row.id != session_id)
+            || self.state.chat.artifact.as_ref().is_none_or(|artifact| {
+                artifact.revision != revision
+                    || artifact.session_id != session_id
+                    || artifact.active_save_target().as_ref() != Some(&target)
+            })
+        {
+            return;
+        }
+        let suggested = crate::artifact::sanitize_save_filename(&target.name);
+        let opener = window.focused(cx);
+        let directory = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        let response = cx.prompt_for_new_path(&directory, Some(&suggested));
+        self.dialog = true;
+        cx.spawn_in(window, async move |root, cx| {
+            let response = response.await;
+            let _ = root.update_in(cx, |root, window, cx| {
+                if let Some(root) = &mut root.0 {
+                    root.dialog = false;
+                    root.refresh(window, cx);
+                    if let Some(opener) = opener {
+                        window.focus(&opener, cx);
+                    }
+                    if let Ok(Ok(Some(path))) = response
+                        && root.state.connection.revision() == Some(revision)
+                        && root
+                            .state
+                            .chat
+                            .session
+                            .as_ref()
+                            .is_some_and(|row| row.id == session_id)
+                        && root.state.chat.artifact.as_ref().is_some_and(|artifact| {
+                            artifact.revision == revision
+                                && artifact.session_id == session_id
+                                && artifact.resolved.as_ref().is_some_and(|resolved| {
+                                    resolved.artifact_id == target.artifact_id
+                                })
+                        })
+                    {
+                        if let Some(path) = path.to_str() {
+                            root.write(Intent::Artifact(crate::artifact::Command::SaveOriginal {
+                                revision,
+                                session_id,
+                                target,
+                                destination: path.into(),
+                            }));
                         } else {
                             root.notice =
                                 Some("Choose a file path that can be saved as UTF-8.".into());

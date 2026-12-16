@@ -1344,6 +1344,7 @@ async fn coordination_master_family_removal_preserves_unrelated_group_and_histor
     let before = events(&doomed_id);
     let request = v5::SessionRemoveRequest {
         params: v5::SessionRemoveRequestParams {
+            command_id: None,
             session_id: text("ses_coord_remove_master"),
         },
     };

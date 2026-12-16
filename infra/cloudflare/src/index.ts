@@ -39,7 +39,7 @@ export default {
       allowedEmails: parseAllowedEmails(env),
       adminKey: env.ADMIN_API_KEY,
       invite: createInviteService(createD1InviteStore(env.DB)),
-      cleanupEveryMs: boundedCleanupInterval(env.CLEANUP_INTERVAL_MS),
+      ...(env.CLEANUP_INTERVAL_MS === undefined ? {} : { cleanupEveryMs: boundedCleanupInterval(env.CLEANUP_INTERVAL_MS) }),
       // Bind to a local: workerd rejects calling the global fetch as a member reference.
       fetch: (input, init) => globalThis.fetch(input, init),
       push: { store: createD1PushStore(env.DB), publicKey: env.VAPID_PUBLIC_KEY,

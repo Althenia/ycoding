@@ -41,6 +41,7 @@ pub struct Credential {
     pub(crate) expires_at: i64,
     origin: String,
     device: String,
+    reused: bool,
 }
 
 impl Credential {
@@ -50,7 +51,17 @@ impl Credential {
             expires_at,
             origin,
             device,
+            reused: false,
         }
+    }
+
+    pub(crate) fn with_reused(mut self, reused: bool) -> Self {
+        self.reused = reused;
+        self
+    }
+
+    pub(crate) fn is_reused(&self) -> bool {
+        self.reused
     }
 
     pub(crate) fn authenticate(&self, enrolled: &Enrolled, now: i64) -> Result<Peer, Error> {
@@ -74,6 +85,20 @@ impl Credential {
 pub trait Credentials: Send + Sync {
     fn enrolled(&self) -> Boxed<Result<Enrolled, Error>>;
     fn access(&self) -> Boxed<Result<Credential, Error>>;
+
+    fn renew(&self) -> Boxed<Result<Credential, Error>> {
+        self.access()
+    }
+
+    fn renew_after(&self, _current_expires_at: i64) -> Boxed<Result<Credential, Error>> {
+        self.renew()
+    }
+
+    fn invalidate(&self) {}
+
+    fn cooldown(&self) -> Option<remote::Cooldown> {
+        None
+    }
 }
 
 impl Credentials for Device {
@@ -92,13 +117,62 @@ impl Credentials for Device {
                 .access(ids::now_millis().max(0) as u64)
                 .await
                 .map_err(failure)?;
+            let reused = access.is_reused();
             Ok(Credential::new(
                 access.token,
                 i64::try_from(access.expires_at).map_err(|_| Error::Unauthorized)?,
                 access.relay_origin,
                 access.device_id,
-            ))
+            )
+            .with_reused(reused))
         })
+    }
+
+    fn renew(&self) -> Boxed<Result<Credential, Error>> {
+        let device = self.clone();
+        Box::pin(async move {
+            let access = device
+                .renew(ids::now_millis().max(0) as u64)
+                .await
+                .map_err(failure)?;
+            let reused = access.is_reused();
+            Ok(Credential::new(
+                access.token,
+                i64::try_from(access.expires_at).map_err(|_| Error::Unauthorized)?,
+                access.relay_origin,
+                access.device_id,
+            )
+            .with_reused(reused))
+        })
+    }
+
+    fn renew_after(&self, current_expires_at: i64) -> Boxed<Result<Credential, Error>> {
+        let device = self.clone();
+        Box::pin(async move {
+            let access = device
+                .renew_after(
+                    ids::now_millis().max(0) as u64,
+                    current_expires_at.max(0) as u64,
+                )
+                .await
+                .map_err(failure)?;
+            let reused = access.is_reused();
+            Ok(Credential::new(
+                access.token,
+                i64::try_from(access.expires_at).map_err(|_| Error::Unauthorized)?,
+                access.relay_origin,
+                access.device_id,
+            )
+            .with_reused(reused))
+        })
+    }
+
+    fn invalidate(&self) {
+        Device::invalidate(self);
+    }
+
+    fn cooldown(&self) -> Option<remote::Cooldown> {
+        Device::cooldown(self)
     }
 }
 

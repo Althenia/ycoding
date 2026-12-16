@@ -1,8 +1,9 @@
-use super::{execution::interrupted, key, removal, store::Service};
+use super::{execution::interrupted, index::SessionIndex, key, removal, store::Service};
 use crate::resources::config::Configuration;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound,
+    sync::Arc,
 };
 use ycoding_schema::{JsonValue, LosslessString, session};
 use ycoding_store::{
@@ -108,26 +109,49 @@ impl Service {
         let cutoff = now.saturating_sub(days.saturating_mul(DAY));
         let mut sweep = Sweep::default();
         let mut instructions = BTreeSet::new();
-        let client = self.client.clone();
-        let (roots, children, mut forks) =
-            crate::exec::spawn_blocking(move || sweep_candidates(&client, cutoff))
-                .await
-                .map_err(|_| Error::WriterPanicked)??;
-        for root in roots {
-            if has_external_fork(root.as_lossless(), &children, &forks) {
-                continue;
-            }
-            match self.remove_idle(&root, now, cutoff, active.clone()).await {
-                Ok(removal) => {
-                    for member in &removal.members {
-                        for targets in forks.values_mut() {
-                            targets.remove(member.as_lossless());
-                        }
+        if let Ok(initial) = self.index.snapshot() {
+            let roots = initial
+                .idle_roots_before(cutoff)
+                .into_iter()
+                .map(|id| session::Id::new(id).map_err(|error| Error::Record(Box::new(error))))
+                .collect::<Result<Vec<_>, _>>()?;
+            for root in roots {
+                if let Ok(snap) = self.index.snapshot() {
+                    let family = snap.family_members(root.as_lossless());
+                    if !family.is_empty() && snap.has_external_fork(&family) {
+                        continue;
                     }
-                    sweep.deleted += removal.members.len();
-                    instructions.extend(removal.instructions);
                 }
-                Err(error) => sweep.failures.push((root, error)),
+                match self.remove_idle(&root, now, cutoff, active.clone()).await {
+                    Ok(removal) => {
+                        sweep.deleted += removal.members.len();
+                        instructions.extend(removal.instructions);
+                    }
+                    Err(error) => sweep.failures.push((root, error)),
+                }
+            }
+        } else {
+            let client = self.client.clone();
+            let (roots, children, mut forks) =
+                crate::exec::spawn_blocking(move || sweep_candidates(&client, cutoff))
+                    .await
+                    .map_err(|_| Error::WriterPanicked)??;
+            for root in roots {
+                if has_external_fork(root.as_lossless(), &children, &forks) {
+                    continue;
+                }
+                match self.remove_idle(&root, now, cutoff, active.clone()).await {
+                    Ok(removal) => {
+                        for member in &removal.members {
+                            for targets in forks.values_mut() {
+                                targets.remove(member.as_lossless());
+                            }
+                        }
+                        sweep.deleted += removal.members.len();
+                        instructions.extend(removal.instructions);
+                    }
+                    Err(error) => sweep.failures.push((root, error)),
+                }
             }
         }
         if sweep.deleted > 0 {
@@ -137,6 +161,13 @@ impl Service {
     }
 
     pub fn idle_roots(&self, cutoff: i64) -> Result<Vec<session::Id>, Error> {
+        if let Ok(snapshot) = self.index.snapshot() {
+            return snapshot
+                .idle_roots_before(cutoff)
+                .into_iter()
+                .map(|id| session::Id::new(id).map_err(|error| Error::Record(Box::new(error))))
+                .collect();
+        }
         let snapshot = self.client.snapshot()?;
         let mut roots = Vec::new();
         let mut after: Option<Vec<u8>> = None;
@@ -176,15 +207,23 @@ impl Service {
         let root = root.as_lossless().clone();
         let candidate = root.clone();
         let client = self.client.clone();
+        let precheck_index = Arc::clone(&self.index);
+        let write_index = Arc::clone(&self.index);
         let tables = client.catalog().tables();
         let has_coordination = coordination::TABLES
             .iter()
             .all(|table| tables.contains(table));
         let (eligible, active) = crate::exec::spawn_blocking(move || {
             let mut snapshot = client.snapshot()?;
-            let eligible =
-                eligible_family(&mut snapshot, &candidate, cutoff, &active, has_coordination)?
-                    .is_some();
+            let eligible = eligible_family(
+                &mut snapshot,
+                Some(&precheck_index),
+                &candidate,
+                cutoff,
+                &active,
+                has_coordination,
+            )?
+            .is_some();
             Ok::<_, Error>((eligible, active))
         })
         .await
@@ -195,7 +234,14 @@ impl Service {
         let (family, instructions) = self
             .client
             .submit_background(move |tx| {
-                let Some(family) = eligible_family(tx, &root, cutoff, &active, has_coordination)?
+                let Some(family) = eligible_family(
+                    tx,
+                    Some(&write_index),
+                    &root,
+                    cutoff,
+                    &active,
+                    has_coordination,
+                )?
                 else {
                     return Ok((Vec::new(), BTreeSet::new()));
                 };
@@ -367,6 +413,7 @@ fn sweep_candidates(client: &Client, cutoff: i64) -> Result<SweepCandidates, Err
 
 fn eligible_family<R: ReadStore + ?Sized>(
     store: &mut R,
+    index: Option<&SessionIndex>,
     root: &LosslessString,
     cutoff: i64,
     active: impl FnOnce() -> Vec<session::Id>,
@@ -380,7 +427,7 @@ fn eligible_family<R: ReadStore + ?Sized>(
         return Ok(None);
     }
     let family = store.family(root)?;
-    Ok((!exempt(store, &family, cutoff, &active())?).then_some(family))
+    Ok((!exempt(store, index, &family, cutoff, &active())?).then_some(family))
 }
 
 fn project_work_open<R: ReadStore + ?Sized>(store: &mut R, root: &[u8]) -> Result<bool, Error> {
@@ -409,6 +456,7 @@ fn project_work_open<R: ReadStore + ?Sized>(store: &mut R, root: &[u8]) -> Resul
 
 fn exempt<R: ReadStore + ?Sized>(
     store: &mut R,
+    index: Option<&SessionIndex>,
     family: &[LosslessString],
     cutoff: i64,
     active: &[session::Id],
@@ -438,6 +486,9 @@ fn exempt<R: ReadStore + ?Sized>(
         {
             return Ok(true);
         }
+    }
+    if let Some(snapshot) = index.and_then(|index| index.snapshot().ok()) {
+        return Ok(snapshot.has_external_fork(family));
     }
     let mut after: Option<Vec<u8>> = None;
     loop {

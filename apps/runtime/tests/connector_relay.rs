@@ -148,7 +148,25 @@ async fn real_workerd_enrollment_snapshot_events_and_release_are_driven_by_the_r
         .unwrap();
     support::insert_session("ses_real_connector", scratch.to_str().unwrap(), None).await;
     support::insert_session("ses_real_other", scratch.to_str().unwrap(), None).await;
+    let roots =
+        ycoding_core::resources::config::Roots::development(&scratch.join("fixture-home")).unwrap();
     if cfg!(unix) {
+        let task = roots.data.join("tasks/ses_real_connector");
+        let run = task.join("evidence-run4");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(task.join("artifacts.json"), r#"{"version":1,"ownerSessionID":"ses_real_connector","artifacts":[{"id":"run4","path":"evidence-run4"}]}"#).unwrap();
+        for (suffix, count) in [("mp4", 28), ("zip", 28), ("png", 256)] {
+            for index in 0..count {
+                let name = format!("{index:03}.{suffix}");
+                std::fs::write(run.join(&name), name.as_bytes()).unwrap();
+            }
+        }
+        if let Some(clip) = std::env::var_os("YCODING_TEST_EVIDENCE_CLIP") {
+            let clip = PathBuf::from(clip);
+            assert!((4_194_304..=64 * 1024 * 1024).contains(&clip.metadata().unwrap().len()));
+            std::fs::copy(clip, run.join("000.mp4")).unwrap();
+        }
+        std::fs::write(task.join("ledger.md"), b"not published").unwrap();
         let report = scratch.join("report");
         std::fs::create_dir(&report).unwrap();
         std::fs::write(
@@ -195,6 +213,7 @@ async fn real_workerd_enrollment_snapshot_events_and_release_are_driven_by_the_r
     let baseline = feed.subscribers();
     let mut services = services(LocalAuth::disabled(), true);
     services.core.as_mut().unwrap().events = feed.clone();
+    services.core.as_mut().unwrap().roots = Some(roots);
     let environment = Arc::new(Environment {
         services,
         urls: vec![],

@@ -570,21 +570,35 @@ fn fold_decoded(
                 &object.field("to").map_err(record_error)?,
                 event.created,
             )?;
+            super::draft::retire_session(tx, &event.aggregate_id)?;
             super::transcript::epoch(tx, &event.aggregate_id, event.seq)?;
         }
         Some("session.task.updated.1") => super::orchestration::apply(tx, event, &decoded.0)?,
         Some("session.deleted.2") => {
             let id = ycoding_schema::session::Id::new(event.aggregate_id.clone())
                 .map_err(record_error)?;
+            ycoding_store::resources::remove_kv(tx, &super::model_switch::intent_key(&id))?;
             tx.delete::<ycoding_store::resources::KvTable>(&key(
                 &super::question_settlement::pending_key(&id),
             ))?;
+            super::draft::retire_session(tx, &event.aggregate_id)?;
             super::recall::replay::remove(tx, &event.aggregate_id, |_| true)?;
             super::skill::remove_automatic(tx, &id)?;
             super::orchestration::delete_session(tx, &event.aggregate_id)?
         }
+        Some("session.text.ended.1") => {
+            super::message_updater::fold(tx, event, &decoded.0)?;
+            super::draft::retire_text_event(tx, &event.aggregate_id, &object)?;
+        }
+        Some("session.retry.scheduled.1" | "session.step.rerouted.1") => {
+            super::message_updater::fold(tx, event, &decoded.0)?;
+            super::draft::retire_session(tx, &event.aggregate_id)?;
+        }
         Some("session.step.started.1" | "session.step.ended.1" | "session.step.failed.1") => {
             super::message_updater::fold(tx, event, &decoded.0)?;
+            if event.type_.as_str() != Some("session.step.started.1") {
+                super::draft::retire_session(tx, &event.aggregate_id)?;
+            }
             super::orchestration::mark_attempt(
                 tx,
                 &event.aggregate_id,

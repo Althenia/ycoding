@@ -67,18 +67,20 @@ export function parseFileReference(raw: string, explicit = false): FileReference
   }
   if (trimmed.startsWith("//")) return undefined
   if (schemePattern.test(trimmed) && !windowsAbsPattern.test(trimmed)) return undefined
-  const parsed = splitPathAndPosition(trimmed)
+  const normalized = explicit || trimmed.includes("%") ? decodePath(trimmed) : trimmed
+  const parsed = splitPathAndPosition(normalized)
   const candidate = parsed.path
   if (candidate.length === 0 || /^\d+$/.test(candidate)) return undefined
   const looksAbsolute = candidate.startsWith("/") || candidate.startsWith("~/") || windowsAbsPattern.test(candidate)
+  const trailingDir = candidate.endsWith("/") && candidate.length > 1
   const looksRelativeWithSlash = (candidate.startsWith("./") || candidate.startsWith("../") || candidate.includes("/"))
     && !candidate.startsWith("//")
-    && !candidate.endsWith("/")
+    && (!trailingDir || candidate.startsWith("./") || candidate.startsWith("../") || explicit)
   const looksFilename = (parsed.line !== undefined || explicit) && fileExtensionPattern.test(candidate)
   const hasValidSegments = looksAbsolute
     ? (candidate.split(/[\\/]/).filter((segment) => segment.length > 0 && segment !== "~").length > 1 || fileExtensionPattern.test(candidate) || parsed.line !== undefined)
     : looksRelativeWithSlash
-      ? fileExtensionPattern.test(candidate) || parsed.line !== undefined || candidate.startsWith("./") || candidate.startsWith("../")
+      ? fileExtensionPattern.test(candidate) || parsed.line !== undefined || candidate.startsWith("./") || candidate.startsWith("../") || (explicit && trailingDir)
       : looksFilename
   if (!hasValidSegments) return undefined
   return {
@@ -106,10 +108,12 @@ function normalizePosix(path: string): string {
 
 export function resolveFileReference(reference: FileReference, baseDirectory?: string): ResolvedFileReference {
   const path = reference.path
+  const trailingDir = path.endsWith("/") && path.length > 1
   const isAbsolute = path.startsWith("/") || path.startsWith("~/") || windowsAbsPattern.test(path)
-  const resolvedPath = isAbsolute || !baseDirectory
+  const baseResolved = isAbsolute || !baseDirectory
     ? path
     : normalizePosix(`${baseDirectory.replace(/\/+$/, "")}/${path}`)
+  const resolvedPath = trailingDir && !baseResolved.endsWith("/") ? `${baseResolved}/` : baseResolved
   const suffix = reference.line === undefined ? "" : `:${reference.line}${reference.column === undefined ? "" : `:${reference.column}`}`
   return { ...reference, resolvedPath, display: `${resolvedPath}${suffix}` }
 }
@@ -128,7 +132,7 @@ export function matchesCapturedFile(reference: ResolvedFileReference, capturedPa
   return reference.resolvedPath === captured.resolvedPath
 }
 
-const linkTokenPattern = /\bhttps?:\/\/[^\s<>"'`]+|file:\/\/[^\s<>"'`]+|(?:(?:\.\.?\/|~\/|\/)(?:[A-Za-z0-9._@-]+\/)*[A-Za-z0-9._@-]+(?:(?::\d+(?::\d+)?)|(?:#L\d+(?:C\d+)?))?)|(?:[A-Za-z0-9._@-]+(?:\/[A-Za-z0-9._@-]+)+\.[A-Za-z][A-Za-z0-9]{0,11}(?::\d+(?::\d+)?)?)|(?:[A-Za-z0-9._@-]+\.[A-Za-z][A-Za-z0-9]{0,11}:\d+(?::\d+)?)/g
+const linkTokenPattern = /\bhttps?:\/\/[^\s<>"'`]+|file:\/\/[^\s<>"'`]+|(?:(?:\.\.?\/|~\/|\/)(?:[A-Za-z0-9._@%-]+\/)*[A-Za-z0-9._@%-]+\/?(?:(?::\d+(?::\d+)?)|(?:#L\d+(?:C\d+)?))?)|(?:[A-Za-z0-9._@%-]+(?:\/[A-Za-z0-9._@%-]+)+\.[A-Za-z][A-Za-z0-9]{0,11}(?::\d+(?::\d+)?)?)|(?:[A-Za-z0-9._@%-]+\.[A-Za-z][A-Za-z0-9]{0,11}:\d+(?::\d+)?)/g
 
 function trimTrailingPunctuation(token: string): string {
   let end = token.length

@@ -7,31 +7,85 @@ use std::{collections::BTreeSet, ops::Bound};
 use ycoding_schema::{LosslessString, ObjectEncoder, session};
 use ycoding_store::{
     Error, IndexEntry, IndexOrder, IndexQuery, Snapshot, Write,
-    session::{NewEvent, Session, SessionTable},
+    session::{EventTable, NewEvent, Session, SessionTable},
 };
 
 const PAGE: usize = 128;
 
+pub enum Removal {
+    Committed(Vec<session::Id>),
+    Replayed,
+    Missing,
+    Changed,
+}
+
+fn receipt(command: &LosslessString) -> LosslessString {
+    let input = ycoding_schema::JsonValue::String(command.clone());
+    let digest = super::prompt_cache::sha256(&super::prompt_cache::canonical_json(&input));
+    format!("evt_remove_{digest}").into()
+}
+
 impl Service {
     pub async fn remove(&self, id: &session::Id) -> Result<Vec<session::Id>, Error> {
+        match self.remove_covered(id, None, None).await? {
+            Removal::Committed(ids) => Ok(ids),
+            Removal::Missing => Ok(Vec::new()),
+            _ => Err(Error::Rejected("unexpected removal disposition")),
+        }
+    }
+
+    pub async fn remove_covered(
+        &self,
+        id: &session::Id,
+        command: Option<&LosslessString>,
+        covered: Option<BTreeSet<LosslessString>>,
+    ) -> Result<Removal, Error> {
         let id = id.as_lossless().clone();
+        let receipt = command.map(receipt);
         let created = chrono::Utc::now().timestamp_millis();
-        let family = self
+        let result = self
             .client
             .submit(move |tx| {
+                if let Some(key_id) = &receipt
+                    && let Some(event) = tx.get::<EventTable>(&key(key_id))?
+                {
+                    if event.aggregate_id != id || event.type_.as_str() != Some("session.deleted.2")
+                    {
+                        return Err(Error::Domain {
+                            kind: "input_identity",
+                            message: "deletion command has another owner",
+                        });
+                    }
+                    return Ok(Removal::Replayed);
+                }
                 if tx.get::<SessionTable>(&key(&id))?.is_none() {
-                    return Ok(Vec::new());
+                    return Ok(Removal::Missing);
                 }
                 let family = family(tx, &id)?;
-                delete(tx, &family, created)?;
-                Ok(family)
+                if covered.is_some_and(|covered| {
+                    family.len() != covered.len()
+                        || family.iter().any(|member| !covered.contains(member))
+                }) {
+                    return Ok(Removal::Changed);
+                }
+                delete_with_receipt(tx, &family, created, receipt)?;
+                let ids = family
+                    .into_iter()
+                    .map(|member| {
+                        session::Id::new(member).map_err(|error| Error::Record(Box::new(error)))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Removal::Committed(ids))
             })?
             .await?;
-        super::autonomy::release_removed(&self.client, &family).await;
-        family
-            .into_iter()
-            .map(|member| session::Id::new(member).map_err(|error| Error::Record(Box::new(error))))
-            .collect()
+        if let Removal::Committed(ids) = &result {
+            let removed = ids
+                .iter()
+                .map(|id| id.as_lossless().clone())
+                .collect::<Vec<_>>();
+            super::autonomy::release_removed(&self.client, &removed).await;
+        }
+        Ok(result)
     }
 }
 
@@ -40,11 +94,24 @@ pub(super) fn delete(
     family: &[LosslessString],
     created: i64,
 ) -> Result<(), Error> {
+    delete_with_receipt(tx, family, created, None)
+}
+
+fn delete_with_receipt(
+    tx: &mut Write<'_>,
+    family: &[LosslessString],
+    created: i64,
+    receipt: Option<LosslessString>,
+) -> Result<(), Error> {
     for member in family {
+        let id = match &receipt {
+            Some(id) if family.last() == Some(member) => id.clone(),
+            _ => random_event_id()?.as_lossless().clone(),
+        };
         append(
             tx,
             &NewEvent {
-                id: random_event_id()?.as_lossless().clone(),
+                id,
                 aggregate_id: member.clone(),
                 created,
                 type_: "session.deleted.2".into(),

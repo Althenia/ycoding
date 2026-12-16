@@ -50,3 +50,11 @@ pub fn decide_tokens(
         reason: "context-window-exceeded".into(),
     }))
 }
+
+pub(super) fn intent_key(id: &session::Id) -> ycoding_schema::LosslessString {
+    format!(
+        "model-intent:{}",
+        ycoding_schema::stringify_json(&JsonValue::String(id.as_lossless().clone()))
+    )
+    .into()
+}

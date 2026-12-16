@@ -4020,31 +4020,87 @@ impl Maintenance {
                 }
             };
             let eviction = async {
+                use ycoding_core::exec::{
+                    budgets::BudgetRegistry,
+                    governor::{GaugeSample, Governor, Mode, PressureBand},
+                };
+                let governor = Governor::global();
+                let budgets = BudgetRegistry::global();
+                let mut deadline = Instant::now();
+                let mut next_retirement = deadline;
+                let mut requested = false;
+                let pipeline =
+                    ycoding_core::session::read_pipeline::ReadPipeline::for_client(&factory.client);
+                let mut previous_pressure = PressureBand::Normal;
                 loop {
                     if *eviction_stopped.borrow() {
                         break;
                     }
-                    let locations_for_eviction = locations.clone();
-                    match ycoding_core::exec::spawn_blocking(move || {
-                        locations_for_eviction.evict_idle(Instant::now())
-                    })
-                    .await
-                    {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(_)) | Err(_) => {
-                            tracing::error!("Location eviction failed");
+                    let now = Instant::now();
+                    let (queue, oldest) = factory.client.write_queue_telemetry();
+                    let active_sessions = factory.globals.generation.active().max(active().len());
+                    let sample = GaugeSample {
+                        managed_bytes: budgets.total_physical_bytes(),
+                        managed_capacity: budgets.total_hard_bytes(),
+                        queue_age_ms: oldest.as_millis() as u64,
+                        scheduling_delay_ms: now.saturating_duration_since(deadline).as_millis()
+                            as u64,
+                        interactive_control: std::mem::take(&mut requested) || queue[0] > 0,
+                        active_sessions,
+                        burst_demand: queue[1] > 1 && active_sessions > 1,
+                        ..GaugeSample::default()
+                    };
+                    let policy = governor.evaluate(sample, now);
+                    if now >= next_retirement || policy.pressure > previous_pressure {
+                        let owner =
+                            ycoding_core::exec::budgets::CacheOwner::HistoricalTranscriptWindows;
+                        let limit = match policy.mode {
+                            Mode::Pressure if policy.pressure == PressureBand::Critical => 0,
+                            Mode::Idle | Mode::Recovery | Mode::Pressure => {
+                                owner.budget().idle_bytes
+                            }
+                            Mode::Interactive | Mode::Active => owner.budget().active_bytes,
+                            Mode::Burst => owner.budget().hard_bytes,
+                        };
+                        if budgets.owner_usage(owner).logical_bytes > limit {
+                            pipeline.trim_transcript_cache(limit as usize);
                         }
+                        let locations_for_eviction = locations.clone();
+                        match ycoding_core::exec::spawn_blocking(move || {
+                            locations_for_eviction.evict_idle(Instant::now())
+                        })
+                        .await
+                        {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(_)) | Err(_) => tracing::error!("Location eviction failed"),
+                        }
+                        locations.prune_idle_acp().await;
+                        next_retirement = Instant::now()
+                            + policy
+                                .retirement
+                                .heavy_location
+                                .clamp(Duration::from_secs(1), Duration::from_secs(60));
                     }
-                    locations.prune_idle_acp().await;
-                    if matches!(
-                        futures_util::future::select(
-                            std::pin::pin!(eviction_stopped.changed()),
-                            std::pin::pin!(clock.sleep(60 * 1000)),
-                        )
-                        .await,
-                        futures_util::future::Either::Left(_)
-                    ) {
-                        break;
+                    previous_pressure = policy.pressure;
+                    let idle = policy.mode == Mode::Idle;
+                    let delay = if idle { 60_000 } else { 1_000 };
+                    deadline = Instant::now() + Duration::from_millis(delay);
+                    let mut stop = std::pin::pin!(eviction_stopped.changed().fuse());
+                    let mut timer = std::pin::pin!(clock.sleep(delay).fuse());
+                    let mut demand = std::pin::pin!(
+                        async {
+                            if idle {
+                                let _ = crate::dispatch::governor_wake().wait().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                        .fuse()
+                    );
+                    futures_util::select_biased! {
+                        _ = stop => break,
+                        _ = timer => (),
+                        _ = demand => requested = true,
                     }
                 }
             };
@@ -4460,29 +4516,27 @@ async fn reconcile_autonomy(consumers: &AutonomyConsumers, id: &session::Id) {
         orchestration,
         reviews,
     } = consumers;
-    let (session, services) = match locations.session_async(id).await {
-        Ok(located) => located,
+    let sets = match locations.autonomy_consumers(id).await {
+        Ok(Some(sets)) => sets,
+        Ok(None) => return,
         Err(error) => {
             tracing::warn!(?error, "Unable to locate autonomy consumers");
             return;
         }
     };
-    if session.scope == ycoding_core::ycoding_schema::session_scope::Scope::Standalone
-        || session.time.archived.is_some()
-    {
-        return;
-    }
-    if let Err(error) = services.permissions.reconcile_autonomy(id) {
-        tracing::warn!(?error, "Unable to reconcile permission autonomy");
-    }
-    if let Err(error) = services.guardrails.reconcile_autonomy(id) {
-        tracing::warn!(?error, "Unable to reconcile guardrail autonomy");
-    }
-    if let Err(error) = services.questions.reconcile_autonomy(id).await {
-        tracing::warn!(?error, "Unable to reconcile question autonomy");
-    }
-    if let Err(error) = services.forms.reconcile_autonomy(id).await {
-        tracing::warn!(?error, "Unable to reconcile form autonomy");
+    for services in sets {
+        if let Err(error) = services.permissions.reconcile_autonomy(id) {
+            tracing::warn!(?error, "Unable to reconcile permission autonomy");
+        }
+        if let Err(error) = services.guardrails.reconcile_autonomy(id) {
+            tracing::warn!(?error, "Unable to reconcile guardrail autonomy");
+        }
+        if let Err(error) = services.questions.reconcile_autonomy(id).await {
+            tracing::warn!(?error, "Unable to reconcile question autonomy");
+        }
+        if let Err(error) = services.forms.reconcile_autonomy(id).await {
+            tracing::warn!(?error, "Unable to reconcile form autonomy");
+        }
     }
     if let Err(error) = orchestration.reconcile_autonomy(id).await {
         tracing::warn!(?error, "Unable to reconcile child-question autonomy");

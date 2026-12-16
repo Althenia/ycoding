@@ -32,11 +32,13 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-15T08:25:48Z'
+  at: '2026-12-16T10:40:08Z'
 verified: []
 ---
 
 ## Components
+
+After the upgraded store opens and announces readiness, cleanup verifies manifest ownership, store generation and file identity before removing rollback copies.[^arch-doc]
 
 YCoding runs one authoritative runtime, `ycoding-runtime`, which owns Sessions, storage, model requests, tool execution and every decision, while clients and the relay hold no canonical state.[^arch-doc]
 

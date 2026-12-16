@@ -8433,7 +8433,7 @@ impl App {
             Call {
                 operation: "session.interrupt",
                 scope: Scope::Session(id.clone()),
-                request: json!({"params":{"sessionID":id}}),
+                request: json!({"params":{"sessionID":id,"signalOnly":true}}),
             },
             "Interrupt",
         )
@@ -17075,7 +17075,7 @@ mod tests {
         assert!(matches!(
             app.edit(Key::Escape, size),
             Action::Control(Identity::Interrupt(id), call, _)
-                if Some(&id) == app.id.as_ref() && call.operation == "session.interrupt"
+                if Some(&id) == app.id.as_ref() && call.operation == "session.interrupt" && call.request["params"]["signalOnly"] == true
         ));
         assert!(app.quit_hint(Instant::now()).is_none());
         assert!(matches!(app.edit(Key::Ctrl('g'), size), Action::None));

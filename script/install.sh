@@ -7,6 +7,9 @@ signer=f1e7c84dcbf980e9bfd3aa046f56111796a7d363
 install_dir="$HOME/.ycoding/bin"
 legacy_install_dir="$HOME/.local/bin"
 receipt="$install_dir/.ycoding-native-release"
+rollback_manifest="$install_dir/.ycoding-rollback-manifest"
+rollback_lock="$install_dir/.ycoding-rollback-lock"
+rollback_lock_held=false
 desktop_name='YCoding Desktop.app'
 applications="$HOME/Applications"
 desktop="$applications/$desktop_name"
@@ -217,6 +220,13 @@ cleanup() {
   if [ -n "$chrome_host_backup" ] && [ "$chrome_host_backed_up" = false ]; then rm -f "$chrome_host_backup"; fi
   if [ -n "$desktop_stage" ]; then rm -rf "$desktop_stage"; fi
   if [ -n "$temporary" ]; then rm -rf "$temporary"; fi
+  if [ "$rollback_lock_held" = true ]; then
+    rollback_lock_held=false
+    if [ -d "$rollback_lock" ] && [ ! -L "$rollback_lock" ] && [ -O "$rollback_lock" ]; then
+      rm -f "$rollback_lock/pid" 2>/dev/null || :
+      rmdir "$rollback_lock" 2>/dev/null || :
+    fi
+  fi
   exit "$status"
 }
 trap cleanup 0
@@ -237,7 +247,11 @@ replace_bun=${YCODING_REPLACE_BUN:-}
 check=false
 cli_only=false
 repair_chrome_host=false
+defer_rollback_cleanup=false
+cleanup_rollback=false
 pinned=false
+binary_digest=
+runtime_digest=
 # An unknown argument fails rather than being ignored, because silently accepting
 # a misspelled flag would install less than the user asked for.
 while [ "$#" -gt 0 ]; do
@@ -246,6 +260,8 @@ while [ "$#" -gt 0 ]; do
     --check) check=true ;;
     --cli-only) cli_only=true ;;
     --repair-chrome-host) repair_chrome_host=true ;;
+    --defer-rollback-cleanup) defer_rollback_cleanup=true ;;
+    --cleanup-rollback) cleanup_rollback=true ;;
     *) fail "Unknown argument: $1" ;;
   esac
   shift
@@ -401,6 +417,47 @@ sha256() {
   printf '%s\n' "${digest%% *}"
 }
 
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    digest=$(sha256sum) || return 1
+  elif command -v shasum >/dev/null 2>&1; then
+    digest=$(shasum -a 256) || return 1
+  else
+    return 1
+  fi
+  printf '%s\n' "${digest%% *}"
+}
+
+verify_desktop() {
+  [ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] &&
+    links=$(find "$1" -type l -print) && [ -z "$links" ] &&
+    /usr/bin/codesign --verify --deep --strict -R "=identifier \"app.ycoding.desktop\" and certificate leaf = H\"$signer\"" "$1" ||
+    fail "Desktop signature verification failed for $1"
+}
+
+verify_active_desktop() {
+  expected_ver=$1
+  expected_rt=$2
+  verify_desktop "$desktop"
+  active_contents="$desktop/Contents"
+  active_plist="$active_contents/Info.plist"
+  active_manifest="$active_contents/Resources/backend-manifest.json"
+  active_runtime="$active_contents/Resources/backend/ycoding-runtime"
+  [ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$active_plist")" = app.ycoding.desktop ] &&
+    [ "$(/usr/bin/plutil -extract CFBundleExecutable raw -o - "$active_plist")" = ycoding-desktop ] &&
+    [ "$(/usr/bin/plutil -extract YCodingReleaseVersion raw -o - "$active_plist")" = "$expected_ver" ] &&
+    [ "$(/usr/bin/plutil -extract CFBundleVersion raw -o - "$active_plist")" = "${expected_ver%%[-+]*}" ] &&
+    [ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$active_plist")" = "${expected_ver%%[-+]*}" ] &&
+    [ "$(/usr/bin/plutil -extract version raw -o - "$active_manifest")" = "$expected_ver" ] ||
+    fail "Active Desktop does not match rollback manifest target; retaining rollback artifacts"
+  if [ -n "$expected_rt" ]; then
+    [ -f "$active_runtime" ] && [ ! -L "$active_runtime" ] && [ -O "$active_runtime" ] &&
+      [ "$(sha256 "$active_runtime")" = "$expected_rt" ] &&
+      [ "$(/usr/bin/plutil -extract files.backend/ycoding-runtime raw -o - "$active_manifest")" = "$expected_rt" ] ||
+      fail "Active Desktop runtime does not match rollback manifest target; retaining rollback artifacts"
+  fi
+}
+
 installed_native_in() {
   native_dir=$1
   native_receipt="$native_dir/.ycoding-native-release"
@@ -524,6 +581,443 @@ if [ "$repair_chrome_host" = true ]; then
     verify_chrome_host_signature "$host" ||
     fail "Cannot verify ycoding-chrome-host; rerun the current YCoding installer"
   register_chrome_host "$host" || fail "Could not repair Chrome host registration"
+  exit 0
+fi
+
+allowed_rollback_entry() {
+  candidate_entry=$1
+  case "$candidate_entry" in
+    *".."*|*"*"*|*"?"*|*"["*|*"]"*|*"	"*|*"$install_dir"/*/*|*"$applications"/*/*) return 1 ;;
+  esac
+  case "$candidate_entry" in
+    "$install_dir"/.ycoding-backup.?*|\
+    "$install_dir"/.ycoding-runtime-backup.?*|\
+    "$install_dir"/.ycoding-native-receipt-backup.?*|\
+    "$install_dir"/.ycoding-chrome-host-backup.?*|\
+    "$install_dir"/.ycoding-computer-helper-backup.?*|\
+    "$install_dir"/.ycoding-computer-helper-legacy-backup.?*|\
+    "$install_dir"/.ycoding-computer-helper-app-backup.?*|\
+    "$install_dir"/.ycoding-computer-helper-legacy-app-backup.?*|\
+    "$install_dir"/.ycoding-computer-use-backup.?*|\
+    "$install_dir"/.ycoding-chrome-extension-backup.?*|\
+    "$applications"/.ycoding-desktop.?*)
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+entry_stat_id() {
+  if stat_out=$(stat -f '%d:%i:%z:%m:%c' "$1" 2>/dev/null) && printf '%s\n' "$stat_out" | grep -Eq '^[0-9]+:[0-9]+:[0-9]+:[0-9]+:[0-9]+$'; then
+    printf '%s\n' "$stat_out"
+  elif stat_out=$(stat -c '%d:%i:%s:%Y:%Z' "$1" 2>/dev/null) && printf '%s\n' "$stat_out" | grep -Eq '^[0-9]+:[0-9]+:[0-9]+:[0-9]+:[0-9]+$'; then
+    printf '%s\n' "$stat_out"
+  else
+    return 1
+  fi
+}
+
+entry_identity() {
+  id_target=$1
+  [ ! -L "$id_target" ] && [ -O "$id_target" ] || return 1
+  id_stat=$(entry_stat_id "$id_target") || return 1
+  if [ -f "$id_target" ]; then
+    id_sha=$(sha256 "$id_target") || return 1
+    printf 'file:%s:%s\n' "$id_stat" "$id_sha"
+  elif [ -d "$id_target" ]; then
+    id_links=$(find "$id_target" -type l -print 2>/dev/null) || return 1
+    [ -z "$id_links" ] || return 1
+    dir_manifest=$(
+      cd "$id_target" 2>/dev/null || exit 1
+      find . ! -name . -print 2>/dev/null | LC_ALL=C sort | while IFS= read -r rel; do
+        [ ! -L "$rel" ] && [ -O "$rel" ] || exit 1
+        if [ -d "$rel" ]; then
+          printf 'd:%s\n' "$rel"
+        elif [ -f "$rel" ]; then
+          f_sha=$(sha256 "$rel") || exit 1
+          printf 'f:%s:%s\n' "$rel" "$f_sha"
+        else
+          exit 1
+        fi
+      done
+    ) || return 1
+    id_sha=$(printf '%s\n' "$dir_manifest" | sha256_stdin) || return 1
+    printf '%s\n' "$id_sha" | grep -Eq '^[a-f0-9]{64}$' || return 1
+    printf 'dir:%s:%s\n' "$id_stat" "$id_sha"
+  else
+    return 1
+  fi
+}
+
+entry_bytes() {
+  target_entry=$1
+  if [ -f "$target_entry" ] && [ ! -L "$target_entry" ]; then
+    wc -c < "$target_entry" 2>/dev/null | tr -d '[:space:]'
+  elif [ -d "$target_entry" ] && [ ! -L "$target_entry" ]; then
+    find "$target_entry" -type f ! -type l -exec wc -c {} + 2>/dev/null | LC_ALL=C awk '{s+=$1} END {print s+0}'
+  else
+    printf '0\n'
+  fi
+}
+
+release_rollback_lock() {
+  if [ "$rollback_lock_held" = true ]; then
+    rollback_lock_held=false
+    if [ -d "$rollback_lock" ] && [ ! -L "$rollback_lock" ] && [ -O "$rollback_lock" ]; then
+      rm -f "$rollback_lock/pid" 2>/dev/null || :
+      rmdir "$rollback_lock" 2>/dev/null || :
+    fi
+  fi
+}
+
+acquire_rollback_lock() {
+  lock_attempt=0
+  empty_lock_ticks=0
+  stale_pid=
+  while [ "$lock_attempt" -lt 150 ]; do
+    if [ -L "$rollback_lock" ]; then
+      return 1
+    fi
+    if mkdir "$rollback_lock" 2>/dev/null; then
+      rollback_lock_held=true
+      if ! printf '%s\n' "$$" > "$rollback_lock/pid" 2>/dev/null; then
+        release_rollback_lock
+        return 1
+      fi
+      return 0
+    fi
+    if [ -L "$rollback_lock" ]; then
+      return 1
+    fi
+    if [ -d "$rollback_lock" ] && [ -O "$rollback_lock" ]; then
+      if [ -f "$rollback_lock/pid" ] && [ ! -L "$rollback_lock/pid" ] && [ -O "$rollback_lock/pid" ]; then
+        lock_pid=
+        IFS= read -r lock_pid < "$rollback_lock/pid" 2>/dev/null || lock_pid=
+        case "$lock_pid" in
+          ''|*[!0-9]*)
+            stale_pid=
+            empty_lock_ticks=$((empty_lock_ticks + 1))
+            if [ "$empty_lock_ticks" -ge 10 ]; then
+              rm -f "$rollback_lock/pid" 2>/dev/null || :
+              rmdir "$rollback_lock" 2>/dev/null || :
+              empty_lock_ticks=0
+              continue
+            fi
+            ;;
+          *)
+            if kill -0 "$lock_pid" 2>/dev/null; then
+              empty_lock_ticks=0
+              stale_pid=
+            elif [ "$stale_pid" = "$lock_pid" ]; then
+              rm -f "$rollback_lock/pid" 2>/dev/null || :
+              rmdir "$rollback_lock" 2>/dev/null || :
+              stale_pid=
+              empty_lock_ticks=0
+              continue
+            else
+              stale_pid=$lock_pid
+            fi
+            ;;
+        esac
+      elif [ ! -e "$rollback_lock/pid" ] && [ ! -L "$rollback_lock/pid" ]; then
+        stale_pid=
+        empty_lock_ticks=$((empty_lock_ticks + 1))
+        if [ "$empty_lock_ticks" -ge 10 ]; then
+          rmdir "$rollback_lock" 2>/dev/null || :
+          empty_lock_ticks=0
+          continue
+        fi
+      else
+        return 1
+      fi
+    elif [ -e "$rollback_lock" ]; then
+      return 1
+    fi
+    sleep 0.1 2>/dev/null || sleep 1
+    lock_attempt=$((lock_attempt + 1))
+  done
+  return 1
+}
+
+write_rollback_manifest() {
+  [ ! -L "$rollback_manifest" ] || return 1
+  if [ -e "$rollback_manifest" ] && { [ ! -f "$rollback_manifest" ] || [ ! -O "$rollback_manifest" ]; }; then
+    return 1
+  fi
+  acquire_rollback_lock || return 1
+  manifest_entries=
+  manifest_count=0
+  for backup_entry in \
+    "$chrome_host_backup" \
+    "$binary_backup" \
+    "$runtime_backup" \
+    "$receipt_backup" \
+    "$helper_backup" \
+    "$app_backup" \
+    "$legacy_app_backup" \
+    "$computer_use_backup" \
+    "$legacy_helper_backup" \
+    "$extension_backup"; do
+    if [ -n "$backup_entry" ] && [ -e "$backup_entry" ] && [ ! -L "$backup_entry" ] && allowed_rollback_entry "$backup_entry"; then
+      if backup_id=$(entry_identity "$backup_entry"); then
+        manifest_entries="${manifest_entries}entry=${backup_entry}
+entry_id=${backup_id}
+"
+        manifest_count=$((manifest_count + 1))
+      fi
+    fi
+  done
+  if [ -n "$desktop_stage" ] && [ -d "$desktop_stage/previous" ] && [ ! -L "$desktop_stage" ] && allowed_rollback_entry "$desktop_stage"; then
+    if backup_id=$(entry_identity "$desktop_stage"); then
+      manifest_entries="${manifest_entries}entry=${desktop_stage}
+entry_id=${backup_id}
+"
+      manifest_count=$((manifest_count + 1))
+    fi
+  fi
+  if [ -f "$rollback_manifest" ] && [ ! -L "$rollback_manifest" ] && [ -O "$rollback_manifest" ]; then
+    prev_schema=
+    prev_owner=
+    prev_state=
+    prev_pending=
+    prev_pairs=
+    prev_valid=true
+    tab=$(printf '\t')
+    while IFS= read -r line; do
+      case "$line" in
+        schema=*) prev_schema=${line#schema=} ;;
+        owner=*) prev_owner=${line#owner=} ;;
+        state=*) prev_state=${line#state=} ;;
+        target_version=*|target_cli_sha256=*|target_runtime_sha256=*|'') ;;
+        entry=*)
+          prev_pending=${line#entry=}
+          ;;
+        entry_id=*)
+          if [ -n "$prev_pending" ]; then
+            prev_pairs="${prev_pairs}${prev_pending}${tab}${line#entry_id=}
+"
+            prev_pending=
+          else
+            prev_valid=false
+          fi
+          ;;
+        *) prev_valid=false ;;
+      esac
+    done < "$rollback_manifest"
+    if [ "$prev_valid" = true ] && [ "$prev_schema" = 1 ] && [ "$prev_owner" = ycoding-installer ] && [ "$prev_state" = committed ]; then
+      while IFS="$tab" read -r prev_entry prev_id; do
+        [ -n "$prev_entry" ] && [ -n "$prev_id" ] || continue
+        [ "$manifest_count" -lt 32 ] || break
+        case "$prev_entry" in
+          "$applications"/.ycoding-desktop.*)
+            [ "$desktop_installed" = true ] || continue
+            ;;
+        esac
+        if allowed_rollback_entry "$prev_entry" && [ -e "$prev_entry" ] && [ ! -L "$prev_entry" ] && [ -O "$prev_entry" ]; then
+          actual_prev_id=$(entry_identity "$prev_entry") || actual_prev_id=
+          if [ "$actual_prev_id" = "$prev_id" ]; then
+            manifest_entries="${manifest_entries}entry=${prev_entry}
+entry_id=${prev_id}
+"
+            manifest_count=$((manifest_count + 1))
+          fi
+        fi
+      done <<EOF
+$prev_pairs
+EOF
+    fi
+  fi
+  if [ "$manifest_count" -eq 0 ]; then
+    release_rollback_lock
+    return 0
+  fi
+  manifest_tmp=$(mktemp "$install_dir/.ycoding-rollback-manifest.XXXXXX") || { release_rollback_lock; return 1; }
+  chmod 600 "$manifest_tmp" || { rm -f "$manifest_tmp"; release_rollback_lock; return 1; }
+  {
+    printf 'schema=1\n'
+    printf 'owner=ycoding-installer\n'
+    printf 'state=committed\n'
+    printf 'target_version=%s\n' "$version"
+    printf 'target_cli_sha256=%s\n' "$binary_digest"
+    printf 'target_runtime_sha256=%s\n' "$runtime_digest"
+    printf '%s' "$manifest_entries"
+  } > "$manifest_tmp" || { rm -f "$manifest_tmp"; release_rollback_lock; return 1; }
+  mv -f "$manifest_tmp" "$rollback_manifest" || { rm -f "$manifest_tmp"; release_rollback_lock; return 1; }
+  release_rollback_lock
+}
+
+cleanup_rollback_manifest() {
+  if [ ! -e "$rollback_manifest" ] && [ ! -L "$rollback_manifest" ]; then
+    return 0
+  fi
+  case "${HOME:-}" in
+    /*) ;;
+    *) fail "HOME must be an absolute path" ;;
+  esac
+  [ ! -L "$HOME/.ycoding" ] && [ -d "$install_dir" ] && [ ! -L "$install_dir" ] && [ -O "$install_dir" ] ||
+    fail "Cannot clean rollback artifacts in an untrusted install directory"
+  [ -w "$install_dir" ] ||
+    fail "Install directory is not writable; retaining rollback artifacts"
+  acquire_rollback_lock || fail "Could not acquire rollback cleanup lock"
+  if [ ! -e "$rollback_manifest" ] && [ ! -L "$rollback_manifest" ]; then
+    release_rollback_lock
+    return 0
+  fi
+  [ -f "$rollback_manifest" ] && [ ! -L "$rollback_manifest" ] && [ -O "$rollback_manifest" ] ||
+    fail "Refusing to process untrusted rollback manifest"
+  m_schema=
+  m_owner=
+  m_state=
+  m_version=
+  m_cli_sha=
+  m_runtime_sha=
+  m_pairs=
+  m_count=0
+  pending_entry=
+  has_desktop_entry=false
+  tab=$(printf '\t')
+  while IFS= read -r line; do
+    case "$line" in
+      schema=*) m_schema=${line#schema=} ;;
+      owner=*) m_owner=${line#owner=} ;;
+      state=*) m_state=${line#state=} ;;
+      target_version=*) m_version=${line#target_version=} ;;
+      target_cli_sha256=*) m_cli_sha=${line#target_cli_sha256=} ;;
+      target_runtime_sha256=*) m_runtime_sha=${line#target_runtime_sha256=} ;;
+      entry=*)
+        if [ -n "$pending_entry" ]; then
+          m_pairs="${m_pairs}${pending_entry}${tab}
+"
+        fi
+        m_count=$((m_count + 1))
+        [ "$m_count" -le 32 ] || fail "Rollback manifest exceeds maximum entry bound"
+        pending_entry=${line#entry=}
+        case "$pending_entry" in
+          "$applications"/.ycoding-desktop.*) has_desktop_entry=true ;;
+        esac
+        ;;
+      entry_id=*)
+        [ -n "$pending_entry" ] || fail "Malformed rollback manifest entry_id"
+        m_pairs="${m_pairs}${pending_entry}${tab}${line#entry_id=}
+"
+        pending_entry=
+        ;;
+      '') ;;
+      *) fail "Malformed rollback manifest entry" ;;
+    esac
+  done < "$rollback_manifest"
+  if [ -n "$pending_entry" ]; then
+    m_pairs="${m_pairs}${pending_entry}${tab}
+"
+  fi
+  [ "$m_schema" = 1 ] && [ "$m_owner" = ycoding-installer ] && [ "$m_state" = committed ] ||
+    fail "Rollback manifest is not in a verified committed state"
+  printf '%s\n' "$m_version" | valid_version || fail "Rollback manifest has invalid target version"
+  printf '%s\n' "$m_cli_sha" | grep -Eq '^[a-f0-9]{64}$' ||
+    fail "Rollback manifest has invalid CLI digest; retaining rollback artifacts"
+  if layout_at_least "$m_version" 13; then
+    installed_native_in "$install_dir" || fail "Active installation is not verified; retaining rollback artifacts"
+    [ "$installed_version" = "$m_version" ] && [ "$expected_digest" = "$m_cli_sha" ] ||
+      fail "Active installation does not match rollback manifest target; retaining rollback artifacts"
+    if layout_at_least "$m_version" 14; then
+      printf '%s\n' "$m_runtime_sha" | grep -Eq '^[a-f0-9]{64}$' && [ "${expected_runtime:-}" = "$m_runtime_sha" ] ||
+        fail "Active runtime does not match rollback manifest target; retaining rollback artifacts"
+    elif [ -n "$m_runtime_sha" ]; then
+      [ "${expected_runtime:-}" = "$m_runtime_sha" ] ||
+        fail "Active runtime does not match rollback manifest target; retaining rollback artifacts"
+    fi
+  else
+    [ -f "$install_dir/ycoding" ] && [ ! -L "$install_dir/ycoding" ] && [ -O "$install_dir/ycoding" ] &&
+      [ "$(sha256 "$install_dir/ycoding")" = "$m_cli_sha" ] ||
+      fail "Active executable does not match rollback manifest target; retaining rollback artifacts"
+  fi
+  if [ "$has_desktop_entry" = true ]; then
+    verify_active_desktop "$m_version" "$m_runtime_sha"
+  fi
+  removed_count=0
+  reclaimed_bytes=0
+  skipped_untrusted=0
+  failed_entries=
+  had_failure=false
+  while IFS="$tab" read -r entry entry_id; do
+    [ -n "$entry" ] || continue
+    if ! allowed_rollback_entry "$entry"; then
+      skipped_untrusted=$((skipped_untrusted + 1))
+      continue
+    fi
+    if [ ! -e "$entry" ] && [ ! -L "$entry" ]; then
+      continue
+    fi
+    if [ -L "$entry" ] || [ ! -O "$entry" ] || [ -z "$entry_id" ]; then
+      skipped_untrusted=$((skipped_untrusted + 1))
+      continue
+    fi
+    actual_id=$(entry_identity "$entry") || actual_id=
+    if [ "$actual_id" != "$entry_id" ]; then
+      skipped_untrusted=$((skipped_untrusted + 1))
+      continue
+    fi
+    entry_parent=$(dirname "$entry")
+    if [ ! -w "$entry_parent" ]; then
+      had_failure=true
+      failed_entries="${failed_entries}entry=${entry}
+entry_id=${entry_id}
+"
+      continue
+    fi
+    bytes=$(entry_bytes "$entry")
+    if [ -f "$entry" ]; then
+      if rm -f "$entry" 2>/dev/null; then
+        removed_count=$((removed_count + 1))
+        reclaimed_bytes=$((reclaimed_bytes + bytes))
+      else
+        had_failure=true
+        failed_entries="${failed_entries}entry=${entry}
+entry_id=${entry_id}
+"
+      fi
+    elif [ -d "$entry" ]; then
+      if rm -rf "$entry" 2>/dev/null; then
+        removed_count=$((removed_count + 1))
+        reclaimed_bytes=$((reclaimed_bytes + bytes))
+      else
+        had_failure=true
+        failed_entries="${failed_entries}entry=${entry}
+entry_id=${entry_id}
+"
+      fi
+    else
+      skipped_untrusted=$((skipped_untrusted + 1))
+    fi
+  done <<EOF
+$m_pairs
+EOF
+  if [ "$had_failure" = true ]; then
+    if manifest_retry=$(mktemp "$install_dir/.ycoding-rollback-manifest.XXXXXX" 2>/dev/null); then
+      chmod 600 "$manifest_retry" 2>/dev/null || :
+      {
+        printf 'schema=1\n'
+        printf 'owner=ycoding-installer\n'
+        printf 'state=committed\n'
+        printf 'target_version=%s\n' "$m_version"
+        printf 'target_cli_sha256=%s\n' "$m_cli_sha"
+        printf 'target_runtime_sha256=%s\n' "$m_runtime_sha"
+        printf '%s' "$failed_entries"
+      } > "$manifest_retry" 2>/dev/null && mv -f "$manifest_retry" "$rollback_manifest" 2>/dev/null || rm -f "$manifest_retry" 2>/dev/null
+    fi
+    fail "Failed to remove one or more rollback artifacts; manifest retained for retry"
+  fi
+  rm -f "$rollback_manifest" || fail "Failed to clear rollback manifest"
+  release_rollback_lock
+  if [ "${YCODING_CLEANUP_REPORT:-}" = 1 ]; then
+    printf 'ycoding rollback cleanup: removed=%s reclaimed_bytes=%s skipped_untrusted=%s\n' \
+      "$removed_count" "$reclaimed_bytes" "$skipped_untrusted"
+  fi
+}
+
+if [ "$cleanup_rollback" = true ]; then
+  [ "$check" = false ] && [ "$cli_only" = false ] && [ "$pinned" = false ] && [ -z "$replace_bun" ] && [ "$defer_rollback_cleanup" = false ] ||
+    fail "Use --cleanup-rollback alone"
+  cleanup_rollback_manifest
   exit 0
 fi
 
@@ -833,13 +1327,6 @@ if [ "$extension_required" = true ]; then
   done
 fi
 
-verify_desktop() {
-  [ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] &&
-    links=$(find "$1" -type l -print) && [ -z "$links" ] &&
-    /usr/bin/codesign --verify --deep --strict -R "=identifier \"app.ycoding.desktop\" and certificate leaf = H\"$signer\"" "$1" ||
-    fail "Desktop signature verification failed for $1"
-}
-
 if [ -n "$desktop_asset" ]; then
   unset UNZIP UNZIPOPT ZIPINFO ZIPINFOOPT
   archive="$temporary/$desktop_asset"
@@ -946,8 +1433,8 @@ if [ "$chrome_host_required" = true ]; then
   cp "$chrome_host_file" "$chrome_host_candidate" || fail "Failed to prepare ycoding-chrome-host"
   chmod 755 "$chrome_host_candidate" || fail "Failed to make ycoding-chrome-host runnable"
 fi
+binary_digest=$(sha256 "$candidate") || fail "Failed to compute the executable digest"
 if [ "$binary" = ycoding-native ]; then
-  binary_digest=$(sha256 "$candidate") || fail "Failed to compute the native executable digest"
   receipt_candidate=$(mktemp "$install_dir/.ycoding-native-receipt.XXXXXX") || fail "Failed to create a native release receipt candidate"
   if [ -n "$runtime_candidate" ]; then
     runtime_digest=$(sha256 "$runtime_candidate") || fail "Failed to compute the runtime digest"
@@ -1105,21 +1592,27 @@ if [ -n "$receipt_candidate" ]; then
   receipt_installed=true
   receipt_candidate=
 fi
-trap 'exit 1' HUP INT TERM
-[ "$interrupted" = false ] || exit 1
+[ "$interrupted" = false ] || { trap 'exit 1' HUP INT TERM; exit 1; }
 install_transaction=false committed=true
-trap '' PIPE
+trap '' HUP INT TERM PIPE
 set +e
-if [ -n "$chrome_host_backup" ]; then rm -f "$chrome_host_backup"; fi
-if [ -n "$binary_backup" ]; then rm -f "$binary_backup"; fi
-if [ -n "$runtime_backup" ]; then rm -f "$runtime_backup"; fi
-if [ -n "$receipt_backup" ]; then rm -f "$receipt_backup"; fi
-if [ -n "$helper_backup" ]; then rm -f "$helper_backup"; fi
-if [ -n "$app_backup" ]; then rm -rf "$app_backup"; fi
-if [ -n "$legacy_app_backup" ]; then rm -rf "$legacy_app_backup"; fi
-if [ -n "$computer_use_backup" ]; then rm -rf "$computer_use_backup"; fi
-if [ -n "$legacy_helper_backup" ]; then rm -f "$legacy_helper_backup"; fi
-if [ -n "$extension_backup" ]; then rm -rf "$extension_backup"; fi
+desktop_installed=false
+if [ -n "$desktop_stage" ]; then desktop_installed=true; fi
+write_rollback_manifest || :
+if [ -n "$desktop_stage" ] && [ -d "$desktop_stage/previous" ]; then
+  desktop_stage=
+fi
+chrome_host_backup=
+binary_backup=
+runtime_backup=
+receipt_backup=
+helper_backup=
+app_backup=
+legacy_app_backup=
+computer_use_backup=
+legacy_helper_backup=
+extension_backup=
+trap 'exit 1' HUP INT TERM
 if [ "$chrome_host_required" = true ]; then
   register_chrome_host "$install_dir/ycoding-chrome-host" || :
 else
@@ -1143,19 +1636,9 @@ if [ "$cleaning_legacy_install" = true ] && [ "$pinned" = false ]; then
     printf 'ycoding installer: Warning: %s no longer matches its release receipt; leaving it in place\n' "$legacy_install_dir" >&2
   fi
 fi
-chrome_host_backup=
-binary_backup=
-runtime_backup=
-receipt_backup=
-helper_backup=
-app_backup=
-legacy_app_backup=
-computer_use_backup=
-legacy_helper_backup=
-extension_backup=
 
 printf 'Installed ycoding %s to %s/ycoding\n' "$version" "$install_dir"
-if [ -n "$desktop_stage" ]; then printf 'Installed YCoding Desktop %s to %s\n' "$version" "$desktop"; fi
+if [ "$desktop_installed" = true ]; then printf 'Installed YCoding Desktop %s to %s\n' "$version" "$desktop"; fi
 if [ "$pinned" = true ]; then exit 0; fi
 
 legacy_remains=false

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
-import { artifactBlob, artifactRange, artifactResponse, chunkSize, previewable, tableRows, type ArtifactReader } from "./artifact"
+import { appendArtifactPage, artifactThumbnail, artifactBlob, artifactRange, artifactResponse, chunkSize, previewable, tableRows, type ArtifactReader } from "./artifact"
 import { streamRequest } from "../pwa/artifact-stream"
+import { detectTranscriptLinks, parseFileReference } from "./ui/transcript-links"
 
 test("artifact previews distinguish reports, documents and media from captured source and unknown binary files", () => {
   for (const file of ["report.HTML", "root/page.htm", "docs.pdf", "chart.svg", "screen.avif", "log.csv", "case.md", "recording.webm", "sound.wav"]) expect(previewable(file)).toBe(true)
@@ -60,4 +61,75 @@ test("table previews preserve empty fields, quoted delimiters and multiline cell
   expect(tableRows(',A,B\r\n1,"hello, world","a""b"\r\n2,"3\n4",\n', ',')).toEqual([["", "A", "B"], ["1", "hello, world", 'a"b'], ["2", "3\n4", ""]])
   expect(tableRows("a,b\tc", "\t")).toEqual([["a,b", "c"]])
   expect(tableRows('a,"broken', ',')).toBeUndefined()
+})
+
+test("transcript links preserve evidence directories with trailing slashes, encoded spaces and Unicode", () => {
+  const plain = detectTranscriptLinks("Check ~/.ycoding/data/tasks/ses_abc/evidence-run4-xyz/ for the 312 files.")
+  expect(plain.filter((s) => s.kind === "file").map((s) => s.reference.path)).toEqual([
+    "~/.ycoding/data/tasks/ses_abc/evidence-run4-xyz/",
+  ])
+  expect(parseFileReference("~/.ycoding/data/tasks/ses_abc/evidence%20run4%20%E2%9C%93/", true)?.path).toBe(
+    "~/.ycoding/data/tasks/ses_abc/evidence run4 ✓/",
+  )
+  expect(parseFileReference("./evidence-run4/", true)?.path).toBe("./evidence-run4/")
+})
+
+test("same-size revision replacement aborts blob and range reads instead of combining chunks", async () => {
+  const signal = new AbortController().signal
+  let chunk = 0
+  const read: ArtifactReader = async (_offset, length) => ({
+    size: chunkSize + 4,
+    revision: ++chunk === 1 ? "rev_1" : "rev_2",
+    data: new Uint8Array(length).fill(chunk),
+  })
+  const blobErr = await artifactBlob(read, "video/mp4", signal, chunkSize + 4, "rev_1").catch((e: unknown) => e)
+  expect(blobErr).toEqual(new Error("File changed. Refresh the preview."))
+  chunk = 0
+  const resp = artifactResponse(read, chunkSize + 4, "video/mp4", `bytes=0-${chunkSize + 3}`, signal, "rev_1")
+  const streamErr = await resp.arrayBuffer().catch((e: unknown) => e)
+  expect(streamErr).toEqual(new Error("File changed. Refresh the preview."))
+})
+
+test("a pinned artifact refuses a missing revision on both preview and seek", async () => {
+  const read: ArtifactReader = async (_offset, length) => ({ size: 4, data: new Uint8Array(length) })
+  const signal = new AbortController().signal
+  const blob = artifactBlob(read, "text/plain", signal, 4, "rev_1")
+  const range = artifactResponse(read, 4, "video/mp4", "bytes=2-3", signal, "rev_1")
+  const results = await Promise.allSettled([blob, range.arrayBuffer()])
+  expect(results.map(item => item.status)).toEqual(["rejected", "rejected"])
+})
+
+test("closing a preview during the last read discards even a matching final chunk", async () => {
+  const controller = new AbortController()
+  const read: ArtifactReader = async () => {
+    controller.abort(new Error("viewer closed"))
+    return { size: 1, revision: "rev_1", data: Uint8Array.of(1) }
+  }
+  expect(await artifactBlob(read, "text/plain", controller.signal, 1, "rev_1").catch((error: unknown) => error)).toEqual(new Error("viewer closed"))
+})
+
+test("folder pagination never appends a different run, revision or subfolder", () => {
+  const entry = { name: "a", path: "shots/a", kind: "file", size: 1, modifiedMs: 1, revision: "a", mime: "text/plain" }
+  const page = { artifactID: "run4", revision: "r1", subpath: "shots", items: [entry], totalCount: 2, nextCursor: "first" }
+  const next = { ...page, items: [{ ...entry, name: "b", path: "shots/b" }], nextCursor: undefined }
+  expect(appendArtifactPage(page, next).items.map(item => item.name)).toEqual(["a", "b"])
+  for (const mismatch of [{ artifactID: "run5" }, { revision: "r2" }, { subpath: "other" }, { items: page.items }]) {
+    expect(() => appendArtifactPage(page, { ...next, ...mismatch })).toThrow("File changed")
+  }
+})
+
+test("an on-demand thumbnail reads only a small revision-bound raster", async () => {
+  const item = { path: "shot.png", name: "shot.png", kind: "image", mime: "image/png", thumbnail: true, revision: "r1", modifiedMs: 0, size: 3 }
+  const calls: unknown[] = []
+  const read: ArtifactReader = async (offset, length, _signal, revision) => {
+    calls.push([offset, length, revision])
+    return { data: Uint8Array.of(1, 2, 3), size: 3, revision }
+  }
+  const signal = new AbortController().signal
+  for (const unsupported of [{ thumbnail: false }, { revision: "" }, { mime: "image/svg+xml" }, { size: chunkSize + 1 }]) {
+    expect(await artifactThumbnail({ ...item, ...unsupported }, read, signal)).toBeUndefined()
+  }
+  expect(calls).toEqual([])
+  expect((await artifactThumbnail(item, read, signal))?.size).toBe(3)
+  expect(calls).toEqual([[0, 3, "r1"]])
 })

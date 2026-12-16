@@ -145,6 +145,75 @@ function peerRequest(peer: MoqPeer, operation: string, scope: typeof session, pa
   peer.flush()
   return admitted.requestID
 }
+async function checkEvidenceFolder(peer: MoqPeer) {
+  const sessionID = "ses_real_connector"
+  const artifactID = `task:${sessionID}:run4`
+  const send = async (operation: string, input: Record<string, unknown>, owner = sessionID) => {
+    const request = prepareRemoteRequest(operation, { sessionID: owner, input })
+    const id = peerRequest(peer, operation, request.scope, request.payload)
+    const reply = await peerSettled(peer, id)
+    if (owner !== sessionID) {
+      expect(reply.status === "rejected", "An unrelated Session must not read the artifact")
+      return
+    }
+    expect(reply.status === "success" && reply.payload, `${operation} did not return evidence`)
+    const bulk = peer.queue.findIndex(({ decision }) => decision.type === "bulkComplete" && decision.start.requestId === id)
+    if (bulk >= 0) {
+      const transfer = peer.queue.splice(bulk, 1)[0]!.decision
+      if (transfer.type === "bulkComplete") peer.connection.releaseBulk(transfer.transferID)
+    }
+    const result = readWireMessage(request.codec.result.schema, decodeRemoteResult(operation, reply.payload))
+    expect(typeof result === "object" && result !== null, "Missing artifact response")
+    return result
+  }
+  const resolved = await send("session.artifact.resolve", { path: `~/.ycoding/data/tasks/${sessionID}/evidence-run4/` })
+  expect(resolved && "artifactID" in resolved && resolved.artifactID === artifactID, "Resolved a different evidence run")
+  const names = new Set<string>()
+  let cursor: string | undefined
+  for (let page = 0; page < 4; page++) {
+    const result = await send("session.artifact.list", { artifactID, limit: 100, ...(cursor && { cursor }) })
+    expect(result && "items" in result && Array.isArray(result.items) && result.items.length === (page === 3 ? 12 : 100), "Wrong evidence page size")
+    for (const item of result.items) {
+      expect(typeof item.name === "string" && !names.has(item.name), "Duplicate artifact entry")
+      names.add(item.name)
+    }
+    cursor = "nextCursor" in result && typeof result.nextCursor === "string" ? result.nextCursor : undefined
+    expect(Boolean(cursor) === (page < 3), "Incorrect evidence cursor")
+  }
+  for (const [suffix, count] of [["mp4", 28], ["zip", 28], ["png", 256]] as const)
+    for (let i = 0; i < count; i++) expect(names.has(`${String(i).padStart(3, "0")}.${suffix}`), "Missing evidence item")
+  const read = { artifactID, path: "255.png", offset: 0, length: 64 }
+  const file = await send("session.artifact.read", read)
+  expect(file && "data" in file && file.data instanceof Uint8Array && new TextDecoder().decode(file.data) === read.path, "Incorrect original bytes")
+  await send("session.artifact.read", read, "ses_real_other")
+  if (!process.env.YCODING_TEST_EVIDENCE_CLIP) return
+  const allowed = "http://127.0.0.1:4877"
+  const path = `/evidence-${crypto.randomUUID()}`
+  const endpoint = Bun.serve({
+    hostname: "127.0.0.1", port: 0, maxRequestBodySize: 16384,
+    async fetch(request) {
+      const url = new URL(request.url)
+      if (request.headers.get("origin") !== allowed || request.method !== "POST" || url.pathname !== path) return new Response(null, { status: 403 })
+      const operation = url.searchParams.get("operation")
+      if (!operation || !["session.artifact.resolve", "session.artifact.list", "session.artifact.read"].includes(operation)) return new Response(null, { status: 400 })
+      const input = await request.json() as Record<string, unknown>
+      if (operation === "session.artifact.resolve" ? input.path !== `~/.ycoding/data/tasks/${sessionID}/evidence-run4/` && input.path !== `~/.ycoding/data/tasks/${sessionID}/evidence-run4` : input.artifactID !== artifactID) return new Response(null, {status: 403})
+      const value = await send(operation, input)
+      const headers = {"Access-Control-Allow-Origin": allowed, "Cache-Control": "no-store"}
+      if (value && "data" in value && value.data instanceof Uint8Array) {
+        const metadata = JSON.stringify({ ...value, data: undefined })
+        return new Response(value.data.slice(), { headers: { ...headers, "X-Evidence": metadata, "Access-Control-Expose-Headers": "X-Evidence" } })
+      }
+      return Response.json(value, { headers })
+    },
+  })
+  const probe = Bun.spawn(["bun", "test", "--cwd", "apps/web", "./verify/transcript-interactions.integration.test.ts", "-t", "runtime evidence through the real connector"], {
+    env: { ...process.env, YCODING_TEST_EVIDENCE_ENDPOINT: `http://127.0.0.1:${endpoint.port}${path}` }, stdout: "inherit", stderr: "inherit",
+  })
+  const status = await probe.exited
+  endpoint.stop(true)
+  expect(status === 0, "Chrome runtime evidence check failed")
+}
 async function roundTrip(peer: MoqPeer) {
   const socket = peer.socket as WebSocket & { ping(data: string): void }
   const started = performance.now()
@@ -566,6 +635,7 @@ try {
   )
   const readyMs = performance.now() - connecting
   if (owner.artifactRanges) {
+    await checkEvidenceFolder(peers[0]!)
     const operation = "session.artifact.read"
     const range = prepareRemoteRequest(operation, {
       sessionID: "ses_real_connector",

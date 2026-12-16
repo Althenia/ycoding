@@ -198,6 +198,31 @@ fn selection(model: &str) -> ycoding_schema::model::Ref {
 }
 
 #[compio::test]
+async fn ingress_rejects_invalid_selection_without_waiting_for_a_running_step() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    select_current(&service, "gpt-reasoning").await;
+    let runner = local(&store, "http://127.0.0.1:1");
+    let (coordinator, id) = busy().await;
+    let boundary = ycoding_core::session::step_boundary::for_client(&store.client());
+    let step = boundary.step_guard(&id).await;
+    let target = selection(r#"{"providerID":"openai","id":"missing"}"#);
+    let result = ycoding_core::exec::timeout(
+        std::time::Duration::from_secs(2),
+        runner.switch_model(&coordinator, &id, &target, None),
+    )
+    .await;
+    drop(step);
+    coordinator.shutdown().await.unwrap();
+    assert!(
+        result
+            .expect("model validation waited for the running Step")
+            .is_err()
+    );
+    assert_eq!(count(&events(&store), "session.model.selected.1"), 1);
+}
+
+#[compio::test]
 async fn ingress_switch_validates_and_serializes_successful_selections() {
     let store = support::store();
     let service = Service::new(store.client());

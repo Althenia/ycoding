@@ -59,6 +59,15 @@ export type ChallengeRow = {
   readonly consumedAt?: number
 }
 
+export type CredentialPair = {
+  readonly deviceID: string
+  readonly issuedAt: number
+  readonly accessID: string
+  readonly accessExpiresAt: number
+  readonly refreshID: string
+  readonly refreshExpiresAt: number
+}
+
 export type CredentialKind = "access" | "refresh"
 
 export type CredentialRow = {
@@ -104,14 +113,8 @@ export type AuthStore = {
   readonly findChallenge: (id: string) => Promise<ChallengeRow | undefined>
   /** Atomically marks the challenge consumed; false when it was already consumed or absent. */
   readonly consumeChallenge: (id: string, now: number) => Promise<boolean>
-  readonly insertCredential: (row: Omit<CredentialRow, "revokedAt">) => Promise<void>
+  readonly issueCredentials: (pair: CredentialPair, currentID?: string) => Promise<boolean>
   readonly findCredential: (id: string) => Promise<CredentialRow | undefined>
-  /**
-   * Atomically revokes the presented credential and inserts its replacement.
-   * Returns false when the presented credential was already revoked or expired,
-   * in which case nothing is written.
-   */
-  readonly rotateCredential: (currentID: string, next: Omit<CredentialRow, "revokedAt">, now: number) => Promise<boolean>
   readonly revokeCredential: (id: string, now: number) => Promise<void>
   /**
    * Bounded cleanup of expired authentication metadata. Deletes at most

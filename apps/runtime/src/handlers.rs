@@ -1054,15 +1054,17 @@ async fn session_interrupt(
     core.coordination
         .pause_master(&id)
         .map_err(|_| Failure::Unavailable("Project pause unavailable".into()))?;
-    core.execution
-        .interrupt(&id)
-        .await
-        .map_err(|error| match error {
-            run_coordinator::Error::Runner(error) if error.r#type.as_str() == Some("not_found") => {
-                Failure::SessionNotFound(name(&id))
-            }
-            _ => Failure::Unavailable("Session interruption unavailable".into()),
-        })?;
+    if request.params.signal_only == Some(true) {
+        core.execution.request_interrupt(&id)
+    } else {
+        core.execution.interrupt(&id).await
+    }
+    .map_err(|error| match error {
+        run_coordinator::Error::Runner(error) if error.r#type.as_str() == Some("not_found") => {
+            Failure::SessionNotFound(name(&id))
+        }
+        _ => Failure::Unavailable("Session interruption unavailable".into()),
+    })?;
     Ok(v5::SessionInterruptResult { data: v5::Empty {} })
 }
 
@@ -1072,42 +1074,52 @@ async fn session_remove(
 ) -> Result<v5::SessionRemoveResult, Failure> {
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
-    let mut guards = std::collections::BTreeMap::new();
+    use ycoding_core::session::removal::Removal;
+    let command = request
+        .params
+        .command_id
+        .as_ref()
+        .map(convert::domain)
+        .transpose()?;
+    let mut initial = true;
     loop {
-        let family = removal_family(
-            core.locations.client(),
-            &core.sessions,
-            &id,
-            guards.is_empty(),
-        )
-        .await?;
-        let before = guards.len();
-        for member in family {
-            if guards.contains_key(&member) {
-                continue;
+        let mut family =
+            removal_family(core.locations.client(), &core.sessions, &id, initial).await?;
+        family.sort_unstable();
+        let mut guards = Vec::with_capacity(family.len());
+        for member in &family {
+            guards.push(
+                core.execution
+                    .coordinator()
+                    .transition(member)
+                    .await
+                    .map_err(|_| {
+                        Failure::Unavailable("Session removal transition unavailable".into())
+                    })?,
+            );
+        }
+        let covered = family
+            .iter()
+            .map(|member| member.as_lossless().clone())
+            .collect();
+        match core
+            .sessions
+            .remove_covered(&id, command.as_ref(), Some(covered))
+            .await
+            .map_err(|error| store_failure(error, &id))?
+        {
+            Removal::Missing => return Err(Failure::SessionNotFound(name(&id))),
+            Removal::Replayed => break,
+            Removal::Changed => {
+                initial = false;
             }
-            let guard = core.execution.transition(&member).await.map_err(|_| {
-                Failure::Unavailable("Session removal transition unavailable".into())
-            })?;
-            core.execution
-                .request_interrupt(&member)
-                .map_err(|_| Failure::Unavailable("Session interruption unavailable".into()))?;
-            core.execution.await_idle(&member).await;
-            core.locations.cancel_session(&member).await?;
-            core.locations.retire_session(&member).await;
-            guards.insert(member, guard);
+            Removal::Committed(members) => {
+                for member in &members {
+                    core.execution.revoke_removed(member);
+                }
+                break;
+            }
         }
-        if guards.len() == before {
-            break;
-        }
-    }
-    let removed = core
-        .sessions
-        .remove(&id)
-        .await
-        .map_err(|error| store_failure(error, &id))?;
-    if removed.is_empty() {
-        return Err(Failure::SessionNotFound(name(&id)));
     }
     Ok(v5::SessionRemoveResult { data: v5::Empty {} })
 }

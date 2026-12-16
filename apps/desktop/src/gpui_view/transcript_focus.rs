@@ -1163,11 +1163,15 @@ pub fn focus_sheet(
             .into_any_element();
     }
     interaction.begin(
+        state.connection.revision(),
+        state.chat.selected_session.as_deref(),
         state
             .chat
             .session
             .as_ref()
             .and_then(|session| session.directory.as_deref()),
+        state.chat.artifact.is_some(),
+        Some(submit.clone()),
         palette.selection,
     );
     let bottom_inset = interaction.take_bottom_inset();
@@ -1775,6 +1779,9 @@ pub fn focus_sheet(
                 ),
         )
         .children(overlay)
+        .children(super::artifact_viewer::artifact_drawer_view(
+            state, submit, palette,
+        ))
         .children(feedback_view(interaction, palette))
         .into_any_element()
 }

@@ -1,6 +1,7 @@
 #[cfg(target_os = "macos")]
 mod appkit;
 pub mod application;
+pub mod artifact;
 pub mod atelier;
 pub mod attention;
 pub mod backend;

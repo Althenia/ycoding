@@ -14,6 +14,7 @@ It does not own wire shapes (`apps/schema`, `protocol/ycoding/v5`), storage engi
 
 | Path | Responsibility |
 | --- | --- |
+| `src/exec/` | Process policy (`governor.rs`), memory and queue reservations (`budgets.rs`) and resource ownership counters (`lifecycle.rs`). |
 | `src/exec.rs` | Bounded `CorePool` (2–4 cores) + dedicated `ReadPool` (two cores) over `compio` (`io-uring` + `polling` fusion on Linux, bounded `AsyncifyPool`, active-poll liveness and `stalled_cores`), separate `ycoding-blocking` (`spawn_blocking`), `ycoding-compose-blocking` (nested work from the composition thread) `ycoding-read-blocking` (`spawn_read_blocking`) and background projection (`submit_projection`) pools, bounded cross-core dispatch, `DriverType` diagnostics, explicit pool dispatch (`spawn_on_pool`, `try_spawn_on_pool`), FNV-1a Session-ID core pinning (`spawn_pinned`, `spawn_on_core_local`), owned-buffer `exec::fs`, and `Weak`-pruned thread-local per-core `cyper` `HttpClient`. |
 | `src/session` | Admission, run coordinator, runner, lock-free `SessionIndex` (`index.rs`), async CQRS `ReadPipeline` (`read_pipeline.rs`), autonomy, orchestration, history, compaction ([guide](./src/session/AGENTS.md)). |
 | `src/voice_usage.rs` | Record voice-provider usage independently of Session Steps. Check `--test voice_usage` and `--test session_voice`. |
