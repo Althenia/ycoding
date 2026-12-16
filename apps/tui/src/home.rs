@@ -26,7 +26,7 @@ const SUGGESTIONS: [(&str, &str); 4] = [
     ("DIFF", "Review my diff"),
     ("DEBUG", "Find a regression"),
 ];
-const WORDMARK: [&str; 6] = [
+pub(crate) const WORDMARK: [&str; 6] = [
     "██╗   ██╗ ██████╗ ██████╗ ██████╗ ██╗███╗   ██╗ ██████╗ ",
     "╚██╗ ██╔╝██╔════╝██╔═══██╗██╔══██╗██║████╗  ██║██╔════╝ ",
     " ╚████╔╝ ██║     ██║   ██║██║  ██║██║██╔██╗ ██║██║  ███╗",

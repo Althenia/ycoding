@@ -9287,7 +9287,7 @@ pub(crate) async fn run(
     target: &mut Target,
     location: Location,
     selection: Selection,
-) -> io::Result<()> {
+) -> io::Result<Option<String>> {
     let mut terminal = Terminal::open()?;
     let mut app = App::new(location, selection);
     app.apply_settings(crate::settings::Settings::load());
@@ -9300,7 +9300,7 @@ pub(crate) async fn run(
     let mut reconnect_attempt = 0u32;
     loop {
         let Some(client) = while_waiting(&mut terminal, &mut app, target.connect()).await? else {
-            return Ok(());
+            return Ok(app.id.clone());
         };
         let client = match client {
             Ok(client) => {
@@ -9320,7 +9320,7 @@ pub(crate) async fn run(
                     .await?
                     .is_none()
                 {
-                    return Ok(());
+                    return Ok(app.id.clone());
                 }
                 continue;
             }
@@ -9367,12 +9367,16 @@ pub(crate) async fn run(
                     .await?
                     .is_none()
                 {
-                    return Ok(());
+                    return Ok(app.id.clone());
                 }
                 continue;
             }
             Ok(None) => {
-                return client.shutdown().await.map_err(io::Error::other);
+                return client
+                    .shutdown()
+                    .await
+                    .map(|()| app.id.clone())
+                    .map_err(io::Error::other);
             }
             Err(error) => {
                 client.shutdown().await.map_err(io::Error::other)?;
@@ -9428,7 +9432,7 @@ pub(crate) async fn run(
         }
         .map_err(io::Error::other)?;
         match flow? {
-            Flow::Quit => return Ok(()),
+            Flow::Quit => return Ok(app.id.clone()),
             Flow::Refused(reason) => {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
             }
@@ -9443,7 +9447,7 @@ pub(crate) async fn run(
                     .await?
                     .is_none()
                 {
-                    return Ok(());
+                    return Ok(app.id.clone());
                 }
             }
         }

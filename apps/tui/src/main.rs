@@ -27,6 +27,7 @@ mod dot_thread;
 mod drafting;
 mod editor_buffer;
 mod export;
+mod farewell;
 mod feed;
 mod find;
 mod fork;
@@ -246,14 +247,18 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Err(error) = run(options) {
-        eprintln!("ycoding-tui: {}", terminal_text::safe(&error.to_string()));
-        return ExitCode::FAILURE;
+    match run(options) {
+        Ok(Some(session)) => farewell::print(&session),
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("ycoding-tui: {}", terminal_text::safe(&error.to_string()));
+            return ExitCode::FAILURE;
+        }
     }
     ExitCode::SUCCESS
 }
 
-fn run(options: launch::Arguments) -> io::Result<()> {
+fn run(options: launch::Arguments) -> io::Result<Option<String>> {
     use futures_util::{FutureExt as _, select_biased};
 
     let location = options.location()?;
@@ -277,14 +282,14 @@ fn run(options: launch::Arguments) -> io::Result<()> {
         let Some((mut target, location, selection)) =
             launch::Target::prepare(options, location, shutdown.as_mut()).await?
         else {
-            return Ok(());
+            return Ok(None);
         };
         let result = select_biased! {
-            _ = shutdown => Ok(()),
+            _ = shutdown => Ok(None),
             result = session::run(&mut target, location, selection).fuse() => result,
         };
         let closed = target.close().await;
-        result.and(closed)
+        result.and_then(|session| closed.map(|()| session))
     })
 }
 
