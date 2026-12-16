@@ -62,6 +62,8 @@ mod project_views;
 mod projects;
 mod rail;
 mod recall;
+#[cfg(unix)]
+mod remote_cli;
 mod review_dialog;
 mod river;
 mod services;
@@ -136,8 +138,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    let is_cli_subcommand =
-        |arg: &std::ffi::OsString| arg == "api" || arg == "decision" || arg == "mcp";
+    let is_cli_subcommand = |arg: &std::ffi::OsString| {
+        arg == "api" || arg == "decision" || arg == "mcp" || arg == "remote"
+    };
     let position = if args.first().is_some_and(is_cli_subcommand) {
         Some(0)
     } else if args.first().is_some_and(|arg| arg == "--standalone")
@@ -170,6 +173,9 @@ fn main() -> ExitCode {
     if let Some(position) = position {
         let mut args = args;
         let command = args.remove(position);
+        if command == "remote" {
+            return remote_cli::run(args);
+        }
         if command == "decision" {
             return decision_cli::run(args);
         }
@@ -217,6 +223,9 @@ fn main() -> ExitCode {
             {
                 println!("\nDecision commands: ycoding decision <list|watch> --help");
                 println!("MCP stdio bridge: ycoding mcp --help");
+                println!(
+                    "Remote commands: ycoding remote <enroll|connect|disconnect|status|sessions> --help"
+                );
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 {
                     println!(

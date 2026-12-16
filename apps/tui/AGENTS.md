@@ -38,7 +38,7 @@ The crate is one binary (`src/main.rs`) with no library target. The interactive 
 | `src/dialog.rs`, `src/dock.rs`, `src/decision.rs`, `src/review_dialog.rs` | Dialog panels (centered pickers and the management-page sheet with its list and detail panes), the decision dock and typed decision settlement |
 | `src/composer.rs`, `src/composer_editor.rs`, `src/keymap.rs`, `src/palette.rs`, `src/slash.rs` | Prompt editing, key bindings, command palette and slash commands |
 | `src/voice.rs` | Session-local conversational voice controls and device-state presentation; audio and transport belong to `ycoding-client` |
-| `src/api.rs`, `src/decision_cli/`, `src/mcp_stdio.rs`, `assets/cli-surface.json` | Non-interactive subcommands; the JSON file lists the operations `ycoding api` accepts |
+| `src/api.rs`, `src/decision_cli/`, `src/mcp_stdio.rs`, `src/remote_cli.rs`, `assets/cli-surface.json` | Non-interactive subcommands; the JSON file lists the operations `ycoding api` accepts |
 | `src/testing.rs`, `tests/fixtures/` | Panel encoding and fixture lookup for render tests |
 | `tests/*.rs`, `tests/decision_cli/` | Binary-level integration tests |
 
@@ -80,6 +80,7 @@ Run from the repository root:
 ```sh
 cargo test --locked -p ycoding-tui --bin ycoding-tui session::decision_dock_design_tests
 cargo test --locked -p ycoding-tui --bin ycoding-tui -- member_execution member_sandbox sandbox_command_autonomous
+cargo test --locked -p ycoding-tui --bin ycoding-tui remote_cli
 cargo test --locked -p ycoding-tui --test operator_cli
 cargo test --locked -p ycoding-tui --test operator_peer
 cargo test --locked -p ycoding-tui --test decision_cli

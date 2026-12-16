@@ -58,7 +58,7 @@ YCoding publishes the Apple Silicon CLI and Desktop app in one release with iden
 
 A change that affects Sessions, prompts, tools, permissions, subagents, skills, cache diagnostics, or transcript history must be proven through the CLI/TUI path.[^product-dir]
 
-The `ycoding` executable has no `remote` subcommand, and the TUI command palette toggle or `ycoding api remote.set` changes the remote connection.[^product-dir]
+`ycoding remote enroll` enrolls the machine, and `ycoding remote connect` or `disconnect`, the TUI command palette toggle, or `ycoding api remote.set` changes the remote connection.[^product-dir]
 
 Opt-in Meeting starts with `ycoding-runtime serve --meeting`. It supports local tab capture or a visible self-hosted Google Meet participant with private Session work.[^product-dir] The `ycoding` executable has no `mcp serve` command, and `ycoding mcp` bridges a stdio MCP client to the runtime's local MCP endpoint.[^product-dir]
 

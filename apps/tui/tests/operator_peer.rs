@@ -145,7 +145,11 @@ impl FakeRuntime {
                     assert_eq!(request.operation_id, descriptor.operation_id);
                     assert_eq!(
                         domain_json::decode(&descriptor.request_type, &request.payload).unwrap(),
-                        value(expected.clone())
+                        domain_json::decode(
+                            &descriptor.request_type,
+                            &payload(&descriptor.request_type, expected.clone()).payload
+                        )
+                        .unwrap()
                     );
                     let outcome = match &response {
                         Ok(result) => v5::result::Outcome::Success(payload(
@@ -206,6 +210,27 @@ async fn run(
     response: Result<Value, Value>,
     server_first: bool,
 ) -> std::process::Output {
+    run_command(
+        "api",
+        args,
+        expected_name,
+        expected,
+        response,
+        server_first,
+        None,
+    )
+    .await
+}
+
+async fn run_command(
+    subcommand: &str,
+    args: &[&str],
+    expected_name: &str,
+    expected: Value,
+    response: Result<Value, Value>,
+    server_first: bool,
+    stdin: Option<std::fs::File>,
+) -> std::process::Output {
     let runtime = FakeRuntime::bind().await;
     let address = runtime.address();
     let (done, finished) = oneshot::channel();
@@ -218,14 +243,16 @@ async fn run(
             command
                 .arg("--server")
                 .arg(format!("http://{address}"))
-                .arg("api");
+                .arg(subcommand);
         } else {
             command
-                .arg("api")
+                .arg(subcommand)
                 .arg("--server")
                 .arg(format!("http://{address}"));
         }
         command
+            .stdin(stdin.map_or_else(std::process::Stdio::null, std::process::Stdio::from))
+            .unwrap()
             .stdout(std::process::Stdio::piped())
             .unwrap()
             .stderr(std::process::Stdio::piped())
@@ -724,6 +751,79 @@ async fn executable_named_calls_use_moq_and_preserve_goal_refusal() {
     assert!(
         String::from_utf8_lossy(&rejected.stderr)
             .contains("ycoding: API request failed: InvalidRequestError")
+    );
+}
+
+#[compio::test]
+async fn remote_enroll_reads_the_code_from_stdin_and_status_reports_the_device() {
+    let directory = std::env::temp_dir().join(format!("ycoding-remote-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let code = directory.join("code");
+    std::fs::write(&code, "abcd-efgh-jklm-npqr-stuv\n").unwrap();
+    let device = json!({"deviceID":"dev_fixture","name":"Laptop","relayOrigin":"https://ycoding.althenia.app","enrolledAt":1,"credentialState":"not_authenticated"});
+    let enrolled = run_command(
+        "remote",
+        &["enroll", "enr_Nkbs3X0dZqZT6Zvj", "--relay", "https://ycoding.althenia.app", "--name", "Laptop"],
+        "remote.enroll",
+        json!({"payload":{"relayOrigin":"https://ycoding.althenia.app","enrollmentID":"enr_Nkbs3X0dZqZT6Zvj","code":"ABCD-EFGH-JKLM-NPQR-STUV","name":"Laptop"}}),
+        Ok(json!({"data":device})),
+        false,
+        Some(std::fs::File::open(&code).unwrap()),
+    )
+    .await;
+    std::fs::remove_dir_all(&directory).unwrap();
+    assert!(
+        enrolled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&enrolled.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&enrolled.stdout);
+    assert!(
+        stdout.contains("Enrolled Laptop (dev_fixture) with https://ycoding.althenia.app."),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("ABCD") && !String::from_utf8_lossy(&enrolled.stderr).contains("ABCD")
+    );
+
+    let status = run_command(
+        "remote",
+        &["status"],
+        "remote.get",
+        json!({}),
+        Ok(json!({"data":{"state":"connecting","message":"Authenticating","device":device}})),
+        true,
+        None,
+    )
+    .await;
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    for expected in [
+        "Device: Laptop (dev_fixture)",
+        "Relay: https://ycoding.althenia.app",
+        "Credential: not authenticated",
+        "Remote connection: connecting (Authenticating)",
+    ] {
+        assert!(stdout.contains(expected), "{stdout}");
+    }
+
+    let refused = run_command(
+        "remote",
+        &["sessions"],
+        "session.list",
+        json!({"query":{"parentID":null,"limit":100,"order":"desc"}}),
+        Err(json!({"_tag":"InvalidRequestError","message":"Session list is unavailable"})),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("ycoding: Session list is unavailable")
     );
 }
 

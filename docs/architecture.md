@@ -247,7 +247,7 @@ The relay transports requests and events. It stores authentication and device re
 
 When an agent reconnects, the relay resumes parked requests within the new leg's request budget while continuing to process results that release that budget. A failed downstream send retires the failed socket, not the source leg. A live track that reports a new source epoch before the relay has verified it triggers resynchronization for that Session only.
 
-`remote.enroll` is a runtime operation with the `LOCAL_CLIENT` role only. The TUI command palette's **Remote connection** toggle and `ycoding api remote.get` or `remote.set` read and change the connection. This workspace's `ycoding` executable has no `remote` subcommand, and `remote.enroll` is not in the `ycoding api` operation list.
+`remote.enroll` is a runtime operation with the `LOCAL_CLIENT` role only; `ycoding remote enroll` calls it, and it is not in the `ycoding api` operation list. `ycoding remote connect`, `disconnect` and `status`, the TUI command palette's **Remote connection** toggle, and `ycoding api remote.get` or `remote.set` read and change the connection ([Remote access](./configuration.md#remote-access)).
 
 ### Conversational voice transport
 

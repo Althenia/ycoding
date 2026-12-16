@@ -61,6 +61,30 @@ fn help_lists_update_and_a_missing_starting_directory_is_named() {
             .contains("ycoding update [--version <version>] [--force]")
     );
 
+    assert!(
+        String::from_utf8_lossy(&help.stdout)
+            .contains("ycoding remote <enroll|connect|disconnect|status|sessions> --help")
+    );
+    let remote = cli(&["remote", "--help"]);
+    assert!(remote.status.success());
+    let remote_usage = String::from_utf8_lossy(&remote.stdout);
+    for expected in ["enroll", "connect", "disconnect", "status", "sessions"] {
+        assert!(remote_usage.contains(expected), "{remote_usage}");
+    }
+    let enroll = cli(&["remote", "enroll", "--help"]);
+    assert!(enroll.status.success());
+    let enroll_usage = String::from_utf8_lossy(&enroll.stdout);
+    for expected in [
+        "<enrollmentID>",
+        "--relay <origin>",
+        "--name <name>",
+        "--replace",
+    ] {
+        assert!(enroll_usage.contains(expected), "{enroll_usage}");
+    }
+    let code_argument = cli(&["remote", "enroll", "enr_x", "ABCD-EFGH-JKLM-NPQR-STUV"]);
+    assert_eq!(code_argument.status.code(), Some(2));
+
     let update = cli(&["update", "--help"]);
     assert!(update.status.success());
     let usage = String::from_utf8_lossy(&update.stdout);
