@@ -2,7 +2,7 @@
 
 ## Connected evidence
 
-`atelier::composition` reads one assistant text part, including an in-progress `live_deltas::LiveOverlay` buffer. Recompute it from the replacement text on refresh, not from a concatenation of live and durable copies. `atelier::tool_component` takes display-safe input and structured JSON plus the recorded output. It returns a display value, not a tool invocation. `atelier::calculate` accepts only finite arithmetic on an artifact.
+`atelier::compile` reads one assistant text part into ordered prose, v2 blocks and v1 components ([`specs/ycoding-ui.md`](../../specs/ycoding-ui.md)); feed live deltas to one `atelier::Compiler` and render `snapshot()`, and key interactive state by `atelier::BlockKey`. `atelier::composition` reads one assistant text part, including an in-progress `live_deltas::LiveOverlay` buffer. Recompute it from the replacement text on refresh, not from a concatenation of live and durable copies. `atelier::tool_component` takes display-safe input and structured JSON plus the recorded output. It returns a display value, not a tool invocation. `atelier::calculate` accepts only finite arithmetic on an artifact.
 
 Freeze an `atelier::Evidence` from an unambiguous Session message and event when attaching it. Retain its exact source locally. On explicit Send, pass the draft, attachments and fresh resident records to `atelier::evidence_prompt`. `None` means keep the draft and ask the reader to remove or reselect invalid context. `Some` is ordinary prompt text, not an admission. See [Connected Context](../../specs/session.md#connected-context).
 

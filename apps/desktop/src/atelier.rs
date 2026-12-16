@@ -5,6 +5,11 @@
 //! a lane or sheet exists only when the Session reported what it shows.
 
 use serde_json::Value;
+use ycoding_client::atelier::{
+    Segment,
+    eval::{self, State},
+    spec::{self, Control, Spec, ViewBody},
+};
 
 use crate::{
     captured_origin::CapturedOrigins,
@@ -410,6 +415,7 @@ pub struct Unit {
     pub tools: usize,
     pub agent: Option<String>,
     pub answer: Option<String>,
+    pub blocks: Vec<AnswerBlock>,
     pub tool_children: Vec<String>,
     pub shells: Vec<Shell>,
     pub(crate) recorded: Vec<Step>,
@@ -516,6 +522,7 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
                 tools: 0,
                 agent: None,
                 answer: None,
+                blocks: Vec::new(),
                 tool_children: Vec::new(),
                 shells: Vec::new(),
                 recorded: Vec::new(),
@@ -535,6 +542,7 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
                 tools: 0,
                 agent: None,
                 answer: None,
+                blocks: Vec::new(),
                 tool_children: Vec::new(),
                 shells: Vec::new(),
                 recorded: Vec::new(),
@@ -570,7 +578,14 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
                         step.completed = (!message.streaming).then_some(message.created);
                         false
                     };
-                    unit.record_reply(&mut step, ordinal, text, failed, message.streaming);
+                    unit.record_reply(
+                        &mut step,
+                        &message.id,
+                        ordinal,
+                        text,
+                        failed,
+                        message.streaming,
+                    );
                 }
                 MessagePart::Tool {
                     id,
@@ -644,6 +659,7 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
             step.completed = (!message.streaming).then_some(message.created);
             unit.record_reply(
                 &mut step,
+                &message.id,
                 message.parts.len(),
                 &message.text,
                 false,
@@ -665,11 +681,13 @@ impl Unit {
     fn record_reply(
         &mut self,
         step: &mut Step,
+        message: &str,
         ordinal: usize,
         text: &str,
         failed: bool,
         streaming: bool,
     ) {
+        let text = &self.read_answer(message, text);
         self.answer = Some(text.to_owned());
         self.status = if failed {
             Status::Failed
@@ -683,6 +701,123 @@ impl Unit {
             title: crate::timeline::first_line(text, 72),
             status: self.status,
         });
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AnswerBlock {
+    pub message: String,
+    pub block: String,
+    pub title: String,
+    pub scenario: String,
+}
+
+pub fn result_summary(spec: &Spec, values: &State) -> String {
+    let evaluation = eval::evaluate(spec, values);
+    let items = spec
+        .views
+        .iter()
+        .find_map(|view| match &view.body {
+            ViewBody::Values { items } => Some(items.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| spec.inputs.iter().map(|input| input.id.clone()).collect());
+    items
+        .iter()
+        .filter_map(|id| eval::display(spec, values, &evaluation, id))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+pub fn scenario_position(spec: &Spec, values: &State, input: &str, scenarios: &[String]) -> String {
+    let names: Vec<&str> = scenarios
+        .iter()
+        .map(|id| {
+            spec.scenarios
+                .iter()
+                .find(|scenario| &scenario.id == id)
+                .map_or(id.as_str(), |scenario| scenario.label.as_str())
+        })
+        .collect();
+    let current = match values.get(input) {
+        Some(spec::Value::Number(value)) => *value,
+        _ => 0.,
+    };
+    if eval::set(spec, values, input, spec::Value::Number(current))
+        .is_ok_and(|blended| &blended != values)
+    {
+        return "Manual settings".into();
+    }
+    let lower = (current.floor() as usize).min(names.len().saturating_sub(1));
+    let fraction = current - current.floor();
+    if fraction < 0.005 {
+        return format!("{} preset", names.get(lower).copied().unwrap_or_default());
+    }
+    format!(
+        "{:.0} % {} + {:.0} % {}",
+        (1. - fraction) * 100.,
+        names.get(lower).copied().unwrap_or_default(),
+        fraction * 100.,
+        names.get(lower + 1).copied().unwrap_or_default()
+    )
+}
+
+pub fn scenario_line(spec: &Spec, values: &State) -> String {
+    let choices = spec.inputs.iter().filter_map(|input| match &input.control {
+        Control::Scenario { scenarios, .. } => {
+            Some(scenario_position(spec, values, &input.id, scenarios))
+        }
+        Control::Segmented { options, .. } => {
+            let Some(spec::Value::Number(value)) = values.get(&input.id) else {
+                return None;
+            };
+            options
+                .iter()
+                .find(|option| option.value == *value)
+                .map(|option| format!("{} {}", input.label, option.label))
+        }
+        _ => None,
+    });
+    std::iter::once(result_summary(spec, values))
+        .chain(choices)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+impl Unit {
+    fn read_answer(&mut self, message: &str, text: &str) -> String {
+        if !text.contains("```ycoding-ui") {
+            return text.to_owned();
+        }
+        let compiled = ycoding_client::atelier::compile(text);
+        let mut readable = String::new();
+        for segment in &compiled.segments {
+            match segment {
+                Segment::Text(prose) => readable.push_str(prose),
+                Segment::Block(id) => {
+                    let Some(block) = compiled.block(id) else {
+                        continue;
+                    };
+                    readable.push_str(&format!("▸ {}\n", block.spec.title));
+                    self.blocks
+                        .retain(|known| known.message != message || known.block != *id);
+                    self.blocks.push(AnswerBlock {
+                        message: message.to_owned(),
+                        block: id.clone(),
+                        title: block.spec.title.clone(),
+                        scenario: scenario_line(&block.spec, &eval::defaults(&block.spec)),
+                    });
+                }
+                Segment::Legacy(index) => {
+                    if let Some(item) = compiled.legacy.get(*index) {
+                        readable.push_str(&format!("▸ {}\n", item.title));
+                    }
+                }
+                Segment::Issue(_) | Segment::Pending => {}
+            }
+        }
+        readable
     }
 }
 
@@ -1304,6 +1439,47 @@ mod tests {
         assert_eq!(units[1].status, Status::Done);
         let idle = super::units(&messages, false);
         assert_eq!(idle[2].status, Status::Interrupted);
+    }
+
+    #[test]
+    fn interactive_answers_read_as_prose_with_addressable_blocks() {
+        let answer = format!(
+            "Heat moves up.\n{}",
+            include_str!("../../schema/tests/fixtures/ui-v2/cooler.md")
+        );
+        let units = units(
+            &[
+                message("u1", true, "Explain", 10),
+                message("a1", false, &answer, 11),
+            ],
+            false,
+        );
+        let shown = units[0].answer.as_deref().unwrap();
+        assert!(
+            !shown.contains("ycoding-ui") && !shown.contains("\"op\""),
+            "{shown}"
+        );
+        assert!(shown.starts_with("Heat moves up."));
+        assert!(shown.contains("▸ Tower cooler under load"));
+        assert_eq!(
+            units[0].blocks,
+            [AnswerBlock {
+                message: "a1".into(),
+                block: "cooler".into(),
+                title: "Tower cooler under load".into(),
+                scenario: "60.5 °C · 60 W · 60 % · 60 s · Build preset".into(),
+            }]
+        );
+        let titles: Vec<_> = units[0]
+            .recorded
+            .iter()
+            .flat_map(|step| &step.parts)
+            .filter_map(|part| match part {
+                Recorded::Reply { title, .. } => Some(title.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(titles, ["Heat moves up."]);
     }
 
     #[test]

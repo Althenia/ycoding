@@ -199,19 +199,14 @@ pub(crate) fn items(facts: &Facts<'_>) -> (Vec<Item>, Vec<Item>) {
                 Tone::Sage,
             ));
         }
-        left.push(Item::new(
-            "footer-cache",
-            Some("cache"),
-            match hit {
-                Some(tenths) => format!("{}%", tenths / 10),
-                _ => "unreported".into(),
-            },
-            if hit.is_some() {
-                Tone::Accent
-            } else {
-                Tone::Plain
-            },
-        ));
+        if let Some(tenths) = hit {
+            left.push(Item::new(
+                "footer-cache",
+                Some("cache"),
+                format!("{}%", tenths / 10),
+                Tone::Accent,
+            ));
+        }
     }
     right.extend([
         Item::new("footer-usage", None, "Usage", Tone::Strong),
@@ -887,7 +882,7 @@ mod tests {
     }
 
     #[test]
-    fn the_footer_reports_policy_resources_and_leaves_missing_telemetry_unreported() {
+    fn the_footer_reports_policy_resources_and_omits_missing_cache_counts() {
         let policy = policy(ui::ExecutionMode::Sandboxed, false);
         let (left, right) = items(&Facts {
             agent: Some("build".into()),
@@ -909,7 +904,6 @@ mod tests {
                 "Approval: Always Ask",
                 "Sandboxed",
                 "ctx 33%",
-                "cache unreported",
             ]
         );
         assert_eq!(left[1].bolt, Some(Bolt::Fast));
@@ -928,7 +922,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_reads_are_omitted_or_unreported_and_never_zero() {
+    fn unknown_reads_are_omitted_and_never_zero() {
         let (left, right) = items(&Facts::default());
         assert_eq!(texts(&left), ["Default agent"]);
         assert!(left.iter().all(|item| item.id != "composer-model"));
@@ -937,7 +931,7 @@ mod tests {
             cache_tenths: Some(None),
             ..Facts::default()
         });
-        assert_eq!(texts(&session), ["Default agent", "cache unreported"]);
+        assert_eq!(texts(&session), ["Default agent"]);
         assert!(session.iter().all(|item| item.id != "companion-context"));
         assert!(
             texts(&left)
@@ -970,7 +964,7 @@ mod tests {
             policy: Some(&policy),
             shells: Some(2),
             context: Some(10),
-            cache_tenths: Some(None),
+            cache_tenths: Some(Some(500)),
             ..Facts::default()
         });
         let wide = fit(left.clone(), &right, 1600.);

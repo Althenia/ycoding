@@ -192,7 +192,7 @@ fn state_label(connection: &Value) -> &'static str {
     match connection["status"].as_str() {
         Some("expired") => "Expired",
         Some("refresh_failed") => "Refresh failed",
-        _ if message(connection).is_some() => "Unavailable",
+        _ if message(connection).is_some() => "Not connected",
         _ => "Connected",
     }
 }
@@ -1344,7 +1344,7 @@ mod tests {
         );
         let (items, _) = manage(&integration);
         let work = items.iter().find(|row| row.title == "work").unwrap();
-        assert_eq!(work.footer, "Unavailable");
+        assert_eq!(work.footer, "Not connected");
         assert_eq!(work.details, vec![unavailable]);
         let refresh_work = items
             .iter()

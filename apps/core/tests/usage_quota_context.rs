@@ -9,7 +9,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -145,6 +145,7 @@ struct Fixture {
     views: usage_view::Service,
     dashboard: usage_dashboard::Service,
     endpoint: Endpoint,
+    clock: Arc<AtomicU64>,
 }
 
 fn location() -> location::Ref {
@@ -196,6 +197,12 @@ impl Fixture {
         )
         .unwrap()
         .with_store(store.client());
+        let clock = Arc::new(AtomicU64::new(0));
+        let started = std::time::Instant::now();
+        let elapsed = clock.clone();
+        let quota = quota.with_clock(Arc::new(move || {
+            started + Duration::from_millis(elapsed.load(Ordering::SeqCst))
+        }));
         let reports = report_support::start(store.client());
         let views = usage_view::Service::new(store::Service::new(store.client()), None);
         prepared_support::publish(&store.client(), &views);
@@ -212,6 +219,7 @@ impl Fixture {
             views,
             dashboard,
             endpoint,
+            clock,
         }
     }
 
@@ -231,6 +239,7 @@ impl Fixture {
     }
 
     async fn publish(&self, generation: u64, now: i64) {
+        self.clock.store(now as u64, Ordering::SeqCst);
         prepared_support::publish(&self.store.client(), &self.views);
         assert!(
             self.quota
@@ -421,6 +430,7 @@ async fn malformed_or_failed_quota_producers_return_only_the_generic_failure() {
         (300_000, 503, r#"{"token":"synthetic-internal-diagnostic"}"#),
     ] {
         fixture.quota.request_refresh(&location(), 7).unwrap();
+        fixture.clock.store(now as u64, Ordering::SeqCst);
         let quota = fixture.quota.clone();
         let views = fixture.views.clone();
         let pending = ycoding_core::exec::spawn(async move {
@@ -571,8 +581,9 @@ async fn scheduled_provider_fetches_follow_the_configured_clock_not_view_demand(
             (101 + 2 * interval, 3, 503),
             (100 + 3 * interval, 4, 200),
         ] {
+            fixture.clock.store(now as u64, Ordering::SeqCst);
             fixture.quota.ensure_loaded_demand(&location(), 7).unwrap();
-            let due = fixture.quota.needs_publish_at(&location(), 7, now).unwrap();
+            let due = fixture.quota.needs_publish(&location(), 7).unwrap();
             assert_eq!(
                 due,
                 calls < expected,

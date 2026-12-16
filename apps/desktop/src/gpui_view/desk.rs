@@ -5,7 +5,7 @@ use gpui::{
     point, prelude::*, px, rgb,
 };
 
-use crate::presentation::ShellPalette;
+use crate::presentation::{ShellPalette, tokens};
 
 pub(super) const MONO: &str = "Menlo";
 pub(super) const SERIF: &str = "Geist Pixel";
@@ -71,29 +71,31 @@ pub(super) fn dot(color: u32, diameter: f32) -> Div {
         .bg(rgb(color))
 }
 
-/// A page head: a spaced mono kicker over the regular serif page title.
-pub(super) fn page_title(kicker: &str, title: &str, palette: ShellPalette) -> Div {
+/// A page head: the section label in secondary ink over one clear page title, with the
+/// cobalt title rule on the leading edge.
+pub(crate) fn page_title(kicker: &str, title: &str, palette: ShellPalette) -> Div {
     div()
         .flex()
         .flex_col()
         .min_w_0()
-        .gap_1()
+        .gap(px(tokens::TIGHT))
         .border_l_2()
         .border_color(rgb(palette.accent_graphic))
-        .pl_3()
+        .pl(px(tokens::INSET))
         .child(
             div()
-                .font_family(MONO)
-                .text_size(px(11.))
-                .line_height(px(16.))
-                .text_color(rgb(palette.tertiary_ink))
-                .child(kicker.to_uppercase()),
+                .text_size(px(tokens::LABEL.size))
+                .line_height(px(tokens::LABEL.line))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.secondary_ink))
+                .child(kicker.to_owned()),
         )
         .child(
             div()
                 .font_family(SERIF)
-                .text_size(px(28.))
-                .line_height(px(36.))
+                .text_size(px(tokens::PAGE_TITLE.size))
+                .line_height(px(tokens::PAGE_TITLE.line))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.ink))
                 .child(title.to_owned()),
         )
@@ -107,7 +109,7 @@ pub(super) enum Tone {
 }
 
 /// An action. `Quiet` is accent text and `Danger` danger text, both with no frame or fill;
-/// `Primary` is the one framed control of a page head: a hairline rectangle with ink text.
+/// `Primary` is the one solid cobalt control of a page head.
 pub(super) fn pill(
     id: String,
     label: &str,
@@ -136,7 +138,7 @@ pub(super) fn pill_with_context(
 ) -> Stateful<Div> {
     let ink = match tone {
         Tone::Quiet => palette.current_ink,
-        Tone::Primary => palette.ink,
+        Tone::Primary => palette.on_accent,
         Tone::Danger => palette.danger_ink,
     };
     use crate::gpui_host::icons::{self, Icon};
@@ -152,7 +154,7 @@ pub(super) fn pill_with_context(
         .flex()
         .items_center()
         .gap_2()
-        .children(glyph.map(|symbol| icons::icon(symbol, 16., ink)))
+        .children(glyph.map(|symbol| icons::icon(symbol, tokens::ICON_ROW, ink)))
         .when(!compact, |body| body.child(label.to_owned()));
     super::action_button_with_context(id, body, label.to_owned(), None, activate)
         .when(compact, |button| {
@@ -163,25 +165,29 @@ pub(super) fn pill_with_context(
         .justify_center()
         .flex_none()
         .h(px(height))
-        .px_2()
+        .px(px(tokens::RELATED))
         .py_0()
-        .rounded(px(6.))
-        .text_size(px(13.))
+        .rounded(px(tokens::RADIUS_CONTROL))
+        .text_size(px(tokens::BODY.size))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(ink))
-        .when(tone == Tone::Primary, |button| {
-            button
-                .px_4()
-                .border_1()
-                .border_color(rgb(palette.field_edge))
+        .map(|button| {
+            if tone == Tone::Primary {
+                button
+                    .px(px(tokens::GROUP))
+                    .bg(rgb(palette.accent_solid))
+                    .border_color(rgb(palette.accent_solid))
+                    .hover(move |style| style.bg(rgb(palette.accent_solid_hover)))
+            } else {
+                button.hover(move |style| style.bg(rgb(palette.hover)))
+            }
         })
-        .hover(move |style| style.bg(rgb(palette.hover)))
 }
 
 type SegmentOption<'a> = (&'a str, String, bool, Rc<dyn Fn(&mut gpui::App)>);
 
-/// A text switch: plain options, the selected one bold in accent ink over a 2pt accent
-/// underline, never a filled track or segment.
+/// A text switch: plain options; the selected one takes the tonal selection fill, accent ink
+/// and a 2pt accent edge along its baseline.
 pub(crate) fn segmented(
     id: &str,
     options: Vec<SegmentOption<'_>>,
@@ -192,7 +198,7 @@ pub(crate) fn segmented(
         .flex()
         .flex_none()
         .items_center()
-        .gap_4()
+        .gap(px(tokens::TIGHT))
         .children(options.into_iter().map(|(key, label, selected, activate)| {
             let body = div().child(label.clone());
             super::action_button_with_context(
@@ -206,11 +212,12 @@ pub(crate) fn segmented(
             .items_center()
             .justify_center()
             .h(px(height))
-            .px_0()
+            .px(px(tokens::RELATED))
             .py_0()
-            .rounded_none()
+            .rounded(px(tokens::RADIUS_DETAIL))
+            .border_0()
             .border_b_2()
-            .text_size(px(13.))
+            .text_size(px(tokens::BODY.size))
             .border_color(if selected {
                 rgb(palette.accent_graphic).into()
             } else {
@@ -227,7 +234,7 @@ pub(crate) fn segmented(
         }))
 }
 
-/// A mono tag in its tone's ink, never a filled chip.
+/// A tag in its tone's ink, never a filled chip.
 pub(super) fn chip(text: &str, tone: Tone, palette: ShellPalette) -> Div {
     let ink = match tone {
         Tone::Primary => palette.current_ink,
@@ -239,8 +246,8 @@ pub(super) fn chip(text: &str, tone: Tone, palette: ShellPalette) -> Div {
         .flex_none()
         .items_center()
         .text_color(rgb(ink))
-        .font_family(MONO)
-        .text_size(px(12.))
+        .text_size(px(tokens::LABEL.size))
+        .line_height(px(tokens::LABEL.line))
         .font_weight(FontWeight::SEMIBOLD)
         .child(text.to_owned())
 }
@@ -258,7 +265,7 @@ pub(super) enum Status {
     Quiet,
 }
 
-/// A state label: a dot and bold mono text in the state's ink, never a filled chip.
+/// A state label: a dot and a semibold word in the state's ink, never a filled chip.
 pub(super) fn status_label(label: &str, status: Status, palette: ShellPalette) -> Div {
     let (dot_color, ink) = match status {
         Status::Running => (palette.accent_graphic, palette.current_ink),
@@ -274,8 +281,8 @@ pub(super) fn status_label(label: &str, status: Status, palette: ShellPalette) -
         .gap_1p5()
         .h(px(22.))
         .text_color(rgb(ink))
-        .font_family(MONO)
-        .text_size(px(11.))
+        .text_size(px(tokens::LABEL.size))
+        .line_height(px(tokens::LABEL.line))
         .font_weight(FontWeight::SEMIBOLD)
         .child(dot(dot_color, 6.))
         .child(label.to_owned())
@@ -283,12 +290,11 @@ pub(super) fn status_label(label: &str, status: Status, palette: ShellPalette) -
 
 pub(super) fn stat_label(text: &str, palette: ShellPalette) -> Div {
     div()
-        .font_family(MONO)
-        .text_size(px(11.))
-        .line_height(px(16.))
-        .font_weight(FontWeight::MEDIUM)
+        .text_size(px(tokens::LABEL.size))
+        .line_height(px(tokens::LABEL.line))
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(palette.secondary_ink))
-        .child(text.to_uppercase())
+        .child(text.to_owned())
 }
 
 /// An agent's name as text: a diamond and the bold name in the agent's hue, never a pill.
@@ -298,10 +304,9 @@ pub(super) fn agent_name(author: &str, palette: ShellPalette) -> Div {
         .flex_none()
         .items_center()
         .gap(px(6.))
-        .font_family(MONO)
-        .text_size(px(13.))
-        .line_height(px(20.))
-        .font_weight(FontWeight::BOLD)
+        .text_size(px(tokens::BODY.size))
+        .line_height(px(tokens::BODY.line))
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(palette.current_ink))
         .child(div().text_size(px(10.)).child("◆"))
         .child(crate::view::safe_text(author))

@@ -865,22 +865,27 @@ fn presentation_inner(
     let mut batch = handle
         .read_presentations_in(&keys, &snapshot)
         .map_err(analytics_error)?;
-    if refresh {
+    {
         let mut refreshed = false;
         for (index, key) in keys.iter().enumerate() {
             let item = batch.as_ref().and_then(|batch| batch.items.get(index));
-            if !matches!(item, Some(analytics::PresentationRead::Ready(_))) {
+            if matches!(item, Some(analytics::PresentationRead::Ready(_))) {
+                continue;
+            }
+            let class = if id.is_none()
+                && (index == 0
+                    || handle
+                        .is_standard_presentation(key)
+                        .map_err(analytics_error)?)
+            {
+                analytics::PresentationClass::Standard
+            } else {
+                analytics::PresentationClass::Custom
+            };
+            let missing_custom = matches!(item, Some(analytics::PresentationRead::Missing { .. }))
+                && class == analytics::PresentationClass::Custom;
+            if refresh || missing_custom {
                 let input = index.checked_sub(1).and_then(|pos| inputs.get(pos));
-                let class = if id.is_none()
-                    && (index == 0
-                        || handle
-                            .is_standard_presentation(key)
-                            .map_err(analytics_error)?)
-                {
-                    analytics::PresentationClass::Standard
-                } else {
-                    analytics::PresentationClass::Custom
-                };
                 let _ = enqueue_presentation(
                     &handle,
                     client,
@@ -888,7 +893,7 @@ fn presentation_inner(
                     input,
                     key.clone(),
                     class,
-                    true,
+                    refresh,
                 )?;
                 refreshed = true;
             }

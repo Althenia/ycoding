@@ -81,7 +81,8 @@ pub(crate) const INVALID_DATA: WorkspaceError =
     WorkspaceError::Read("The backend returned invalid workspace data.");
 pub(crate) const CHANGED: &str = "The backend connection changed.";
 const OFFLINE: &str = "Connect to a backend first.";
-const FAILED: &str = "The backend did not confirm the operation.";
+const FAILED: &str =
+    "The runtime sent no result for this request. Check its state before trying again.";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AtRevision<T> {

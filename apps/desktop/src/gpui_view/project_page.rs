@@ -1058,8 +1058,7 @@ fn project_sessions(
                     row.child(
                         div()
                             .flex_none()
-                            .font_family(MONO)
-                            .text_size(px(12.))
+                            .text_size(px(crate::presentation::tokens::LABEL.size))
                             .text_color(rgb(palette.secondary_ink))
                             .child(crate::view::safe_text(&participant.state)),
                     )

@@ -21,9 +21,9 @@ pub fn coverage(report: &Value) -> Option<Coverage> {
 impl Coverage {
     pub fn note(self) -> Option<String> {
         match self {
-            Self::Unreported => Some("Token usage unreported".into()),
+            Self::Unreported => Some("Responses in this scope did not include token counts".into()),
             Self::Partial { reported, total } => Some(format!(
-                "Token usage partial: {reported}/{total} requests reported"
+                "Token counts from {reported} of {total} responses; totals are lower bounds"
             )),
             Self::Complete => None,
         }

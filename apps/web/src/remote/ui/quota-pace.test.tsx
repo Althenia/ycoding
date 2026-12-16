@@ -14,7 +14,7 @@ test("quota cards select supported configured snapshots independently of names a
     { ...base, status: "error", message: "HTTP 429" },
     { ...base, status: "error", message: "Fetch failed" },
   ]
-  expect(visibleProviders(snapshots)).toEqual([...snapshots.slice(1, 2), ...snapshots.slice(4)])
+  expect(visibleProviders(snapshots)).toEqual([...snapshots])
 })
 
 const forecast = { state: "estimated" as const, evidence: "medium" as const, unit: "percent", updatedAt: 600_000, ratePerHour: 12 }

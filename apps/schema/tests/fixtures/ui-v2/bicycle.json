@@ -1,0 +1,181 @@
+{
+  "segments": [
+    [
+      "text",
+      "A derailleur bicycle changes speed by moving the chain across the rear sprockets.\n\n"
+    ],
+    [
+      "block",
+      "bike"
+    ],
+    [
+      "text",
+      "\nSmaller sprockets turn the wheel more times per pedal stroke. Assumes no slip and an ideal drivetrain.\n"
+    ]
+  ],
+  "blocks": [
+    {
+      "id": "bike",
+      "revision": 1,
+      "state": "final",
+      "kind": "assembly",
+      "parts": 19
+    }
+  ],
+  "issues": [],
+  "evaluations": [
+    {
+      "block": "bike",
+      "set": [],
+      "expect": {
+        "speed": "20.16 km/h",
+        "ratio": "2.000",
+        "rear-teeth": "21 teeth",
+        "wheel-rpm": "160.0 rpm",
+        "on-4": "yes",
+        "on-3": "no",
+        "gear": "4",
+        "cadence": "80 rpm",
+        "wheel": "2.10 m"
+      }
+    },
+    {
+      "block": "bike",
+      "set": [
+        [
+          "gear",
+          7
+        ],
+        [
+          "cadence",
+          90
+        ]
+      ],
+      "expect": {
+        "speed": "34.02 km/h",
+        "rear-teeth": "14 teeth",
+        "on-7": "yes",
+        "on-4": "no"
+      }
+    },
+    {
+      "block": "bike",
+      "set": [
+        [
+          "gear",
+          1
+        ],
+        [
+          "cadence",
+          60
+        ]
+      ],
+      "expect": {
+        "speed": "9.92 km/h",
+        "ratio": "1.313"
+      }
+    },
+    {
+      "block": "bike",
+      "set": [
+        [
+          "cadence",
+          80.4
+        ]
+      ],
+      "expect": {
+        "cadence": "80 rpm",
+        "speed": "20.16 km/h"
+      }
+    },
+    {
+      "block": "bike",
+      "set": [
+        [
+          "cadence",
+          500
+        ]
+      ],
+      "expect": {
+        "cadence": "120 rpm",
+        "speed": "30.24 km/h"
+      }
+    }
+  ],
+  "rejected": [
+    {
+      "block": "bike",
+      "input": "gear",
+      "value": 8
+    },
+    {
+      "block": "bike",
+      "input": "cadence",
+      "value": true
+    }
+  ],
+  "affected": [
+    {
+      "block": "bike",
+      "changed": [
+        "cadence"
+      ],
+      "expect": [
+        "speed",
+        "wheel-rpm"
+      ]
+    },
+    {
+      "block": "bike",
+      "changed": [
+        "gear"
+      ],
+      "expect": [
+        "on-1",
+        "on-2",
+        "on-3",
+        "on-4",
+        "on-5",
+        "on-6",
+        "on-7",
+        "ratio",
+        "rear-teeth",
+        "speed",
+        "wheel-rpm"
+      ]
+    }
+  ],
+  "texts": [
+    {
+      "block": "bike",
+      "view": "story",
+      "set": [],
+      "expect": "In gear 4 the chain drives the rear sprocket (21 teeth), so 80 rpm gives 20.16 km/h."
+    }
+  ],
+  "charts": [
+    {
+      "block": "bike",
+      "view": "speed-curve",
+      "set": [],
+      "points": 81,
+      "samples": [
+        [
+          0,
+          "40",
+          "10.08"
+        ],
+        [
+          40,
+          "80",
+          "20.16"
+        ],
+        [
+          80,
+          "120",
+          "30.24"
+        ]
+      ]
+    }
+  ]
+}

@@ -569,8 +569,7 @@ fn prompt_content(
         }
         quote = quote.child(desk::tabular(
             div()
-                .font_family(desk::MONO)
-                .text_size(px(12.))
+                .text_size(px(crate::presentation::tokens::LABEL.size))
                 .line_height(px(18.))
                 .text_color(rgb(palette.secondary_ink))
                 .border_t_1()
@@ -1367,9 +1366,7 @@ pub fn focus_sheet(
                     .flex()
                     .items_start()
                     .scene_probe(&format!("user-bubble-{}", message.id))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(rgb(palette.field_edge))
+                    .rounded(px(crate::presentation::tokens::RADIUS_COMPOSER))
                     .bg(rgb(palette.current))
                     .px_5()
                     .py_4()
@@ -1681,7 +1678,10 @@ pub fn focus_sheet(
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(mono_caps(format!("Needs you · {kind}"), palette.danger_ink))
+                        .child(mono_caps(
+                            format!("Needs you · {kind}"),
+                            palette.warning_ink,
+                        ))
                         .child(
                             div()
                                 .text_size(px(14.))
@@ -1799,7 +1799,7 @@ fn gate_card(card: AnyElement, id: &str, breathe: bool, palette: ShellPalette) -
     let glow = move |frame: Div, breath: f32| {
         frame
             .border_color(rgb(shell::gate_edge(palette, breath)))
-            .shadow(shell::gate_glow(palette.danger_graphic, breath))
+            .shadow(shell::gate_glow(palette.warning_graphic, breath))
     };
     if breathe {
         motion::pulse_sheet(
@@ -1830,9 +1830,9 @@ fn agent_sigil(author: &str, palette: ShellPalette) -> Div {
             !author.trim().is_empty() && !author.eq_ignore_ascii_case("YCoding"),
             |line| {
                 line.child(
-                    shell::mono()
+                    div()
                         .text_color(rgb(palette.secondary_ink))
-                        .text_size(px(12.))
+                        .text_size(px(crate::presentation::tokens::LABEL.size))
                         .child(format!(" /  {}", crate::view::safe_text(author))),
                 )
             },

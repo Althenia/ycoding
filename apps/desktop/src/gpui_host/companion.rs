@@ -28,6 +28,7 @@ pub(super) enum Action {
     InspectGoal,
     GoalReady(Owner, String),
     Tab(Tab),
+    TabMenu,
     Refresh,
     RetryContextReport(Owner),
     Read(Query),
@@ -66,6 +67,7 @@ pub(super) struct Panel {
     pub(super) turn: Option<String>,
     pub(super) expanded_child: Option<String>,
     full: bool,
+    tab_menu: bool,
     pub(super) expanded: Vec<&'static str>,
     guardrail_details: Vec<usize>,
     goal_baseline: Option<(String, String)>,
@@ -101,6 +103,7 @@ impl Panel {
             turn: None,
             expanded_child: None,
             full: false,
+            tab_menu: false,
             expanded: Vec::new(),
             guardrail_details: Vec::new(),
             goal_baseline: None,
@@ -403,7 +406,7 @@ impl Desktop {
     }
 
     pub(super) fn sync_companion(&mut self, window: &mut Window, cx: &mut App) {
-        let docked = Companion::docked(window.viewport_size().width.into());
+        let docked = self.companion_docked(window);
         if self.companion.docked != docked {
             self.companion.docked = docked;
             self.hide_companion_preview();
@@ -591,7 +594,12 @@ impl Desktop {
                 return;
             }
             Action::Tab(tab) => {
+                self.companion.tab_menu = false;
                 self.companion.state.select(tab, self.companion_running());
+                None
+            }
+            Action::TabMenu => {
+                self.companion.tab_menu = !self.companion.tab_menu;
                 None
             }
             Action::Refresh => {
@@ -849,11 +857,6 @@ impl Desktop {
     ) -> gpui::Stateful<Div> {
         let tab = self.visible_companion_tab();
         let full = self.companion_full_changes();
-        let available = if full || available <= 440. {
-            available
-        } else {
-            320.
-        };
         if full {
             let prefs = self.appearance.diff;
             let layout = (available, prefs);
@@ -936,6 +939,8 @@ impl Desktop {
                 context_scroll: self.companion.context_scroll.clone(),
                 selected: tab,
                 narrow: !full && available < 400.,
+                width: available,
+                tab_menu: self.companion.tab_menu,
                 running: self.companion_running(),
                 review_count: crate::view::visible(
                     &self.state.chat.requests,
@@ -2047,7 +2052,6 @@ impl Desktop {
         palette: presentation::ShellPalette,
         goal_field: Option<AnyElement>,
     ) -> Div {
-        const ESTIMATE: &str = "Estimated input";
         const CACHE: &str = "Latest response cache";
         const GUARDRAILS: &str = "Guardrail decisions";
         const RETAINED: &str = "Retained transcript messages";
@@ -2062,7 +2066,7 @@ impl Desktop {
                     column()
                         .min_w_0()
                         .gap_0()
-                        .child(panels::caps(label, palette))
+                        .child(context_heading(label, palette))
                         .when_some(issue, |column, issue| {
                             column.child(
                                 div()
@@ -2075,12 +2079,13 @@ impl Desktop {
                 )
                 .child(action)
         };
+        let mut notices = Vec::new();
         let mut body = column()
             .gap_0()
             .text_size(px(13.))
             .line_height(px(20.))
             .child(header(
-                "Active window",
+                "Current context",
                 self.icon_button(
                     "refresh-context",
                     "Refresh insights",
@@ -2090,44 +2095,23 @@ impl Desktop {
                 ),
                 chat.transcript_refresh_error
                     .as_ref()
-                    .map(|_| "Refresh failed · Last confirmed"),
+                    .map(|_| "Refresh failed. Showing the last confirmed values."),
             ));
         match view::displayable(&chat.context, &self.state.connection) {
-            Some(Some(report)) => {
-                if let Some(reason) = report.stale {
-                    body = body.child(
-                        status(&format!("STALE · {reason}"), false)
-                            .text_color(rgb(palette.warning_ink))
-                            .py_2(),
-                    );
-                } else {
-                    body = body.child(active_window(report, palette));
-                    if let Some(total) = report.estimated_tokens() {
-                        let count = u64::try_from(total)
-                            .map_or_else(|_| total.to_string(), crate::team::count);
-                        body = body.child(self.inspector_disclosure(
-                            ESTIMATE,
-                            &format!("{ESTIMATE} · ≈{count} tokens"),
-                            palette,
-                        ));
-                        if self.companion.expanded.contains(&ESTIMATE) {
-                            body = body.child(estimated_context_section(report, total, palette));
-                        }
-                    } else {
-                        let value = if report.breakdown.is_empty() {
-                            "Not reported"
-                        } else {
-                            "0 tokens"
-                        };
-                        body = body.child(context_metric(ESTIMATE, value, palette).py_2());
-                    }
-                }
+            Some(Some(report)) => body = body.child(context_overview(report, palette)),
+            Some(None) => {
+                body = body.child(
+                    status(
+                        crate::companion::ContextReport::empty_history_caption(),
+                        false,
+                    )
+                    .pb_2(),
+                )
             }
-            Some(None) => body = body.child(status("Not reported", false).pb_2()),
             None => {
                 if let Read::Failed(error) = &chat.context {
                     body = body.child(
-                        status(&format!("Context failed · {error}"), true)
+                        status(&format!("Could not read Context: {error}"), true)
                             .text_color(rgb(palette.danger_ink)),
                     );
                     if let Some(owner) = &self.companion.owner
@@ -2148,9 +2132,12 @@ impl Desktop {
                         );
                     }
                 } else if matches!(chat.context, Read::Loading) {
-                    body = body.child(status("Reading context usage…", false));
+                    body = body.child(status("Reading context measurements", false));
                 } else {
-                    body = body.child(status("Context usage unavailable.", false));
+                    body = body.child(status(
+                        "Context is not loaded. Use Refresh insights to read it.",
+                        false,
+                    ));
                 }
             }
         }
@@ -2179,62 +2166,56 @@ impl Desktop {
             Some(Read::Ready(context)) => Some(context),
             Some(Read::Failed(error)) => {
                 body = body.child(
-                    status(&format!("Insights failed · {error}"), true)
+                    status(&format!("Could not read Session insights: {error}"), true)
                         .text_color(rgb(palette.danger_ink)),
                 );
                 None
             }
             Some(Read::Loading) => {
-                body = body.child(status("Reading Session diagnostics…", false));
+                body = body.child(status("Reading Session diagnostics", false));
                 None
             }
             Some(Read::Unavailable) | None => {
-                body = body.child(status("Session insights unavailable.", false));
+                body = body.child(status(
+                    "Session insights are not loaded. Use Refresh insights to read them.",
+                    false,
+                ));
                 None
             }
         };
         if let Some(data) = data {
             let own = &data.accounting[Account::Session as usize];
-            if let Some(section) = &own.value {
-                match &section.data {
-                    Ok(DisplayValue::Fields(values)) => {
-                        for key in ["Reported tokens", "Cost"] {
-                            let value = values
-                                .get(key)
-                                .map(view::display)
-                                .unwrap_or_else(|| "Not reported".into());
-                            body = body.child(context_metric(key, &value, palette));
-                        }
+            match &own.value {
+                Some(section) => {
+                    if let Some(error) = &own.error {
+                        notices.push(self.accounting_notice(section.label, error, data, palette));
                     }
-                    Ok(_) => body = body.child("Not reported"),
-                    Err(error) => {
-                        body = body.child(
-                            status(&format!("Session usage failed · {error}"), true)
-                                .text_color(rgb(palette.danger_ink)),
-                        )
-                    }
+                    body = body.child(labeled_values(section, palette))
                 }
-            } else {
-                body = body.child(
-                    status(
-                        own.error.as_deref().unwrap_or("Reading Session usage…"),
-                        own.error.is_some(),
+                None => {
+                    body = body.child(
+                        status(
+                            own.error.as_deref().unwrap_or("Reading Session usage"),
+                            own.error.is_some(),
+                        )
+                        .min_h(px(40.)),
                     )
-                    .min_h(px(40.)),
-                );
+                }
             }
             body = body.child(div().h(px(8.)));
             let tree = &data.accounting[Account::Recursive as usize];
-            body = self.accounting_section(body, tree, "Recursive usage", palette);
+            body = self.accounting_section(body, tree, "Family usage", data, &mut notices, palette);
         }
         body = body.child(self.inspector_disclosure(CACHE, CACHE, palette));
         if self.companion.expanded.contains(&CACHE) {
             body = match transcript {
                 Some(data) => body.child(step_cache_diagnostics(data.cache.as_ref(), palette)),
                 None => body.child(match &chat.context_transcript {
-                    Read::Failed(error) => status(&format!("Cache failed · {error}"), true),
-                    Read::Loading => status("Reading response cache…", false),
-                    _ => status("Not reported", false),
+                    Read::Failed(error) => {
+                        status(&format!("Could not read the response cache: {error}"), true)
+                    }
+                    Read::Loading => status("Reading the response cache", false),
+                    _ => status(NO_CACHE_COUNTS, false),
                 }),
             };
         }
@@ -2254,12 +2235,17 @@ impl Desktop {
             && data.cost_children == data.loaded_children(&self.state)
         {
             let costs = &data.accounting[Account::Children as usize];
-            body = self.accounting_section(body, costs, "Loaded child task costs", palette);
-        }
-        if let Some(data) = data
-            && self.companion.expanded.contains(&"Loaded child task costs")
-        {
-            body = self.more_activity(body, data);
+            body = self.accounting_section(
+                body,
+                costs,
+                "Child task costs",
+                data,
+                &mut notices,
+                palette,
+            );
+            if costs.value.is_some() {
+                body = self.more_activity(body, data);
+            }
         }
         if let Some(rows) = transcript.map(|data| &data.retained) {
             body = body.child(self.inspector_disclosure(RETAINED, RETAINED, palette));
@@ -2288,7 +2274,7 @@ impl Desktop {
         if self.companion.expanded.contains(&POLICY_TITLE) {
             body = self.companion_policy_footer(body, goal_field);
         }
-        body
+        body.children(notices)
     }
 
     pub(super) fn current_companion_policy(&self) -> Option<&SessionPolicy> {
@@ -2544,36 +2530,157 @@ impl Desktop {
         panel
     }
 
+    fn accounting_notice(
+        &self,
+        heading: &str,
+        error: &str,
+        data: &Snapshot,
+        palette: presentation::ShellPalette,
+    ) -> Div {
+        if heading != "Child task costs" {
+            return column().child(
+                status(&format!("{heading}: {}", accounting_status(error)), false)
+                    .text_color(rgb(palette.warning_ink)),
+            );
+        }
+        column()
+            .child(
+                status(
+                    &crate::companion::child_cost_failure(data.cost_children.len(), error),
+                    true,
+                )
+                .text_color(rgb(palette.danger_ink)),
+            )
+            .child(
+                shell::text_action(
+                    self.companion_button(
+                        "retry-child-costs",
+                        "Retry child costs",
+                        None,
+                        Action::Read(Query::Accounting(Account::Children)),
+                    ),
+                    palette,
+                )
+                .px_0(),
+            )
+    }
+
     fn accounting_section(
         &self,
         body: Div,
         metric: &crate::companion::Metric,
-        name: &str,
+        name: &'static str,
+        data: &Snapshot,
+        notices: &mut Vec<Div>,
         palette: presentation::ShellPalette,
     ) -> Div {
-        let Some(error) = &metric.error else {
-            return match &metric.value {
-                Some(section) => self.companion_section(body, section, true),
-                None => body,
-            };
+        let (section, error) = match (&metric.value, &metric.error) {
+            (None, None) => return body,
+            (None, Some(error)) => {
+                return body
+                    .child(context_heading(name, palette).pt_2())
+                    .child(self.accounting_notice(name, error, data, palette));
+            }
+            (Some(section), error) => (section, error),
         };
-        let Some(section) = &metric.value else {
-            return body.child(status(&format!("{name} · {error}"), true));
+        let heading = match error {
+            Some(error) => {
+                notices.push(self.accounting_notice(section.label, error, data, palette));
+                format!("{} · last confirmed", section.label)
+            }
+            None => section.label.to_owned(),
         };
-        let caption = format!("{}\n{}", section.label, accounting_status(error));
-        let mut body = body.child(
-            self.inspector_disclosure(section.label, &caption, palette)
-                .text_color(rgb(palette.warning_ink))
-                .text_size(px(12.))
-                .line_height(px(17.))
-                .py_0(),
-        );
-        if self.companion.expanded.contains(&section.label)
-            && let Ok(value) = &section.data
-        {
-            body = body.child(snapshot_value(value));
+        let body = body.child(context_heading(&heading, palette).pt_2());
+        if section.label == "Child task costs" {
+            body.child(self.child_cost_table(section, data, palette))
+        } else {
+            body.child(labeled_values(section, palette))
         }
-        body
+    }
+
+    fn child_cost_table(
+        &self,
+        section: &Section,
+        data: &Snapshot,
+        palette: presentation::ShellPalette,
+    ) -> gpui::Stateful<Div> {
+        let children = match &data.activity {
+            Read::Ready(activity) => activity.children.as_slice(),
+            _ => &[],
+        };
+        let mut table = column()
+            .scene_probe("companion-child-costs")
+            .id("companion-child-costs")
+            .role(Role::Table)
+            .aria_label("Child task costs")
+            .gap_0();
+        let Some(rows) = section.child_costs() else {
+            return table.child(status("Child task costs could not be shown.", true));
+        };
+        if rows.is_empty() {
+            return table.child(status("No child tasks are loaded.", false));
+        }
+        for [session, cost, notes] in rows {
+            let child = children.iter().find(|child| child.session_id == session);
+            let name = child.map_or(session, |child| child.title.as_str());
+            let state = child.map_or_else(
+                || "Status not loaded".to_owned(),
+                |child| {
+                    let mut letters = child.status.chars();
+                    letters.next().map_or_else(String::new, |first| {
+                        first
+                            .to_uppercase()
+                            .chain(letters)
+                            .collect::<String>()
+                            .replace('_', " ")
+                    })
+                },
+            );
+            table = table.child(
+                div()
+                    .id(gpui::SharedString::from(format!(
+                        "companion-child-cost-{session}"
+                    )))
+                    .role(Role::Row)
+                    .aria_label(format!(
+                        "{} · {} · {}{}",
+                        view::safe_text(name),
+                        cost,
+                        state,
+                        if notes.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {notes}")
+                        }
+                    ))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x_2()
+                    .min_w_0()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(rgb(palette.subtle))
+                    .text_size(px(12.))
+                    .child(div().flex_1().min_w(px(96.)).child(view::safe_text(name)))
+                    .child(shell::mono().flex_none().child(cost.to_owned()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(palette.secondary_ink))
+                            .child(view::safe_text(&state)),
+                    )
+                    .when(!notes.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .w_full()
+                                .text_color(rgb(palette.secondary_ink))
+                                .child(notes.to_owned()),
+                        )
+                    }),
+            );
+        }
+        table
     }
 
     fn companion_section(&self, body: Div, section: &Section, disclosure: bool) -> Div {
@@ -2715,17 +2822,90 @@ fn accounting_status(error: &str) -> &'static str {
     }
 }
 
+const NO_CACHE_COUNTS: &str = "This response did not include cache counts.";
+
+fn context_heading(label: &str, palette: presentation::ShellPalette) -> gpui::Stateful<Div> {
+    div()
+        .id(gpui::SharedString::from(format!("context-heading-{label}")))
+        .role(Role::Heading)
+        .aria_label(label.to_owned())
+        .text_size(px(12.))
+        .line_height(px(18.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(rgb(palette.ink))
+        .child(label.to_owned())
+}
+
+fn labeled_values(section: &Section, palette: presentation::ShellPalette) -> Div {
+    let mut body = column().gap_0();
+    match (&section.data, section.pairs()) {
+        (Err(error), _) => {
+            body = body.child(
+                status(&format!("Could not read {}: {error}", section.label), true)
+                    .text_color(rgb(palette.danger_ink)),
+            )
+        }
+        (Ok(_), Some(rows)) => {
+            for (label, value) in rows {
+                body = body.child(context_metric(&label, &value, palette));
+            }
+        }
+        (Ok(_), None) => {
+            body = body.child(status(
+                &format!("{} has no values yet.", section.label),
+                false,
+            ))
+        }
+    }
+    body
+}
+
+fn context_overview(
+    report: &crate::companion::ContextReport,
+    palette: presentation::ShellPalette,
+) -> Div {
+    let mut body = column().gap_1().child(active_window(report, palette));
+    if let Some(reason) = report.stale {
+        body = body.child(
+            status(
+                &format!("Showing the last measured window. {reason}"),
+                false,
+            )
+            .text_color(rgb(palette.warning_ink)),
+        );
+    }
+    body = body.child(context_heading("Estimated input by category", palette).pt_2());
+    body = match (report.estimated_line(), report.stale) {
+        (Some(line), _) => body
+            .child(shell::mono().text_size(px(12.)).child(line))
+            .child(estimated_context_section(report, palette)),
+        (None, Some(_)) => body.child(status(
+            "Categories are shown again after the next measured response.",
+            false,
+        )),
+        (None, None) if report.breakdown.is_empty() => body.child(status(
+            "This response did not include input categories.",
+            false,
+        )),
+        (None, None) => body.child(status("0 estimated input tokens", false)),
+    };
+    body.child(context_heading("Context history", palette).pt_2())
+        .child(context_history_chart(report, palette))
+}
+
 fn active_window(
     report: &crate::companion::ContextReport,
     palette: presentation::ShellPalette,
 ) -> Div {
     use crate::companion::ContextLevel;
-    use crate::team::count;
-    let Some((fraction, percent, level)) =
-        crate::companion::context_meter(report.used, report.limit)
+    let Some((fraction, _, level)) = crate::companion::context_meter(report.used, report.limit)
     else {
-        return column().child("Not reported");
+        return column().child(status(
+            "This response did not include a context limit.",
+            false,
+        ));
     };
+    let [used, remaining, percent] = report.window_lines();
     let fill = match level {
         ContextLevel::Normal => palette.accent_graphic,
         ContextLevel::Warning => palette.warning_graphic,
@@ -2734,17 +2914,17 @@ fn active_window(
     column()
         .gap_1()
         .pb_2()
-        .child(shell::mono().child(format!("{percent}% used")))
+        .child(shell::mono().child(used.clone()))
         .child(
             div()
                 .id("companion-window-meter")
                 .scene_probe("companion-window-meter")
                 .role(Role::ProgressIndicator)
-                .aria_label("Active window used")
+                .aria_label("Context window used")
                 .aria_min_numeric_value(0.)
                 .aria_max_numeric_value(100.)
                 .aria_numeric_value(fraction * 100.)
-                .aria_value(format!("{percent}% used"))
+                .aria_value(format!("{used} · {remaining} · {percent}"))
                 .w_full()
                 .h(px(3.))
                 .my_1()
@@ -2757,26 +2937,85 @@ fn active_window(
                 ),
         )
         .child(
-            shell::mono()
-                .text_size(px(11.))
-                .text_color(rgb(palette.secondary_ink))
-                .child(format!(
-                    "{} of {} tokens · {} left",
-                    count(report.used),
-                    count(report.limit),
-                    count(report.limit.saturating_sub(report.used))
-                )),
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_x_3()
+                .child(shell::mono().text_size(px(12.)).child(remaining))
+                .child(shell::mono().text_size(px(12.)).child(percent)),
         )
         .child(
             div()
                 .text_size(px(12.))
                 .text_color(rgb(palette.secondary_ink))
                 .child(if report.estimated_window {
-                    "Estimated from response tokens"
+                    "Estimated from the latest response's token counts"
                 } else {
-                    "Reported · Last measured window"
+                    "Measured by the provider for the latest response"
                 }),
         )
+}
+
+fn context_history_chart(
+    report: &crate::companion::ContextReport,
+    palette: presentation::ShellPalette,
+) -> gpui::Stateful<Div> {
+    const HEIGHT: f32 = 48.;
+    let mut chart = div()
+        .id("companion-context-history")
+        .debug_selector(|| "companion-context-history".into())
+        .scene_probe("companion-context-history")
+        .role(Role::List)
+        .aria_label("Context history by completed step")
+        .flex()
+        .items_end()
+        .gap(px(1.))
+        .h(px(HEIGHT))
+        .w_full()
+        .overflow_hidden();
+    let peak = report
+        .history
+        .iter()
+        .filter_map(|point| point.limit)
+        .max()
+        .unwrap_or(report.limit)
+        .max(1);
+    for point in &report.history {
+        let height = point
+            .used
+            .map(|used| (used as f32 / peak as f32).min(1.) * HEIGHT);
+        let detail = point.detail();
+        chart = chart.child(
+            div()
+                .id(format!("companion-context-point-{}", point.step))
+                .role(Role::ListItem)
+                .aria_label(detail.clone())
+                .tooltip(super::icons::hint(&detail, palette))
+                .flex_1()
+                .min_w(px(2.))
+                .max_w(px(12.))
+                .h_full()
+                .flex()
+                .flex_col()
+                .justify_end()
+                .when(point.marker.is_some(), |slot| {
+                    slot.border_l_1().border_color(rgb(palette.warning_graphic))
+                })
+                .when_some(height, |slot, height| {
+                    slot.child(
+                        div()
+                            .w_full()
+                            .h(px(height.max(1.)))
+                            .bg(rgb(palette.accent_graphic)),
+                    )
+                }),
+        );
+    }
+    let mut body = column().gap_1().child(chart);
+    if let Some(caption) = report.history_caption() {
+        body = body.child(status(&caption, false).text_size(px(12.)));
+    }
+    body.id("companion-context-history-region")
 }
 
 fn context_metric(label: &str, value: &str, palette: presentation::ShellPalette) -> Div {
@@ -2866,15 +3105,14 @@ fn step_cache_diagnostics(
         .role(Role::Region)
         .aria_label("Latest response cache");
     let Some(cache) = cache else {
-        return body.child("Not reported");
+        return body.child(NO_CACHE_COUNTS);
     };
     let reported = |value, known| match (value, known) {
-        (_, false) => "Not reported".to_owned(),
-        (0, true) => "0 (reported)".to_owned(),
+        (_, false) => "Not in this response".to_owned(),
         (value, true) => crate::team::count(value),
     };
     let ratio = cache.hit_tenths.map_or_else(
-        || "Unavailable".into(),
+        || "Needs cache read and input counts".into(),
         |tenths| format!("{}.{:01}%", tenths / 10, tenths % 10),
     );
     for (label, value) in [
@@ -2906,23 +3144,37 @@ fn guardrail_field(label: &str, value: &str, missing: &str) -> String {
 
 fn estimated_context_section(
     report: &crate::companion::ContextReport,
-    total: u128,
     palette: presentation::ShellPalette,
 ) -> Div {
+    let total = report.estimated_tokens().unwrap_or(1);
     let mut offset = 0.;
     let mut arcs = Vec::with_capacity(report.breakdown.len());
     let mut legend = column()
+        .id("companion-context-category-table")
+        .debug_selector(|| "companion-context-category-table".into())
+        .role(Role::Table)
+        .aria_label("Estimated input by category")
+        .flex_1()
+        .min_w(px(160.))
         .gap_0()
         .scene_probe("companion-context-category-legend");
-    for (label, count) in &report.breakdown {
+    for ((label, count), category) in report.breakdown.iter().zip(report.categories()) {
         let share = *count as f64 / total as f64;
         let color = context_category_color(label, palette);
         if *count > 0 {
             arcs.push((offset, share, color));
             offset += share;
         }
+        let selector = format!("companion-context-legend-{label}");
         legend = legend.child(
             div()
+                .id(gpui::SharedString::from(selector.clone()))
+                .debug_selector(move || selector)
+                .role(Role::Row)
+                .aria_label(format!(
+                    "{} · {} tokens · {} of estimated input",
+                    category.label, category.tokens, category.share
+                ))
                 .flex()
                 .min_w_0()
                 .items_center()
@@ -2931,23 +3183,23 @@ fn estimated_context_section(
                 .border_b_1()
                 .border_color(rgb(palette.subtle))
                 .child(div().size(px(8.)).flex_none().bg(rgb(color)))
-                .child(div().flex_1().min_w_0().child(*label))
-                .child(
-                    shell::mono()
-                        .text_size(px(12.))
-                        .child(crate::team::count(*count)),
-                )
+                .child(div().flex_1().min_w_0().child(category.label))
+                .child(shell::mono().text_size(px(12.)).child(category.tokens))
                 .child(
                     shell::mono()
                         .text_size(px(12.))
                         .text_right()
                         .w(px(56.))
                         .text_color(rgb(palette.secondary_ink))
-                        .child(format!("{:.1}%", share * 100.)),
+                        .child(category.share),
                 ),
         );
     }
-    column()
+    div()
+        .flex()
+        .flex_wrap()
+        .items_start()
+        .gap_3()
         .pb_2()
         .child(context_category_ring(total, palette.subtle, arcs))
         .child(legend)
@@ -2968,6 +3220,7 @@ fn context_category_color(label: &str, palette: presentation::ShellPalette) -> u
 fn context_category_ring(total: u128, track: u32, arcs: Vec<(f64, f64, u32)>) -> impl IntoElement {
     div()
         .id("companion-context-category-chart")
+        .debug_selector(|| "companion-context-category-chart".into())
         .role(Role::Image)
         .aria_label(format!(
             "Estimated input token categories, {total} estimated tokens"
@@ -3021,43 +3274,54 @@ fn paint_context_ring_arc(
     }
 }
 
-pub(super) fn layout(
-    content: impl IntoElement,
-    pane: gpui::Stateful<Div>,
-    docked: bool,
-    full: bool,
-) -> Div {
-    let root = div()
-        .relative()
-        .flex()
-        .flex_1()
-        .w_full()
-        .min_h_0()
-        .min_w_0();
-    if full {
-        root.child(pane.flex_1().min_w_0())
-    } else if docked {
-        root.child(content).child(pane.w(px(320.)).flex_none())
-    } else {
-        root.child(content).child(
-            pane.absolute()
-                .top_0()
-                .bottom_0()
-                .right_0()
-                .w(px(320.))
-                .max_w_full(),
-        )
-    }
-}
-
 struct Surface {
     context_scroll: ScrollHandle,
     selected: Tab,
     running: bool,
     review_count: Option<usize>,
     narrow: bool,
+    width: f32,
+    tab_menu: bool,
     full: bool,
     palette: presentation::ShellPalette,
+}
+
+const TAB_GAP: f32 = 14.;
+const TAB_MORE: f32 = 56.;
+
+fn tab_width(tab: Tab, label: &str) -> f32 {
+    let text = label.chars().count() as f32 * 8.;
+    if tab == Tab::Review {
+        text.max(68.)
+    } else {
+        text
+    }
+}
+
+fn row_width(tabs: &[(Tab, String)]) -> f32 {
+    tabs.iter()
+        .map(|(tab, label)| tab_width(*tab, label) + TAB_GAP)
+        .sum::<f32>()
+        - TAB_GAP
+}
+
+fn visible_tabs(tabs: &[(Tab, String)], selected: Tab, room: f32) -> Vec<Tab> {
+    let mut shown = tabs
+        .iter()
+        .filter(|(tab, _)| *tab == selected)
+        .cloned()
+        .collect::<Vec<_>>();
+    for entry in tabs.iter().filter(|(tab, _)| *tab != selected) {
+        let mut next = shown.clone();
+        next.push(entry.clone());
+        if row_width(&next) + TAB_GAP + TAB_MORE <= room {
+            shown = next;
+        }
+    }
+    tabs.iter()
+        .map(|(tab, _)| *tab)
+        .filter(|tab| shown.iter().any(|(shown, _)| shown == tab))
+        .collect()
 }
 
 fn surface(
@@ -3076,6 +3340,36 @@ fn surface(
             .h(px(row_height))
             .flex_none()
     };
+    let labels = Tab::tabs(surface.running)
+        .into_iter()
+        .map(|tab| {
+            let label = if tab == Tab::Review {
+                surface
+                    .review_count
+                    .map_or_else(|| "Review".to_owned(), |count| format!("Review {count}"))
+            } else {
+                tab.label().to_owned()
+            };
+            (tab, label)
+        })
+        .collect::<Vec<_>>();
+    let room = surface.width - 20. - 40.;
+    let (rows, _): (Vec<_>, Vec<_>) = labels
+        .iter()
+        .cloned()
+        .partition(|(tab, _)| !surface.narrow || !matches!(tab, Tab::Changes | Tab::Context));
+    let second_row = labels
+        .iter()
+        .filter(|(tab, _)| surface.narrow && matches!(tab, Tab::Changes | Tab::Context))
+        .cloned()
+        .collect::<Vec<_>>();
+    let overflow = !surface.full && (row_width(&rows) > room || row_width(&second_row) > room);
+    let shown = if overflow {
+        visible_tabs(&labels, surface.selected, room)
+    } else {
+        labels.iter().map(|(tab, _)| *tab).collect()
+    };
+    let two_rows = surface.narrow && !overflow;
     let mut first = row();
     let mut second = row();
     let mut tabs = column()
@@ -3084,7 +3378,7 @@ fn surface(
         .debug_selector(|| "companion-tabs".into())
         .relative()
         .flex_none()
-        .h(px(if surface.narrow { 64. } else { 40. }))
+        .h(px(if two_rows { 64. } else { row_height }))
         .bg(rgb(surface.palette.chrome))
         .min_w_0()
         .px(px(10.))
@@ -3092,18 +3386,10 @@ fn surface(
         .border_b_1()
         .border_color(rgb(surface.palette.subtle));
     let palette = surface.palette;
-    for tab in Tab::tabs(surface.running) {
+    let tab_button = |tab: Tab, label: String, id: String| {
         let action = action.clone();
-        let id = format!("companion-tab-{}", tab.label());
-        let label = if tab == Tab::Review {
-            surface
-                .review_count
-                .map_or_else(|| "Review".to_owned(), |count| format!("Review {count}"))
-        } else {
-            tab.label().to_owned()
-        };
         let selected = tab == surface.selected;
-        let button = gpui_view::action_button_with_body(
+        gpui_view::action_button_with_body(
             id.clone(),
             label.clone(),
             label,
@@ -3111,21 +3397,11 @@ fn surface(
             Rc::new(move || action(Action::Tab(tab))),
         )
         .debug_selector(|| id)
-        .when(tab == Tab::Review, |button| button.min_w(px(68.)))
         .bg(rgb(palette.chrome))
         .flex()
         .flex_none()
         .h(px(row_height))
         .items_center()
-        .px_0()
-        .py_0()
-        .rounded_none()
-        .border_b_2()
-        .border_color(if selected {
-            rgb(palette.accent_graphic).into()
-        } else {
-            gpui::transparent_black()
-        })
         .text_color(rgb(if selected {
             palette.current_ink
         } else {
@@ -3133,15 +3409,83 @@ fn surface(
         }))
         .when(!selected, |button| {
             button.hover(move |style| style.text_color(rgb(palette.ink)))
-        });
-        if surface.narrow && matches!(tab, Tab::Changes | Tab::Context) {
+        })
+    };
+    let mut hidden = Vec::new();
+    for (tab, label) in labels {
+        let id = format!("companion-tab-{}", tab.label());
+        if !shown.contains(&tab) {
+            hidden.push((tab, label));
+            continue;
+        }
+        let selected = tab == surface.selected;
+        let button = tab_button(tab, label, id)
+            .when(tab == Tab::Review, |button| button.min_w(px(68.)))
+            .px_0()
+            .py_0()
+            .rounded_none()
+            .border_b_2()
+            .border_color(if selected {
+                rgb(palette.accent_graphic).into()
+            } else {
+                gpui::transparent_black()
+            });
+        if two_rows && matches!(tab, Tab::Changes | Tab::Context) {
             second = second.child(button);
         } else {
             first = first.child(button);
         }
     }
+    if !hidden.is_empty() {
+        let toggle = action.clone();
+        first = first.child(
+            gpui_view::action_button(
+                "companion-tab-more".into(),
+                "More ▾".into(),
+                format!("{} more tabs", hidden.len()),
+                Some(surface.tab_menu),
+                Rc::new(move || toggle(Action::TabMenu)),
+            )
+            .debug_selector(|| "companion-tab-more".into())
+            .aria_expanded(surface.tab_menu)
+            .bg(rgb(palette.chrome))
+            .flex()
+            .flex_none()
+            .h(px(row_height))
+            .items_center()
+            .px_1()
+            .text_color(rgb(palette.secondary_ink)),
+        );
+    }
+    let menu = (surface.tab_menu && !hidden.is_empty()).then(|| {
+        let mut menu = div()
+            .id("companion-tab-menu")
+            .debug_selector(|| "companion-tab-menu".into())
+            .absolute()
+            .top(px(row_height))
+            .left(px(10.))
+            .min_w(px(140.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded(px(8.))
+            .occlude()
+            .bg(rgb(palette.sheet))
+            .shadow(shell::lifted(palette))
+            .role(Role::Menu)
+            .aria_label("More Companion tabs");
+        for (tab, label) in hidden {
+            menu = menu.child(
+                tab_button(tab, label, format!("companion-tab-menu-{}", tab.label()))
+                    .bg(rgb(palette.sheet))
+                    .px_2(),
+            );
+        }
+        gpui::deferred(menu).with_priority(1)
+    });
     tabs = tabs
-        .when(surface.narrow, |tabs| {
+        .when(two_rows, |tabs| {
             tabs.child(
                 div()
                     .absolute()
@@ -3153,7 +3497,8 @@ fn surface(
             )
         })
         .child(first)
-        .when(surface.narrow, |tabs| tabs.child(second));
+        .when(two_rows, |tabs| tabs.child(second))
+        .children(menu);
     tabs = tabs.child(
         gpui_view::action_button(
             "companion-close".into(),
@@ -3626,7 +3971,7 @@ fn snapshot_value(value: &DisplayValue) -> Div {
             }
             rows
         }
-        DisplayValue::Empty => column().child("Not reported."),
+        DisplayValue::Empty => column().child("No value recorded."),
         DisplayValue::Fields(_) | DisplayValue::List(_) => column().child("No records."),
         value => column().min_w_0().child(view::display(value)),
     }
@@ -3802,6 +4147,116 @@ mod tests {
     }
 
     #[gpui::test]
+    fn narrow_companion_tabs_reflow_into_an_overflow_menu_that_keeps_the_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct TestPane {
+            menu: bool,
+            seen: Rc<RefCell<Vec<Action>>>,
+        }
+        impl Render for TestPane {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let seen = self.seen.clone();
+                div().size_full().child(
+                    surface(
+                        &cx.focus_handle(),
+                        Surface {
+                            context_scroll: ScrollHandle::new(),
+                            selected: Tab::Context,
+                            running: true,
+                            review_count: Some(123),
+                            narrow: true,
+                            width: 200.,
+                            tab_menu: self.menu,
+                            full: false,
+                            palette: presentation::shell_palette("system", false),
+                        },
+                        column(),
+                        Rc::new(move |action| seen.borrow_mut().push(action)),
+                    )
+                    .w(px(200.)),
+                )
+            }
+        }
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let trace = seen.clone();
+        let (pane, cx) = cx.add_window_view(move |_, _| TestPane {
+            menu: false,
+            seen: trace,
+        });
+        let close = cx.debug_bounds("companion-close").unwrap();
+        let header = cx.debug_bounds("companion-tabs").unwrap();
+        for selector in [
+            "companion-tab-Activity",
+            "companion-tab-Review",
+            "companion-tab-Running",
+            "companion-tab-Changes",
+            "companion-tab-Context",
+        ] {
+            if let Some(bounds) = cx.debug_bounds(selector) {
+                assert!(
+                    bounds.right() <= close.left() && bounds.left() >= header.left(),
+                    "{selector} collides at {bounds:?} with close {close:?}"
+                );
+            }
+        }
+        assert!(
+            cx.debug_bounds("companion-tab-Context").is_some(),
+            "selected tab stays visible"
+        );
+        let more = cx
+            .debug_bounds("companion-tab-more")
+            .expect("hidden tabs move to an overflow menu");
+        assert!(more.right() <= close.left());
+        cx.simulate_click(more.center(), Default::default());
+        assert!(matches!(seen.borrow().last(), Some(Action::TabMenu)));
+        assert!(cx.debug_bounds("companion-tab-menu").is_none());
+        cx.update(|_, cx| {
+            pane.update(cx, |pane, cx| {
+                pane.menu = true;
+                cx.notify();
+            })
+        });
+        let menu = cx
+            .debug_bounds("companion-tab-menu")
+            .expect("open overflow menu");
+        let hidden = [
+            (
+                Tab::Activity,
+                "companion-tab-Activity",
+                "companion-tab-menu-Activity",
+            ),
+            (
+                Tab::Review,
+                "companion-tab-Review",
+                "companion-tab-menu-Review",
+            ),
+            (
+                Tab::Running,
+                "companion-tab-Running",
+                "companion-tab-menu-Running",
+            ),
+            (
+                Tab::Changes,
+                "companion-tab-Changes",
+                "companion-tab-menu-Changes",
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, tab, _)| cx.debug_bounds(tab).is_none())
+        .collect::<Vec<_>>();
+        assert!(!hidden.is_empty());
+        for (tab, _, entry) in hidden {
+            let item = cx
+                .debug_bounds(entry)
+                .expect("every hidden tab is in the menu");
+            assert!(item.left() >= menu.left() && item.right() <= menu.right());
+            cx.simulate_click(item.center(), Default::default());
+            assert!(matches!(seen.borrow().last(), Some(Action::Tab(chosen)) if *chosen == tab));
+        }
+    }
+
+    #[gpui::test]
     fn companion_tabs_and_close_are_keyboard_reachable_with_or_without_running_work(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -3825,6 +4280,8 @@ mod tests {
                                 running: self.running,
                                 review_count: Some(123),
                                 narrow: true,
+                                width: 320.,
+                                tab_menu: false,
                                 full: false,
                                 palette: presentation::shell_palette("system", false),
                             },
@@ -3918,67 +4375,6 @@ mod tests {
                     assert!(pane.panel.toggle.is_focused(window));
                 })
             });
-        }
-    }
-
-    #[gpui::test]
-    fn companion_overlays_at_the_width_floor_and_docks_without_covering_the_conversation(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        struct Empty;
-        impl Render for Empty {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                div()
-            }
-        }
-        let (_, cx) = cx.add_window_view(|_, _| Empty);
-        for (width, full, conversation, pane_origin, pane_width) in [
-            (1000., false, Some(1000.), 680., 320.),
-            (1181., false, Some(861.), 861., 320.),
-            (1181., true, None, 0., 1181.),
-        ] {
-            let main_bounds = Rc::new(RefCell::new(None));
-            let pane_bounds = Rc::new(RefCell::new(None));
-            let main = main_bounds.clone();
-            let side = pane_bounds.clone();
-            cx.draw(
-                gpui::point(px(0.), px(0.)),
-                size(px(width), px(600.)),
-                move |_, _| {
-                    layout(
-                        div().flex_1().min_w_0().child(
-                            gpui::canvas(
-                                move |bounds, _, _| {
-                                    *main.borrow_mut() = Some(bounds);
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .size_full(),
-                        ),
-                        div().id("companion-layout").child(
-                            gpui::canvas(
-                                move |bounds, _, _| {
-                                    *side.borrow_mut() = Some(bounds);
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .size_full(),
-                        ),
-                        Companion::docked(f64::from(width)),
-                        full,
-                    )
-                    .size_full()
-                },
-            );
-            assert_eq!(
-                main_bounds.borrow().map(|bounds| bounds.size.width),
-                conversation.map(px)
-            );
-            let pane = pane_bounds.borrow().unwrap();
-            assert_eq!(
-                (pane.origin.x, pane.size.width),
-                (px(pane_origin), px(pane_width))
-            );
         }
     }
 }

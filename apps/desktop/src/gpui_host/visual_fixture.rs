@@ -13,11 +13,13 @@ mod plugins;
 pub use plugins::plugins_recovery;
 
 mod evidence;
+mod intelligent;
 mod media;
 pub use evidence::{evidence_journey, sent_context_journey};
 pub use media::media_journey;
 mod history;
 pub use history::history_journey;
+pub use intelligent::intelligent_journey;
 mod activity;
 pub use activity::activity_journey;
 
@@ -33,6 +35,8 @@ mod review;
 pub use review::review_journey;
 mod scroll;
 pub use scroll::scroll_journey;
+mod workbench_journey;
+pub use workbench_journey::workbench_journey;
 
 const REFERENCE: (u16, u16) = (1440, 900);
 
@@ -101,11 +105,11 @@ pub(crate) fn record(name: &str, bounds: Bounds<gpui::Pixels>) {
 }
 
 pub fn parse_viewport(value: &str) -> Result<(u16, u16), String> {
-    let invalid = || "viewport must be WIDTHxHEIGHT within 1000×600 and 2560×4000".to_owned();
+    let invalid = || "viewport must be WIDTHxHEIGHT within 640×480 and 2560×4000".to_owned();
     let (width, height) = value.split_once('x').ok_or_else(invalid)?;
     let width = width.parse().map_err(|_| invalid())?;
     let height = height.parse().map_err(|_| invalid())?;
-    if !(1000..=2560).contains(&width) || !(600..=4000).contains(&height) {
+    if !(640..=2560).contains(&width) || !(480..=4000).contains(&height) {
         return Err(invalid());
     }
     Ok((width, height))
@@ -136,6 +140,8 @@ enum Scene {
     EvidenceBoard,
     FirstProject,
     Composition,
+    IntelligentCooler,
+    IntelligentBicycle,
     EvidenceFocus,
     EvidenceCompare,
     EvidenceCode,
@@ -247,6 +253,8 @@ impl Scene {
             Self::ReadingFocus
             | Self::EvidenceFocus
             | Self::Composition
+            | Self::IntelligentCooler
+            | Self::IntelligentBicycle
             | Self::EvidenceCode
             | Self::EvidenceCompare
             | Self::ReadingProject
@@ -298,6 +306,8 @@ impl Scene {
             "atelier-evidence-board" => Ok(Self::EvidenceBoard),
             "atelier-first-project" => Ok(Self::FirstProject),
             "atelier-composition" => Ok(Self::Composition),
+            "atelier-intelligent-cooler" => Ok(Self::IntelligentCooler),
+            "atelier-intelligent-bicycle" => Ok(Self::IntelligentBicycle),
             "atelier-evidence-focus" => Ok(Self::EvidenceFocus),
             "atelier-evidence-compare" => Ok(Self::EvidenceCompare),
             "atelier-evidence-code" => Ok(Self::EvidenceCode),
@@ -375,6 +385,8 @@ impl Scene {
             Self::MeetingJourney => return Self::MeetingSetup.state(),
             Self::FirstProject => return evidence::project(),
             Self::Composition => return evidence::composition(),
+            Self::IntelligentCooler => return intelligent::cooler(),
+            Self::IntelligentBicycle => return intelligent::bicycle(),
             Self::EvidenceBoard
             | Self::EvidenceFocus
             | Self::EvidenceCode
@@ -774,6 +786,7 @@ impl Scene {
                     variant: Some("high".into()),
                     provider: "fixture-provider".into(),
                     stale: None,
+                    history: Vec::new(),
                 }),
             });
             return state;
@@ -3397,6 +3410,14 @@ pub fn reading_journey(viewport: Option<&str>) -> Result<(), String> {
                 }
                 _ => return None,
             };
+            if target.starts_with("reading-toggle")
+                && probe(target).is_none()
+                && !desktop.reading.menu
+            {
+                let [x, y, w, h] = probe("reading-panels")?;
+                click_at(window, cx, x + w / 2., y + h / 2.);
+                return None;
+            }
             let [x, y, w, h] = probe(target)?;
             click_at(window, cx, x + w / 2., y + h / 2.);
             phase += 1;

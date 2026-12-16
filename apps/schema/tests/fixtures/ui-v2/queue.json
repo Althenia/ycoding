@@ -1,0 +1,130 @@
+{
+  "segments": [
+    [
+      "text",
+      "Raising concurrency adds capacity until it exceeds the arrival rate.\n\n"
+    ],
+    [
+      "block",
+      "queue"
+    ],
+    [
+      "text",
+      "\nThis is a constant-rate approximation; bursts are not modelled.\n"
+    ]
+  ],
+  "blocks": [
+    {
+      "id": "queue",
+      "revision": 1,
+      "state": "open",
+      "kind": "simulator",
+      "parts": 0
+    }
+  ],
+  "issues": [],
+  "evaluations": [
+    {
+      "block": "queue",
+      "set": [],
+      "expect": {
+        "capacity": "80 items/s",
+        "depth": "1,200 items",
+        "stable": "no",
+        "growth": "20 items/s",
+        "utilisation": "125 %"
+      }
+    },
+    {
+      "block": "queue",
+      "set": [
+        [
+          "workers",
+          6
+        ]
+      ],
+      "expect": {
+        "capacity": "120 items/s",
+        "depth": "0 items",
+        "stable": "yes",
+        "utilisation": "83 %"
+      }
+    },
+    {
+      "block": "queue",
+      "set": [
+        [
+          "workers",
+          6
+        ],
+        [
+          "backlog",
+          500
+        ],
+        [
+          "elapsed",
+          10
+        ]
+      ],
+      "expect": {
+        "depth": "300 items"
+      }
+    }
+  ],
+  "texts": [
+    {
+      "block": "queue",
+      "view": "story",
+      "set": [],
+      "expect": "With 4 workers capacity is 80 items/s; after 60 s, 1,200 items are waiting."
+    }
+  ],
+  "charts": [
+    {
+      "block": "queue",
+      "view": "depth-curve",
+      "set": [],
+      "points": 61,
+      "samples": [
+        [
+          0,
+          "0",
+          "0"
+        ],
+        [
+          12,
+          "60",
+          "1,200"
+        ],
+        [
+          60,
+          "300",
+          "6,000"
+        ]
+      ]
+    },
+    {
+      "block": "queue",
+      "view": "depth-curve",
+      "set": [
+        [
+          "workers",
+          6
+        ]
+      ],
+      "points": 61,
+      "samples": [
+        [
+          0,
+          "0",
+          "0"
+        ],
+        [
+          60,
+          "300",
+          "0"
+        ]
+      ]
+    }
+  ]
+}

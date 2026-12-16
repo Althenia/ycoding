@@ -14,10 +14,10 @@ test("frozen accounting reads preserve zero and partial pricing and reject false
   expect(response?.units).toEqual([prompt])
   const view = accountingPresentation(prompt)
   expect(view.inputID).toBe("msg_first")
-  expect(unitCostLines(view)).toContain("Prompt cost $2.00 · so far · incomplete")
-  expect(unitCostLines(view)).toContain("partial attribution · Incomplete retained history")
+  expect(unitCostLines(view)).toContain("Prompt cost at least $2.00 recorded · so far")
+  expect(unitCostLines(view)).toContain("Some requests could not be attributed; amounts are lower bounds · Older history was removed by retention; amounts are lower bounds")
   expect(view.helpers[0]?.label).toBe("Decision")
-  expect(accountingPresentation(accountedTask(), true)).toMatchObject({ complete: false, reason: "Latest lookup unavailable; showing previous result" })
+  expect(accountingPresentation(accountedTask(), true)).toMatchObject({ complete: false, reason: "The latest cost lookup failed; showing the last confirmed result" })
   expect(accountingPresentation({ ...task, total: { ...task.total, cost } }).complete).toBe(false)
 })
 
@@ -44,9 +44,9 @@ test("a Session usage report total keeps its cost coverage and rejects descendan
   const tokens = { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } }
   const total = { logical: 2, physical: 2, helpers: 0, continued: 0, fallback: 0, tokens, cost: 0.14, costProvenance: "recorded", costCoverage: { pricedRequests: 1, unpricedRequests: 1 } }
   const report = (patch: Record<string, unknown> = {}) => ({ group: "model", rows: [], rowCount: 1, scope: "session", total, ...patch })
-  expect(readSessionUsage({ data: report() })).toEqual({ cost: 0.14, costCoverage: { pricedRequests: 1, unpricedRequests: 1 } })
-  expect(readSessionUsage({ data: report({ total: { ...total, cost: undefined, costProvenance: undefined, costCoverage: { pricedRequests: 0, unpricedRequests: 2 } } }) })).toEqual({ costCoverage: { pricedRequests: 0, unpricedRequests: 2 } })
-  expect(readSessionUsage({ data: report({ total: { ...total, costCoverage: undefined } }) })).toEqual({ cost: 0.14 })
+  expect(readSessionUsage({ data: report() })).toEqual({ cost: 0.14, costCoverage: { pricedRequests: 1, unpricedRequests: 1 }, tokens: 3, logical: 2 })
+  expect(readSessionUsage({ data: report({ total: { ...total, cost: undefined, costProvenance: undefined, costCoverage: { pricedRequests: 0, unpricedRequests: 2 } } }) })).toEqual({ costCoverage: { pricedRequests: 0, unpricedRequests: 2 }, tokens: 3, logical: 2 })
+  expect(readSessionUsage({ data: report({ total: { ...total, costCoverage: undefined } }) })).toEqual({ cost: 0.14, tokens: 3, logical: 2 })
   expect(readSessionUsage({ data: report({ scope: "subtree" }) })).toBeUndefined()
   expect(readSessionUsage({ data: report({ total: { ...total, cost: -1 } }) })).toBeUndefined()
   expect(readSessionUsage({ data: report({ total: { ...total, costCoverage: { pricedRequests: 1.5, unpricedRequests: 0 } } }) })).toBeUndefined()

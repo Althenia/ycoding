@@ -16,7 +16,7 @@ export function DecisionProvenance(props: { readonly provenance: DecisionProvena
   return <>
     <Show when={props.provenance.reason}><p class="request__note">{escalationText(props.provenance)}</p></Show>
     <Show when={props.provenance.grades?.length} fallback={<Show when={props.provenance.reason === undefined && (props.provenance.choice !== undefined || props.provenance.confidence !== undefined)}>
-      <p class="request__note">model choice {props.provenance.choice ?? "unreported"} · confidence {props.provenance.confidence === undefined ? "unreported" : String(props.provenance.confidence)}</p>
+      <p class="request__note">model choice {props.provenance.choice ?? "not recorded"} · confidence {props.provenance.confidence === undefined ? "not recorded" : String(props.provenance.confidence)}</p>
     </Show>}><DecisionGrades grades={props.provenance.grades ?? []} selected={props.provenance.choice} /></Show>
   </>
 }

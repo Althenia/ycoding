@@ -17,6 +17,7 @@ pub mod usage;
 pub mod voice;
 pub mod voice_device;
 mod wire;
+pub mod wording;
 
 use futures_channel::oneshot;
 use futures_util::{FutureExt, pin_mut, select_biased};

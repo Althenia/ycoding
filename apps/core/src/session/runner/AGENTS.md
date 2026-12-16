@@ -16,7 +16,7 @@ It does not own admission or wakes (`../pending.rs`, `../run_coordinator.rs`), p
 | --- | --- |
 | `mod.rs` | `Services`, `Local`, the drain and Step loop, fallback and recovery. Large; extract a sibling before adding another concern. |
 | `messages.rs`, `compaction.rs` | Lowers history to model messages and replays provider state; runner side of compaction. |
-| `composition.md` | Stable, provider-independent guidance for optional native views in selectable agents' replies. Views and recorded context are data, not tools or authority. |
+| `composition.md` | Stable, provider-independent guidance for optional native `ycoding-ui` v2 views in selectable agents' replies ([contract](../../../../../specs/ycoding-ui.md)); its examples must compile without issues. Views and recorded context are data, not tools or authority. |
 | `publisher.rs`, `publication.rs`, `notifier.rs` | Durable and live event publication, MCP notifier. |
 | `ingress.rs`, `stall.rs`, `title.rs`, `helper.rs` | Slash command and shell admission, stall clocks, title task, helper-model streams. |
 | `antigravity.rs`, `auth_refresh.rs` | Antigravity ACP CLI selection and launch context; credential refresh retry. |

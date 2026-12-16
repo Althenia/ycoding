@@ -32,7 +32,7 @@
 .transcript-navigation__tick-title { min-inline-size:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 .transcript-navigation__tick--visible { color:var(--yc-accent-ink); font-weight:var(--yc-weight-semibold); }
 .transcript-navigation[data-running] .transcript-navigation__ticks > li:last-child .transcript-navigation__tick:not(.transcript-navigation__tick--visible) { color:var(--yc-ink-secondary); }
-.transcript-navigation[data-waiting] .transcript-navigation__ticks > li:last-child .transcript-navigation__tick { color:var(--yc-danger-ink); }
+.transcript-navigation[data-waiting] .transcript-navigation__ticks > li:last-child .transcript-navigation__tick { color:var(--yc-warning-ink); }
 @media (hover: hover) { .transcript-navigation__tick:hover { background:var(--yc-plane-hover); } }
 .transcript-navigation__tick:focus-visible { outline:none; box-shadow:inset 0 0 0 1px var(--yc-focus), var(--yc-focus-glow); }
 @media (forced-colors: active) { .transcript-navigation__tick:focus-visible { outline:2px solid Highlight; outline-offset:-2px; } }

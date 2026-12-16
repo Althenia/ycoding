@@ -156,6 +156,7 @@ pub(super) struct Wake {
     sender: std::sync::mpsc::SyncSender<()>,
     mirror: std::sync::mpsc::SyncSender<()>,
     presentations: std::sync::mpsc::SyncSender<()>,
+    quota: std::sync::mpsc::SyncSender<()>,
     stopped: Arc<AtomicBool>,
     shutdown: Arc<WaitQueue>,
     analytics: Arc<std::sync::OnceLock<ycoding_core::ycoding_store::analytics::Shutdown>>,
@@ -175,6 +176,7 @@ impl Wake {
         let _ = self.sender.try_send(());
         let _ = self.mirror.try_send(());
         let _ = self.presentations.try_send(());
+        let _ = self.quota.try_send(());
         if let Some(signal) = self.analytics.get() {
             signal.stop();
         }
@@ -185,7 +187,14 @@ impl Wake {
             return false;
         }
         self.notify_mirror();
+        self.notify_quota();
         self.notify_usage()
+    }
+
+    fn notify_quota(&self) {
+        if !self.stopped.load(Ordering::Acquire) {
+            let _ = self.quota.try_send(());
+        }
     }
 
     fn notify_mirror(&self) {
@@ -248,26 +257,6 @@ fn is_usage_table(table: &str) -> bool {
         )
 }
 
-fn provider_interval<'a>(
-    settings: impl DoubleEndedIterator<Item = &'a ycoding_core::ycoding_schema::JsonValue>,
-) -> std::time::Duration {
-    use ycoding_core::ycoding_schema::JsonValue;
-    let seconds = settings
-        .filter_map(|value| {
-            let JsonValue::Object(config) = value else {
-                return None;
-            };
-            let JsonValue::Number(seconds) = config.get(&"refresh_interval_seconds".into())? else {
-                return None;
-            };
-            (seconds.fract() == 0.0 && (1.0..=86_400.0).contains(seconds))
-                .then_some(*seconds as u64)
-        })
-        .next_back()
-        .unwrap_or(300);
-    std::time::Duration::from_secs(seconds)
-}
-
 fn until_next_hour(now_ms: i64) -> std::time::Duration {
     let elapsed = now_ms.rem_euclid(3_600_000) as u64;
     let remaining = 3_600_000_u64.saturating_sub(elapsed).max(1_000);
@@ -288,7 +277,6 @@ fn next_usage_wait(
 
 #[derive(Clone)]
 struct Inputs {
-    provider_interval: std::time::Duration,
     views: ycoding_core::usage_view::Service,
     quota: ycoding_core::resources::model::quota::Service,
     locations: Arc<std::sync::OnceLock<crate::locations::WeakLocations>>,
@@ -327,11 +315,13 @@ impl Composition {
         let (sender, incoming) = std::sync::mpsc::sync_channel(1);
         let (mirror, mirror_incoming) = std::sync::mpsc::sync_channel(1);
         let (presentations, presentation_incoming) = std::sync::mpsc::sync_channel(1);
+        let (quota, quota_incoming) = std::sync::mpsc::sync_channel(1);
         let wake = Wake {
             usage_published: watch::Sender::new(()),
             sender,
             mirror,
             presentations,
+            quota,
             stopped: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(WaitQueue::new()),
             analytics: Arc::default(),
@@ -362,6 +352,7 @@ impl Composition {
                                     source,
                                     signal,
                                     (incoming, mirror_incoming, presentation_incoming),
+                                    quota_incoming,
                                     worker_handle.clone(),
                                 );
                         }
@@ -418,10 +409,8 @@ impl Composition {
         views: ycoding_core::usage_view::Service,
         quota: ycoding_core::resources::model::quota::Service,
         locations: Arc<std::sync::OnceLock<crate::locations::WeakLocations>>,
-        global: &ycoding_core::resources::config::Configuration,
     ) {
         *self.inputs.lock().unwrap_or_else(PoisonError::into_inner) = Some(Inputs {
-            provider_interval: provider_interval(global.values("provider_usage")),
             views,
             quota: quota.clone(),
             locations: locations.clone(),
@@ -452,7 +441,10 @@ impl Composition {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = observation;
         let wake = self.wake.clone();
-        let change_observation = quota.observe_changes(move || wake.notify_usage());
+        let change_observation = quota.observe_changes(move || {
+            wake.notify_quota();
+            !wake.stopped.load(Ordering::Acquire)
+        });
         let usage_published = self.wake.usage_published.clone();
         let publication_observation = quota.observe_publications(move |location, generation| {
             if locations
@@ -599,6 +591,7 @@ impl Composition {
 struct Maintainer {
     wake: Wake,
     task: Option<WorkerThread<Result<(), Failure>>>,
+    quota: Option<WorkerThread<Result<(), Failure>>>,
 }
 
 /// Runs one unit of report-worker work, logging a panic as a failed attempt so the worker
@@ -615,13 +608,16 @@ fn contained<T>(stage: &'static str, work: impl FnOnce() -> T) -> Option<T> {
 
 impl Maintainer {
     fn stop(&mut self) -> Result<(), Failure> {
-        if let Some(task) = self.task.take() {
-            self.wake.stop();
-            return task
-                .join_until(Instant::now() + JOIN_BUDGET)
-                .map_err(|_| unavailable("analytics maintainer"))?;
-        }
-        Ok(())
+        self.wake.stop();
+        let quota = self.quota.take().map_or(Ok(()), |task| {
+            task.join_until(Instant::now() + JOIN_BUDGET)
+                .map_err(|_| unavailable("provider limit worker"))?
+        });
+        let analytics = self.task.take().map_or(Ok(()), |task| {
+            task.join_until(Instant::now() + JOIN_BUDGET)
+                .map_err(|_| unavailable("analytics maintainer"))?
+        });
+        super::cleanup_results([quota, analytics])
     }
 }
 
@@ -638,8 +634,27 @@ fn start_analytics(
     inputs: Arc<Mutex<Option<Inputs>>>,
     wake: Wake,
     incoming: (Receiver, Receiver, Receiver),
+    quota_incoming: Receiver,
     runtime: CompositionHandle,
 ) -> Option<Maintainer> {
+    let quota = {
+        let inputs = inputs.clone();
+        let wake = wake.clone();
+        let runtime = runtime.clone();
+        WorkerThread::spawn(
+            std::thread::Builder::new().name("ycoding-provider-limits".into()),
+            move || {
+                maintain_quota(inputs, &wake, quota_incoming, runtime);
+                Ok(())
+            },
+        )
+        .inspect_err(|error| {
+            tracing::error!(
+                "provider limit worker failed to start ({error}); limits are unavailable"
+            )
+        })
+        .ok()
+    };
     let signal = wake.clone();
     match WorkerThread::spawn(
         std::thread::Builder::new().name("ycoding-analytics-rebuild".into()),
@@ -657,12 +672,17 @@ fn start_analytics(
         Ok(task) => Some(Maintainer {
             wake,
             task: Some(task),
+            quota,
         }),
         Err(error) => {
             tracing::error!(
                 "analytics maintainer failed to start ({error}); report reads remain unavailable"
             );
-            None
+            Some(Maintainer {
+                wake,
+                task: None,
+                quota,
+            })
         }
     }
 }
@@ -775,14 +795,7 @@ fn maintain(
         let usage = std::thread::Builder::new()
             .name("ycoding-usage-preparation".into())
             .spawn_scoped(scope, || {
-                maintain_usage(
-                    &client,
-                    inputs,
-                    &wake,
-                    incoming,
-                    runtime,
-                    &waiting_for_usage_cells,
-                )
+                maintain_usage(&client, inputs, &wake, incoming, &waiting_for_usage_cells)
             });
         if let Err(error) = usage {
             tracing::error!("Usage preparation failed to start ({error})");
@@ -906,10 +919,8 @@ fn maintain_usage(
     inputs: Arc<Mutex<Option<Inputs>>>,
     wake: &Wake,
     incoming: Receiver,
-    runtime: CompositionHandle,
     waiting_for_usage_cells: &AtomicBool,
 ) {
-    let mut provider_deadline = None;
     let mut capacity_blocked = false;
     let mut retry_at = None;
     loop {
@@ -926,33 +937,6 @@ fn maintain_usage(
             }
             continue;
         };
-        if let Some(locations) = source
-            .locations
-            .get()
-            .and_then(|locations| locations.upgrade())
-        {
-            for (services, refresh) in locations.prepare_usage_locations() {
-                let Some(composed) = &services.production else {
-                    continue;
-                };
-                let reference = ycoding_core::ycoding_schema::location::Ref {
-                    directory: services.info.directory.clone(),
-                    workspace_id: services.info.workspace_id.clone(),
-                };
-                let result = if refresh {
-                    source
-                        .quota
-                        .request_refresh(&reference, composed.generation)
-                } else {
-                    source
-                        .quota
-                        .request_preparation(&reference, composed.generation)
-                };
-                if let Err(error) = result {
-                    tracing::error!("Usage Location preparation failed ({error})");
-                }
-            }
-        }
         if let Some(deadline) = retry_at
             && std::time::Instant::now() < deadline
         {
@@ -962,8 +946,6 @@ fn maintain_usage(
             continue;
         }
         let mut needs_retry = false;
-        let scan_started = std::time::Instant::now();
-        let mut has_locations = false;
         use ycoding_core::ycoding_store::analytics::{Maintenance, facts};
         match contained("usage fact backfill", || facts::seed_batch(client)) {
             Some(Ok(Maintenance::Pending)) => {
@@ -1028,140 +1010,10 @@ fn maintain_usage(
                 capacity_blocked = false;
                 retry_at = None;
                 wake.notify_presentations();
-                if let Some(locations) = source
-                    .locations
-                    .get()
-                    .and_then(|locations| locations.upgrade())
-                {
-                    let sets = locations.current_sets();
-                    has_locations = sets.iter().any(|set| set.production.is_some());
-                    source.quota.retain_publications(
-                        &sets
-                            .iter()
-                            .filter_map(|set| {
-                                set.production.as_ref().map(|composed| {
-                                    (
-                                        ycoding_core::ycoding_schema::location::Ref {
-                                            directory: set.info.directory.clone(),
-                                            workspace_id: set.info.workspace_id.clone(),
-                                        },
-                                        composed.generation,
-                                    )
-                                })
-                            })
-                            .collect::<Vec<_>>(),
-                    );
-                    for set in sets {
-                        if wake.stopped.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let Some(composed) = &set.production else {
-                            continue;
-                        };
-                        let reference = ycoding_core::ycoding_schema::location::Ref {
-                            directory: set.info.directory.clone(),
-                            workspace_id: set.info.workspace_id.clone(),
-                        };
-                        if let Err(error) = source
-                            .quota
-                            .ensure_loaded_demand(&reference, composed.generation)
-                        {
-                            tracing::error!("Usage Location preparation failed ({error})");
-                            continue;
-                        }
-                        match source.quota.needs_publish(&reference, composed.generation) {
-                            Ok(true) => {}
-                            Ok(false) => continue,
-                            Err(error) => {
-                                tracing::error!("Quota publication check failed ({error})");
-                                continue;
-                            }
-                        }
-                        let catalog = composed.models.catalog();
-                        let providers = catalog
-                            .providers
-                            .iter()
-                            .map(|record| record.provider.id.clone())
-                            .collect::<Vec<_>>();
-                        let quota = source.quota.for_catalog(&catalog);
-                        drop(catalog);
-                        let now = match ycoding_core::ycoding_schema::schema::NonNegativeInt::new(
-                            crate::ids::now_millis(),
-                        ) {
-                            Ok(now) => now,
-                            Err(_) => {
-                                needs_retry = true;
-                                tracing::error!("Quota publication clock unavailable");
-                                break;
-                            }
-                        };
-                        let published = runtime
-                            .block_on(async {
-                                let mut stopped = std::pin::pin!(wake.shutdown.wait());
-                                let _ = stopped.as_mut().subscribe();
-                                if wake.stopped.load(Ordering::Acquire) {
-                                    return None;
-                                }
-                                let publish = std::pin::pin!(quota.publish(
-                                    &source.views,
-                                    &reference,
-                                    composed.generation,
-                                    &providers,
-                                    now
-                                ));
-                                match futures_util::future::select(stopped, publish).await {
-                                    futures_util::future::Either::Left(_) => None,
-                                    futures_util::future::Either::Right((result, _)) => {
-                                        Some(result)
-                                    }
-                                }
-                            })
-                            .ok()
-                            .flatten();
-                        match published {
-                            None => break,
-                            Some(Ok(true)) => {}
-                            Some(Ok(false)) => {
-                                needs_retry = true;
-                                wake.notify_usage();
-                            }
-                            Some(Err(error)) => {
-                                needs_retry = true;
-                                tracing::error!("Quota publication failed ({error})")
-                            }
-                        }
-                        source.quota.retain_publications(
-                            &locations
-                                .current_sets()
-                                .iter()
-                                .filter_map(|set| {
-                                    set.production.as_ref().map(|composed| {
-                                        (
-                                            ycoding_core::ycoding_schema::location::Ref {
-                                                directory: set.info.directory.clone(),
-                                                workspace_id: set.info.workspace_id.clone(),
-                                            },
-                                            composed.generation,
-                                        )
-                                    })
-                                })
-                                .collect::<Vec<_>>(),
-                        );
-                    }
-                }
+                wake.notify_quota();
             }
         }
-        let now = std::time::Instant::now();
-        if !has_locations {
-            provider_deadline = None;
-        } else if provider_deadline.is_none_or(|deadline| deadline <= scan_started) {
-            provider_deadline = Some(now + source.provider_interval);
-        }
-        let wait_timeout = next_usage_wait(
-            crate::ids::now_millis(),
-            needs_retry,
-            provider_deadline.map(|deadline| deadline.saturating_duration_since(now)),
-        );
+        let wait_timeout = next_usage_wait(crate::ids::now_millis(), needs_retry, None);
         if matches!(
             incoming.recv_timeout(wait_timeout),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
@@ -1169,6 +1021,166 @@ fn maintain_usage(
             break;
         }
     }
+}
+
+fn maintain_quota(
+    inputs: Arc<Mutex<Option<Inputs>>>,
+    wake: &Wake,
+    incoming: Receiver,
+    runtime: CompositionHandle,
+) {
+    loop {
+        if wake.stopped.load(Ordering::Acquire) {
+            break;
+        }
+        let source = inputs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(source) = source else {
+            if incoming.recv().is_err() {
+                break;
+            }
+            continue;
+        };
+        let needs_retry = contained("provider limit publication", || {
+            publish_quotas(&source, wake, &runtime)
+        })
+        .unwrap_or(true);
+        let due = source
+            .quota
+            .next_check()
+            .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
+        let wait_timeout = next_usage_wait(crate::ids::now_millis(), needs_retry, due);
+        if matches!(
+            incoming.recv_timeout(wait_timeout),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ) {
+            break;
+        }
+    }
+}
+
+fn publish_quotas(source: &Inputs, wake: &Wake, runtime: &CompositionHandle) -> bool {
+    let Some(locations) = source
+        .locations
+        .get()
+        .and_then(|locations| locations.upgrade())
+    else {
+        return false;
+    };
+    for (services, refresh) in locations.prepare_usage_locations() {
+        let Some(composed) = &services.production else {
+            continue;
+        };
+        let reference = ycoding_core::ycoding_schema::location::Ref {
+            directory: services.info.directory.clone(),
+            workspace_id: services.info.workspace_id.clone(),
+        };
+        let result = if refresh {
+            source
+                .quota
+                .request_refresh(&reference, composed.generation)
+        } else {
+            source
+                .quota
+                .request_preparation(&reference, composed.generation)
+        };
+        if let Err(error) = result {
+            tracing::error!("Usage Location preparation failed ({error})");
+        }
+    }
+    let loaded = |locations: &crate::locations::Locations| {
+        locations
+            .current_sets()
+            .iter()
+            .filter_map(|set| {
+                set.production.as_ref().map(|composed| {
+                    (
+                        ycoding_core::ycoding_schema::location::Ref {
+                            directory: set.info.directory.clone(),
+                            workspace_id: set.info.workspace_id.clone(),
+                        },
+                        composed.generation,
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    source.quota.retain_publications(&loaded(&locations));
+    let mut needs_retry = false;
+    for set in locations.current_sets() {
+        if wake.stopped.load(Ordering::Acquire) {
+            break;
+        }
+        let Some(composed) = &set.production else {
+            continue;
+        };
+        let reference = ycoding_core::ycoding_schema::location::Ref {
+            directory: set.info.directory.clone(),
+            workspace_id: set.info.workspace_id.clone(),
+        };
+        if let Err(error) = source
+            .quota
+            .ensure_loaded_demand(&reference, composed.generation)
+        {
+            tracing::error!("Usage Location preparation failed ({error})");
+            continue;
+        }
+        match source.quota.needs_publish(&reference, composed.generation) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                tracing::error!("Quota publication check failed ({error})");
+                continue;
+            }
+        }
+        let catalog = composed.models.catalog();
+        let providers = catalog
+            .providers
+            .iter()
+            .map(|record| record.provider.id.clone())
+            .collect::<Vec<_>>();
+        let quota = source.quota.for_catalog(&catalog);
+        drop(catalog);
+        let Ok(now) =
+            ycoding_core::ycoding_schema::schema::NonNegativeInt::new(crate::ids::now_millis())
+        else {
+            tracing::error!("Quota publication clock unavailable");
+            return true;
+        };
+        let published = runtime
+            .block_on(async {
+                let mut stopped = std::pin::pin!(wake.shutdown.wait());
+                let _ = stopped.as_mut().subscribe();
+                if wake.stopped.load(Ordering::Acquire) {
+                    return None;
+                }
+                let publish = std::pin::pin!(quota.publish(
+                    &source.views,
+                    &reference,
+                    composed.generation,
+                    &providers,
+                    now
+                ));
+                match futures_util::future::select(stopped, publish).await {
+                    futures_util::future::Either::Left(_) => None,
+                    futures_util::future::Either::Right((result, _)) => Some(result),
+                }
+            })
+            .ok()
+            .flatten();
+        match published {
+            None => break,
+            Some(Ok(_)) => {}
+            Some(Err(error)) => {
+                needs_retry = true;
+                tracing::error!("Quota publication failed ({error})")
+            }
+        }
+        source.quota.retain_publications(&loaded(&locations));
+    }
+    needs_retry
 }
 
 fn capacity_error(error: &ycoding_core::ycoding_store::Error) -> bool {
@@ -1266,21 +1278,13 @@ mod tests {
     }
 
     #[test]
-    fn loaded_quota_wake_defaults_to_five_minutes_without_delaying_earlier_work() {
-        let settings = [
-            ycoding_core::ycoding_schema::parse_json(r#"{"refresh_interval_seconds":12}"#).unwrap(),
-            ycoding_core::ycoding_schema::parse_json("{}").unwrap(),
-        ];
+    fn provider_limit_wake_follows_the_next_scheduled_check() {
         assert_eq!(
-            next_usage_wait(1_800_000, true, Some(provider_interval(settings.iter()))),
+            next_usage_wait(1_800_000, true, Some(std::time::Duration::from_secs(12))),
             std::time::Duration::from_secs(12)
         );
         assert_eq!(
-            next_usage_wait(
-                1_800_000,
-                false,
-                Some(provider_interval(std::iter::empty()))
-            ),
+            next_usage_wait(1_800_000, false, Some(std::time::Duration::from_secs(300))),
             std::time::Duration::from_secs(300)
         );
     }
@@ -1329,11 +1333,13 @@ mod tests {
         let (sender, incoming) = std::sync::mpsc::sync_channel(1);
         let (mirror, _) = std::sync::mpsc::sync_channel(1);
         let (presentations, _) = std::sync::mpsc::sync_channel(1);
+        let (quota, _) = std::sync::mpsc::sync_channel(1);
         let wake = Wake {
             usage_published: watch::Sender::new(()),
             sender: sender.clone(),
             mirror,
             presentations,
+            quota,
             stopped: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(WaitQueue::new()),
             analytics: Arc::default(),
@@ -1428,23 +1434,15 @@ mod tests {
             std::time::Duration::from_millis(1_800_000)
         );
         assert_eq!(
-            next_usage_wait(
-                1_800_000,
-                false,
-                Some(provider_interval(std::iter::empty()))
-            ),
+            next_usage_wait(1_800_000, false, Some(std::time::Duration::from_secs(300))),
             std::time::Duration::from_secs(300)
         );
         assert_eq!(
-            next_usage_wait(
-                3_590_000,
-                false,
-                Some(provider_interval(std::iter::empty()))
-            ),
+            next_usage_wait(3_590_000, false, Some(std::time::Duration::from_secs(300))),
             std::time::Duration::from_millis(10_000)
         );
         assert_eq!(
-            next_usage_wait(1_800_000, true, Some(provider_interval(std::iter::empty()))),
+            next_usage_wait(1_800_000, true, Some(std::time::Duration::from_secs(300))),
             std::time::Duration::from_secs(30)
         );
     }

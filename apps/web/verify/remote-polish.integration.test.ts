@@ -53,7 +53,7 @@ describe("New project form", () => {
       try {
         const state = await page.evaluate(`(() => {
           const form = document.querySelector('.project-create').getBoundingClientRect(), panel = document.querySelector('.route-panel--active:not(.composer-resident)').getBoundingClientRect();
-          const blocks = [...document.querySelector('.project-create').children].filter(node => node.getClientRects().length).map(node => node.getBoundingClientRect());
+          const blocks = [...document.querySelectorAll('.project-create > .project-pagehead, .project-create .project-step, .project-create > .projects__notice, .project-create > .project-actions')].filter(node => node.getClientRects().length).map(node => node.getBoundingClientRect());
           return { width: form.width, panel: panel.width, start: form.left - panel.left, end: panel.right - form.right, gaps: blocks.slice(1).map((box, index) => box.top - blocks[index].bottom), padding: [...document.querySelectorAll('.project-step')].map(step => getComputedStyle(step).paddingBottom) };
         })()`, decodeRecord)
         const detail = JSON.stringify({ theme, width, state })
@@ -287,7 +287,7 @@ describe("Touch targets", () => {
 
   test("leaves no per-day or total control under 44px on the Usage page for coarse pointers and keeps them for fine pointers", async () => {
     for (const theme of themes) for (const [width, height, coarse] of [[390, 844, true], [768, 1024, true], [1440, 900, false]] as const) {
-      const page = await open("scenario=usage-quotas-1440", width, height, theme, "Provider quotas")
+      const page = await open("scenario=usage-quotas-1440", width, height, theme, "Provider limits")
       try {
         await until(page, `document.querySelectorAll('.usage-chart__bar').length === 30 && document.querySelector('.usage-donut__total') !== null`)
         const state = await page.evaluate(`({ coarse: matchMedia('(pointer: coarse)').matches, small: [...document.querySelectorAll('.usage-chart [tabindex], .usage-donut__total[tabindex]')].filter(element => Math.min(element.getBoundingClientRect().width, element.getBoundingClientRect().height) < 44).length, focusable: document.querySelectorAll('.usage-chart__bar[tabindex="0"], .usage-donut__total[tabindex="0"]').length })`, decodeRecord)

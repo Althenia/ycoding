@@ -1371,7 +1371,6 @@ async fn window_loop(
                     }
                     Intent::Show(page) => {
                         view.cancel_refresh(&mut pending_reads);
-                        view.usage_force_refresh = page == ui::Page::Usage;
                         update(&snapshot, |state| {
                             if state.page == ui::Page::Projects || page == ui::Page::Projects {
                                 state.project_home.invalidate();
@@ -1471,7 +1470,7 @@ async fn window_loop(
                         });
                         if force || changed {
                             view.cancel_refresh(&mut pending_reads);
-                            view.usage_force_refresh = true;
+                            view.usage_force_refresh = force;
                             pending_reads.page = true;
                         }
                     }
@@ -8333,14 +8332,28 @@ async fn refresh_with_overlay(
                                 && (!prior.value.rows.is_empty()
                                     || prior.value.ledger.is_some()) =>
                         {
-                            prior.value.freshness = crate::usage::Freshness::Stale;
+                            let updating = next.value.preparing
+                                && !matches!(
+                                    prior.value.freshness,
+                                    crate::usage::Freshness::Stale
+                                        | crate::usage::Freshness::Unavailable
+                                        | crate::usage::Freshness::Loading
+                                );
+                            if !updating {
+                                prior.value.freshness = crate::usage::Freshness::Stale;
+                            }
+                            prior.value.preparing = updating;
                             prior.value.status = next.value.status.take();
                             prior.value.guidance_clear = None;
                             state.usage_clear_confirm = None;
                         }
                         (ui::Read::Ready(prior), Err(_)) if prior.revision == request.revision => {
                             prior.value.freshness = crate::usage::Freshness::Stale;
-                            prior.value.status = Some("Refresh failed · showing stale data".into());
+                            prior.value.preparing = false;
+                            prior.value.status = Some(
+                                "Could not refresh this report. The last saved report stays visible. Use Refresh to try again."
+                                    .into(),
+                            );
                             prior.value.guidance_clear = None;
                             state.usage_clear_confirm = None;
                         }
@@ -10774,7 +10787,7 @@ impl Workspace {
                 .filter(|value| !value.trim().is_empty())
                 .map(|value| ui::DotsConsentBinding(value.to_owned()));
             let attachment = data.get("computer").map_or_else(
-                || json!("Not reported"),
+                || json!("Not provided by the runtime"),
                 |computer| {
                     pick(
                         computer,
@@ -11541,6 +11554,7 @@ mod workspace_page_tests {
                 provider: "openai".into(),
                 variant: None,
                 stale: None,
+                history: Vec::new(),
             }),
         });
         state.chat.context_transcript = ui::Read::Ready(ui::AtRevision {
@@ -14039,6 +14053,7 @@ mod workspace_page_tests {
 
     async fn assert_retained_usage_breakdown(
         response: fn(&ycoding_protocol::v5::Request) -> Value,
+        expected: crate::usage::Freshness,
     ) {
         use workspace_support::{assert_request_data, operation, success};
         let client = workspace_support::Script::new(move |request| {
@@ -14109,20 +14124,26 @@ mod workspace_page_tests {
         );
         assert_eq!(report.value.rows[1].label, "Session ses_confirmed");
         assert_eq!(report.value.next, Some(1));
-        assert_eq!(report.value.freshness, crate::usage::Freshness::Stale);
+        assert_eq!(report.value.freshness, expected);
+        assert_eq!(
+            report.value.preparing,
+            expected == crate::usage::Freshness::Snapshot(5)
+        );
         assert!(report.value.status.is_some());
         assert!(report.value.guidance_clear.is_none());
     }
 
     #[compio::test]
     async fn review_desktop_missing_breakdown_retains_matching_usage_rows() {
-        assert_retained_usage_breakdown(dashboard_response).await;
+        assert_retained_usage_breakdown(dashboard_response, crate::usage::Freshness::Snapshot(5))
+            .await;
     }
 
     #[compio::test]
     async fn review_desktop_dashboard_error_retains_matching_usage_rows() {
         assert_retained_usage_breakdown(
-            |_| json!({"status":"error","message":"Usage unavailable"}),
+            |_| json!({"status":"error","message":"The usage store is closed"}),
+            crate::usage::Freshness::Stale,
         )
         .await;
     }
@@ -14175,7 +14196,8 @@ mod workspace_page_tests {
         let ui::Read::Ready(report) = &state.usage else {
             panic!("lost confirmed Usage")
         };
-        assert_eq!(report.value.freshness, crate::usage::Freshness::Stale);
+        assert_eq!(report.value.freshness, crate::usage::Freshness::Partial);
+        assert!(report.value.preparing, "an explicit refresh shows Updating");
         assert_eq!(report.value.ledger.as_ref().unwrap().steps, Some(2));
         assert!(report.value.guidance_clear.is_none());
     }
@@ -17417,7 +17439,7 @@ mod workspace_page_tests {
             let attachment = snapshot.value.sections.get(DOTS_COMPUTER_ATTACHMENT);
             let expected = reported.map(|value| {
                 if value.is_null() {
-                    json!("Not reported")
+                    json!("Not provided by the runtime")
                 } else {
                     pick(
                         &value,
@@ -18031,7 +18053,8 @@ mod workspace_page_tests {
         const RESTART: &str = "Dots was not configured when this service started. Configure the ChatGPT profile and restart the local YCoding service before allowing access.";
         const CHECK: &str = "The local YCoding service could not prepare a restricted Dots executor. Check its startup diagnostics before allowing access.";
         const HELD: &str = "The local Dots executor cannot start: packaging_openssl_defaults. Resolve this prerequisite and restart the local YCoding service before allowing access.";
-        const GENERIC: &str = "The backend did not confirm the operation.";
+        const GENERIC: &str =
+            "The runtime sent no result for this request. Check its state before trying again.";
         for (method, type_name, kind, message, variant, expected) in [
             (
                 "dots.allow",
@@ -20537,9 +20560,12 @@ mod workspace_page_tests {
         let list_counter = list_calls.clone();
         let usage_calls = Arc::new(AtomicUsize::new(0));
         let usage_counter = usage_calls.clone();
+        let usage_refreshes = Arc::new(AtomicUsize::new(0));
+        let refresh_counter = usage_refreshes.clone();
         let script = workspace_support::Script::new(move |request| {
             let list_counter = list_counter.clone();
             let usage_counter = usage_counter.clone();
+            let refresh_counter = refresh_counter.clone();
             Box::pin(async move {
                 let op = workspace_support::operation(&request);
                 let sid = match &request.scope.target {
@@ -20602,6 +20628,9 @@ mod workspace_page_tests {
                     "usage.dashboard" => {
                         usage_counter.fetch_add(1, Ordering::SeqCst);
                         let data = dashboard_response(&request);
+                        if data["status"] == "preparing" {
+                            refresh_counter.fetch_add(1, Ordering::SeqCst);
+                        }
                         Ok(workspace_support::success(request, json!({"data":data})))
                     }
                     "session.list" => {
@@ -20894,24 +20923,74 @@ mod workspace_page_tests {
         app.submit(Intent::NewChat).unwrap();
         wait_live(Vec::new()).await;
 
+        let prepared_overview = |state: &ui::State| {
+            matches!(&state.usage, ui::Read::Ready(report)
+                if report.value.freshness != crate::usage::Freshness::Stale
+                    && report.value.ledger.as_ref().is_some_and(|ledger| ledger.steps == Some(2)))
+        };
+        let settle = |calls: usize| {
+            let app = &app;
+            let usage_calls = &usage_calls;
+            async move {
+                crate::runtime::timeout(Duration::from_secs(5), async {
+                    while usage_calls.load(Ordering::SeqCst) < calls
+                        || matches!(app.snapshot().usage, ui::Read::Loading)
+                    {
+                        crate::runtime::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        };
         app.submit(Intent::Show(ui::Page::Usage)).unwrap();
         crate::runtime::timeout(Duration::from_secs(5), async {
-            while !matches!(&app.snapshot().usage, ui::Read::Ready(report) if report.value.preparing) {
+            while !prepared_overview(&app.snapshot()) {
                 crate::runtime::sleep(Duration::from_millis(5)).await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .expect("opening Usage reads the prepared Overview without forcing a refresh");
         assert_eq!(usage_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(usage_refreshes.load(Ordering::SeqCst), 0);
+        for view in [crate::usage::View::Daily, crate::usage::View::Overview] {
+            let before = usage_calls.load(Ordering::SeqCst);
+            app.submit(Intent::Usage(crate::usage::Control::Select(view)))
+                .unwrap();
+            settle(before + 1).await;
+            assert_eq!(
+                usage_refreshes.load(Ordering::SeqCst),
+                0,
+                "switching to {view:?} must read the prepared projection"
+            );
+        }
+        let before = usage_calls.load(Ordering::SeqCst);
+        app.submit(Intent::Usage(crate::usage::Control::Refresh))
+            .unwrap();
+        settle(before + 1).await;
+        assert_eq!(usage_refreshes.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(&app.snapshot().usage, ui::Read::Ready(report)
+                if report.value.preparing
+                    && report.value.freshness != crate::usage::Freshness::Stale
+                    && report.value.ledger.as_ref().is_some_and(|ledger| ledger.steps == Some(2))),
+            "an explicit refresh keeps the saved report visible while it updates"
+        );
+        let before = usage_calls.load(Ordering::SeqCst);
         event_tx
             .try_send(ClientEvent::Event(
                 json!({"kind":"INDEX_NOTICE_USAGE_UPDATED"}).to_string(),
             ))
             .unwrap();
+        settle(before + 1).await;
         crate::runtime::timeout(Duration::from_secs(5), async {
-            while !matches!(&app.snapshot().usage, ui::Read::Ready(report) if report.value.ledger.as_ref().is_some_and(|ledger| ledger.steps == Some(2))) {
+            while !prepared_overview(&app.snapshot()) {
                 crate::runtime::sleep(Duration::from_millis(5)).await;
             }
-        }).await.unwrap();
-        assert_eq!(usage_calls.load(Ordering::SeqCst), 2);
+        })
+        .await
+        .unwrap();
+        assert_eq!(usage_refreshes.load(Ordering::SeqCst), 1);
         app.shutdown();
     }
 

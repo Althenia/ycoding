@@ -153,7 +153,7 @@ fn effort_slider(
                 .bg(rgb(palette.accent_graphic))
                 .border_2()
                 .border_color(rgb(palette.sheet))
-                .shadow(shell::soft(palette))
+                .shadow(shell::raised(palette))
                 .debug_selector(|| "effort-thumb".into())
                 .scene_probe("effort-thumb"),
         );
@@ -242,7 +242,6 @@ impl Desktop {
                     let _ = sender.try_send(Action::Mode(mode));
                 }),
             )
-            .p_0()
             .min_w(px(168.))
             .flex_none()
             .rounded(px(6.))
@@ -3314,21 +3313,8 @@ pub(super) fn page_title(text: &'static str, palette: ShellPalette) -> Div {
         .child(text)
 }
 
-/// A management page head: a spaced mono kicker over the serif page title.
 pub(super) fn page_head(kicker: &str, heading: &'static str, palette: ShellPalette) -> Div {
-    column()
-        .gap_1()
-        .pl_3()
-        .border_l_2()
-        .border_color(rgb(palette.accent_graphic))
-        .child(
-            div()
-                .font_family(MONO)
-                .text_size(px(11.))
-                .text_color(rgb(palette.current_ink))
-                .child(kicker.to_uppercase()),
-        )
-        .child(page_title(heading, palette))
+    gpui_view::page_title(kicker, heading, palette)
 }
 
 fn section_index(id: &'static str, title: &'static str, palette: ShellPalette) -> Stateful<Div> {

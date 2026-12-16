@@ -52,7 +52,7 @@ export function BoardInspection(props: {
       <For each={sheet.unit.recent}>{tool => <code>{tool.summary}</code>}</For>
     </>
     if (sheet.kind === "subagent") return <>
-      <p>{[sheet.task.agent, sheet.task.modelLabel, sheet.task.state ?? "Status unreported"].filter(Boolean).join(" · ")}</p>
+      <p>{[sheet.task.agent, sheet.task.modelLabel, sheet.task.state ?? "Status not received"].filter(Boolean).join(" · ")}</p>
       <p>{sheet.task.description ?? sheet.task.sessionID}</p>
     </>
     if (sheet.kind === "shell") return <TerminalAttempts sheet={sheet} handlers={props.handlers} />

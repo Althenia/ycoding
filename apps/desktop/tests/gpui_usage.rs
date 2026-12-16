@@ -172,6 +172,10 @@ fn overview_ledger_draws_seven_day_bars_and_model_rows_and_keeps_their_geometry_
         steps: Some(6),
         tokens: None,
         cost: Spend::Incomplete(1.58),
+        coverage: Some(ycoding_client::wording::PriceCoverage {
+            priced: 4,
+            total: 6,
+        }),
         days: vec![
             day("2027-01-09", "Sat", Some(Spend::Priced(0.5))),
             day("2027-01-10", "Sun", None),
@@ -267,6 +271,7 @@ fn overview_ledger_draws_seven_day_bars_and_model_rows_and_keeps_their_geometry_
         assert!(first.bottom() <= cx.debug_bounds("usage-model-1").unwrap().top());
         assert!(cx.debug_bounds("usage-model-1-input-unreported").is_some());
         assert!(cx.debug_bounds("usage-ledger-tokens-unreported").is_some());
+        assert!(cx.debug_bounds("usage-ledger-price-coverage").is_some());
         chart
     };
 

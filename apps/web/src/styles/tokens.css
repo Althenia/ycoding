@@ -187,6 +187,8 @@
   --yc-cursor-zoom-in: zoom-in;
   --yc-cursor-adjust-x: ew-resize;
   --yc-cursor-resize-y: ns-resize;
+  --yc-cursor-resize-nesw: nesw-resize;
+  --yc-cursor-resize-nwse: nwse-resize;
 
   --yc-size-2xs: 12px;
   --yc-leading-2xs: 16px;
@@ -247,9 +249,9 @@
   --yc-elevation-raised: 0 1px 1px rgba(24, 22, 19, 0.06), 0 2px 6px rgba(24, 22, 19, 0.08), 0 14px 30px -14px rgba(24, 22, 19, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.72);
   --yc-elevation-lifted: 0 1px 1px rgba(24, 22, 19, 0.08), 0 4px 10px rgba(24, 22, 19, 0.1), 0 22px 40px -16px rgba(24, 22, 19, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.85);
   --yc-elevation-glass: 0 1px 1px rgba(24, 22, 19, 0.05), 0 10px 28px -8px rgba(24, 22, 19, 0.18), 0 28px 56px -24px rgba(24, 22, 19, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.7);
-  --yc-elevation-gate-glow: 0 0 0 1px color-mix(in srgb, var(--yc-danger-graphic) 85%, transparent), 0 0 12px 1px color-mix(in srgb, var(--yc-danger-graphic) 58%, transparent), 0 0 28px 4px color-mix(in srgb, var(--yc-danger-graphic) 36%, transparent);
-  --yc-elevation-gate-glow-peak: 0 0 0 1px color-mix(in srgb, var(--yc-danger-graphic) 100%, transparent), 0 0 12px 1px color-mix(in srgb, var(--yc-danger-graphic) 74%, transparent), 0 0 28px 4px color-mix(in srgb, var(--yc-danger-graphic) 50%, transparent);
-  --yc-elevation-gate-glow-low: 0 0 0 1px color-mix(in srgb, var(--yc-danger-graphic) 60%, transparent), 0 0 12px 1px color-mix(in srgb, var(--yc-danger-graphic) 40%, transparent), 0 0 28px 4px color-mix(in srgb, var(--yc-danger-graphic) 22%, transparent);
+  --yc-elevation-gate-glow: 0 0 0 1px color-mix(in srgb, var(--yc-warning-graphic) 85%, transparent), 0 0 12px 1px color-mix(in srgb, var(--yc-warning-graphic) 58%, transparent), 0 0 28px 4px color-mix(in srgb, var(--yc-warning-graphic) 36%, transparent);
+  --yc-elevation-gate-glow-peak: 0 0 0 1px color-mix(in srgb, var(--yc-warning-graphic) 100%, transparent), 0 0 12px 1px color-mix(in srgb, var(--yc-warning-graphic) 74%, transparent), 0 0 28px 4px color-mix(in srgb, var(--yc-warning-graphic) 50%, transparent);
+  --yc-elevation-gate-glow-low: 0 0 0 1px color-mix(in srgb, var(--yc-warning-graphic) 60%, transparent), 0 0 12px 1px color-mix(in srgb, var(--yc-warning-graphic) 40%, transparent), 0 0 28px 4px color-mix(in srgb, var(--yc-warning-graphic) 22%, transparent);
 
   /* control geometry — invariant across viewports; dense only for a fine pointer */
   --yc-control-h: 44px;
@@ -418,9 +420,9 @@ body:has(.app, .sign-in) {
   --yc-elevation-raised: 0 1px 1px rgba(5, 8, 16, 0.5), 0 2px 6px rgba(5, 8, 16, 0.42), 0 14px 30px -12px rgba(5, 8, 16, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.06);
   --yc-elevation-lifted: 0 1px 1px rgba(5, 8, 16, 0.55), 0 4px 10px rgba(5, 8, 16, 0.5), 0 22px 40px -14px rgba(5, 8, 16, 0.78), inset 0 1px 0 rgba(255, 255, 255, 0.1);
   --yc-elevation-glass: 0 1px 1px rgba(5, 8, 16, 0.5), 0 12px 32px -8px rgba(5, 8, 16, 0.6), 0 32px 64px -24px rgba(5, 8, 16, 0.8), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  --yc-elevation-gate-glow: 0 0 0 1px color-mix(in srgb, var(--yc-danger-graphic) 75%, transparent), 0 0 12px 1px color-mix(in srgb, var(--yc-danger-graphic) 48%, transparent), 0 0 28px 4px color-mix(in srgb, var(--yc-danger-graphic) 28%, transparent);
-  --yc-elevation-gate-glow-peak: 0 0 0 1px color-mix(in srgb, var(--yc-danger-graphic) 100%, transparent), 0 0 12px 1px color-mix(in srgb, var(--yc-danger-graphic) 64%, transparent), 0 0 28px 4px color-mix(in srgb, var(--yc-danger-graphic) 40%, transparent);
-  --yc-elevation-gate-glow-low: 0 0 0 1px color-mix(in srgb, var(--yc-danger-graphic) 50%, transparent), 0 0 12px 1px color-mix(in srgb, var(--yc-danger-graphic) 30%, transparent), 0 0 28px 4px color-mix(in srgb, var(--yc-danger-graphic) 16%, transparent);
+  --yc-elevation-gate-glow: 0 0 0 1px color-mix(in srgb, var(--yc-warning-graphic) 75%, transparent), 0 0 12px 1px color-mix(in srgb, var(--yc-warning-graphic) 48%, transparent), 0 0 28px 4px color-mix(in srgb, var(--yc-warning-graphic) 28%, transparent);
+  --yc-elevation-gate-glow-peak: 0 0 0 1px color-mix(in srgb, var(--yc-warning-graphic) 100%, transparent), 0 0 12px 1px color-mix(in srgb, var(--yc-warning-graphic) 64%, transparent), 0 0 28px 4px color-mix(in srgb, var(--yc-warning-graphic) 40%, transparent);
+  --yc-elevation-gate-glow-low: 0 0 0 1px color-mix(in srgb, var(--yc-warning-graphic) 50%, transparent), 0 0 12px 1px color-mix(in srgb, var(--yc-warning-graphic) 30%, transparent), 0 0 28px 4px color-mix(in srgb, var(--yc-warning-graphic) 16%, transparent);
 }
 
 /* Gutter steps: the smallest margin that keeps a 44px control inside the thumb arc

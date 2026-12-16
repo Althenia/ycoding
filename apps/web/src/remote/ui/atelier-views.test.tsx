@@ -128,7 +128,7 @@ test("Focus distinguishes waiting from execution and excludes finished work from
   expect(live).not.toContain("Earlier work")
 })
 
-test("Focus Context separates reported window, estimates and incomplete spend from missing counts", () => {
+test("Focus Context separates the measured window, estimates and recorded spend from missing counts", () => {
   const model = { providerID: "synthetic", id: "editor" }
   const contextWindow = { model, used: 230, limit: 1000, breakdown: { system: 10, tools: 20, user: 40, assistant: 20, reasoning: 5, toolCalls: 5, other: 0 } }
   const context = (id: string) => withRemote(() => <FocusContext />, {
@@ -138,14 +138,15 @@ test("Focus Context separates reported window, estimates and incomplete spend fr
   })
   const current = context("editor")
   expect(current).toContain('aria-valuenow="23"')
-  expect(current).toContain("Estimated input · ≈100 tokens")
-  expect(current).toContain("$1.25 · incomplete")
-  expect(current).toContain("Not reported")
+  expect(current).toContain("100 estimated input tokens")
+  expect(current).toContain("$1.25 recorded")
+  expect(current).toContain("1 of 2 requests priced")
+  expect(current).toContain("This response did not include cache counts.")
   expect(current).toContain("Check index")
   const stale = context("other")
-  expect(stale).toContain("Model changed after last report")
+  expect(stale).toContain("The model changed after the last measurement.")
   expect(stale).not.toContain('role="progressbar"')
-  expect(stale).not.toContain("≈100 tokens")
+  expect(stale).not.toContain("100 estimated input tokens")
 })
 
 test("Focus Review separates read failure from an empty queue and does not select a decision", () => {

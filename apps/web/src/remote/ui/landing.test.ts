@@ -50,7 +50,7 @@ test("recent cards keep root, unarchived Sessions by latest activity, at most fo
     session("unknown", { updatedAt: now - 240_000 }),
   ], (item) => item.directory === undefined ? "No workspace" : "atelier", now)
   expect(cards.map((card) => card.id)).toEqual(["run", "wait", "fail", "unknown"])
-  expect(cards.map((card) => [card.status, card.statusLabel])).toEqual([["running", "Running"], ["waiting", "Waiting"], ["failed", "Failed"], ["unreported", "Status unreported"]])
+  expect(cards.map((card) => [card.status, card.statusLabel])).toEqual([["running", "Running"], ["waiting", "Waiting"], ["failed", "Failed"], ["unreported", "Status not received"]])
   expect(cards[0]).toMatchObject({ title: "Session run", workspace: "atelier", time: "just now" })
   expect(cards[1]?.workspace).toBe("No workspace")
 })

@@ -1,0 +1,222 @@
+use serde_json::Value;
+
+pub const NOT_PRICED: &str = "Not priced";
+pub const NO_RECORDED_COST: &str = "No recorded cost";
+
+pub fn grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let mut result = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            result.push(',');
+        }
+        result.push(digit);
+    }
+    result
+}
+
+pub fn recorded(amount: &str) -> String {
+    format!("{amount} recorded")
+}
+
+pub fn updated(time: &str, updating: bool) -> String {
+    if updating {
+        format!("Updated {time} · Updating")
+    } else {
+        format!("Updated {time}")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PriceCoverage {
+    pub priced: u64,
+    pub total: u64,
+}
+
+impl PriceCoverage {
+    pub fn read(metrics: &Value) -> Option<Self> {
+        let coverage = &metrics["costCoverage"];
+        let priced = coverage["pricedRequests"].as_u64()?;
+        let unpriced = coverage["unpricedRequests"].as_u64()?;
+        (unpriced > 0).then(|| Self {
+            priced,
+            total: priced.saturating_add(unpriced),
+        })
+    }
+
+    pub fn label(self) -> String {
+        if self.priced == 0 {
+            format!("No prices for these {} requests.", grouped(self.total))
+        } else {
+            format!(
+                "{} of {} requests priced",
+                grouped(self.priced),
+                grouped(self.total)
+            )
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LimitStatus {
+    pub message: String,
+    pub sign_in: bool,
+}
+
+pub fn provider_limit_status(
+    snapshot: &Value,
+    now: u64,
+    time: impl Fn(u64) -> String,
+) -> Option<LimitStatus> {
+    let text = |key: &str| snapshot[key].as_str().filter(|value| !value.is_empty());
+    let label = text("label").or_else(|| text("providerID"))?;
+    let provider = label
+        .split_once(" · ")
+        .map_or(label, |(provider, _)| provider);
+    let deadline = |key: &str| snapshot[key].as_u64().filter(|at| *at > now);
+    let status = |message: String| {
+        Some(LimitStatus {
+            message,
+            sign_in: false,
+        })
+    };
+    if let Some(until) = deadline("pausedUntil") {
+        return status(format!(
+            "{provider} paused quota checks until {}.",
+            time(until)
+        ));
+    }
+    let windows = snapshot["windows"]
+        .as_array()
+        .is_some_and(|windows| !windows.is_empty());
+    let next = deadline("nextCheckAt")
+        .map(|at| format!(" Next check at {}.", time(at)))
+        .unwrap_or_default();
+    match text("status")? {
+        "unauthorized" => Some(LimitStatus {
+            message: format!("Sign in to {provider} to see limits"),
+            sign_in: true,
+        }),
+        "unsupported" => status(format!(
+            "{provider} does not provide limits for this account type."
+        )),
+        "stale" => {
+            let outcome = if text("failure") == Some("timeout") {
+                "timed out"
+            } else {
+                "failed"
+            };
+            let success = snapshot["updatedAt"]
+                .as_u64()
+                .filter(|at| *at > 0 && *at <= now);
+            status(match success {
+                Some(at) => format!(
+                    "Last checked successfully at {}. The latest check {outcome}.{next}",
+                    time(at)
+                ),
+                None => format!("The latest {provider} limits check {outcome}.{next}"),
+            })
+        }
+        "error" => status(match text("message") {
+            Some(cause) => format!("{provider} limits check failed: {cause}{next}"),
+            None => format!("{provider} limits check failed.{next}"),
+        }),
+        "available"
+            if !windows
+                && matches!(text("source"), Some("response_headers" | "response_stream")) =>
+        {
+            status("Limits appear after the first response that includes quota data.".into())
+        }
+        "available" if !windows => status(format!(
+            "{provider} reported no limit windows for this account."
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn time(at: u64) -> String {
+        format!("t{at} UTC")
+    }
+
+    #[test]
+    fn price_coverage_counts_priced_requests_once_per_scope() {
+        let family = json!({"costCoverage":{"pricedRequests":927,"unpricedRequests":3095}});
+        assert_eq!(
+            PriceCoverage::read(&family)
+                .map(PriceCoverage::label)
+                .as_deref(),
+            Some("927 of 4,022 requests priced")
+        );
+        let none = json!({"costCoverage":{"pricedRequests":0,"unpricedRequests":12}});
+        assert_eq!(
+            PriceCoverage::read(&none)
+                .map(PriceCoverage::label)
+                .as_deref(),
+            Some("No prices for these 12 requests.")
+        );
+        let full = json!({"costCoverage":{"pricedRequests":3,"unpricedRequests":0}});
+        assert_eq!(PriceCoverage::read(&full), None);
+        assert_eq!(recorded("$167.65"), "$167.65 recorded");
+        assert_eq!(
+            updated("2027-01-15 08:00:00 UTC", true),
+            "Updated 2027-01-15 08:00:00 UTC · Updating"
+        );
+    }
+
+    #[test]
+    fn provider_limit_status_follows_the_state_table() {
+        let now = 10_000;
+        let message = |snapshot: Value| {
+            provider_limit_status(&snapshot, now, time).map(|status| status.message)
+        };
+        let sign_in = provider_limit_status(
+            &json!({"label":"OpenAI · Pro","status":"unauthorized"}),
+            now,
+            time,
+        )
+        .unwrap();
+        assert_eq!(sign_in.message, "Sign in to OpenAI to see limits");
+        assert!(sign_in.sign_in);
+        assert_eq!(
+            message(json!({"label":"Z.ai","status":"unsupported"})).as_deref(),
+            Some("Z.ai does not provide limits for this account type.")
+        );
+        assert_eq!(
+            message(json!({"label":"Anthropic","status":"available","source":"response_headers","windows":[]}))
+                .as_deref(),
+            Some("Limits appear after the first response that includes quota data.")
+        );
+        assert_eq!(
+            message(
+                json!({"label":"Google","status":"stale","failure":"timeout","updatedAt":4_000,
+                "nextCheckAt":12_000,"windows":[{}]})
+            )
+            .as_deref(),
+            Some(
+                "Last checked successfully at t4000 UTC. The latest check timed out. Next check at t12000 UTC."
+            )
+        );
+        assert_eq!(
+            message(json!({"label":"Google","status":"stale","updatedAt":4_000,"nextCheckAt":9_000,"windows":[{}]}))
+                .as_deref(),
+            Some("Last checked successfully at t4000 UTC. The latest check failed."),
+            "a retry time shows only while the scheduler has one pending"
+        );
+        assert_eq!(
+            message(
+                json!({"label":"Codex","status":"available","pausedUntil":20_000,"windows":[{}]})
+            )
+            .as_deref(),
+            Some("Codex paused quota checks until t20000 UTC.")
+        );
+        assert_eq!(
+            message(json!({"label":"Codex","status":"available","windows":[{}]})),
+            None
+        );
+    }
+}

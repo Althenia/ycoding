@@ -304,6 +304,17 @@ impl Cache {
         );
         Ok(())
     }
+    pub fn cancel_pending(&self) {
+        let tasks = {
+            let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+            state.entries.retain(|_, entry| {
+                entry.pending = None;
+                entry.value.is_some() || entry.retry.is_some()
+            });
+            std::mem::take(&mut state.tasks)
+        };
+        drop(tasks);
+    }
     pub fn clear(&self, key: Option<&str>) -> Result<(), Error> {
         let mut state = self.0.lock().map_err(|_| Error::Worker)?;
         if let Some(key) = key {

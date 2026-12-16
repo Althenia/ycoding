@@ -66,9 +66,9 @@ test("Reading Room stays centered beneath independent panels and keeps the real 
     await until(page, `!!document.querySelector('#reader-changes .file-change-card__line')`, "Recorded diff")
     await centered(page)
     expect(await page.evaluate(`document.querySelector('#reader-changes').innerText.includes('exit 0')`)).toBe(true)
-    await click(page, '[aria-label="Collapse Sessions"]')
+    await click(page, '[aria-label="Close Sessions"]')
     await centered(page)
-    await click(page, '[aria-label="Collapse Changes"]')
+    await click(page, '[aria-label="Close Changes"]')
     await centered(page)
     expect(await page.evaluate(`document.activeElement.getAttribute('aria-controls')`)).toBe("reader-changes")
   } finally { await page.close() }
@@ -280,7 +280,7 @@ for (const width of [1440, 390]) for (const mode of ["focus", "timeline"]) for (
       await until(page, `!!document.querySelector('.conversation-pane[data-session-view="${mode}"] :is(.transcript-message, .swimlanes__card)')`, mode)
       const toggle = `[aria-controls="reader-${side}"]`
       const opener = phone ? ".reader-switch__menu" : toggle
-      const search = side === "sessions" ? '#reader-sessions input[type="search"]' : phone ? '.reader-sheet .overlay__close' : '#reader-changes .reader-panel__collapse'
+      const search = side === "sessions" ? '#reader-sessions input[type="search"]' : '#reader-changes [role="tab"][aria-selected="true"]'
       await page.evaluate(`document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); document.querySelector('.fixture').style.height='100dvh'`)
       if (mode === "focus") await until(page, `!!document.querySelector('[data-message-id="probe_tail"] .transcript-md__code')`, "live assistant")
       await settle(page)
@@ -350,7 +350,7 @@ for (const width of [1440, 390]) for (const mode of ["focus", "timeline"]) for (
   }, 45_000)
 }
 
-test("Sessions resets only on navigation and real phone layout transitions", async () => {
+test("Sessions keeps separate wide and phone layouts across layout transitions and views", async () => {
   const page = await open(1200)
   try {
     const toggle = '[aria-controls="reader-sessions"]'
@@ -369,16 +369,14 @@ test("Sessions resets only on navigation and real phone layout transitions", asy
     await click(page, toggle)
     await until(page, `!!document.querySelector('dialog[open] #reader-sessions')`, "phone sheet")
     await page.setViewport(768, 900)
-    await until(page, `!document.querySelector('.reader-switch__menu') && !${panel}`, "closed desktop layout")
-    await click(page, toggle)
+    await until(page, `!document.querySelector('.reader-switch__menu') && !!${panel} && !document.querySelector('dialog[open] #reader-sessions')`, "restored desktop layout")
     await click(page, toggle)
     expect(await page.evaluate(`!${panel} && document.activeElement === document.querySelector('${toggle}')`)).toBe(true)
     await click(page, toggle)
     await click(page, "#atelier-tab-board")
     await until(page, `!${panel} && !!document.querySelector('.conversation-pane[data-session-view="board"]')`, "Board")
     await click(page, "#atelier-tab-focus")
-    await until(page, `!!document.querySelector('${toggle}')`, "Focus")
-    expect(await page.evaluate(`!${panel}`)).toBe(true)
+    await until(page, `!!document.querySelector('${toggle}') && !!${panel}`, "Focus restores its open Sessions panel")
   } finally { await page.close() }
 }, 30_000)
 
@@ -425,7 +423,14 @@ for (const width of [1440, 1000, 390]) {
         await click(page, `[aria-controls="reader-${side}"]`)
         await until(page, `!!document.querySelector('#reader-${side}')`, side)
         samples.push(await observe(side))
-        if (side === "changes") {
+        if (side === "changes" && phone) {
+          const sheet = await page.evaluate(`(() => {
+            const node = document.querySelector('.reader-sheet .overlay__surface'), panel = node.getBoundingClientRect(), view = visualViewport
+            return { width:Math.round(panel.width), left:Math.round(panel.left), bottom:Math.round(view.height - panel.bottom), share:Math.round(panel.height / view.height * 10) / 10, rounded:parseFloat(getComputedStyle(node).borderTopLeftRadius)>0 }
+          })()`)
+          expect(sheet).toEqual({ width, left:0, bottom:0, share:0.6, rounded:true })
+        }
+        if (side === "changes" && !phone) {
           const bounds = await page.evaluate(`(() => {
             const node = document.querySelector('.reader-sheet .overlay__surface, #reader-changes.reader-panel')
             const panel = node.getBoundingClientRect(), main = document.querySelector('.workspace__main').getBoundingClientRect()
@@ -443,17 +448,13 @@ for (const width of [1440, 1000, 390]) {
       await click(page, '[aria-controls="reader-sessions"]')
       await click(page, '[aria-controls="reader-changes"]')
       expect(await observe("both")).toEqual(initial)
-      const saved = await page.evaluate(`sessionStorage.getItem('ycoding.reading-panels')`)
-      expect(saved).toContain(":both")
-      await page.evaluate(`History.prototype.replaceState.call(history, history.state, '', '/verify/remote.html' + location.search)`)
-      expect(await page.evaluate(`sessionStorage.getItem('ycoding.reading-panels')`)).toBe(saved)
-      await page.evaluate(`location.reload()`)
-      await until(page, `performance.getEntriesByType('navigation')[0].type === 'reload' && !!document.querySelector('.conversation-pane')`, "reloaded remote fixture")
-      expect(await page.evaluate(`sessionStorage.getItem('ycoding.reading-panels')`)).toBe(saved)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=reading-room-1440&sessionView=focus&details=folded&theme=dark&workbench=keep`)
+      await until(page, `location.search.includes('workbench=keep') && !!document.querySelector('.conversation-pane')`, "reloaded remote fixture")
+      expect(await page.evaluate(`Object.keys(localStorage).filter(key => key.startsWith('ycoding.workbench')).length`)).toBe(1)
       await until(page, `!!document.querySelector('#reader-sessions') && !!document.querySelector('#reader-changes')`, "restored panels")
       expect(await observe("restored")).toEqual(initial)
-      await click(page, '[aria-label="Collapse Sessions"]')
-      await click(page, '[aria-label="Collapse Changes"]')
+      await click(page, '[aria-label="Close Sessions"]')
+      await click(page, '[aria-label="Close Changes"]')
     } finally { await page.close() }
   }, 35_000)
 }

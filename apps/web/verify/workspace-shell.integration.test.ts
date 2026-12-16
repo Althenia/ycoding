@@ -33,7 +33,7 @@ describe("quiet workspace", () => {
     try {
       const groups = (panel: string) => `(() => { let group=''; return [...document.querySelectorAll('${panel} .session-list__row')].map(row => { if (row.classList.contains('session-list__group')) { group=row.textContent.trim(); return group } const session=row.querySelector('[data-session-id]'); return session ? group + ':' + session.dataset.sessionId : '' }).filter(Boolean) })()`
       const dir = "Bound · /workspace/ycoding"
-      const expected = [`Project unreported · Waiting · ${dir}`, `Project unreported · Waiting · ${dir}:ses_fixture`, `Project unreported · Running · ${dir}`, `Project unreported · Running · ${dir}:ses_running`, `Project unreported · Idle · ${dir}`, `Project unreported · Idle · ${dir}:ses_idle_pinned`, "Project unreported · Archived · Bound", "Project unreported · Archived · Bound:ses_archived"]
+      const expected = [`Project not recorded · Waiting · ${dir}`, `Project not recorded · Waiting · ${dir}:ses_fixture`, `Project not recorded · Running · ${dir}`, `Project not recorded · Running · ${dir}:ses_running`, `Project not recorded · Idle · ${dir}`, `Project not recorded · Idle · ${dir}:ses_idle_pinned`, "Project not recorded · Archived · Bound", "Project not recorded · Archived · Bound:ses_archived"]
       for (const [width, height] of [[1440, 900], [390, 844]] as const) {
         await page.setViewport(width, height)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&team=two&acceptedPreview=1&priorityPins=1`)
@@ -84,7 +84,7 @@ describe("quiet workspace", () => {
       expect(typography.capacity.fontSize).toBe("12px")
       expect(typography.capacity.fontFamily).toBe(typography.mono)
       expect(typography.capacity.color).not.toBe(typography.primary)
-      expect(typography.eyebrow.fontFamily).toStartWith('"Geist Pixel Square",')
+      expect(typography.eyebrow.fontFamily.replaceAll('"', '')).toStartWith("Geist Pixel Square,")
       expect(typography.eyebrow.textTransform).toBe("none")
       expect(typography.eyebrowText).toBe("Active window")
       expect(typography.totalText).toBe("24K")
@@ -217,8 +217,9 @@ describe("quiet workspace", () => {
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&team=two&acceptedPreview=1`)
       await until(page, `document.querySelector('.composer__mobile-trigger') !== null && document.querySelector('.session-status__goal-trigger') !== null`)
       await page.evaluate(`document.querySelector('.composer-toolbar__more').click()`)
-      const result = await page.evaluate(`(() => { const composer=document.querySelector('.composer'), rects=['.composer__mobile-trigger','.session-status__autonomous-trigger','.session-status__goal-trigger'].map(s=>composer.querySelector(s).getBoundingClientRect()); const modes = rects.slice(1); return { row: Math.max(...modes.map(r=>r.top)) < Math.min(...modes.map(r=>r.bottom)) && rects[0].bottom <= modes[0].top, detailsAbsent: !document.querySelector('.session-status__modes,.session-status__active-goal') } })()`)
-      expect(result).toEqual({ row: true, detailsAbsent: true })
+      await until(page, `document.querySelector('.composer-toolbar__more')?.getAttribute('aria-expanded') === 'true'`)
+      const result = await page.evaluate(`(() => { const more=document.querySelector('.composer-toolbar__more'), panel=document.getElementById(more.getAttribute('aria-controls')), visible = e => !!e && e.getClientRects().length > 0 && !e.closest('[inert]'), mobile=document.querySelector('.composer .composer__mobile-trigger'); return { primary: visible(mobile) && !panel.contains(mobile), controls: ['.session-status__autonomous-trigger','.session-status__goal-trigger'].every(s => visible(panel.querySelector(s))), detailsAbsent: !document.querySelector('.session-status__modes,.session-status__active-goal') } })()`)
+      expect(result).toEqual({ primary: true, controls: true, detailsAbsent: true })
       await page.evaluate(`document.querySelector('.companion-context-trigger').click()`)
       await until(page, `document.querySelector('#session-companion-panel .session-status__active-goal') !== null`)
       const text = await page.evaluate(`document.querySelector('#session-companion-panel').innerText + ' ' + document.querySelector('.composer .session-status__autonomous-trigger').getAttribute('aria-label')`)
@@ -589,7 +590,7 @@ describe("quiet workspace", () => {
         await page.evaluate(`document.querySelector('.file-change-card__summary').click()`)
         await until(page, `document.querySelector('.file-change-card__file-toggle') !== null`)
         await page.evaluate(`document.querySelector('.file-change-card__file-toggle').click()`)
-        await until(page, `document.querySelector('.file-change-card__diff .file-change-card__code') !== null && document.querySelector('${width < 768 ? ".composer__mobile-context-ring" : ".composer__context"}') !== null`)
+        await until(page, `document.querySelector('.file-change-card__diff .file-change-card__code') !== null && document.querySelector('.composer__context') !== null`)
         expect(await page.evaluate(`document.querySelector('${width < 768 ? ".composer__mobile-trigger" : ".composer__context-trigger"}').getAttribute('aria-label')`)).toContain("19% used · 81% left")
         expect(await page.evaluate(`document.querySelector('.file-change-card__diff').innerText`)).toContain("export { next }")
         if (width >= 768) {
@@ -759,7 +760,7 @@ function requireBrowser() {
 }
 
 async function until(page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>, expression: string) {
-  await page.evaluate(`new Promise((resolve,reject) => { const deadline=performance.now()+8000;const check=()=>{ if(${expression}) {resolve(true);return;} if(performance.now()>deadline) {reject(new Error('Workspace condition did not settle'));return;} requestAnimationFrame(check); };check(); })`)
+  await page.evaluate(`new Promise((resolve,reject) => { const deadline=performance.now()+8000;const check=()=>{ if(${expression}) {resolve(true);return;} if(performance.now()>deadline) {reject(new Error('Workspace condition did not settle: ' + ${JSON.stringify(JSON.stringify(expression))}));return;} requestAnimationFrame(check); };check(); })`)
 }
 
 async function ready() {

@@ -219,6 +219,20 @@ pub(super) async fn run(
             }
             _ => return Err(format!("Unexpected Meeting operation after {id}")),
         }
+        if matches!(id, "work" | "companion-close") {
+            let input = probe("composer-input");
+            let clear = match (input, probe("companion")) {
+                (Some(input), Some(companion)) => input[0] + input[2] <= companion[0] + 1.,
+                (input, None) => input.is_some(),
+                (None, Some(_)) => false,
+            };
+            if !clear {
+                return Err(format!(
+                    "Docked Companion covers the private composer at {id}"
+                ));
+            }
+            anchor = input;
+        }
         if anchor.is_none()
             || anchor != probe("composer-input")
             || !handle

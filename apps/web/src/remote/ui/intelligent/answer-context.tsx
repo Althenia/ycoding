@@ -1,0 +1,90 @@
+import { For, Show, createSignal } from "solid-js"
+import { Icon } from "../../../ui/icon"
+import type { SessionView } from "../../projection"
+import { answerBlocks, answerText } from "./answer"
+import { partLabel, reading, stateFor, type Spec } from "./engine"
+import type { Values } from "./block-state"
+
+export type AnswerChip = {
+  readonly key: string
+  readonly kind: "part" | "scenario"
+  readonly messageID: string
+  readonly ordinal: number
+  readonly blockID: string
+  readonly revision: number
+  readonly part?: string
+  readonly label: string
+  readonly text: string
+}
+
+type Origin = { readonly messageID: string; readonly ordinal: number; readonly blockID: string; readonly revision: number; readonly spec: Spec }
+
+const [chips, setChips] = createSignal<readonly AnswerChip[]>([])
+
+const provenance = (spec: Spec, origin: Origin) => `From the interactive answer "${spec.title}" (block ${origin.blockID}, revision ${origin.revision}; illustrative model calculation, not a measurement)`
+
+export function partChip(origin: Origin, part: string): AnswerChip | undefined {
+  const label = partLabel(origin.spec, part)
+  if (!label) return undefined
+  const about = (origin.spec.scene?.parts ?? []).filter(entry => entry.id === part || entry.group === part).flatMap(entry => entry.text ? [entry.text] : []).join(" ")
+  return { key: `${origin.messageID}/${origin.ordinal}/${origin.blockID}/part`, kind: "part", messageID: origin.messageID, ordinal: origin.ordinal, blockID: origin.blockID, revision: origin.revision, part,
+    label: `Part · ${label}`, text: `${provenance(origin.spec, origin)}\n- Selected part: ${label}${about ? ` — ${about}` : ""}` }
+}
+
+export function scenarioChip(origin: Origin, values: Values): AnswerChip {
+  const state = stateFor(origin.spec, values)
+  const inputs = origin.spec.inputs.filter(input => input.control.type !== "scenario").map(input => {
+    const control = input.control
+    const value = state[input.id]
+    const option = control.type === "segmented" ? control.options.find(entry => entry.value === value)?.label : undefined
+    const unit = control.type === "slider" && control.unit ? ` ${control.unit}` : ""
+    return `${input.label} ${option ?? (typeof value === "boolean" ? (value ? "on" : "off") : `${value}${unit}`)}`
+  })
+  const result = reading(origin.spec, values)
+  return { key: `${origin.messageID}/${origin.ordinal}/${origin.blockID}/scenario`, kind: "scenario", messageID: origin.messageID, ordinal: origin.ordinal, blockID: origin.blockID, revision: origin.revision,
+    label: `Scenario · ${result ? `${result.label} ${result.value}` : origin.spec.title}`,
+    text: `${provenance(origin.spec, origin)}\n- Scenario: ${inputs.join(", ")}${result ? ` → ${result.label} ${result.value}` : ""}` }
+}
+
+export function attachChip(chip: AnswerChip | undefined) {
+  if (chip) setChips(current => [...current.filter(entry => entry.key !== chip.key), chip])
+}
+
+const inView = (view: SessionView | undefined) => chips().filter(chip => view?.messages.some(message => message.id === chip.messageID))
+
+function current(view: SessionView | undefined, chip: AnswerChip): boolean {
+  const text = answerText(view, chip.messageID, chip.ordinal)
+  const block = text === undefined ? undefined : answerBlocks(chip.messageID, chip.ordinal, text).find(entry => entry.id === chip.blockID)
+  return !!block && block.revision === chip.revision && (chip.part === undefined || partLabel(block.spec, chip.part) !== undefined)
+}
+
+export const answerChips = (view: SessionView | undefined) => inView(view)
+export const answerContextBlocked = (view: SessionView | undefined) => inView(view).some(chip => !current(view, chip))
+export const answerContextText = (view: SessionView | undefined) => inView(view).map(chip => chip.text).join("\n")
+
+export function answerPrompt(view: SessionView | undefined, draft: string): string {
+  const context = answerContextText(view)
+  return context ? `${draft}\n\n${context}` : draft
+}
+
+export function clearAnswerChips(view: SessionView | undefined) {
+  const sent = new Set(inView(view).map(chip => chip.key))
+  setChips(current => current.filter(chip => !sent.has(chip.key)))
+}
+
+export function AnswerContextTray(props: { readonly view: SessionView | undefined }) {
+  return <Show when={answerChips(props.view).length}>
+    <For each={answerChips(props.view)}>{chip => {
+      const stale = () => !current(props.view, chip)
+      return <div class="composer__attachment answer-chip" data-answer-chip={chip.kind} data-stale={stale() || undefined}>
+        <Icon name="target" size={16} /><span>{chip.label}</span>
+        <Show when={stale()}><span role="status">{chip.label} is no longer in the answer · remove or reselect</span></Show>
+        <button type="button" data-action="remove" aria-label={`Remove ${chip.label}`} onClick={() => setChips(list => list.filter(entry => entry.key !== chip.key))}><Icon name="close" size={16} /></button>
+      </div>
+    }}</For>
+    <details class="answer-context__preview">
+      <summary>Send preview</summary>
+      <pre>{answerContextText(props.view)}</pre>
+    </details>
+  </Show>
+}

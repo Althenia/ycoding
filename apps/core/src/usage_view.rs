@@ -320,6 +320,9 @@ impl Service {
                         active.insert(usage_read::register_standard_report(client, &input)?);
                     }
                 }
+                for input in ycoding_schema::usage_reports::prepared_inputs(time) {
+                    active.insert(usage_read::register_standard_report(client, &input)?);
+                }
             }
         }
         usage_read::retain_standard_presentations(client, &active)
@@ -452,7 +455,7 @@ impl Service {
                 let mut last_key = None;
                 for row in rows {
                     let est = std::mem::size_of_val(&row).saturating_add(256);
-                    if !slice.can_admit(est, Instant::now()) {
+                    if !slice.can_hold(est) {
                         break;
                     }
                     last_key = Some(UsageAnalyticsRequestTable::primary_key(&row));
@@ -530,7 +533,7 @@ impl Service {
                     let mut page = UsageStagePage::default();
                     for row in rows {
                         let est = std::mem::size_of_val(&row).saturating_add(256);
-                        if !slice.can_admit(est, Instant::now()) {
+                        if !slice.can_hold(est) {
                             break;
                         }
                         next = Some(RequestTable::primary_key(&row));
@@ -597,7 +600,7 @@ impl Service {
                     let mut page = UsageStagePage::default();
                     for row in rows {
                         let est = std::mem::size_of_val(&row).saturating_add(256);
-                        if !slice.can_admit(est, Instant::now()) {
+                        if !slice.can_hold(est) {
                             break;
                         }
                         next = Some(SessionTable::primary_key(&row));
@@ -653,7 +656,7 @@ impl Service {
                 let mut last_key = None;
                 for row in rows {
                     let est = std::mem::size_of_val(&row).saturating_add(128);
-                    if !slice.can_admit(est, Instant::now()) {
+                    if !slice.can_hold(est) {
                         break;
                     }
                     last_key = Some(ycoding_store::project::ProjectTable::primary_key(&row));
@@ -699,7 +702,7 @@ impl Service {
                     let mut page = UsageStagePage::default();
                     for row in rows {
                         let est = std::mem::size_of_val(&row).saturating_add(256);
-                        if !slice.can_admit(est, Instant::now()) {
+                        if !slice.can_hold(est) {
                             break;
                         }
                         next = Some(TaskTable::primary_key(&row));
@@ -750,7 +753,7 @@ impl Service {
                     let mut page = UsageStagePage::default();
                     for row in rows {
                         let est = std::mem::size_of_val(&row).saturating_add(128);
-                        if !slice.can_admit(est, Instant::now()) {
+                        if !slice.can_hold(est) {
                             break;
                         }
                         next = Some(MessageTable::primary_key(&row));
@@ -791,7 +794,7 @@ impl Service {
                     let mut page = UsageStagePage::default();
                     for row in rows {
                         let est = std::mem::size_of_val(&row).saturating_add(128);
-                        if !slice.can_admit(est, Instant::now()) {
+                        if !slice.can_hold(est) {
                             break;
                         }
                         next = Some(AdmissionReceiptTable::primary_key(&row));
@@ -839,7 +842,7 @@ impl Service {
                 let mut bounded_rows = Vec::with_capacity(rows.len());
                 for row in rows {
                     let est = std::mem::size_of_val(&row).saturating_add(256);
-                    if !slice.can_admit(est, Instant::now()) {
+                    if !slice.can_hold(est) {
                         break;
                     }
                     next = Some(UnpricedTable::primary_key(&row));
@@ -1067,7 +1070,7 @@ impl Service {
                 let mut last_key = None;
                 for row in rows {
                     let est = std::mem::size_of_val(&row).saturating_add(128);
-                    if !slice.can_admit(est, Instant::now()) {
+                    if !slice.can_hold(est) {
                         break;
                     }
                     last_key = Some(ycoding_store::usage_cells::CellTable::primary_key(&row));

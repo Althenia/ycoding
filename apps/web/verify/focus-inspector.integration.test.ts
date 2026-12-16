@@ -70,6 +70,14 @@ const press = async (page: Page, selector: string, text?: string) => {
 const action = (page: Page, label: string) => press(page, `${body} button`, label)
 const contains = (page: Page, text: string) => until(page, `${get(body)}?.innerText.toLowerCase().includes(${JSON.stringify(text.toLowerCase())})`)
 const select = async (page: Page, name: Tab) => {
+  if (!await page.evaluate(`!!${get(tab(name))}`)) {
+    await press(page, `${root} button[aria-label="More inspector tabs"]`)
+    const item = `[...document.querySelectorAll('${root} [role=menuitem]')].find(node => node.textContent.trim().startsWith(${JSON.stringify(name)}))`
+    await until(page, `!!${item}`)
+    await page.evaluate(`${item}.focus()`)
+    await enter(page)
+    await until(page, `${selected(name)} && ${focused(tab(name))}`)
+  }
   await press(page, tab(name))
   await until(page, selected(name))
   expect(await page.evaluate(focused(tab(name)))).toBe(true)
@@ -194,13 +202,29 @@ for (const width of [320, 440]) {
     await until(page, `${paths}.length === 3`)
     expect(await page.evaluate(paths)).toEqual(["credits.md", "index.md", "illustrated-guide/cover-and-inside-panel-captions-for-every-translated-edition.md"])
     await settle(page)
-    expect(await page.evaluate(`[...document.querySelectorAll('#reader-changes [role=tab]')].map(button => button.getAttribute('aria-label'))`)).toEqual(tabs)
-    expect(await page.evaluate(`${get(tab("Review"))}.innerText`)).toMatch(/Review\s*2/i)
+    const shownTabs = `[...document.querySelectorAll('#reader-changes [role=tab]')].map(button => button.getAttribute('aria-label'))`
+    const more = `${root} button[aria-label="More inspector tabs"]`
+    if (width === 320) {
+      expect(await page.evaluate(`!!${get(more)}`)).toBe(true)
+      await press(page, more)
+      expect(await page.evaluate(`${get(more)}.getAttribute('aria-expanded')`)).toBe("true")
+      const overflow = await page.evaluate(`JSON.stringify([...document.querySelectorAll('${root} [role=menuitem]')].map(item => item.textContent.trim().replace(/ \\d+$/, '')))`, decodeString)
+      const visibleTabs = await page.evaluate(`JSON.stringify(${shownTabs})`, decodeString)
+      expect([...JSON.parse(visibleTabs), ...JSON.parse(overflow)].sort()).toEqual([...tabs].sort())
+      expect(JSON.parse(visibleTabs)).toContain("Changes")
+      await page.pressEscape()
+      expect(await page.evaluate(`!document.querySelector('${root} [role=menu]') && ${focused(more)}`)).toBe(true)
+    }
+    if (width !== 320) {
+      expect(await page.evaluate(shownTabs)).toEqual(tabs)
+      expect(await page.evaluate(`!!${get(more)}`)).toBe(false)
+    }
+    if (await page.evaluate(`!!${get(tab("Review"))}`)) expect(await page.evaluate(`${get(tab("Review"))}.innerText`)).toMatch(/Review\s*2/i)
     expect(await page.evaluate(`(() => {
       const buttons = [...document.querySelectorAll('#reader-changes [role=tab]')]
       const rects = buttons.map(button => button.getBoundingClientRect())
-      return buttons.every((button, i) => button.scrollWidth <= button.clientWidth + 1 && button.tabIndex === (i === 3 ? 0 : -1)) &&
-        rects.every((box,i) => Math.round(box.height) === ${width === 320 ? 32 : 40} && Math.round(box.top - rects[0].top) === (${width} === 320 && i > 2 ? 32 : 0) &&
+      return buttons.every(button => button.scrollWidth <= button.clientWidth + 1 && button.tabIndex === (button.getAttribute('aria-selected') === 'true' ? 0 : -1)) &&
+        rects.every(box => Math.round(box.height) === ${width === 320 ? 32 : 40} && Math.round(box.top - rects[0].top) === 0 &&
           box.left >= ${get(root)}.getBoundingClientRect().left && box.right <= ${get(root)}.getBoundingClientRect().right)
     })()`)).toBe(true)
     await capture("Changes", "default")
@@ -209,14 +233,14 @@ for (const width of [320, 440]) {
       await page.pressKey(key, key, code)
       expect(await page.evaluate(`${selected(name)} && ${focused(tab(name))}`)).toBe(true)
     }
-    await page.pressKey("Tab", "Tab", 9)
-    expect(await page.evaluate(focused('#reader-changes .reader-panel__collapse[aria-label="Collapse Changes"]'))).toBe(true)
     await page.pressKey("Tab", "Tab", 9, undefined, 8)
+    expect(await page.evaluate(focused('#reader-changes .reader-panel__collapse[aria-label="Close Changes"]'))).toBe(true)
+    await page.pressKey("Tab", "Tab", 9)
     expect(await page.evaluate(focused(tab("Context")))).toBe(true)
     await page.pressEscape()
     expect(await page.evaluate(`!${get(root)} && ${focused(trigger)}`)).toBe(true)
     await press(page, trigger)
-    await press(page, '#reader-changes .reader-panel__collapse[aria-label="Collapse Changes"]')
+    await press(page, '#reader-changes .reader-panel__collapse[aria-label="Close Changes"]')
     expect(await page.evaluate(`!${get(root)} && ${focused(trigger)}`)).toBe(true)
   })
   inspectorCase(width, "selection survives a live delta and verified reconnect", "ready", false, async (page, capture) => {
@@ -355,21 +379,19 @@ for (const width of [320, 440]) {
     expect(await page.evaluate(`${get(mode)}.innerText`)).toContain("Unified")
   })
 
-  inspectorCase(width, "reported window, estimate, incomplete cost, cache and tasks remain distinct", "ready", true, async (page, capture) => {
+  inspectorCase(width, "measured window, estimate, recorded cost, cache and tasks are open without a click", "ready", true, async (page, capture) => {
     await select(page, "Context")
     await contains(page, "32,000 of 80,000 tokens")
-    await contains(page, "$1.20 · incomplete")
+    await contains(page, "$1.20 recorded")
     await contains(page, "1 of 3 done")
     expect(await page.evaluate(`${get(`${body} .focus-context a`)}.getBoundingClientRect().height`, decodeNumber)).toBeGreaterThanOrEqual(24)
     expect(await page.evaluate(`${get(`${body} [role=progressbar]`)}.getAttribute('aria-valuenow')`)).toBe("40")
-    await capture("Context", "populated")
-    await action(page, "Estimated input · ≈30,000 tokens")
-    await action(page, "Latest response cache")
-    await contains(page, "0 (reported)")
-    await contains(page, "75.0%")
-    expect(await page.evaluate(`${get(body)}.querySelectorAll('dl[aria-label="Estimated input by category"] dt').length`)).toBe(7)
+    await contains(page, "30,000 estimated input tokens")
+    await contains(page, "Context history")
+    await contains(page, "Cache read")
+    expect(await page.evaluate(`${get(body)}.querySelectorAll('.focus-context__legend tbody tr').length`)).toBe(7)
     expect(await page.evaluate(visible(`${body} .focus-ring`))).toBe(true)
-    await capture("Context", "expanded")
+    await capture("Context", "populated")
     await action(page, "Session policy")
     await contains(page, "Permissions")
     await capture("Context", "policy")
@@ -379,7 +401,7 @@ for (const width of [320, 440]) {
     await contains(page, "Reading captured changes")
     await capture("Changes", "loading")
     await select(page, "Context")
-    await contains(page, "Reading context usage")
+    await contains(page, "Reading the latest context measurement")
     await capture("Context", "loading")
     await page.evaluate(`${fixture}.release()`)
     await contains(page, "32,000 of 80,000 tokens")
@@ -403,7 +425,7 @@ for (const width of [320, 440]) {
         return
       }
       await select(page, "Context")
-      await contains(page, scenario === "empty" ? "No session tasks" : "Session usage unavailable")
+      await contains(page, scenario === "empty" ? "No session tasks" : "The latest Session usage read failed")
       await capture("Context", scenario)
       await select(page, "Changes")
       if (scenario === "error") await action(page, "Refresh")
@@ -432,12 +454,11 @@ for (const width of [320, 440]) {
         }
       }
       await select(page, "Context")
-      await contains(page, scenario === "stale" ? "Model changed after last report" : "Not reported")
+      await contains(page, scenario === "stale" ? "The model changed after the last measurement" : "No context measurements yet")
       expect(await page.evaluate(`!!${get(`${body} :is(.focus-ring,[role=progressbar])`)}`)).toBe(false)
-      await action(page, "Latest response cache")
       if (scenario === "unavailable") {
-        await contains(page, "Unavailable")
-        expect(await page.evaluate(`${get(body)}.innerText`)).not.toContain("0 (reported)")
+        await contains(page, "This response did not include cache counts")
+        expect(await page.evaluate(`${get(body)}.innerText`)).not.toMatch(/Cache read|0 tokens used/)
       }
       await capture("Context", scenario)
     })

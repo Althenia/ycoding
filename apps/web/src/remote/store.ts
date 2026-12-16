@@ -30,6 +30,7 @@ import {
 } from "./notifications"
 import { readRememberedMachine, writeRememberedMachine, type NotificationCategory } from "./preferences"
 import { browserStorage, type StorageLike } from "../lib/storage"
+import { purgeAnswers } from "./answer-purge"
 import {
   applySessionEvent,
   clearAssistantRetry,
@@ -1672,6 +1673,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
     for (const [sessionID, title] of renamedTitles) syncSessionTitle(sessionID, title, false)
     for (const sessionID of deletedSessions) {
+      purgeAnswers(container.state.activeDeviceID, sessionID)
       notificationTitles.delete(sessionID)
       retireNoticeTitle(sessionID)
       delivery.updateSessionTitle(sessionID, undefined)
@@ -2502,6 +2504,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       generationSpeed: snapshot.generationSpeed ?? base?.generationSpeed,
       prediction: snapshot.prediction,
       contextWindow: unchanged || samePosition ? base?.contextWindow : snapshot.contextWindow ?? (compacted ? undefined : base?.contextWindow),
+      contextHistory: unchanged || samePosition ? base?.contextHistory : snapshot.contextHistory ?? base?.contextHistory,
       ...(snapshot.title === undefined ? {} : { title: snapshot.title }),
       ...(snapshot.sessionID !== sessionID || snapshot.scope === undefined ? {} : { scope: snapshot.scope }),
       ...(snapshot.agent === undefined && !unchanged ? {} : { agent: snapshot.agent }),
@@ -6386,7 +6389,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       setState({
         notice:
           reloaded === "applied"
-            ? "Live updates were interrupted and have resumed. Streamed text may be incomplete until the final output arrives."
+            ? "Live updates were interrupted and have resumed. Streamed text may be missing parts until the final output arrives."
             : "Live updates have resumed after an interruption. Session history could not be refreshed.",
       })
       return "settled"

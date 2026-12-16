@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { keepAwakeView, readKeepAwakeStatus, type KeepAwakeState } from "./keep-awake"
+import { keepAwakeAnswer, keepAwakeView, readKeepAwakeStatus, type KeepAwakeState } from "./keep-awake"
 
 const ready = (state: "off" | "on" | "unsupported" | "error", message?: string): KeepAwakeState => ({
   read: "ready",
@@ -17,7 +17,7 @@ test("display and activity are reported independently without claiming an unlock
     if (value === "error" || value === "unsupported") expect(view).toMatchObject({ tone: "attention", alert: true })
   }
   const missing = keepAwakeView({ reachable: true, keepAwake: ready("on") })
-  expect(missing.detail).toContain("Display unreported; activity unreported")
+  expect(missing.detail).toContain("Display not received; activity not received")
 })
 
 test("reports foreign lid ownership separately from local idle and sleep holds", () => {
@@ -74,7 +74,7 @@ test("machine status sizes to its content and owns error tones", async () => {
 
 test("a machine that is not reachable or not read yet never shows Off", () => {
   const idle = keepAwakeView({ keepAwake: { read: "idle" }, reachable: false })
-  expect(idle).toMatchObject({ checked: false, disabled: true, busy: false, label: "Unavailable" })
+  expect(idle).toMatchObject({ checked: false, disabled: true, busy: false, label: "Machine offline" })
   expect(idle.detail).toContain("online machine")
   expect(keepAwakeView({ keepAwake: { read: "idle" }, reachable: true })).toMatchObject({
     disabled: true,
@@ -89,7 +89,7 @@ test("a machine that is not reachable or not read yet never shows Off", () => {
   expect(keepAwakeView({ keepAwake: ready("on"), reachable: false })).toMatchObject({
     checked: false,
     disabled: true,
-    label: "Unavailable",
+    label: "Machine offline",
   })
 })
 
@@ -237,4 +237,10 @@ test("system sleep control is explained in the detail and an error needs attenti
   expect(error.detail).toContain("could not be applied or restored")
   expect(keepAwakeView({ reachable: true, keepAwake: { read: "ready", status: { state: "on", deferHold: true, system: "on" } } }).detail).toContain("System sleep disabled")
   expect(view("on").caveat).toMatch(/system sleep is On/)
+})
+
+test("a machine without the keep-awake operation is told to update instead of echoing the protocol error", () => {
+  const state = keepAwakeAnswer({ status: "failed", error: { code: "unknown_operation", message: "Unknown operation" } }, {})
+  expect(state).toMatchObject({ read: "error", message: "Update YCoding on this machine to keep it awake from here." })
+  expect(keepAwakeAnswer({ status: "failed", error: { code: "internal_error", message: "Disk full" } }, {})).toMatchObject({ read: "error", message: "Keep machine awake: Disk full" })
 })

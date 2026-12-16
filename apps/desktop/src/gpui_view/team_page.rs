@@ -99,8 +99,7 @@ impl RenderOnce for Page {
             .border_color(rgb(palette.divider))
             .child(desk::page_title("Team · Session family", "Team", palette).flex_none());
         let summary = div()
-            .font_family(MONO)
-            .text_size(px(12.))
+            .text_size(px(crate::presentation::tokens::LABEL.size))
             .line_height(px(16.))
             .text_color(rgb(palette.secondary_ink))
             .child(team::summary(data));
@@ -176,8 +175,7 @@ impl RenderOnce for Page {
                     .p_3()
                     .child(
                         div()
-                            .font_family(MONO)
-                            .text_size(px(11.))
+                            .text_size(px(crate::presentation::tokens::LABEL.size))
                             .text_color(rgb(palette.tertiary_ink))
                             .child("MASTER SESSION"),
                     )
@@ -248,8 +246,7 @@ impl RenderOnce for Page {
                                 .child(
                                     div()
                                         .ml_auto()
-                                        .font_family(MONO)
-                                        .text_size(px(12.))
+                                        .text_size(px(crate::presentation::tokens::LABEL.size))
                                         .text_color(rgb(palette.warning_ink))
                                         .child(team::state_label(&child.status)),
                                 ),
@@ -384,8 +381,7 @@ impl RenderOnce for Page {
                 div()
                     .id("team-paging-progress")
                     .role(Role::Status)
-                    .font_family(MONO)
-                    .text_size(px(12.))
+                    .text_size(px(crate::presentation::tokens::LABEL.size))
                     .text_color(rgb(palette.secondary_ink))
                     .child("Reading more subagents…"),
             );
@@ -430,7 +426,6 @@ impl RenderOnce for Page {
                 div()
                     .id("team-costs-error")
                     .role(Role::Status)
-                    .font_family(MONO)
                     .text_size(px(12.))
                     .text_color(rgb(palette.secondary_ink))
                     .child(format!(
@@ -460,7 +455,6 @@ impl RenderOnce for Page {
         if data.unattributed_shells > 0 {
             roster = roster.child(
                 div()
-                    .font_family(MONO)
                     .text_size(px(12.))
                     .text_color(rgb(palette.secondary_ink))
                     .child(format!(
@@ -494,8 +488,7 @@ impl RenderOnce for Page {
             inspector = inspector.child(
                 div()
                     .debug_selector(|| format!("team-selected-{id}"))
-                    .font_family(MONO)
-                    .text_size(px(11.))
+                    .text_size(px(crate::presentation::tokens::LABEL.size))
                     .text_color(rgb(palette.tertiary_ink))
                     .child("SELECTED CHILD"),
             );
@@ -654,6 +647,8 @@ fn inspect(
     )
     .debug_selector(|| format!("{prefix}-{}", child.session_id))
     .p_0()
+    .bg(gpui::transparent_black())
+    .shadow(Vec::new())
     .font_weight(FontWeight::NORMAL)
 }
 

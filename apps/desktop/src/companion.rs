@@ -346,6 +346,44 @@ impl Section {
             })
             .collect()
     }
+
+    pub(crate) fn pairs(&self) -> Option<Vec<(String, String)>> {
+        use crate::ui::DisplayValue;
+        let Ok(DisplayValue::List(rows)) = &self.data else {
+            return None;
+        };
+        rows.iter()
+            .map(|row| match row {
+                DisplayValue::List(cells) => match cells.as_slice() {
+                    [DisplayValue::Text(label), DisplayValue::Text(value)] => {
+                        Some((label.clone(), value.clone()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn child_costs(&self) -> Option<Vec<[&str; 3]>> {
+        use crate::ui::DisplayValue;
+        let Ok(DisplayValue::List(rows)) = &self.data else {
+            return None;
+        };
+        rows.iter()
+            .map(|row| match row {
+                DisplayValue::List(cells) => match cells.as_slice() {
+                    [
+                        DisplayValue::Text(session),
+                        DisplayValue::Text(cost),
+                        DisplayValue::Text(notes),
+                    ] => Some([session.as_str(), cost.as_str(), notes.as_str()]),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -608,6 +646,23 @@ pub struct ContextReport {
     pub provider: String,
     pub variant: Option<String>,
     pub stale: Option<&'static str>,
+    pub history: Vec<ContextPoint>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContextPoint {
+    pub step: usize,
+    pub used: Option<u64>,
+    pub limit: Option<u64>,
+    pub time: Option<u64>,
+    pub marker: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContextCategory {
+    pub label: &'static str,
+    pub tokens: String,
+    pub share: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -656,8 +711,86 @@ pub(crate) fn retained_messages(items: &[serde_json::Value]) -> Vec<RetainedMess
         .collect()
 }
 
+impl ContextPoint {
+    pub(crate) fn detail(&self) -> String {
+        let step = self.step;
+        match (self.used, self.limit) {
+            (Some(used), Some(limit)) => {
+                let mut detail = format!(
+                    "Step {step} · {} of {} tokens",
+                    grouped(used),
+                    grouped(limit)
+                );
+                if let Some(time) = self.time {
+                    detail.push_str(&format!(" · {}", crate::usage::utc_timestamp(time)));
+                }
+                if let Some(marker) = self.marker {
+                    detail.push_str(&format!(" · {marker}"));
+                }
+                detail
+            }
+            _ => format!("Step {step} · No measurement"),
+        }
+    }
+}
+
 #[cfg(any(target_os = "macos", test))]
 impl ContextReport {
+    pub(crate) fn window_lines(&self) -> [String; 3] {
+        let percent = context_meter(self.used, self.limit).map_or(0, |(_, percent, _)| percent);
+        [
+            format!(
+                "{} of {} tokens used",
+                grouped(self.used),
+                grouped(self.limit)
+            ),
+            format!(
+                "{} remaining",
+                grouped(self.limit.saturating_sub(self.used))
+            ),
+            format!("{percent}% used"),
+        ]
+    }
+
+    pub(crate) fn estimated_line(&self) -> Option<String> {
+        let total = u64::try_from(self.estimated_tokens()?).ok()?;
+        Some(format!("{} estimated input tokens", grouped(total)))
+    }
+
+    pub(crate) fn categories(&self) -> Vec<ContextCategory> {
+        let Some(total) = self.estimated_tokens() else {
+            return Vec::new();
+        };
+        self.breakdown
+            .iter()
+            .map(|(label, count)| ContextCategory {
+                label,
+                tokens: grouped(*count),
+                share: format!("{:.1}%", *count as f64 * 100. / total as f64),
+            })
+            .collect()
+    }
+
+    pub(crate) fn history_caption(&self) -> Option<String> {
+        let measured = self
+            .history
+            .iter()
+            .filter(|point| point.used.is_some())
+            .collect::<Vec<_>>();
+        match measured.as_slice() {
+            [] => Some(Self::empty_history_caption().into()),
+            [point] => Some(point.time.map_or_else(
+                || "One measurement".into(),
+                |time| format!("One measurement at {}", crate::usage::utc_timestamp(time)),
+            )),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn empty_history_caption() -> &'static str {
+        "No context measurements yet."
+    }
+
     pub(crate) fn estimated_tokens(&self) -> Option<u128> {
         if self.stale.is_some() {
             return None;
@@ -936,6 +1069,14 @@ pub(crate) fn compact(value: u64) -> String {
     };
     let text = format!("{scaled:.1}");
     format!("{}{suffix}", text.strip_suffix(".0").unwrap_or(&text))
+}
+
+fn grouped(value: u64) -> String {
+    ycoding_client::wording::grouped(value)
+}
+
+pub(crate) fn child_cost_failure(count: usize, cause: &str) -> String {
+    format!("Could not load costs for {count} child tasks: {cause}")
 }
 
 #[cfg(test)]
@@ -1286,18 +1427,26 @@ mod tests {
             "cost":1.2, "models":[{"cost":1.2},{}]
         })));
         assert_eq!(usage.label, "Session usage");
+        let pairs = |rows: &[(&str, &str)]| {
+            Some(
+                rows.iter()
+                    .map(|(label, value)| ((*label).to_owned(), (*value).to_owned()))
+                    .collect::<Vec<_>>(),
+            )
+        };
         assert_eq!(
-            usage.data,
-            Ok(crate::pending::display(json!({
-                "Reported tokens":"124,000", "Cost":"$1.20 · incomplete"
-            })))
+            usage.pairs(),
+            pairs(&[
+                ("Tokens", "124,000"),
+                ("Recorded cost", "$1.20 recorded"),
+                ("Cache read", "≥59,000"),
+                ("Cache write", "1,000"),
+            ])
         );
         let missing = Section::usage(Ok(json!({"scope":"session"})));
         assert_eq!(
-            missing.data,
-            Ok(crate::pending::display(json!({
-                "Reported tokens":"Not reported", "Cost":"Not reported"
-            })))
+            missing.pairs(),
+            pairs(&[("Recorded cost", "No recorded cost")])
         );
         let mut summary = json!({
             "scope":"session", "physical":1, "logical":1, "helpers":0, "fallback":0, "continued":0,
@@ -1307,10 +1456,13 @@ mod tests {
         summary["cacheReadReported"] = json!(true);
         summary["cost"] = json!(0.0);
         assert_eq!(
-            Section::usage(Ok(summary)).data,
-            Ok(crate::pending::display(json!({
-                "Reported tokens":"0", "Cost":"$0.00"
-            })))
+            Section::usage(Ok(summary)).pairs(),
+            pairs(&[
+                ("Tokens", "0"),
+                ("Recorded cost", "$0.00"),
+                ("Cache read", "0"),
+                ("Cache write", "0"),
+            ])
         );
         assert!(
             Section::usage(Err(crate::workspace::INVALID_DATA))
@@ -1817,5 +1969,119 @@ mod tests {
         items.push(json!({"type": "compaction", "status": "completed"}));
         let after_completed = context_report(&items).unwrap().unwrap();
         assert!(after_completed.stale.is_some());
+    }
+
+    #[test]
+    fn context_on_open_reads_the_screenshot_window_categories_and_history() {
+        use serde_json::json;
+        let model = json!({"providerID":"fixture","id":"editor"});
+        let breakdown = json!({"system":12_000,"tools":48_000,"user":95_000,"assistant":120_000,
+            "reasoning":60_000,"toolCalls":70_000,"other":6_812});
+        let mut items = vec![
+            json!({"type":"assistant","model":model,"time":{"created":1_000,"completed":2_000},
+                "diagnostics":{"contextUsed":180_000,"contextLimit":500_000}}),
+            json!({"type":"assistant","model":model,"time":{"created":3_000,"completed":4_000},
+                "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}),
+            json!({"type":"compaction"}),
+            json!({"type":"assistant","model":model,"time":{"created":5_000,"completed":6_000},
+                "diagnostics":{"contextUsed":276_408,"contextLimit":500_000,"contextBreakdown":breakdown}}),
+        ];
+        let report = context_report(&items).unwrap().unwrap();
+        assert_eq!(
+            report.window_lines(),
+            [
+                "276,408 of 500,000 tokens used".to_owned(),
+                "223,592 remaining".to_owned(),
+                "55% used".to_owned()
+            ]
+        );
+        assert_eq!(
+            report.estimated_line().as_deref(),
+            Some("411,812 estimated input tokens")
+        );
+        assert_ne!(report.estimated_tokens(), Some(u128::from(report.used)));
+        assert_eq!(
+            report
+                .categories()
+                .into_iter()
+                .map(|row| (row.label, row.tokens, row.share))
+                .collect::<Vec<_>>(),
+            [
+                ("System", "12,000", "2.9%"),
+                ("Tools", "48,000", "11.7%"),
+                ("User", "95,000", "23.1%"),
+                ("Assistant", "120,000", "29.1%"),
+                ("Reasoning", "60,000", "14.6%"),
+                ("Tool calls", "70,000", "17.0%"),
+                ("Other", "6,812", "1.7%"),
+            ]
+            .map(|(label, tokens, share)| (label, tokens.to_owned(), share.to_owned()))
+        );
+        let history = &report.history;
+        assert_eq!(history.len(), 3, "one point per completed step");
+        assert_eq!(history[0].used, Some(180_000));
+        assert_eq!(history[1].used, None, "a missing measurement stays a gap");
+        assert_eq!(history[2].used, Some(276_408));
+        assert_eq!(history[2].marker, Some("Compaction"));
+        assert_eq!(
+            history[2].detail(),
+            format!(
+                "Step 3 · 276,408 of 500,000 tokens · {} · Compaction",
+                crate::usage::utc_timestamp(6_000)
+            )
+        );
+        assert_eq!(history[1].detail(), "Step 2 · No measurement");
+        assert_eq!(report.history_caption(), None);
+
+        items.push(
+            json!({"type":"assistant","model":{"providerID":"fixture","id":"other"},
+            "time":{"created":7_000,"completed":8_000},
+            "diagnostics":{"contextUsed":100_000,"contextLimit":400_000}}),
+        );
+        let changed = context_report(&items).unwrap().unwrap();
+        assert_eq!(
+            changed.history.last().unwrap().marker,
+            Some("Model changed")
+        );
+
+        let single = context_report(&items[..1]).unwrap().unwrap();
+        assert_eq!(
+            single.history_caption(),
+            Some(format!(
+                "One measurement at {}",
+                crate::usage::utc_timestamp(2_000)
+            ))
+        );
+        assert_eq!(
+            ContextReport::empty_history_caption(),
+            "No context measurements yet."
+        );
+    }
+
+    #[test]
+    fn context_scopes_render_labeled_values_and_name_child_cost_failures() {
+        use serde_json::json;
+        let family = Section::usage(Ok(json!({
+            "scope":"family","logical":4022,"usageReportedRequests":4022,
+            "tokens":{"input":10,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+            "cost":167.6525095,"costCoverage":{"pricedRequests":927,"unpricedRequests":3095},
+            "observedGenerationDurationNs":5
+        })));
+        assert_eq!(family.label, "Family usage");
+        let rows = family.pairs().expect("labeled values");
+        assert!(rows.contains(&("Recorded cost".to_owned(), "$167.65 recorded".to_owned())));
+        assert!(rows.contains(&(
+            "Prices".to_owned(),
+            "927 of 4,022 requests priced".to_owned()
+        )));
+        assert!(
+            rows.iter().all(|(label, _)| !label.contains("costCoverage")
+                && !label.contains("observedGenerationDurationNs")),
+            "{rows:?}"
+        );
+        assert_eq!(
+            child_cost_failure(3, "the runtime refused the request"),
+            "Could not load costs for 3 child tasks: the runtime refused the request"
+        );
     }
 }

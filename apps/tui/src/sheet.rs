@@ -334,6 +334,9 @@ pub(crate) struct Input<'a> {
 }
 
 fn first_line(text: &str) -> Option<String> {
+    if let Some(headline) = crate::answer::headline(text) {
+        return headline.map(|line| terminal::safe(&line));
+    }
     text.lines()
         .map(str::trim)
         .find(|line| !line.is_empty())

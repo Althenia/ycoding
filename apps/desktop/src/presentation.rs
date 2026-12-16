@@ -288,8 +288,10 @@ pub struct ShellPalette {
     pub secondary_ink: u32,
     pub tertiary_ink: u32,
     pub accent_solid: u32,
+    pub accent_solid_hover: u32,
     pub on_accent: u32,
     pub warning_solid: u32,
+    pub warning_solid_hover: u32,
     pub on_warning: u32,
     pub hover: u32,
     pub selected: u32,
@@ -323,6 +325,131 @@ pub struct ShellPalette {
 }
 
 include!(concat!(env!("OUT_DIR"), "/shell_palette.rs"));
+
+pub mod tokens {
+    pub const HAIRLINE: f32 = 1.;
+    pub const TIGHT: f32 = 4.;
+    pub const RELATED: f32 = 8.;
+    pub const INSET: f32 = 12.;
+    pub const GROUP: f32 = 16.;
+    pub const EDGE: f32 = 24.;
+    pub const EDGE_COMPACT: f32 = 16.;
+
+    pub const RADIUS_DETAIL: f32 = 4.;
+    pub const RADIUS_CONTROL: f32 = 6.;
+    pub const RADIUS_CARD: f32 = 8.;
+    pub const RADIUS_COMPOSER: f32 = 12.;
+
+    pub const ICON_DENSE: f32 = 14.;
+    pub const ICON_ROW: f32 = 16.;
+    pub const ICON_NAVIGATION: f32 = 20.;
+
+    pub const CONTROL_DENSE: f32 = 28.;
+    pub const CONTROL_SMALL: f32 = 32.;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct TypeRole {
+        pub size: f32,
+        pub line: f32,
+        pub weight: u16,
+        pub tabular: bool,
+    }
+
+    const fn role(size: f32, line: f32, weight: u16, tabular: bool) -> TypeRole {
+        TypeRole {
+            size,
+            line,
+            weight,
+            tabular,
+        }
+    }
+
+    pub const PAGE_TITLE: TypeRole = role(22., 28., 500, false);
+    pub const SECTION_HEADING: TypeRole = role(15., 20., 600, false);
+    pub const BODY: TypeRole = role(13., 20., 400, false);
+    pub const LABEL: TypeRole = role(12., 16., 600, false);
+    pub const METADATA: TypeRole = role(12., 16., 400, false);
+    pub const NUMERIC: TypeRole = role(13., 20., 400, true);
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Shadow {
+        pub lift: f32,
+        pub blur: f32,
+        pub spread: f32,
+        pub alpha: f32,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Elevation {
+        pub highlight: f32,
+        pub contact: Shadow,
+        pub ambient: Shadow,
+    }
+
+    const fn shadow(lift: f32, blur: f32, spread: f32, alpha: f32) -> Shadow {
+        Shadow {
+            lift,
+            blur,
+            spread,
+            alpha,
+        }
+    }
+
+    pub const RAISED_DARK: Elevation = Elevation {
+        highlight: 0.06,
+        contact: shadow(1., 2., 0., 0.40),
+        ambient: shadow(6., 20., -4., 0.34),
+    };
+    pub const RAISED_LIGHT: Elevation = Elevation {
+        highlight: 0.70,
+        contact: shadow(1., 2., 0., 0.12),
+        ambient: shadow(6., 20., -4., 0.10),
+    };
+    pub const OVERLAY_DARK: Elevation = Elevation {
+        highlight: 0.06,
+        contact: shadow(2., 3., 0., 0.45),
+        ambient: shadow(10., 26., -5., 0.40),
+    };
+    pub const OVERLAY_LIGHT: Elevation = Elevation {
+        highlight: 0.70,
+        contact: shadow(2., 3., 0., 0.14),
+        ambient: shadow(10., 26., -5., 0.12),
+    };
+}
+
+impl ShellPalette {
+    pub fn daylight(&self) -> bool {
+        let channel = |shift: u32| (self.canvas >> shift) & 0xff;
+        channel(16) + channel(8) + channel(0) > 3 * 127
+    }
+
+    pub fn raised(&self) -> tokens::Elevation {
+        if self.daylight() {
+            tokens::RAISED_LIGHT
+        } else {
+            tokens::RAISED_DARK
+        }
+    }
+
+    pub fn overlay(&self) -> tokens::Elevation {
+        if self.daylight() {
+            tokens::OVERLAY_LIGHT
+        } else {
+            tokens::OVERLAY_DARK
+        }
+    }
+
+    pub fn chart_series(&self) -> [u32; 6] {
+        [
+            self.accent_graphic,
+            self.success_graphic,
+            self.warning_graphic,
+            self.note_graphic,
+            self.info_graphic,
+            self.danger_graphic,
+        ]
+    }
+}
 
 pub fn shell_palette(theme: &str, system_dark: bool) -> ShellPalette {
     match resolve_theme(theme, system_dark) {
@@ -545,6 +672,201 @@ mod tests {
         assert!(contrast(palette.success_ink, palette.success_tonal) >= 4.5);
     }
 
+    fn luminance(rgb: u32) -> f64 {
+        contrast(rgb, 0) * 0.05 - 0.05
+    }
+
+    #[test]
+    fn signal_planes_keep_the_web_values_and_stay_distinct_with_sheets_raised() {
+        let dark = shell_palette("dark", true);
+        let light = shell_palette("light", false);
+        assert_eq!(
+            [dark.canvas, dark.chrome, dark.sheet],
+            [0x0b0e15, 0x181b23, 0x1d2027]
+        );
+        assert_eq!([light.canvas, light.chrome], [0xfbf9f4, 0xf5f3ee]);
+        for palette in [dark, light] {
+            let [chrome, canvas, sheet] =
+                [palette.chrome, palette.canvas, palette.sheet].map(luminance);
+            assert!(chrome != canvas && canvas < sheet, "{palette:x?}");
+            assert!(luminance(palette.hover) != luminance(palette.selected));
+        }
+        assert!(!dark.daylight() && light.daylight());
+    }
+
+    fn front_matter(design: &str) -> &str {
+        design.split("---").nth(1).unwrap()
+    }
+
+    fn front_matter_group(design: &str, group: &str) -> Vec<(String, String)> {
+        front_matter(design)
+            .split_once(&format!("\n{group}:\n"))
+            .unwrap_or_else(|| panic!("DESIGN.md declares {group}"))
+            .1
+            .lines()
+            .take_while(|line| line.starts_with("  "))
+            .filter_map(|line| line.trim().split_once(": "))
+            .map(|(key, value)| (key.to_owned(), value.trim_matches('"').to_owned()))
+            .collect()
+    }
+
+    fn token(group: &[(String, String)], key: &str) -> f32 {
+        let value = &group.iter().find(|(name, _)| name == key).unwrap().1;
+        value.trim_end_matches("px").parse().unwrap()
+    }
+
+    fn elevation_css(elevation: tokens::Elevation) -> String {
+        let layer = |shadow: tokens::Shadow| {
+            let spread = if shadow.spread == 0. {
+                String::new()
+            } else {
+                format!(" {}px", shadow.spread)
+            };
+            format!(
+                "0 {}px {}px{spread} rgba(11, 12, 15, {:.2})",
+                shadow.lift, shadow.blur, shadow.alpha
+            )
+        };
+        format!(
+            "inset 0 1px 0 rgba(255, 255, 255, {:.2}), {}, {}",
+            elevation.highlight,
+            layer(elevation.contact),
+            layer(elevation.ambient)
+        )
+    }
+
+    #[test]
+    fn shared_tokens_match_the_desktop_design_front_matter() {
+        let design = include_str!("../DESIGN.md");
+        let spacing = front_matter_group(design, "spacing");
+        for (key, value) in [
+            ("hairline", tokens::HAIRLINE),
+            ("tight", tokens::TIGHT),
+            ("related", tokens::RELATED),
+            ("inset", tokens::INSET),
+            ("group", tokens::GROUP),
+            ("edge", tokens::EDGE),
+            ("edge-compact", tokens::EDGE_COMPACT),
+        ] {
+            assert_eq!(token(&spacing, key), value, "spacing.{key}");
+        }
+        assert_eq!(
+            spacing.len(),
+            7,
+            "every spacing token has a native constant"
+        );
+        let rounded = front_matter_group(design, "rounded");
+        for (key, value) in [
+            ("detail", tokens::RADIUS_DETAIL),
+            ("control", tokens::RADIUS_CONTROL),
+            ("card", tokens::RADIUS_CARD),
+            ("composer", tokens::RADIUS_COMPOSER),
+        ] {
+            assert_eq!(token(&rounded, key), value, "rounded.{key}");
+        }
+        let icons = front_matter_group(design, "icons");
+        for (key, value) in [
+            ("dense", tokens::ICON_DENSE),
+            ("row", tokens::ICON_ROW),
+            ("navigation", tokens::ICON_NAVIGATION),
+        ] {
+            assert_eq!(token(&icons, key), value, "icons.{key}");
+        }
+        let controls = front_matter_group(design, "controls");
+        assert_eq!(token(&controls, "height-dense"), tokens::CONTROL_DENSE);
+        assert_eq!(token(&controls, "height-sm"), tokens::CONTROL_SMALL);
+        let typography = front_matter(design)
+            .split_once("\ntypography:\n")
+            .unwrap()
+            .1;
+        for (name, role) in [
+            ("page-title", tokens::PAGE_TITLE),
+            ("section-heading", tokens::SECTION_HEADING),
+            ("body", tokens::BODY),
+            ("label", tokens::LABEL),
+            ("metadata", tokens::METADATA),
+            ("numeric", tokens::NUMERIC),
+        ] {
+            let block: Vec<String> = format!("\n{typography}")
+                .split_once(&format!("\n  {name}:\n"))
+                .unwrap_or_else(|| panic!("typography.{name}"))
+                .1
+                .lines()
+                .take_while(|line| line.starts_with("    "))
+                .map(|line| line.trim().to_owned())
+                .collect();
+            let has = |line: String| block.contains(&line);
+            assert!(has(format!("fontSize: \"{}px\"", role.size)), "{name} size");
+            assert!(
+                has(format!("lineHeight: \"{}px\"", role.line)),
+                "{name} line"
+            );
+            assert_eq!(
+                has(format!("fontWeight: {}", role.weight)),
+                role.weight != 400,
+                "{name} weight"
+            );
+            assert_eq!(
+                has("fontFeature: \"tnum\"".into()),
+                role.tabular,
+                "{name} figures"
+            );
+        }
+        let elevation = front_matter_group(design, "elevation");
+        let css = |key: &str| {
+            elevation
+                .iter()
+                .find(|(name, _)| name == key)
+                .unwrap()
+                .1
+                .clone()
+        };
+        assert_eq!(css("raised"), elevation_css(tokens::RAISED_DARK));
+        assert_eq!(css("overlay"), elevation_css(tokens::OVERLAY_DARK));
+        let light = front_matter(design)
+            .split_once("\n  light:\n")
+            .unwrap()
+            .1
+            .split_once("\n    elevation:\n")
+            .unwrap()
+            .1;
+        for (key, value) in [
+            ("raised", tokens::RAISED_LIGHT),
+            ("overlay", tokens::OVERLAY_LIGHT),
+        ] {
+            let expected = format!("{key}: \"{}\"", elevation_css(value));
+            assert!(
+                light
+                    .lines()
+                    .take_while(|line| line.starts_with("      "))
+                    .any(|line| line.trim() == expected),
+                "light elevation.{key}"
+            );
+        }
+        let palette = shell_palette("dark", true);
+        let roles = [
+            ("accent-graphic", palette.accent_graphic),
+            ("success-graphic", palette.success_graphic),
+            ("warning-graphic", palette.warning_graphic),
+            ("note-graphic", palette.note_graphic),
+            ("info-graphic", palette.info_graphic),
+            ("danger-graphic", palette.danger_graphic),
+        ];
+        for (index, color) in palette.chart_series().into_iter().enumerate() {
+            let reference = front_matter(design)
+                .split_once(&format!("\n  chart-series-{}:\n", index + 1))
+                .unwrap_or_else(|| panic!("chart-series-{}", index + 1))
+                .1
+                .lines()
+                .next()
+                .unwrap()
+                .trim()
+                .to_owned();
+            let role = roles.iter().find(|(_, value)| *value == color).unwrap().0;
+            assert_eq!(reference, format!("backgroundColor: \"{{colors.{role}}}\""));
+        }
+    }
+
     #[test]
     fn signal_text_and_action_contrast_hold_across_the_paper_stack() {
         for palette in [DARK, LIGHT] {
@@ -620,8 +942,10 @@ mod tests {
                 ("ink-secondary", palette.secondary_ink),
                 ("ink-tertiary", palette.tertiary_ink),
                 ("accent-solid", palette.accent_solid),
+                ("accent-solid-hover", palette.accent_solid_hover),
                 ("on-accent", palette.on_accent),
                 ("warning-solid", palette.warning_solid),
+                ("warning-solid-hover", palette.warning_solid_hover),
                 ("on-warning", palette.on_warning),
                 ("plane-hover", palette.hover),
                 ("plane-selected", palette.selected),

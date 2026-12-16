@@ -7,7 +7,10 @@ use super::{
     icons::{Icon, icon},
     *,
 };
-use crate::{presentation::ShellPalette, view::PageLabel};
+use crate::{
+    presentation::{ShellPalette, tokens},
+    view::PageLabel,
+};
 
 const TAB_WIDTHS: [f32; 3] = [56., 56., 76.];
 const TAB_GAP: f32 = 14.;
@@ -83,30 +86,31 @@ pub(crate) fn alpha(color: u32, opacity: f32) -> Hsla {
     color
 }
 
-fn elevation(palette: ShellPalette, layers: [(f32, f32, f32, f32); 2]) -> Vec<BoxShadow> {
-    let strength = if super::glow::daylight(palette) {
-        0.3
-    } else {
-        1.
-    };
-    layers
+fn elevation(palette: ShellPalette, level: tokens::Elevation, highlight: bool) -> Vec<BoxShadow> {
+    let mut shadows: Vec<BoxShadow> = [level.contact, level.ambient]
         .into_iter()
-        .map(|(lift, blur, spread, level)| BoxShadow {
-            color: alpha(palette.terminal, level * strength),
-            offset: point(px(0.), px(lift)),
-            blur_radius: px(blur),
-            spread_radius: px(spread),
+        .map(|layer| BoxShadow {
+            color: alpha(palette.terminal, layer.alpha),
+            offset: point(px(0.), px(layer.lift)),
+            blur_radius: px(layer.blur),
+            spread_radius: px(layer.spread),
             inset: false,
         })
-        .collect()
+        .collect();
+    if highlight {
+        shadows.push(BoxShadow {
+            color: alpha(0xffffff, level.highlight),
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(0.),
+            spread_radius: px(0.),
+            inset: true,
+        });
+    }
+    shadows
 }
 
 pub(super) fn raised(palette: ShellPalette) -> Vec<BoxShadow> {
-    elevation(palette, [(1., 2., 0., 0.4), (6., 20., -4., 0.34)])
-}
-
-pub(super) fn soft(palette: ShellPalette) -> Vec<BoxShadow> {
-    elevation(palette, [(1., 2., 0., 0.3), (4., 12., -3., 0.22)])
+    elevation(palette, palette.raised(), false)
 }
 
 pub(super) const GLASS_ALPHA: f32 = 0.88;
@@ -116,19 +120,11 @@ pub(super) fn glass_fill(palette: ShellPalette) -> Hsla {
 }
 
 pub(super) fn glass(palette: ShellPalette) -> Vec<BoxShadow> {
-    let mut shadows = raised(palette);
-    shadows.push(BoxShadow {
-        color: alpha(0xffffff, 0.1),
-        offset: point(px(0.), px(1.)),
-        blur_radius: px(0.),
-        spread_radius: px(0.),
-        inset: true,
-    });
-    shadows
+    elevation(palette, palette.overlay(), true)
 }
 
 pub(crate) fn lifted(palette: ShellPalette) -> Vec<BoxShadow> {
-    elevation(palette, [(2., 3., 0., 0.45), (10., 26., -5., 0.4)])
+    elevation(palette, palette.overlay(), true)
 }
 
 pub(crate) const GATE_REST_BREATH: f32 = 0.5;
@@ -151,8 +147,8 @@ pub(crate) fn gate_glow(tone: u32, breath: f32) -> Vec<BoxShadow> {
 
 pub(crate) fn gate_edge(palette: ShellPalette, breath: f32) -> u32 {
     let channel = |shift: u32| {
-        let rest = ((palette.danger_graphic >> shift) & 0xff) as f32;
-        let peak = ((palette.danger_ink >> shift) & 0xff) as f32;
+        let rest = ((palette.warning_graphic >> shift) & 0xff) as f32;
+        let peak = ((palette.warning_solid_hover >> shift) & 0xff) as f32;
         ((rest + (peak - rest) * breath).round() as u32) << shift
     };
     channel(16) | channel(8) | channel(0)
@@ -177,47 +173,46 @@ pub(crate) fn glow(palette: ShellPalette) -> Vec<BoxShadow> {
     ]
 }
 
+pub(crate) fn edge(color: u32) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: alpha(color, 1.),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(1.),
+        inset: true,
+    }]
+}
+
 pub(crate) fn mono() -> Div {
     div().font_family("Menlo")
 }
 
 pub(crate) fn paper_shadow(palette: ShellPalette) -> Vec<BoxShadow> {
-    let mut shadow = raised(palette);
-    shadow.push(BoxShadow {
-        color: alpha(
-            0xffffff,
-            if palette.canvas >> 16 < 0x80 {
-                0.07
-            } else {
-                0.7
-            },
-        ),
-        offset: point(px(0.), px(1.)),
-        blur_radius: px(0.),
-        spread_radius: px(0.),
-        inset: true,
-    });
-    shadow
+    elevation(palette, palette.raised(), true)
 }
 
 pub(crate) fn paper<E: Styled>(surface: E, palette: ShellPalette) -> E {
     surface
-        .rounded(px(8.))
+        .rounded(px(tokens::RADIUS_CARD))
         .border_1()
         .border_color(rgb(palette.divider))
         .bg(rgb(palette.sheet))
         .shadow(paper_shadow(palette))
 }
 
+pub(crate) fn overlay<E: Styled>(surface: E, palette: ShellPalette) -> E {
+    paper(surface, palette).shadow(lifted(palette))
+}
+
 pub(crate) fn text_action(button: Stateful<Div>, palette: ShellPalette) -> Stateful<Div> {
     button
         .flex()
         .items_center()
-        .min_h(px(32.))
-        .px_2()
+        .min_h(px(tokens::CONTROL_SMALL))
+        .px(px(tokens::RELATED))
         .py_0()
-        .rounded(px(6.))
-        .text_size(px(13.))
+        .rounded(px(tokens::RADIUS_CONTROL))
+        .text_size(px(tokens::BODY.size))
         .line_height(px(16.))
         .text_color(rgb(palette.current_ink))
         .border_1()
@@ -233,7 +228,7 @@ pub(super) enum Tone {
     Idle,
 }
 
-/// A state label: a dot and bold mono text in the tone's ink, never a filled chip.
+/// A state label: a dot and a semibold word in the tone's ink, never a filled chip.
 pub(super) fn state_label(
     label: impl Into<SharedString>,
     tone: Tone,
@@ -248,7 +243,7 @@ pub(super) fn state_label(
 }
 
 pub(super) fn state_mark(label: impl Into<SharedString>, ink: u32, dot: u32) -> Div {
-    mono()
+    div()
         .flex()
         .flex_none()
         .min_w_0()
@@ -256,7 +251,8 @@ pub(super) fn state_mark(label: impl Into<SharedString>, ink: u32, dot: u32) -> 
         .items_center()
         .gap_1p5()
         .min_h(px(20.))
-        .text_size(px(11.))
+        .text_size(px(tokens::LABEL.size))
+        .line_height(px(tokens::LABEL.line))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(ink))
         .child(div().flex_none().size(px(8.)).rounded_full().bg(rgb(dot)))
@@ -336,6 +332,10 @@ pub(crate) fn brand_mark(size: f32, palette: ShellPalette) -> impl IntoElement {
 
 /// The brand mark and the `YCoding` wordmark.
 pub(super) fn wordmark(palette: ShellPalette) -> Stateful<Div> {
+    brand_lockup(palette).child(WORDMARK)
+}
+
+fn brand_lockup(palette: ShellPalette) -> Stateful<Div> {
     div()
         .id("wordmark")
         .scene_probe("wordmark")
@@ -349,7 +349,6 @@ pub(super) fn wordmark(palette: ShellPalette) -> Stateful<Div> {
         .text_color(rgb(palette.ink))
         .aria_label(WORDMARK)
         .child(brand_mark(20., palette))
-        .child(WORDMARK)
 }
 
 pub(super) fn status_dot_colored(color: u32, breathe: bool) -> AnyElement {
@@ -622,6 +621,9 @@ impl Desktop {
         let waiting = self.waiting_sessions(state);
         let attention = waiting > 0 || session.is_some_and(|row| row.waiting);
         let compact = width < 1100.;
+        let narrow = width < 900.;
+        let tight = width < 520.;
+        let tabs_fit = width >= 400.;
         let tx = self.sender.clone();
         let switcher = gpui_view::action_button_with_body(
             "toggle-switcher".into(),
@@ -631,28 +633,31 @@ impl Desktop {
                 .items_center()
                 .gap_2()
                 .text_size(px(14.))
-                .when_some(workspace.filter(|_| session.is_some()), |row, workspace| {
-                    row.child(
-                        div()
-                            .flex_none()
-                            .max_w(px(if compact { 76. } else { 160. }))
-                            .truncate()
-                            .font_family("Menlo")
-                            .text_size(px(11.))
-                            .text_color(rgb(palette.secondary_ink))
-                            .child(workspace),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(rgb(palette.tertiary_ink))
-                            .child("/"),
-                    )
-                })
+                .when_some(
+                    workspace.filter(|_| session.is_some() && !tight),
+                    |row, workspace| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .max_w(px(if compact { 76. } else { 160. }))
+                                .truncate()
+                                .font_family("Menlo")
+                                .text_size(px(11.))
+                                .text_color(rgb(palette.secondary_ink))
+                                .child(workspace),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(palette.tertiary_ink))
+                                .child("/"),
+                        )
+                    },
+                )
                 .when_some(title, |row, title| {
                     row.child(
                         div()
-                            .min_w(px(48.))
+                            .min_w(px(if tight { 0. } else { 48. }))
                             .max_w(px(if compact { 200. } else { 320. }))
                             .truncate()
                             .font_weight(if session.is_some() {
@@ -732,16 +737,25 @@ impl Desktop {
                 palette.accent_graphic,
             )
         } else {
-            ("idle".to_owned(), palette.ink, palette.success_graphic)
+            (
+                "idle".to_owned(),
+                palette.secondary_ink,
+                palette.tertiary_ink,
+            )
         };
         let tx = self.sender.clone();
+        let connection_well = (!connected).then_some(if failed {
+            (palette.danger_tonal, palette.danger_graphic)
+        } else {
+            (palette.warning_tonal, palette.warning_graphic)
+        });
         let bell = gpui_view::action_button_with_body(
             "atelier-bell".into(),
-            mono()
+            div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_size(px(13.))
+                .text_size(px(tokens::LABEL.size))
                 .child(status_dot_colored(
                     dot,
                     animate
@@ -749,18 +763,20 @@ impl Desktop {
                         && !attention
                         && session.is_some_and(|row| row.status_known && row.running),
                 ))
-                .child(
-                    div()
-                        .max_w(px(240.))
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(activity_ink))
-                        .child(activity),
-                ),
-            if connected {
-                "Requests and notifications".into()
-            } else {
-                view::connection_status(&state.connection)
+                .when(!tight, |bell| {
+                    bell.child(
+                        div()
+                            .max_w(px(240.))
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(activity_ink))
+                            .child(activity.clone()),
+                    )
+                }),
+            match (connected, tight) {
+                (true, false) => "Requests and notifications".into(),
+                (true, true) => format!("{activity}. Requests and notifications"),
+                (false, _) => view::connection_status(&state.connection),
             },
             None,
             Rc::new(move || {
@@ -770,10 +786,13 @@ impl Desktop {
         .flex()
         .items_center()
         .flex_none()
-        .h(px(32.))
-        .px_2()
+        .h(px(tokens::CONTROL_DENSE))
+        .px(px(tokens::RELATED))
         .py_0()
-        .rounded(px(6.))
+        .rounded(px(tokens::RADIUS_CONTROL))
+        .when_some(connection_well, |bell, (well, edge)| {
+            bell.bg(rgb(well)).border_color(rgb(edge))
+        })
         .hover(move |style| style.bg(rgb(palette.hover)))
         .focus_visible(move |style| style.shadow(glow(palette)));
         let execution = self
@@ -785,8 +804,8 @@ impl Desktop {
                 let tx = self.sender.clone();
                 gpui_view::action_button_with_body(
                     "atelier-execution".into(),
-                    mono()
-                        .text_size(px(13.))
+                    div()
+                        .text_size(px(tokens::LABEL.size))
                         .text_color(rgb(if sandboxed {
                             palette.success_ink
                         } else {
@@ -855,11 +874,15 @@ impl Desktop {
             .id("main-header")
             .scene_probe("main-header")
             .h(px(48.))
-            .px(px(16.))
+            .px(px(tokens::GROUP))
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(if compact { 8. } else { 16. }))
+            .gap(px(if compact {
+                tokens::RELATED
+            } else {
+                tokens::GROUP
+            }))
             .relative()
             .bg(rgb(palette.chrome))
             .child(
@@ -875,31 +898,38 @@ impl Desktop {
                 side()
                     .gap(px(if compact { 6. } else { 12. }))
                     .overflow_hidden()
-                    .child(wordmark(palette))
-                    .child(
-                        mono()
-                            .flex_none()
-                            .text_color(rgb(palette.tertiary_ink))
-                            .child("/"),
-                    )
+                    .child(if tight {
+                        brand_lockup(palette)
+                    } else {
+                        wordmark(palette)
+                    })
+                    .when(!tight, |side| {
+                        side.child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(palette.tertiary_ink))
+                                .child("/"),
+                        )
+                    })
                     .child(switcher),
             )
             .when(
-                session.is_some()
-                    || (chat && state.dot_thread.is_none() && !state.chat.outbox.is_empty()),
+                tabs_fit
+                    && (session.is_some()
+                        || (chat && state.dot_thread.is_none() && !state.chat.outbox.is_empty())),
                 |bar| bar.child(self.view_tabs(palette, animate)),
             )
             .child(
                 side()
+                    .when(narrow, |side| side.flex_none())
                     .justify_end()
                     .gap(px(if compact { 4. } else { 8. }))
                     .child(bell)
-                    .children(cost)
-                    .children(execution)
+                    .children(cost.filter(|_| !narrow))
+                    .children(execution.filter(|_| !narrow))
                     .when(session.is_some() && self.atelier_workspace(), |side| {
                         side.child(self.panel_controls(width, palette))
-                    })
-                    .children(self.voice_entry(palette, compact)),
+                    }),
             )
     }
 
@@ -1139,11 +1169,11 @@ impl Desktop {
                 }
                 for section in rail.sections {
                     list = list.child(
-                        mono()
+                        div()
                             .px_2()
                             .pt_3()
                             .pb_1()
-                            .text_size(px(11.))
+                            .text_size(px(tokens::LABEL.size))
                             .text_color(rgb(palette.tertiary_ink))
                             .child(section.key.label().to_uppercase()),
                     );
@@ -1161,10 +1191,10 @@ impl Desktop {
                 }
                 if let Some(archived) = rail.archived {
                     list = list.child(
-                        mono()
+                        div()
                             .px_2()
                             .pt_2()
-                            .text_size(px(11.))
+                            .text_size(px(tokens::LABEL.size))
                             .text_color(rgb(palette.tertiary_ink))
                             .child(archived),
                     );
@@ -1174,10 +1204,10 @@ impl Desktop {
                     && let Some(cursor) = &page.next
                 {
                     list = list.child(
-                        mono()
+                        div()
                             .px_2()
                             .pt_2()
-                            .text_size(px(11.))
+                            .text_size(px(tokens::LABEL.size))
                             .text_color(rgb(palette.tertiary_ink))
                             .child(loaded),
                     );
@@ -1405,7 +1435,7 @@ impl Desktop {
                         .when(badge > 0, |row| {
                             row.child(
                                 mono()
-                                    .text_color(rgb(palette.danger_ink))
+                                    .text_color(rgb(palette.warning_ink))
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::BOLD)
                                     .child(badge.to_string()),
@@ -1500,8 +1530,7 @@ impl Desktop {
         if enabled {
             self.button(id, label, None, action)
                 .px_0()
-                .text_size(px(12.))
-                .font_family("Menlo")
+                .text_size(px(tokens::LABEL.size))
                 .text_color(rgb(palette.secondary_ink))
                 .hover(move |style| style.text_color(rgb(palette.ink)))
                 .into_any_element()
@@ -1569,9 +1598,9 @@ impl Desktop {
                         })
                         .when(!compact, |row| {
                             row.child(
-                                mono()
+                                div()
                                     .flex_none()
-                                    .text_size(px(12.))
+                                    .text_size(px(tokens::LABEL.size))
                                     .text_color(rgb(ink))
                                     .child(status),
                             )
@@ -1622,8 +1651,7 @@ impl Desktop {
         .flex_none()
         .px_1()
         .py_0()
-        .font_family("Menlo")
-        .text_size(px(11.))
+        .text_size(px(tokens::LABEL.size))
         .text_color(rgb(palette.secondary_ink))
         .opacity(if selected || row.pinned { 1. } else { 0. })
         .group_hover(group.clone(), |style| style.opacity(1.))
@@ -1678,7 +1706,7 @@ impl Desktop {
             let tx = self.sender.clone();
             gpui_view::action_button_with_body(
                 "landing-workspace".into(),
-                mono()
+                div()
                     .flex()
                     .items_center()
                     .gap_2()
@@ -1872,8 +1900,8 @@ impl Desktop {
                                     palette.current_ink,
                                 ))
                                 .child(
-                                    mono()
-                                        .text_size(px(10.))
+                                    div()
+                                        .text_size(px(tokens::LABEL.size))
                                         .text_color(rgb(palette.tertiary_ink))
                                         .child(format!("0{}", index + 1)),
                                 ),
@@ -1886,8 +1914,8 @@ impl Desktop {
                                 .child(*title),
                         )
                         .child(
-                            mono()
-                                .text_size(px(11.))
+                            div()
+                                .text_size(px(tokens::LABEL.size))
                                 .text_color(rgb(palette.tertiary_ink))
                                 .child(*detail),
                         ),
@@ -1969,9 +1997,9 @@ impl Desktop {
                     line.child(state_label(view::session_status(row), tone, palette))
                 })
                 .child(
-                    mono()
+                    div()
                         .flex_none()
-                        .text_size(px(11.))
+                        .text_size(px(tokens::LABEL.size))
                         .text_color(rgb(palette.tertiary_ink))
                         .child(meta),
                 );
@@ -2053,10 +2081,10 @@ impl Desktop {
             .child(refresh)
             .when_some(count, |row, count| {
                 row.child(
-                    mono()
+                    div()
                         .id("landing-repository-count")
                         .scene_probe("landing-repository-count")
-                        .text_size(px(11.))
+                        .text_size(px(tokens::LABEL.size))
                         .text_color(rgb(palette.tertiary_ink))
                         .child(format!(
                             "{count} {}",
@@ -2109,9 +2137,9 @@ impl Desktop {
                 column()
                     .gap_1()
                     .child(
-                        mono()
+                        div()
                             .px_3()
-                            .text_size(px(11.))
+                            .text_size(px(tokens::LABEL.size))
                             .text_color(rgb(palette.tertiary_ink))
                             .child("RECENT SESSIONS"),
                     )
@@ -2334,10 +2362,11 @@ mod gate_glow_tests {
     }
 
     #[test]
-    fn the_edge_rests_on_the_danger_graphic_and_reaches_the_danger_ink_at_the_peak() {
+    fn the_edge_rests_on_the_attention_graphic_and_reaches_the_stronger_attention_step_at_the_peak()
+    {
         let palette = palette();
-        assert_eq!(gate_edge(palette, 0.), palette.danger_graphic);
-        assert_eq!(gate_edge(palette, 1.), palette.danger_ink);
+        assert_eq!(gate_edge(palette, 0.), palette.warning_graphic);
+        assert_eq!(gate_edge(palette, 1.), palette.warning_solid_hover);
         assert_ne!(gate_edge(palette, 0.5), gate_edge(palette, 0.));
     }
 }

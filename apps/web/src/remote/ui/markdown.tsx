@@ -1,7 +1,8 @@
 import { For, Show, createContext, createMemo, createSignal, onCleanup, useContext, type JSX } from "solid-js"
 import { marked, type Token, type Tokens } from "marked"
-import { composition, type Composition } from "@ycoding-ai/remote/atelier"
+import { AtelierStream, composition, type Composition } from "@ycoding-ai/remote/atelier"
 import { NativeComposition, type AnswerOrigin } from "./native-composition"
+import { Interleaved } from "./intelligent/interleaved"
 import { Icon } from "../../ui/icon"
 import { copyText } from "./clipboard"
 import { copySources } from "./transcript-copy"
@@ -234,7 +235,7 @@ function Blocks(props: { readonly tokens: readonly Token[]; readonly assistant?:
       const list = () => { const value = current(); return value.type === "list" ? value : undefined }
       const items = <For each={list()?.items.map((_: unknown, index: number) => index)}>{(index) => {
         const item = () => list()!.items[index]!
-        return <li><Show when={item().task}><input type="checkbox" disabled checked={item().checked} aria-label={item().checked ? "Completed task" : "Incomplete task"} /></Show><Blocks tokens={item().tokens.filter((entry: Token) => entry.type !== "checkbox")} /></li>
+        return <li><Show when={item().task}><input type="checkbox" disabled checked={item().checked} aria-label={item().checked ? "Completed task" : "Open task"} /></Show><Blocks tokens={item().tokens.filter((entry: Token) => entry.type !== "checkbox")} /></li>
       }}</For>
       return token.ordered ? <ol start={list()?.start || 1}>{items}</ol> : <ul>{items}</ul>
     }
@@ -296,7 +297,42 @@ function FencedCode(props: { readonly text: string; readonly language?: string }
   </div>
 }
 
-export function Markdown(props: { readonly text: string; readonly assistant?: AnswerOrigin }): JSX.Element {
+export function Markdown(props: { readonly text: string; readonly assistant?: AnswerOrigin; readonly streaming?: boolean }): JSX.Element {
+  const compiled = createCompiled(() => props.assistant && props.text.includes("```ycoding-ui") ? props.text : undefined, () => !!props.streaming)
+  const interleaved = () => {
+    const value = compiled()
+    return value && (value.blocks.length > 0 || (!value.legacy.length && value.segments.some(segment => segment.type === "pending"))) ? value : undefined
+  }
+  return <Show when={interleaved() && props.assistant} fallback={<LegacyMarkdown text={props.text} assistant={props.assistant} />}>{origin =>
+    <div class="transcript-md"><Interleaved compiled={interleaved()!} origin={origin()} text={TextBlocks} /></div>}
+  </Show>
+}
+
+function createCompiled(source: () => string | undefined, streaming: () => boolean) {
+  const state: { compiler?: AtelierStream.Compiler; fed: string } = { fed: "" }
+  return createMemo(() => {
+    const text = source()
+    if (text === undefined) return undefined
+    if (!streaming()) {
+      state.compiler = undefined
+      return AtelierStream.compile(text)
+    }
+    if (!state.compiler || !text.startsWith(state.fed)) {
+      state.compiler = new AtelierStream.Compiler()
+      state.fed = ""
+    }
+    state.compiler.push(text.slice(state.fed.length))
+    state.fed = text
+    return state.compiler.snapshot()
+  })
+}
+
+function TextBlocks(props: { readonly text: string }): JSX.Element {
+  const tokens = createMemo<readonly Token[]>((previous = []) => marked.lexer(props.text).map((token, index) => previous[index]?.raw === token.raw ? previous[index] : token))
+  return <Blocks tokens={tokens()} />
+}
+
+function LegacyMarkdown(props: { readonly text: string; readonly assistant?: AnswerOrigin }): JSX.Element {
   const tokens = createMemo<readonly Token[]>((previous = []) => marked.lexer(props.text).map((token, index) => previous[index]?.raw === token.raw ? previous[index] : token))
   const components = createMemo(() => {
     if (!props.assistant || !props.text.includes("```ycoding-ui")) return undefined

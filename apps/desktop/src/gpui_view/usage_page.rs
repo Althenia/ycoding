@@ -519,6 +519,7 @@ fn section_head(title: &str, colors: crate::presentation::ShellPalette) -> Div {
 fn quota_cards(
     rows: &[crate::usage::Row],
     width: gpui::Pixels,
+    submit: &Rc<dyn Fn(Intent)>,
     colors: crate::presentation::ShellPalette,
     animate: bool,
 ) -> Option<Div> {
@@ -585,19 +586,17 @@ fn quota_cards(
                             )
                         }),
                 )
-                .when_some(quota.status.as_deref(), |card, status| {
+                .when(quota.status.as_deref() == Some("unauthorized"), |card| {
+                    let submit = submit.clone();
                     card.child(
-                        div()
-                            .id("usage-quota-status")
-                            .role(Role::Status)
-                            .font_family(MONO)
-                            .text_size(px(12.))
-                            .text_color(rgb(if status == "available" {
-                                colors.secondary_ink
-                            } else {
-                                colors.warning_ink
-                            }))
-                            .child(format!("Status · {}", safe_text(status))),
+                        action_button(
+                            format!("usage-quota-sign-in-{index}"),
+                            "Sign in".into(),
+                            format!("Sign in to {}", safe_text(&row.label)),
+                            None,
+                            Rc::new(move || submit(Intent::Show(crate::ui::Page::Settings))),
+                        )
+                        .self_start(),
                     )
                 })
                 .when(!quota.windows.is_empty(), |card| {
@@ -612,6 +611,8 @@ fn quota_cards(
                 .when(!row.lines.is_empty(), |card| {
                     card.child(
                         div()
+                            .id("usage-quota-status")
+                            .role(Role::Status)
                             .font_family(MONO)
                             .text_size(px(12.))
                             .line_height(px(16.))
@@ -625,7 +626,7 @@ fn quota_cards(
             .flex()
             .flex_col()
             .gap_3()
-            .child(section_head("Provider quota windows", colors))
+            .child(section_head("Provider limits", colors))
             .child(grid),
     )
 }
@@ -699,9 +700,10 @@ fn ledger_figure(
     id: &'static str,
     caption: &str,
     value: Option<String>,
+    missing: &'static str,
     colors: crate::presentation::ShellPalette,
 ) -> Div {
-    let unreported = value.is_none();
+    let absent = value.is_none();
     div()
         .flex_1()
         .min_w(px(150.))
@@ -716,12 +718,12 @@ fn ledger_figure(
                 .text_size(px(16.))
                 .line_height(px(24.))
                 .text_color(rgb(colors.ink))
-                .when(unreported, |figure| {
+                .when(absent, |figure| {
                     figure
                         .debug_selector(|| id.into())
                         .text_color(rgb(colors.tertiary_ink))
                 })
-                .child(value.map_or_else(|| "unreported".into(), |value| safe_text(&value))),
+                .child(value.map_or_else(|| missing.into(), |value| safe_text(&value))),
         )
 }
 
@@ -730,12 +732,11 @@ fn spend_text(spend: &Spend, colors: crate::presentation::ShellPalette) -> Div {
     match spend {
         Spend::Unreported => line
             .text_color(rgb(colors.tertiary_ink))
-            .child("unreported"),
+            .child(spend.label()),
         Spend::Priced(_) => line.child(spend.label()),
-        Spend::Incomplete(cost) => line
-            .child(Spend::Priced(*cost).label())
-            .child("·")
-            .child(div().text_color(rgb(colors.danger_ink)).child("incomplete")),
+        Spend::Incomplete(_) => line
+            .text_color(rgb(colors.warning_ink))
+            .child(spend.label()),
     }
 }
 
@@ -759,9 +760,10 @@ fn ledger_card(
         let is_peak = amount.is_some_and(|amount| amount >= peak);
         let label = day.map(|day| match &day.spend {
             None => div().text_color(rgb(colors.tertiary_ink)).child("—"),
-            Some(Spend::Unreported) => div()
-                .text_color(rgb(colors.tertiary_ink))
-                .child("unreported"),
+            Some(Spend::Unreported) => div().text_color(rgb(colors.tertiary_ink)).child("No cost"),
+            Some(Spend::Incomplete(0.)) => div()
+                .text_color(rgb(colors.warning_ink))
+                .child(Spend::Incomplete(0.).label()),
             Some(spend @ (Spend::Priced(_) | Spend::Incomplete(_))) => {
                 let cost = Spend::Priced(spend.amount().unwrap_or_default()).label();
                 div()
@@ -775,7 +777,7 @@ fn ledger_card(
                     }))
                     .child(cost)
                     .when(matches!(spend, Spend::Incomplete(_)), |label| {
-                        label.child(div().text_color(rgb(colors.danger_ink)).child("incomplete"))
+                        label.child(div().text_color(rgb(colors.warning_ink)).child("recorded"))
                     })
             }
         });
@@ -802,7 +804,7 @@ fn ledger_card(
                 )
             });
         let aria = day.map_or_else(
-            || "Loading".to_owned(),
+            || "Reading the prepared report".to_owned(),
             |day| {
                 format!(
                     "{} {}: {}",
@@ -810,7 +812,7 @@ fn ledger_card(
                     day.date,
                     day.spend
                         .as_ref()
-                        .map_or_else(|| "no usage recorded".into(), Spend::label)
+                        .map_or_else(|| "No requests".into(), Spend::label)
                 )
             },
         );
@@ -895,7 +897,7 @@ fn ledger_card(
                     .child(
                         value
                             .as_deref()
-                            .map_or_else(|| "unreported".into(), safe_text),
+                            .map_or_else(|| "No counts".into(), safe_text),
                     )
             };
             div()
@@ -951,7 +953,13 @@ fn ledger_card(
                         .font_family(MONO)
                         .text_size(px(12.))
                         .text_color(rgb(colors.secondary_ink))
-                        .child("No model usage recorded in the last 7 days."),
+                        .children(ledger.and_then(|ledger| {
+                            Some(format!(
+                                "No requests from {} to {} UTC.",
+                                ledger.days.first()?.date,
+                                ledger.days.last()?.date
+                            ))
+                        })),
                 )
             },
         );
@@ -964,18 +972,21 @@ fn ledger_card(
             "usage-ledger-window",
             "Window",
             Some("Last 7 days".into()),
+            "",
             colors,
         ))
         .child(ledger_figure(
             "usage-ledger-steps-unreported",
             "Volume",
             ledger.and_then(|ledger| ledger.steps.map(|steps| format!("{steps} steps"))),
+            "No steps recorded",
             colors,
         ))
         .child(ledger_figure(
             "usage-ledger-tokens-unreported",
             "Tokens",
             ledger.and_then(|ledger| ledger.tokens.clone()),
+            "No token counts",
             colors,
         ))
         .child(
@@ -985,16 +996,24 @@ fn ledger_card(
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(section_head("Ledger total", colors))
+                .child(section_head("Recorded cost", colors))
                 .child(
                     spend_text(
                         ledger.map_or(&Spend::Unreported, |ledger| &ledger.cost),
                         colors,
                     )
                     .text_size(px(16.))
-                    .line_height(px(24.))
-                    .text_color(rgb(colors.ink)),
-                ),
+                    .line_height(px(24.)),
+                )
+                .children(ledger.and_then(|ledger| ledger.coverage).map(|coverage| {
+                    div()
+                        .id("usage-ledger-price-coverage")
+                        .debug_selector(|| "usage-ledger-price-coverage".into())
+                        .font_family(MONO)
+                        .text_size(px(12.))
+                        .text_color(rgb(colors.secondary_ink))
+                        .child(coverage.label())
+                })),
         );
     let divided = |section: Div| {
         section
@@ -1020,7 +1039,7 @@ fn ledger_card(
                     div()
                         .flex()
                         .justify_between()
-                        .child(section_head("Daily spend · 7-day cadence", colors))
+                        .child(section_head("Recorded cost by day", colors))
                         .child(section_head("USD / day", colors)),
                 )
                 .child(
@@ -1028,7 +1047,7 @@ fn ledger_card(
                         .id("usage-daily")
                         .debug_selector(|| "usage-daily".into())
                         .role(Role::Group)
-                        .aria_label("Daily spend")
+                        .aria_label("Recorded cost by day")
                         .flex()
                         .gap_4()
                         .children(columns),
@@ -1507,7 +1526,7 @@ fn render(
                 ));
             }
         }
-        let quotas = quota_cards(&report.rows, width, colors, animate);
+        let quotas = quota_cards(&report.rows, width, &submit, colors, animate);
         if query.view == View::Overview {
             body = body.child(ledger_card(report.ledger.as_ref(), quotas, colors));
         } else if let Some(cards) = quotas {
@@ -1645,9 +1664,9 @@ fn render(
         );
     } else {
         let label = match &state.usage {
-            Read::Loading => "Loading usage…".into(),
-            Read::Failed(error) => safe_text(error),
-            _ => "Usage unavailable.".into(),
+            Read::Loading => "Reading the prepared usage report".into(),
+            Read::Failed(error) => format!("Could not read Usage: {}", safe_text(error)),
+            _ => "Usage is not loaded. Use Refresh to read it.".into(),
         };
         body = body.child(div().id("usage-status").role(Role::Status).child(label));
         if query.view == View::Overview {
@@ -1655,24 +1674,22 @@ fn render(
         }
     }
 
-    let freshness = match &state.usage {
-        Read::Loading => Freshness::Loading,
-        Read::Failed(_) | Read::Unavailable => Freshness::Unavailable,
-        Read::Ready(data) if state.connection.revision() != Some(data.revision) => Freshness::Stale,
-        Read::Ready(data) => data.value.freshness,
+    let (freshness, updating) = match &state.usage {
+        Read::Loading => (Freshness::Loading, false),
+        Read::Failed(_) | Read::Unavailable => (Freshness::Unavailable, false),
+        Read::Ready(data) if state.connection.revision() != Some(data.revision) => {
+            (Freshness::Stale, false)
+        }
+        Read::Ready(data) => (data.value.freshness, data.value.preparing),
     };
-    let freshness = match freshness {
-        Freshness::Loading => ("Loading…".to_owned(), colors.warning_graphic),
-        Freshness::Unavailable => ("Unavailable".to_owned(), colors.danger_graphic),
-        Freshness::Unknown => ("Freshness unknown".to_owned(), colors.secondary_ink),
-        Freshness::Empty => ("No records".to_owned(), colors.secondary_ink),
-        Freshness::Partial => ("Partial data".to_owned(), colors.warning_graphic),
-        Freshness::Stale => ("Stale data".to_owned(), colors.warning_graphic),
-        Freshness::Snapshot(at) => (
-            format!("As of {}", crate::usage::utc_timestamp(at)),
-            colors.secondary_ink,
-        ),
-    };
+    let freshness = (
+        freshness.label(updating),
+        match freshness {
+            Freshness::Loading | Freshness::Partial | Freshness::Stale => colors.warning_graphic,
+            Freshness::Unavailable => colors.danger_graphic,
+            Freshness::Unknown | Freshness::Empty | Freshness::Snapshot(_) => colors.secondary_ink,
+        },
+    );
     let head = div()
         .flex()
         .flex_wrap()
@@ -1682,11 +1699,12 @@ fn render(
         .pb_4()
         .border_b_1()
         .border_color(rgb(colors.divider))
-        .child(div().flex_1().min_w_0().child(desk::page_title(
-            "Usage · Ledger & quota",
-            "Usage",
-            colors,
-        )))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(desk::page_title("Usage", "Usage", colors)),
+        )
         .child(
             div()
                 .flex()
@@ -1797,6 +1815,7 @@ mod tests {
                     quota_cards(
                         &rows,
                         width,
+                        &(Rc::new(|_| {}) as Rc<dyn Fn(Intent)>),
                         crate::presentation::shell_palette("light", false),
                         false,
                     )

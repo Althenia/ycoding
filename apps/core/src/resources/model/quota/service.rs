@@ -56,6 +56,64 @@ pub struct Service {
     events: Option<crate::event_feed::Feed>,
     alerts: Arc<super::alert_queue::Queue<AlertJob>>,
     publication: Arc<Mutex<PublicationState>>,
+    clock: Clock,
+    checks: Arc<Mutex<Checks>>,
+}
+
+pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+const DEFAULT_REFRESH_INTERVAL_MS: i64 = 300_000;
+const PROVIDER_CHECK_SLOTS: usize = 4;
+
+type OwnerKey = (LosslessString, Option<LosslessString>);
+type Target = (provider::Id, Option<LosslessString>);
+
+struct Slot {
+    first: Instant,
+    next: Instant,
+    owners: BTreeSet<OwnerKey>,
+}
+
+struct CheckRun {
+    owner: OwnerKey,
+    token: u64,
+    generation: u64,
+}
+
+struct Running {
+    token: u64,
+    task: crate::exec::TaskHandle<()>,
+    progress: see::sync::Receiver<bool>,
+}
+
+#[derive(Default)]
+struct Checks {
+    next_token: u64,
+    slots: BTreeMap<Target, Slot>,
+    running: BTreeMap<OwnerKey, Running>,
+}
+
+impl Checks {
+    fn live(&self, owner: &OwnerKey, token: u64) -> bool {
+        self.running
+            .get(owner)
+            .is_some_and(|running| running.token == token)
+    }
+
+    fn retain(&mut self, keep: impl Fn(&OwnerKey) -> bool) {
+        self.running.retain(|owner, _| keep(owner));
+        for slot in self.slots.values_mut() {
+            slot.owners.retain(|owner| keep(owner));
+        }
+        self.slots.retain(|_, slot| !slot.owners.is_empty());
+    }
+}
+
+fn following_deadline(first: Instant, now: Instant, interval: Duration) -> Instant {
+    let interval_ms = interval.as_millis().max(1);
+    let elapsed = now.saturating_duration_since(first).as_millis();
+    let periods = elapsed / interval_ms + 1;
+    first + Duration::from_millis((periods * interval_ms).min(u64::MAX as u128) as u64)
 }
 
 type Observer = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -158,9 +216,6 @@ struct Demand {
 
 struct Polled {
     generation: u64,
-    at: i64,
-    providers: Vec<provider::Id>,
-    credentials: ycoding_store::Versions,
     auxiliary: Vec<(Snapshot, Option<LosslessString>)>,
 }
 
@@ -178,42 +233,14 @@ struct Published {
 
 #[derive(Clone)]
 struct Accounting {
-    versions: Option<ycoding_store::Versions>,
     privacy: Option<ycoding_store::AnalyticsPrivacyFence>,
     revision: Option<LosslessString>,
-}
-
-fn accounting_tables(store: &ycoding_store::Client) -> Vec<&'static str> {
-    use ycoding_store::TableSpec;
-    let relevant = [
-        ycoding_store::resources::CredentialTable::NAME,
-        ycoding_store::resources::RequestTable::NAME,
-        ycoding_store::resources::UsageAnalyticsRequestTable::NAME,
-        ycoding_store::usage_cells::CellTable::NAME,
-        ycoding_store::usage_cells::SampleTable::NAME,
-        ycoding_store::usage_cells::UnpricedTable::NAME,
-        ycoding_store::usage_cells::BackfillTable::NAME,
-        ycoding_store::project::ProjectTable::NAME,
-        ycoding_store::session::SessionTable::NAME,
-        ycoding_store::session::TaskTable::NAME,
-    ];
-    store
-        .catalog()
-        .tables()
-        .iter()
-        .map(|table| table.name)
-        .filter(|name| relevant.contains(name))
-        .collect()
 }
 
 impl Accounting {
     fn capture(store: Option<&ycoding_store::Client>) -> Self {
         let snapshot = store.and_then(|store| store.snapshot().ok());
         Self {
-            versions: store.and_then(|store| {
-                let tables = accounting_tables(store);
-                snapshot.as_ref()?.versions(&tables)
-            }),
             privacy: snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.analytics_privacy_fence()),
@@ -238,14 +265,7 @@ impl Accounting {
     }
 
     fn current(&self, store: Option<&ycoding_store::Client>) -> bool {
-        let versions = match (&self.versions, store) {
-            (Some(versions), Some(store)) => store.versions_current(versions),
-            (None, Some(store)) => store.snapshot().is_err(),
-            (None, None) => true,
-            (Some(_), None) => false,
-        };
-        versions
-            && self.privacy_current(store)
+        self.privacy_current(store)
             && self.revision
                 == store.and_then(|store| {
                     store
@@ -376,7 +396,7 @@ impl Service {
         Ok(Self {
             credentials,
             cache: Cache::new(),
-            refresh_interval_ms: 300_000,
+            refresh_interval_ms: DEFAULT_REFRESH_INTERVAL_MS,
             client: crate::exec::HttpClient::new(|| {
                 crate::exec::http_client_builder()
                     .use_rustls_default()
@@ -400,7 +420,38 @@ impl Service {
             events: None,
             alerts: Arc::new(alerts),
             publication: Arc::default(),
+            clock: Arc::new(Instant::now),
+            checks: Arc::default(),
         })
+    }
+
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn refresh_interval(&self) -> Duration {
+        Duration::from_millis(self.refresh_interval_ms as u64)
+    }
+
+    pub fn next_check(&self) -> Option<Instant> {
+        self.checks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .slots
+            .values()
+            .map(|slot| slot.next)
+            .min()
+    }
+
+    fn check_due(&self) -> bool {
+        let now = (self.clock)();
+        self.checks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .slots
+            .values()
+            .any(|slot| slot.next <= now)
     }
 
     pub fn observe_changes(
@@ -690,6 +741,29 @@ impl Service {
         let publications = std::mem::take(&mut state.publication_observers);
         drop(state);
         drop((changes, publications));
+        self.retire_checks(|_| false);
+    }
+
+    fn retire_checks(&self, keep: impl Fn(&OwnerKey) -> bool) {
+        let retired = {
+            let mut checks = self
+                .checks
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let before = checks.running.len();
+            let running = std::mem::take(&mut checks.running);
+            let (kept, retired): (BTreeMap<_, _>, BTreeMap<_, _>) =
+                running.into_iter().partition(|(owner, _)| keep(owner));
+            checks.running = kept;
+            checks.retain(&keep);
+            let idle = checks.slots.is_empty();
+            (retired, idle && before > 0)
+        };
+        let (retired, idle) = retired;
+        drop(retired);
+        if idle {
+            self.cache.cancel_pending();
+        }
     }
 
     pub fn retain_publications(&self, locations: &[(location::Ref, u64)]) {
@@ -730,6 +804,12 @@ impl Service {
             locations.iter().any(|(location, generation)| {
                 publication_key(location) == *key && *generation == demand.generation
             })
+        });
+        drop(state);
+        self.retire_checks(|owner| {
+            locations
+                .iter()
+                .any(|(location, _)| publication_key(location) == *owner)
         });
     }
 
@@ -851,37 +931,7 @@ impl Service {
         Ok(())
     }
 
-    fn poll_due(
-        &self,
-        state: &PublicationState,
-        key: &(LosslessString, Option<LosslessString>),
-        generation: u64,
-        now: i64,
-    ) -> bool {
-        state
-            .demands
-            .get(key)
-            .is_some_and(|owner| owner.generation == generation)
-            && state.polled.get(key).is_some_and(|last| {
-                last.generation == generation
-                    && now.saturating_sub(last.at) >= self.refresh_interval_ms
-            })
-    }
-
     pub fn needs_publish(&self, location: &location::Ref, generation: u64) -> Result<bool, Error> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| Error::Worker)?
-            .as_millis() as i64;
-        self.needs_publish_at(location, generation, now)
-    }
-
-    pub fn needs_publish_at(
-        &self,
-        location: &location::Ref,
-        generation: u64,
-        now: i64,
-    ) -> Result<bool, Error> {
         let key = publication_key(location);
         let candidate = {
             let state = self.publication.lock().map_err(|_| Error::Worker)?;
@@ -895,7 +945,12 @@ impl Service {
             {
                 return Ok(false);
             }
-            if self.poll_due(&state, &key, generation, now) {
+            if self.check_due()
+                || state
+                    .polled
+                    .get(&key)
+                    .is_none_or(|polled| polled.generation != generation)
+            {
                 return Ok(true);
             }
             if state
@@ -914,10 +969,11 @@ impl Service {
             if stored.generation != generation
                 || stored.observation != state.revision
                 || Instant::now() >= stored.expires
-                || stored
-                    .value
-                    .as_ref()
-                    .is_ok_and(|value| value.accounting_revision.is_none())
+                || stored.accounting.revision.is_some()
+                    && stored
+                        .value
+                        .as_ref()
+                        .is_ok_and(|value| value.accounting_revision.is_none())
             {
                 return Ok(true);
             }
@@ -1147,9 +1203,43 @@ impl Service {
             .collect::<Vec<_>>();
         let providers = active.as_slice();
         self.hydrate_history(now.get()).await;
+        let progress = self
+            .credentials
+            .versions()
+            .is_ok()
+            .then(|| self.schedule_check(location, generation, providers, now.get()))
+            .flatten();
+        let Some(mut progress) = progress else {
+            return self
+                .publish_current(views, location, generation, providers, now, true)
+                .await;
+        };
+        loop {
+            if progress.changed().await.is_err() && !*progress.borrow() {
+                return Ok(false);
+            }
+            let done = *progress.borrow_and_update();
+            let published = self
+                .publish_current(views, location, generation, providers, now, done)
+                .await?;
+            if done {
+                return Ok(published);
+            }
+        }
+    }
+
+    async fn publish_current(
+        &self,
+        views: &crate::usage_view::Service,
+        location: &location::Ref,
+        generation: u64,
+        providers: &[provider::Id],
+        now: NonNegativeInt,
+        settled: bool,
+    ) -> Result<bool, Error> {
         let started = Instant::now();
         let credentials = self.credentials.versions().map_err(|_| Error::Storage);
-        let (flight_key, mut flight, poll) = {
+        let (flight_key, mut flight) = {
             let mut state = self.publication.lock().map_err(|_| Error::Worker)?;
             if state.closed {
                 return Err(Error::Closed);
@@ -1170,46 +1260,8 @@ impl Service {
                 publication: self.publication.clone(),
                 entry: Some(flight_key.clone()),
             };
-            let poll = self.poll_due(&state, &key, generation, now.get())
-                || state.polled.get(&key).is_none_or(|value| {
-                    value.generation != generation
-                        || value.providers.as_slice() != providers
-                        || !self.credentials.versions_current(&value.credentials)
-                });
-            (flight_key, flight, poll)
+            (flight_key, flight)
         };
-        if poll && let Ok(credentials) = &credentials {
-            let snapshots = self.bound_list(providers, false, now.get()).await;
-            if !self.credentials.versions_current(credentials) {
-                return Ok(false);
-            }
-            let auxiliary = snapshots
-                .into_iter()
-                .filter(|(snapshot, _)| snapshot.source == "local_client_rpc".into())
-                .collect();
-            let mut state = self.publication.lock().map_err(|_| Error::Worker)?;
-            if state.closed {
-                return Err(Error::Closed);
-            }
-            if !state.in_flight.contains(&flight_key)
-                || state
-                    .demands
-                    .get(&publication_key(location))
-                    .is_some_and(|owner| owner.generation > generation)
-            {
-                return Ok(false);
-            }
-            state.polled.insert(
-                publication_key(location),
-                Polled {
-                    generation,
-                    at: now.get(),
-                    providers: providers.to_vec(),
-                    credentials: credentials.clone(),
-                    auxiliary,
-                },
-            );
-        }
         let epoch = views.epoch_handle();
         let expected_epoch = *epoch.lock().map_err(|_| Error::Worker)?;
         let accounting = Accounting::capture(self.store.as_ref());
@@ -1387,27 +1439,51 @@ impl Service {
                 .demands
                 .get(&key)
                 .is_some_and(|owner| owner.generation > generation)
-            || state.revision != observation
             || *epoch.lock().map_err(|_| Error::Worker)? != expected_epoch
             || credentials
                 .as_ref()
                 .is_ok_and(|versions| !self.credentials.versions_current(versions))
-            || !accounting.current(self.store.as_ref())
+            || state.values.get(&key).is_some_and(|stored| {
+                stored.generation == generation && stored.observation > observation
+            })
         {
             return Ok(false);
         }
-        state
-            .refresh
-            .remove(&(key.0.clone(), key.1.clone(), generation));
+        let (accounting, value) = if accounting.current(self.store.as_ref()) {
+            (accounting, value)
+        } else {
+            (
+                Accounting {
+                    revision: None,
+                    ..accounting
+                },
+                value.map(|publication| Arc::new(publication.provider_only())),
+            )
+        };
+        if settled {
+            state
+                .refresh
+                .remove(&(key.0.clone(), key.1.clone(), generation));
+        }
         state.in_flight.remove(&flight_key);
         flight.entry = None;
-        let terminal = Instant::now() < expires
-            && value
-                .as_ref()
-                .map_or(true, |value| value.accounting_revision.is_some());
-        let notify = terminal
+        let changed = state.values.get(&key).is_none_or(|stored| {
+            stored.generation != generation
+                || match (&stored.value, &value) {
+                    (Ok(previous), Ok(current)) => {
+                        previous.providers != current.providers
+                            || previous.accounting_revision != current.accounting_revision
+                    }
+                    _ => true,
+                }
+        });
+        let notify = Instant::now() < expires
             && state.demands.get_mut(&key).is_some_and(|owner| {
-                owner.generation == generation && (std::mem::take(&mut owner.pending) || poll)
+                let due = owner.generation == generation && (changed || (settled && owner.pending));
+                if due {
+                    owner.pending = false;
+                }
+                due
             });
         if let Ok(publication) = &value {
             state.last_good.insert(
@@ -1795,13 +1871,18 @@ impl Service {
         mut self,
         configuration: &crate::resources::config::Configuration,
     ) -> Result<Self, Error> {
-        if let Some(JsonValue::Number(seconds)) = configuration
+        self.refresh_interval_ms = match configuration
             .values("provider_usage")
             .filter_map(|value| field(value, "refresh_interval_seconds"))
             .next_back()
         {
-            self.refresh_interval_ms = *seconds as i64 * 1_000;
-        }
+            Some(JsonValue::Number(seconds))
+                if seconds.fract() == 0.0 && (1.0..=86_400.0).contains(seconds) =>
+            {
+                *seconds as i64 * 1_000
+            }
+            _ => DEFAULT_REFRESH_INTERVAL_MS,
+        };
         self.app_server = configuration
             .latest("provider_usage")
             .and_then(|value| field(value, "codex_app_server"))
@@ -2166,25 +2247,11 @@ impl Service {
             .map(|(snapshot, _)| snapshot)
             .collect()
     }
-    async fn bound_list(
-        &self,
-        providers: &[provider::Id],
-        refresh: bool,
-        now: i64,
-    ) -> Vec<(Snapshot, Option<LosslessString>)> {
-        let available = providers
-            .iter()
-            .filter(|id| !retired(id))
-            .cloned()
-            .collect::<BTreeSet<_>>();
+    fn targets(&self, available: &BTreeSet<provider::Id>) -> Vec<Target> {
         let antigravity_id = provider::Id(antigravity::PROVIDER_ID.into());
-        let antigravity = self
-            .antigravity
-            .clone()
-            .filter(|_| available.contains(&antigravity_id));
         let mut targets = Vec::new();
         for provider in available.iter().cloned() {
-            if antigravity.is_some() && provider == antigravity_id {
+            if self.antigravity.is_some() && provider == antigravity_id {
                 continue;
             }
             let saved = match self.credentials.list(&provider.0) {
@@ -2211,67 +2278,119 @@ impl Service {
             }
             targets.push((provider, None));
         }
-        let mut snapshots = Vec::new();
-        for chunk in targets.chunks(4) {
-            let mut workers = crate::exec::JoinSet::new();
-            for (index, (provider, credential)) in chunk.iter().enumerate() {
+        targets
+    }
+
+    async fn poll(
+        &self,
+        targets: &[(Target, bool)],
+        now: i64,
+        live: &(dyn Fn() -> bool + Sync),
+        accepted: &(dyn Fn() + Sync),
+    ) -> Vec<(Snapshot, Option<LosslessString>)> {
+        let mut pending = targets.iter().cloned().enumerate();
+        let mut workers = crate::exec::JoinSet::new();
+        let spawn =
+            |workers: &mut crate::exec::JoinSet<_>,
+             (index, ((provider, credential), refresh)): (usize, (Target, bool))| {
                 let service = self.clone();
-                let provider = provider.clone();
-                let credential = credential.clone();
                 workers.spawn(async move {
-                    (
-                        index,
-                        service
-                            .bound(provider, credential.as_ref(), refresh, now)
-                            .await,
-                    )
+                    let started = std::time::Instant::now();
+                    let loaded = service
+                        .load_bound(provider, credential.as_ref(), refresh, now)
+                        .await;
+                    (index, loaded, started.elapsed())
                 });
-            }
-            let mut results = Vec::new();
-            while let Some(result) = workers.join_next().await {
-                match result {
-                    Ok(result) => results.push(result),
-                    Err(_) => continue,
-                }
-            }
-            for (index, (provider, _)) in chunk.iter().enumerate() {
-                if !results.iter().any(|(existing, _)| *existing == index) {
-                    results.push((
-                        index,
-                        (
-                            unavailable(
-                                provider.clone(),
-                                &label(provider),
-                                now,
-                                "error",
-                                "Provider usage worker failed",
-                            ),
-                            None,
-                        ),
-                    ));
-                }
-            }
-            results.sort_by_key(|(index, _)| *index);
-            snapshots.extend(results.into_iter().map(|(_, snapshot)| snapshot));
+            };
+        for target in pending.by_ref().take(PROVIDER_CHECK_SLOTS) {
+            spawn(&mut workers, target);
         }
-        if let Ok(observations) = self.observations.lock() {
-            snapshots.extend(
-                observations
-                    .iter()
-                    .filter(|((provider, source), _)| {
-                        source.is_none()
-                            && available.contains(provider)
-                            && self
-                                .credentials
-                                .list(&provider.0)
-                                .is_ok_and(|saved| saved.len() > 1)
-                    })
-                    .filter_map(|(_, evidence)| {
-                        current_observation(&evidence.snapshot, now)
-                            .map(|snapshot| (snapshot, None))
-                    }),
+        let mut results = Vec::new();
+        while let Some(result) = workers.join_next().await {
+            if let Some(target) = pending.next() {
+                spawn(&mut workers, target);
+            }
+            let Ok((index, (snapshot, account), elapsed)) = result else {
+                tracing::debug!(
+                    stage = "provider_check",
+                    outcome = "worker_failed",
+                    "quota stage"
+                );
+                continue;
+            };
+            let outcome = snapshot.status.as_str().unwrap_or("unknown").to_owned();
+            if !live() {
+                tracing::debug!(
+                    stage = "provider_check",
+                    outcome,
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    published = false,
+                    stale_drop = true,
+                    "quota stage"
+                );
+                continue;
+            }
+            let accepted_result = self.accept(&snapshot, account.as_ref());
+            tracing::debug!(
+                stage = "provider_check",
+                outcome,
+                elapsed_ms = elapsed.as_millis() as u64,
+                published = accepted_result.is_ok(),
+                stale_drop = false,
+                outstanding = workers.len(),
+                "quota stage"
             );
+            let snapshot = match accepted_result {
+                Ok(()) => {
+                    accepted();
+                    (snapshot, account)
+                }
+                Err(_) => (
+                    unavailable(
+                        snapshot.provider_id.clone(),
+                        &label(&snapshot.provider_id),
+                        now,
+                        "error",
+                        "Provider usage publication failed",
+                    ),
+                    None,
+                ),
+            };
+            results.push((index, snapshot));
         }
+        for (index, ((provider, _), _)) in targets.iter().enumerate() {
+            if live() && !results.iter().any(|(existing, _)| *existing == index) {
+                results.push((
+                    index,
+                    (
+                        unavailable(
+                            provider.clone(),
+                            &label(provider),
+                            now,
+                            "error",
+                            "Provider usage worker failed",
+                        ),
+                        None,
+                    ),
+                ));
+            }
+        }
+        results.sort_by_key(|(index, _)| *index);
+        results.into_iter().map(|(_, snapshot)| snapshot).collect()
+    }
+
+    async fn auxiliary(
+        &self,
+        available: &BTreeSet<provider::Id>,
+        refresh: bool,
+        now: i64,
+    ) -> Vec<(Snapshot, Option<LosslessString>)> {
+        let antigravity_id = provider::Id(antigravity::PROVIDER_ID.into());
+        let antigravity = self
+            .antigravity
+            .clone()
+            .filter(|_| available.contains(&antigravity_id));
+        let mut snapshots = Vec::new();
         if let Some(command) = &self.app_server
             && available.contains(&provider::Id("openai".into()))
         {
@@ -2356,6 +2475,51 @@ impl Service {
             };
             snapshots.push((snapshot, None));
         }
+        snapshots
+    }
+
+    async fn bound_list(
+        &self,
+        providers: &[provider::Id],
+        refresh: bool,
+        now: i64,
+    ) -> Vec<(Snapshot, Option<LosslessString>)> {
+        let available = providers
+            .iter()
+            .filter(|id| !retired(id))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let mut snapshots = self
+            .poll(
+                &self
+                    .targets(&available)
+                    .into_iter()
+                    .map(|target| (target, refresh))
+                    .collect::<Vec<_>>(),
+                now,
+                &|| true,
+                &|| {},
+            )
+            .await;
+        if let Ok(observations) = self.observations.lock() {
+            snapshots.extend(
+                observations
+                    .iter()
+                    .filter(|((provider, source), _)| {
+                        source.is_none()
+                            && available.contains(provider)
+                            && self
+                                .credentials
+                                .list(&provider.0)
+                                .is_ok_and(|saved| saved.len() > 1)
+                    })
+                    .filter_map(|(_, evidence)| {
+                        current_observation(&evidence.snapshot, now)
+                            .map(|snapshot| (snapshot, None))
+                    }),
+            );
+        }
+        snapshots.extend(self.auxiliary(&available, refresh, now).await);
         if let Some(store) = &self.store {
             let store = store.clone();
             let local =
@@ -2382,6 +2546,155 @@ impl Service {
             }
         }
         snapshots
+    }
+
+    fn schedule_check(
+        &self,
+        location: &location::Ref,
+        generation: u64,
+        providers: &[provider::Id],
+        now: i64,
+    ) -> Option<see::sync::Receiver<bool>> {
+        let owner = publication_key(location);
+        let first = self
+            .publication
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .polled
+            .get(&owner)
+            .is_none_or(|polled| polled.generation != generation);
+        let available = providers.iter().cloned().collect::<BTreeSet<_>>();
+        let targets = self.targets(&available);
+        let started = (self.clock)();
+        let interval = self.refresh_interval();
+        let mut checks = self
+            .checks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(running) = checks.running.get(&owner)
+            && !running.task.is_finished()
+        {
+            return Some(running.progress.clone());
+        }
+        let mut due = Vec::new();
+        for target in targets {
+            let slot = checks.slots.entry(target.clone()).or_insert_with(|| Slot {
+                first: started,
+                next: started,
+                owners: BTreeSet::new(),
+            });
+            slot.owners.insert(owner.clone());
+            if slot.next <= started {
+                let scheduled = slot.next != slot.first;
+                tracing::debug!(
+                    stage = "check_start",
+                    scheduled,
+                    start_lag_ms = started.saturating_duration_since(slot.next).as_millis() as u64,
+                    "quota stage"
+                );
+                slot.next = following_deadline(slot.first, started, interval);
+                due.push((target, scheduled));
+            }
+        }
+        if due.is_empty() && !first {
+            return None;
+        }
+        checks.next_token = checks.next_token.wrapping_add(1);
+        let token = checks.next_token;
+        let (sender, progress) = see::sync::channel(false);
+        let service = self.clone();
+        let check_owner = owner.clone();
+        let task = crate::exec::spawn(async move {
+            service
+                .run_check(
+                    CheckRun {
+                        owner: check_owner,
+                        token,
+                        generation,
+                    },
+                    due,
+                    available,
+                    now,
+                    sender,
+                )
+                .await
+        });
+        checks.running.insert(
+            owner,
+            Running {
+                token,
+                task,
+                progress: progress.clone(),
+            },
+        );
+        Some(progress)
+    }
+
+    async fn run_check(
+        self,
+        CheckRun {
+            owner,
+            token,
+            generation,
+        }: CheckRun,
+        due: Vec<(Target, bool)>,
+        available: BTreeSet<provider::Id>,
+        now: i64,
+        progress: see::sync::Sender<bool>,
+    ) {
+        let live = || {
+            self.checks
+                .lock()
+                .is_ok_and(|checks| checks.live(&owner, token))
+        };
+        let accepted = || progress.send_modify(|_| {});
+        self.poll(&due, now, &live, &accepted).await;
+        let auxiliary = self
+            .auxiliary(&available, false, now)
+            .await
+            .into_iter()
+            .filter(|(snapshot, _)| snapshot.source == "local_client_rpc".into())
+            .collect::<Vec<_>>();
+        if !live() {
+            tracing::debug!(stage = "check_publish", stale_drop = true, "quota stage");
+            return;
+        }
+        let changed = {
+            let mut state = self
+                .publication
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if state.closed {
+                return;
+            }
+            let previous = state
+                .polled
+                .insert(
+                    owner,
+                    Polled {
+                        generation,
+                        auxiliary: auxiliary.clone(),
+                    },
+                )
+                .filter(|previous| previous.generation == generation)
+                .map(|previous| previous.auxiliary)
+                .unwrap_or_default();
+            let changed = previous != auxiliary;
+            if changed {
+                state.revision = state.revision.wrapping_add(1);
+            }
+            changed
+        };
+        if changed {
+            self.notify_changes();
+        }
+        tracing::debug!(
+            stage = "check_publish",
+            stale_drop = false,
+            notified = changed,
+            "quota stage"
+        );
+        progress.send_modify(|done| *done = true);
     }
     pub fn observe(
         &self,
@@ -3835,12 +4148,17 @@ mod pure_read_tests {
                 .wait()
                 .unwrap();
 
-            assert!(service.needs_publish(&location, 6).unwrap());
             let during_lag = service
                 .read_prepared(&location, 6)
                 .unwrap()
                 .expect("coherent last_good must stay readable during accounting projection lag");
             assert!(Arc::ptr_eq(&first, &during_lag));
+            assert!(views.publish().unwrap());
+            engine.prepare_presentations().unwrap();
+            assert!(
+                service.needs_publish(&location, 6).unwrap(),
+                "a new accounting revision republishes provider limits"
+            );
 
             client
                 .submit(|tx| {

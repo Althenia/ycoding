@@ -175,8 +175,8 @@ test("quota group headings reuse the mono text role without a rule or a nested s
 
 test("usage headings carry no section ordinal or counter and keep their owned icon children", async () => {
   for (const level of [2, 3] as const) {
-    const html = renderToString(() => UsageHeading({ level, id: "usage-allowances", children: "Provider quotas" }))
-    expect(html).toMatch(new RegExp(`^<h${level}[^>]*id="usage-allowances"[^>]*>Provider quotas</h${level}>$`))
+    const html = renderToString(() => UsageHeading({ level, id: "usage-allowances", children: "Provider limits" }))
+    expect(html).toMatch(new RegExp(`^<h${level}[^>]*id="usage-allowances"[^>]*>Provider limits</h${level}>$`))
     expect(html).not.toContain("§")
     expect(html.includes('class="usage-section-title"')).toBe(level === 2)
   }
@@ -185,7 +185,7 @@ test("usage headings carry no section ordinal or counter and keep their owned ic
   expect(css).not.toMatch(/\.usage-ordinal|\.usage-title/)
   const page = sources[0]!
   expect(page).not.toMatch(/<h2/)
-  expect(page).toContain('<UsageHeading level={2} id="usage-allowances"><Icon name="usage" />Provider quotas</UsageHeading>')
+  expect(page).toContain('<UsageHeading level={2} id="usage-allowances"><Icon name="usage" />Provider limits</UsageHeading>')
   expect(page).toContain('<UsageHeading level={2} id="usage-breakdown-title"><Icon name="sessions" />Breakdown</UsageHeading>')
   expect(page).toContain("<UsageGroupControl")
   expect(sources[2]).toContain('<UsageHeading level={2} id="incidents-title">Model incidents</UsageHeading>')

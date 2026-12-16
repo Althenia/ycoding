@@ -285,8 +285,8 @@ test("Team cards state known, partial, unreported and unsupported inclusive task
   if (!browser) throw new Error("Browser not started")
   const states: readonly (readonly [string, readonly string[]])[] = [
     ["known", ["value=20", "value=$0.25"]],
-    ["partial", ["value=20", "value=$0.25 · so far · incomplete"]],
-    ["unreported", ["value=20", "value=$0.00 · incomplete"]],
+    ["partial", ["value=20", "value=at least $0.25 recorded · so far"]],
+    ["unreported", ["value=20", "value=No price for this request"]],
     ["unsupported", ["unsupported=Update YCoding", "unsupported=Update YCoding"]],
   ]
   for (const [variant, expected] of states) for (const [width, height] of [[390, 844], [1440, 900]] as const) {
@@ -584,7 +584,7 @@ test("managed child bar navigates siblings and parent while BTW retains its comp
     expect(await page.evaluate(`document.querySelector('textarea[aria-label="Message main session"], textarea[aria-label="Message BTW"]') === null`)).toBe(true)
     await page.evaluate(`document.querySelector('.subagent-bar [aria-label="Subagent details"]').click()`)
     expect(await page.evaluate(`document.querySelector('dialog[aria-label="Subagent details"][open]')?.textContent ?? ''`)).toContain("100% hit")
-    expect(await page.evaluate(`document.querySelector('dialog[aria-label="Subagent details"][open]')?.textContent ?? ''`)).toContain("read unreported · write unreported")
+    expect(await page.evaluate(`document.querySelector('dialog[aria-label="Subagent details"][open]')?.textContent ?? ''`)).toContain("no read count · no write count")
     await page.pressEscape()
     await page.evaluate(`document.querySelector('.subagent-bar [aria-label="Next subagent"]').click()`)
     expect(await page.evaluate(`window.teamSelected()`)).toBe("ses_done")

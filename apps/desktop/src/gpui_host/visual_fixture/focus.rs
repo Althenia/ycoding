@@ -206,7 +206,17 @@ fn context(state: &mut State, panel: &mut model::Snapshot, case: Case) -> Read<m
         model::Section::usage(Ok(
             json!({"scope":"subtree","logical":4,"physical":4,"tokens":{"input":41000,"output":16000,"reasoning":9000,"cache":{"read":60000,"write":0}},"cost":1.4,"models":[{"cost":1.4},{}]}),
         )),
-        section("Loaded child task costs", json!({"tasks":[{"Session":"Proof captions","Costs":["Total $0.20","Costs so far"]}],"history":"retained"})),
+        {
+            use crate::ui::DisplayValue::{List, Text};
+            model::Section {
+                label: "Child task costs",
+                data: Ok(List(vec![List(vec![
+                    Text("Proof captions".into()),
+                    Text("$0.20".into()),
+                    Text("Costs so far".into()),
+                ])])),
+            }
+        },
     ]) {
         if case != Case::Loading { metric.update(Ok(Some(value))); }
     }

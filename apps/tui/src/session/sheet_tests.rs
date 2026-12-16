@@ -342,7 +342,7 @@ fn usage_publication_refreshes_open_session_once_and_preserves_missingness() {
         &mut app,
         json!({"scope":"session","logical":0,"costCoverage":{"pricedRequests":0,"unpricedRequests":0}}),
     );
-    assert!(bar(&app).contains("usage unreported"));
+    assert!(bar(&app).contains("no recorded cost"));
     read.published(app.id.as_deref(), Some("ses_sheet"));
     assert!(read.start());
     read.published(app.id.as_deref(), None);
@@ -353,14 +353,14 @@ fn usage_publication_refreshes_open_session_once_and_preserves_missingness() {
         &mut app,
         json!({"scope":"session","logical":2,"costCoverage":{"pricedRequests":0,"unpricedRequests":2}}),
     );
-    assert!(bar(&app).contains("$0.00 · incomplete"));
+    assert!(bar(&app).contains("Not priced"));
     assert!(read.start());
     read.active = false;
     assert!(!read.start());
     let mixed = json!({"scope":"session","logical":2,"cost":438.37,"models":[{"requests":2,"cost":438.37}],"costCoverage":{"pricedRequests":1,"unpricedRequests":1}});
     apply(&mut app, mixed);
     app.accept_accounting(app.diagnostics_revision, None, None, None);
-    assert!(bar(&app).contains("$438.37 · incomplete"));
+    assert!(bar(&app).contains("$438.37 recorded"));
     read.published(app.id.as_deref(), None);
     assert!(read.start());
     let priced = json!({"scope":"session","logical":2,"cost":438.41,"models":[{"requests":2,"cost":438.41}],"costCoverage":{"pricedRequests":2,"unpricedRequests":0}});
@@ -368,7 +368,7 @@ fn usage_publication_refreshes_open_session_once_and_preserves_missingness() {
         apply(&mut app, priced.clone());
         let line = bar(&app);
         assert!(
-            line.contains("$438.41") && !line.contains("incomplete"),
+            line.contains("$438.41") && !line.contains("recorded"),
             "{line}"
         );
     }
@@ -376,7 +376,7 @@ fn usage_publication_refreshes_open_session_once_and_preserves_missingness() {
         &mut app,
         json!({"scope":"session","logical":1,"cost":0.0,"costCoverage":{"pricedRequests":1,"unpricedRequests":0}}),
     );
-    assert!(bar(&app).contains("$0.00") && !bar(&app).contains("incomplete"));
+    assert!(bar(&app).contains("$0.00") && !bar(&app).contains("Not priced"));
 }
 
 #[test]
@@ -419,16 +419,16 @@ fn top_bar_reports_usage_truthfully() {
             .all(|(style, _)| style.background_color == Some(crate::chrome::CHROME)),
         "no filled chip on the bar"
     );
-    assert!(unreported.contains("usage unreported"), "{unreported}");
+    assert!(unreported.contains("no recorded cost"), "{unreported}");
     assert!(!unreported.contains("$0.00"), "{unreported}");
     app.usage = Some(json!({"scope":"session","cost":1.2,"models":[{"cost":1.2},{"cost":null}]}));
-    assert!(bar(&app).contains("$1.20 · incomplete"), "{}", bar(&app));
+    assert!(bar(&app).contains("$1.20 recorded"), "{}", bar(&app));
     app.usage = Some(json!({"scope":"session","cost":null,"models":[{"cost":null}]}));
-    assert!(bar(&app).contains("$0.00 · incomplete"), "{}", bar(&app));
+    assert!(bar(&app).contains("Not priced"), "{}", bar(&app));
     app.usage = Some(json!({"scope":"session","cost":1.2,"models":[{"cost":1.2}]}));
     let priced = bar(&app);
     assert!(
-        priced.contains("$1.20") && !priced.contains("incomplete"),
+        priced.contains("$1.20") && !priced.contains("recorded"),
         "{priced}"
     );
 }
@@ -5489,7 +5489,7 @@ fn reading_room_shell_checks_use_process_outcome() {
         (json!({"exit":0.0}), "exit 0"),
         (json!({"timeout":true,"exit":0}), "timed out"),
         (json!({"memoryLimit":true}), "memory limit"),
-        (json!({}), "unreported"),
+        (json!({}), "no result recorded"),
     ] {
         let mut app = fixture();
         let mut check = tool("t3", "shell", json!({"command":"bun test"}));
@@ -5516,7 +5516,7 @@ fn reading_room_shell_checks_use_process_outcome() {
             let x = 159 + terminal::cell_width(labels[at].split_once(label).unwrap().0);
             let ink = match label {
                 "exit 0" => crate::chrome::SUCCESS,
-                "unreported" => crate::chrome::SUBDUED,
+                "no result recorded" => crate::chrome::SUBDUED,
                 _ => crate::chrome::ERROR,
             };
             assert_eq!(

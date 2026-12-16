@@ -1,6 +1,6 @@
 import type { RemoteUsageDashboard, RemoteUsageForecast, RemoteUsageProvider, RemoteUsageReportInput, RemoteUsageReportValue, RemoteUsageSummaryValue, RemoteUsageTokens } from "@ycoding-ai/remote"
 import type { ModelRefView } from "../projection"
-import { costText, type CostPresentation } from "./usage-accounting"
+import { pricedCostText, type CostPresentation } from "./usage-accounting"
 import type { UsageFiltersPresentation, UsageGroupPresentation } from "./usage-filter-model"
 
 export type UsageProvider = RemoteUsageProvider
@@ -146,9 +146,23 @@ export function reportLabel(row: Pick<UsageReportRow, "key" | "label">, group: U
   return group === "session" && (!row.label.trim() || row.label === row.key) ? `Session ${row.key}` : row.label
 }
 
-export const visibleProviders = (providers: readonly UsageProvider[]) => providers.filter((provider) =>
-  provider.status !== "unsupported" && provider.source !== "local_session" &&
-  (provider.windows.length > 0 || provider.status === "error" || provider.status === "stale"))
+export const visibleProviders = (providers: readonly UsageProvider[]) => providers.filter((provider) => provider.source !== "local_session")
+
+export const zonedTime = (time: number, timeZone?: string) => new Intl.DateTimeFormat("en-US", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone, timeZoneName: "short" }).format(time)
+
+export function providerLimitStatus(provider: UsageProvider, timeZone?: string): { readonly text: string; readonly action?: "sign-in" | "retry" } | undefined {
+  const name = providerHeading(provider).name
+  if (provider.status === "unauthorized") return { text: `Sign in to ${name} to see limits`, action: "sign-in" }
+  const responseOnly = provider.windows.length === 0 && (provider.source === "response_headers" || provider.source === "response_stream")
+  if (provider.status === "unsupported" && !responseOnly) return { text: `${name} does not provide limits for this account type.` }
+  if (provider.status === "error") return { text: provider.message ?? `${name} limits could not be checked.`, action: "retry" }
+  if (provider.status === "stale") return { text: joinSentences(`Last checked successfully at ${zonedTime(provider.updatedAt, timeZone)}.`, provider.message), ...(provider.message === undefined ? {} : { action: "retry" as const }) }
+  if (provider.windows.length > 0) return undefined
+  if (responseOnly) return { text: "Limits appear after the first response that includes quota data." }
+  return { text: provider.message ?? `${name} returned no limit windows for this account.` }
+}
+
+const joinSentences = (...parts: readonly (string | undefined)[]) => parts.filter(Boolean).join(" ")
 
 export function providerFilterOptions(providers: readonly UsageProvider[]) {
   const named = [...visibleProviders(providers), ...providers]
@@ -327,8 +341,9 @@ export function reportCost(value: Pick<UsageReportRow, "cost" | "costCoverage" |
 }
 
 export function reportCostText(value: Pick<UsageReportRow, "cost" | "costCoverage" | "costProvenance" | "usageReportedRequests">) {
-  const cost = value.costCoverage === undefined && value.cost !== undefined ? money(value.cost) : costText(reportCost(value))
-  return (value.costCoverage?.unpricedRequests ?? 0) > 0 ? `${cost || money(0)} · incomplete` : cost
+  const cost = reportCost(value)
+  if (cost !== undefined) return pricedCostText(cost)
+  return value.cost === undefined ? "" : money(value.cost)
 }
 
 

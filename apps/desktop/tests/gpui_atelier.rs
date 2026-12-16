@@ -76,7 +76,16 @@ fn voice_entry_is_available_without_opening_or_starting_voice() {
     );
     let entry = scene.rect("voice-entry");
     assert!(entry[2] >= 24. && entry[3] >= 24., "usable Voice target");
-    assert!(top(entry) < top(scene.rect("composer-dock")));
+    let dock = scene.rect("composer-dock");
+    assert!(
+        top(entry) >= top(dock) && bottom(entry) <= bottom(dock),
+        "the microphone sits in the composer {dock:?}: {entry:?}"
+    );
+    let attach = scene.rect("composer-attach");
+    assert!(
+        (top(attach) - top(entry)).abs() < 0.5 && left(entry) >= right(attach),
+        "the microphone sits beside Attach {attach:?}: {entry:?}"
+    );
     let timeline = scene.rect("atelier-view-Timeline");
     let activity = scene.rect("atelier-bell");
     assert!(
@@ -1396,7 +1405,6 @@ fn the_focus_top_bar_keeps_title_tabs_and_controls_apart_from_1000_to_1440() {
             "atelier-view-Focus",
             "atelier-view-Timeline",
             "atelier-bell",
-            "voice-entry",
         ]
         .iter()
         .map(|name| (*name, scene.rect(name)))
@@ -1680,7 +1688,7 @@ fn timeline_context_keeps_accounting_and_controls_in_place_through_lag() {
         "top-bar-cost",
         "companion-context-values",
         "companion-cache",
-        "Loaded child task costs",
+        "companion-child-costs",
         "companion-policy",
         "companion-usage",
         "refresh-context",
@@ -1758,7 +1766,10 @@ fn every_page_ends_in_the_status_footer_and_the_composer_holds_no_chips() {
     }
     let stale = capture("atelier-processing-board", (1280, 840));
     assert!(!stale.has("companion-context"));
-    assert!(stale.has("footer-cache"));
+    assert!(
+        !stale.has("footer-cache"),
+        "a response without cache counts omits the cache item"
+    );
     let focus = capture("atelier-focus", (1280, 840));
     let footer = focus.rect("status-footer");
     for item in [
@@ -2067,15 +2078,17 @@ fn reading_room_activity_and_checks_share_structured_shell_failures() {
 }
 
 #[test]
-fn animated_reading_panels_stay_out_of_flow() {
+fn animated_reading_panels_dock_sessions_beside_the_conversation() {
     for width in [1000, 1440] {
-        let closed = capture("reading-focus", (width, 600));
         let both = capture("reading-both-motion", (width, 600));
         assert_eq!(both.glow, "off");
+        let sessions = both.rect("workbench-sessions");
+        assert_eq!(left(sessions), 0.);
         for id in ["composer-dock", "focus-manuscript"] {
-            let a = closed.rect(id);
-            let b = both.rect(id);
-            assert_eq!((left(a), right(a)), (left(b), right(b)), "{id}");
+            assert!(
+                left(both.rect(id)) >= right(sessions),
+                "{id} must sit beside the docked Sessions panel"
+            );
         }
         let panel = both.rect("reading-float");
         assert_eq!(top(panel), 56.);
@@ -2195,13 +2208,18 @@ fn reading_room_panels_leave_a_centered_conversation_and_real_evidence() {
         assert_eq!(scene.view.as_deref(), Some("Focus"));
         let middle = scene.rect("composer-dock");
         let track = scene.rect("focus-manuscript");
+        let start = if left_open {
+            right(scene.rect("workbench-sessions")) + 1.
+        } else {
+            0.
+        };
         assert!(
             track[2] > 900. && middle[2] > 900.,
             "{name}: {track:?}, {middle:?}"
         );
         for rect in [track, middle] {
             assert!(
-                (left(rect) + right(rect) - scene.viewport.0).abs() <= 7.,
+                (left(rect) + right(rect) - start - scene.viewport.0).abs() <= 7.,
                 "{name}: {rect:?}"
             );
         }
@@ -2448,5 +2466,117 @@ fn timeline_inspector_never_clips_header_evidence_or_composer_at_1000x600() {
                 "{id} clipped by reading-inspector at {viewport:?}: {rect:?} vs {inspector:?}"
             );
         }
+    }
+}
+
+#[test]
+fn the_redesigned_desk_keeps_its_chrome_and_composer_inside_a_640x480_window() {
+    for scene in [
+        "atelier-default",
+        "atelier-focus-daylight",
+        "atelier-projects",
+    ] {
+        let capture = capture(scene, (640, 480));
+        for id in ["main-header", "composer-dock"] {
+            if id == "composer-dock" && !capture.has(id) {
+                continue;
+            }
+            let rect = capture.rect(id);
+            assert!(
+                left(rect) >= -0.5 && right(rect) <= 640.5,
+                "{id} leaves the 640pt window in {scene}: {rect:?}"
+            );
+            assert!(
+                top(rect) >= -0.5 && top(rect) + rect[3] <= 480.5,
+                "{id} leaves the 480pt window in {scene}: {rect:?}"
+            );
+        }
+        if capture.has("atelier-view-Timeline") {
+            let tabs = capture.rect("atelier-view-Timeline");
+            for id in ["atelier-bell", "top-bar-cost", "atelier-execution"] {
+                if capture.has(id) {
+                    let control = capture.rect(id);
+                    assert!(
+                        right(tabs) <= left(control) + 0.5,
+                        "{id} overlaps the view tabs in {scene}: {control:?} vs {tabs:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_top_bar_reflows_inside_the_reading_track_between_docked_panels_at_640x480() {
+    let items = [
+        "wordmark",
+        "toggle-switcher",
+        "atelier-view-Board",
+        "atelier-view-Focus",
+        "atelier-view-Timeline",
+        "atelier-bell",
+        "top-bar-cost",
+        "atelier-execution",
+        "reading-panels",
+    ];
+    for viewport in ["640x480", "640x480-daylight"] {
+        let output = std::env::temp_dir().join(format!(
+            "ycoding-atelier-docked-top-bar-{}-{viewport}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&output);
+        let run = Command::new(fixture())
+            .args(["--offscreen", "--workbench-journey"])
+            .arg(&output)
+            .arg(viewport)
+            .output()
+            .expect("run the workbench journey");
+        assert!(
+            run.status.success(),
+            "{viewport}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let frames = fs::read_dir(&output)
+            .expect("journey output")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("workbench-") && name.ends_with(".json"))
+            })
+            .collect::<Vec<_>>();
+        assert!(frames.len() >= 4, "{viewport}: {frames:?}");
+        for frame in frames {
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(&frame).expect("frame manifest")).unwrap();
+            let rect = |id: &str| -> Option<Rect> {
+                serde_json::from_value(manifest["geometry"][id].clone()).ok()
+            };
+            let header = rect("main-header").expect("main-header");
+            let mut shown = items
+                .iter()
+                .filter_map(|id| rect(id).map(|found| (*id, found)))
+                .filter(|(_, found)| found[2] > 0.5 && top(*found) < bottom(header))
+                .collect::<Vec<_>>();
+            shown.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+            for (id, found) in &shown {
+                assert!(
+                    left(*found) >= left(header) - 0.5 && right(*found) <= right(header) + 0.5,
+                    "{id} leaves the top bar in {frame:?}: {found:?} vs {header:?}"
+                );
+            }
+            for pair in shown.windows(2) {
+                assert!(
+                    right(pair[0].1) <= left(pair[1].1) + 0.5,
+                    "{} overlaps {} in {frame:?}: {:?} vs {:?}",
+                    pair[0].0,
+                    pair[1].0,
+                    pair[0].1,
+                    pair[1].1
+                );
+            }
+        }
+        fs::remove_dir_all(&output).expect("remove the journey output");
     }
 }

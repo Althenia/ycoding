@@ -106,7 +106,7 @@ test("a phone Details action opens the exact diagnostic dialog by keyboard and r
     await page.pressKey("Enter", "Enter", 13, "\r")
     await wait(page, `!!document.querySelector('dialog.overlay--usage-details[open]')`)
     const body = await page.evaluate(`document.querySelector('dialog.overlay--usage-details .overlay__body').innerText`)
-    for (const exact of ["Rate 12,345.678 tokens/min", "5m 15,000.25 tokens/min · 60m 9,876.5 tokens/min", "Estimated cost rate $1.23456/hour", "40 priced · 0 unpriced"]) expect(body).toContain(exact)
+    for (const exact of ["Rate 12,345.678 tokens/min", "5m 15,000.25 tokens/min · 60m 9,876.5 tokens/min", "Estimated cost rate $1.23456/hour", "40 of 40 requests priced"]) expect(body).toContain(exact)
     await page.pressEscape()
     await wait(page, `!document.querySelector('dialog.overlay--usage-details')`)
     expect(await page.evaluate(`document.activeElement === document.querySelector('.usage-consumption__row button')`)).toBe(true)
@@ -246,7 +246,7 @@ test("breakdown pagination uses named icon actions that keyboard-page and disabl
     const page = await openUsage(width)
     try {
       await page.evaluate(`document.querySelector('.usage-pagination').scrollIntoView({ block: 'center' })`)
-      const buttons = await page.evaluate(`[...document.querySelectorAll('.usage-pagination button')].map((item) => ({ name: item.getAttribute('aria-label'), title: item.title, labelHidden: (() => { const box = item.querySelector('.usage-action-label').getBoundingClientRect(); return box.width <= 1 && box.height <= 1 })(), width: item.getBoundingClientRect().width, height: item.getBoundingClientRect().height, disabled: item.disabled }))`, decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, name: (decodeNullable(decodeString))(record["name"]), title: (decodeString)(record["title"]), labelHidden: (decodeBoolean)(record["labelHidden"]), width: (decodeNumber)(record["width"]), height: (decodeNumber)(record["height"]), disabled: (decodeBoolean)(record["disabled"]) } }))
+      const buttons = await page.evaluate(`[...document.querySelectorAll('.usage-pagination button')].map((item) => ({ name: item.getAttribute('aria-label'), title: item.dataset.tooltip, labelHidden: (() => { const box = item.querySelector('.usage-action-label').getBoundingClientRect(); return box.width <= 1 && box.height <= 1 })(), width: item.getBoundingClientRect().width, height: item.getBoundingClientRect().height, disabled: item.disabled }))`, decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, name: (decodeNullable(decodeString))(record["name"]), title: (decodeString)(record["title"]), labelHidden: (decodeBoolean)(record["labelHidden"]), width: (decodeNumber)(record["width"]), height: (decodeNumber)(record["height"]), disabled: (decodeBoolean)(record["disabled"]) } }))
       expect(buttons.map((item) => item.name)).toEqual(["Previous breakdown page", "Next breakdown page"])
       expect(buttons.map((item) => item.title)).toEqual(["Previous page", "Next page"])
       expect(buttons.every((item) => item.labelHidden && item.width >= 44 && item.width <= 46 && item.height >= 44)).toBe(true)
@@ -344,7 +344,7 @@ test("incident pagination uses named icon actions at every width, pages by keybo
     await page.evaluate(`document.querySelector('[aria-label="Previous incident groups"]').focus()`)
     await page.pressKey("Enter", "Enter", 13, "\r")
     await wait(page, `document.querySelector('.incidents__summary')?.textContent === 'Showing 1–25 of 60 groups'`)
-    expect(await page.evaluate(`window.incidentRequests().filter((item) => item.operation === 'incident.report').map((item) => item.input.offset)`)).toEqual([0, 25])
+    expect(await page.evaluate(`window.incidentRequests().filter((item) => item.operation === 'incident.report').map((item) => item.input.offset)`)).toEqual([0, 25, 0])
     expect(await overflow(page)).toBe(false)
   } finally { await page.close() }
   }

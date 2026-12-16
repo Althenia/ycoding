@@ -103,6 +103,7 @@ const inventoryWaiters: (() => void)[] = []
 Object.assign(window, { remoteReleaseInventory: () => { inventoryHeld = false; inventoryWaiters.splice(0).forEach((release) => release()) } })
 const sessionView = accountParams.get("sessionView")
 if (sessionView !== "keep") window.localStorage.setItem(ATELIER_VIEW_KEY, sessionView === "board" || sessionView === "timeline" ? sessionView : "focus")
+if (accountParams.get("workbench") !== "keep") Object.keys(window.localStorage).filter((key) => key.startsWith("ycoding.workbench")).forEach((key) => window.localStorage.removeItem(key))
 if (accountParams.get("presentation") !== "keep") {
   window.localStorage.setItem(WORKSPACE_PRESENTATION_KEY, accountParams.get("presentation") === "office" ? "office" : "conversation")
   window.localStorage.removeItem(OFFICE_PREFERENCES_KEY)
@@ -2569,7 +2570,7 @@ if (fixtureSelection) {
   if (!fixtureSearch.has("session_id")) fixtureSearch.set("session_id", sessionID)
   if (!fixtureSearch.has("device_id")) fixtureSearch.set("device_id", "dev_studio")
 }
-window.history.replaceState(null, "", `${fixturePath}?${fixtureSearch}`)
+window.history.replaceState(null, "", `${fixturePath}?${fixtureSearch}${window.location.hash}`)
 
 function FixturePage() {
   onMount(() => {

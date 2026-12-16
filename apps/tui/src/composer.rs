@@ -535,7 +535,7 @@ pub(crate) fn economics(app: &App, width: usize) -> Vec<Line> {
             .and_then(|value| crate::rail::step_cache_count(value, flag, key));
         values.push((
             label.to_owned(),
-            tokens.map_or_else(|| "unreported".to_owned(), |n| count(n.round() as u64)),
+            tokens.map_or_else(|| "no counts".to_owned(), |n| count(n.round() as u64)),
         ));
     }
     if let Some(summary) = app.usage_summary()
@@ -2720,7 +2720,7 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        for value in ["Step read", "Step write", "12.5k", "unreported"] {
+        for value in ["Step read", "Step write", "12.5k", "no counts"] {
             assert!(text.contains(value), "missing {value}: {text}");
         }
         assert!(!text.contains("145k") && !text.contains("32k"), "{text}");

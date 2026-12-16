@@ -14,7 +14,7 @@
 | Path | Responsibility |
 | --- | --- |
 | `package.json` | Exports `.`, `./transport`, `./wire`, `./atelier` and `./endpoint`; no scripts and no tsconfig, so consumers typecheck it |
-| `src/remote/atelier.ts` | Display-only composition decoder, tool-result mapping, arithmetic and evidence serialization matching the [Session contract](../../specs/session.md#connected-context); no rendering or dispatch |
+| `src/remote/atelier.ts`, `src/remote/atelier/` | `AtelierSpec`, `AtelierEval` and `AtelierStream` mirror the Rust `ycoding-ui` v2 contract ([`specs/ycoding-ui.md`](../../specs/ycoding-ui.md)) and pass the shared corpus in `test/atelier-v2.test.ts`. Display-only composition decoder, tool-result mapping, arithmetic and evidence serialization matching the [Session contract](../../specs/session.md#connected-context); no rendering or dispatch |
 | `src/remote/index.ts` | Public surface and `remoteOperations`, the closed set of operations the relay proxies |
 | `src/remote/client.ts`, `wire.ts`, `transport.ts`, `endpoint.ts` | Connection creation, request and result codecs, transport adapters, relay endpoint paths |
 | `src/remote/voice.ts`, `voice-channel.ts` | Browser voice stream API and the paired MoQ tracks owned by one established transport |

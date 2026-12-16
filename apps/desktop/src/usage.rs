@@ -1,8 +1,10 @@
 //! Requests and presentation for the native Desktop Usage route.
 
 use ycoding_client::usage::{Coverage, coverage};
+use ycoding_client::wording::{self, NO_RECORDED_COST, NOT_PRICED, PriceCoverage};
 
 use serde_json::{Value, json};
+use ycoding_schema::{DomainEncode as _, usage_reports};
 
 use crate::{
     ui::AtRevision,
@@ -482,6 +484,25 @@ pub enum Freshness {
     Snapshot(u64),
 }
 
+impl Freshness {
+    pub fn label(self, updating: bool) -> String {
+        let state = match self {
+            Self::Snapshot(at) => return wording::updated(&utc_timestamp(at), updating),
+            Self::Unknown => "Update time not recorded",
+            Self::Loading => "Reading the prepared report",
+            Self::Unavailable => "No saved report",
+            Self::Stale => "Showing the last saved report",
+            Self::Partial => "Some sections have notes",
+            Self::Empty => "No requests recorded",
+        };
+        if updating {
+            format!("{state} · Updating")
+        } else {
+            state.into()
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
     pub freshness: Freshness,
@@ -504,6 +525,7 @@ pub struct Ledger {
     pub steps: Option<u64>,
     pub tokens: Option<String>,
     pub cost: Spend,
+    pub coverage: Option<PriceCoverage>,
     pub days: Vec<SpendDay>,
     pub models: Vec<ModelSpend>,
 }
@@ -521,9 +543,10 @@ pub enum Spend {
 impl Spend {
     pub fn label(&self) -> String {
         match self {
-            Self::Unreported => "unreported".into(),
+            Self::Unreported => NO_RECORDED_COST.into(),
             Self::Priced(cost) => usd(*cost, 2),
-            Self::Incomplete(cost) => format!("{} · incomplete", usd(*cost, 2)),
+            Self::Incomplete(cost) if *cost > 0. => wording::recorded(&usd(*cost, 2)),
+            Self::Incomplete(_) => NOT_PRICED.into(),
         }
     }
 
@@ -555,18 +578,19 @@ pub(crate) async fn read_session_spend(
     Ok(session_spend(field(&response, "data")?))
 }
 
-/// A Session's own cost: the reported total, qualified `incomplete` while any request in it is
-/// unpriced; a Session with unpriced requests and no priced amount is `$0.00 · incomplete` and
-/// one with no reported spend is unreported.
 pub(crate) fn session_spend(summary: &Value) -> Spend {
+    if !(summary["scope"].is_null() || summary["scope"] == "session") {
+        return Spend::Unreported;
+    }
+    scope_spend(summary)
+}
+
+pub(crate) fn scope_spend(summary: &Value) -> Spend {
     let amount = |value: &Value| {
         value
             .as_f64()
             .filter(|cost| cost.is_finite() && *cost >= 0.)
     };
-    if !(summary["scope"].is_null() || summary["scope"] == "session") {
-        return Spend::Unreported;
-    }
     let models = summary["models"].as_array().map_or(&[][..], Vec::as_slice);
     if models
         .iter()
@@ -615,6 +639,56 @@ pub(crate) fn session_spend(summary: &Value) -> Spend {
         (None, true) => Spend::Incomplete(0.),
         (None, false) => Spend::Unreported,
     }
+}
+
+pub(crate) fn scope_usage(summary: &Value) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    let usage = coverage(summary);
+    let tokens = &summary["tokens"];
+    let total = token_count(summary);
+    let measured = tokens.is_object()
+        && (total > 0
+            || summary["cacheReadReported"] == true
+            || matches!(usage, Some(Coverage::Partial { .. } | Coverage::Complete)));
+    match usage {
+        Some(Coverage::Unreported) => {
+            rows.extend(usage.and_then(Coverage::note).map(|note| ("Tokens", note)))
+        }
+        _ if measured => {
+            let bound = if matches!(usage, Some(Coverage::Partial { .. })) {
+                "≥"
+            } else {
+                ""
+            };
+            rows.push(("Tokens", format!("{bound}{}", wording::grouped(total))));
+            rows.extend(
+                usage
+                    .and_then(Coverage::note)
+                    .map(|note| ("Token counts", note)),
+            );
+        }
+        _ => {}
+    }
+    rows.push(("Recorded cost", scope_spend(summary).label()));
+    rows.extend(PriceCoverage::read(summary).map(|coverage| ("Prices", coverage.label())));
+    if !measured {
+        return rows;
+    }
+    let cache = &tokens["cache"];
+    match (
+        cache["read"].as_u64(),
+        summary["cacheReadReported"].as_bool(),
+    ) {
+        (Some(read), Some(true)) => rows.push(("Cache read", wording::grouped(read))),
+        (Some(read), _) if read > 0 => {
+            rows.push(("Cache read", format!("≥{}", wording::grouped(read))))
+        }
+        _ => {}
+    }
+    if let Some(write) = cache["write"].as_u64() {
+        rows.push(("Cache write", wording::grouped(write)));
+    }
+    rows
 }
 
 /// One UTC day of the ledger; `spend` is `None` when no request was recorded that day.
@@ -810,6 +884,19 @@ impl Query {
         query["to"] = json!(to);
     }
 
+    fn empty_period(&self, now: u64) -> String {
+        let mut bounds = json!({});
+        self.range(&mut bounds, now);
+        match (bounds["from"].as_u64(), bounds["to"].as_u64()) {
+            (Some(from), Some(to)) => format!(
+                "No requests from {} to {} UTC.",
+                date_key(from),
+                date_key(to.saturating_sub(1))
+            ),
+            _ => "No requests recorded.".into(),
+        }
+    }
+
     fn operation(&self, refresh: bool, now: u64) -> (&'static str, Value) {
         if self.view == View::Incidents {
             let mut query = json!({
@@ -827,10 +914,14 @@ impl Query {
         }
 
         let mut payload = json!({});
-        if refresh {
-            payload["refresh"] = json!(true);
-        }
-        if self.view == View::Overview {
+        if self.view == View::Overview
+            && *self == Query::default()
+            && let usage_reports::Query::Dashboard(input) =
+                usage_reports::default_query(usage_reports::View::Overview, now as i64)
+        {
+            payload = serde_json::from_str(&ycoding_schema::stringify_json(&input.encode()))
+                .unwrap_or_default();
+        } else if self.view == View::Overview {
             let today = now / DAY;
             let (from, to) = (today.saturating_sub(6) * DAY, (today + 1) * DAY);
             payload["daily"] = json!({
@@ -872,6 +963,9 @@ impl Query {
             } else {
                 payload["breakdown"] = query;
             }
+        }
+        if refresh {
+            payload["refresh"] = json!(true);
         }
         ("usage.dashboard", json!({"payload": payload}))
     }
@@ -980,7 +1074,7 @@ pub(crate) async fn read(
                     &lease,
                     operation,
                     machine(),
-                    json!({"payload":{"daily":daily,"refresh":true}}),
+                    json!({"payload":{"daily":daily}}),
                 )
                 .await?;
             let response = field(&response, "data")?;
@@ -1124,17 +1218,12 @@ pub(crate) fn unit_cost_lines(unit: &Value) -> Vec<String> {
             lines.push(format!("{name} {cost}"));
         }
     }
-    let coverage = &unit["total"]["cost"];
-    if let (Some(priced), Some(unpriced)) = (
-        coverage["pricedRequests"].as_u64(),
-        coverage["unpricedRequests"].as_u64(),
-    ) {
-        let provenance = if coverage["provenance"] == "current_catalog" {
-            " · current-catalog estimate"
-        } else {
-            ""
-        };
-        lines.push(format!("{priced} priced · {unpriced} unpriced{provenance}"));
+    let cost = &unit["total"]["cost"];
+    if let Some(coverage) = PriceCoverage::read(&json!({"costCoverage": cost})) {
+        lines.push(coverage.label());
+    }
+    if cost["provenance"] == "current_catalog" {
+        lines.push("Estimated cost from the current price catalog".into());
     }
     match text(unit, "attribution") {
         Some("partial") => lines.push("Partial attribution".into()),
@@ -1142,7 +1231,7 @@ pub(crate) fn unit_cost_lines(unit: &Value) -> Vec<String> {
         _ => {}
     }
     if unit["history"] == "partial" {
-        lines.push("Incomplete retained history".into());
+        lines.push("Totals cover retained history only".into());
     }
     if unit["status"] == "so-far" {
         lines.push("Costs so far".into());
@@ -1160,6 +1249,9 @@ fn unit_cost(cost: &Value, total: bool) -> Option<String> {
 
 fn accounting_label(spend: Spend) -> Option<String> {
     let value = spend.amount()?;
+    if spend == Spend::Incomplete(0.) {
+        return Some(NOT_PRICED.into());
+    }
     let decimals = if value > 0. && value < 0.01 { 4 } else { 2 };
     let mut label = usd(value, decimals);
     while decimals == 4
@@ -1171,7 +1263,7 @@ fn accounting_label(spend: Spend) -> Option<String> {
         label.pop();
     }
     if matches!(spend, Spend::Incomplete(_)) {
-        label.push_str(" · incomplete");
+        label.push_str(" recorded");
     }
     Some(label)
 }
@@ -1368,7 +1460,14 @@ fn token_count(value: &Value) -> u64 {
         &tokens["cache"]["write"],
     ]
     .into_iter()
-    .filter_map(Value::as_u64)
+    .filter_map(|count| {
+        count.as_u64().or_else(|| {
+            count
+                .as_f64()
+                .filter(|count| *count >= 0. && count.fract() == 0.)
+                .map(|count| count as u64)
+        })
+    })
     .fold(0, u64::saturating_add)
 }
 
@@ -1696,7 +1795,7 @@ fn forecast_summary(estimate: &Value, now: u64, as_of: u64) -> Option<String> {
             } else if normalized.contains("stale") {
                 "Forecast stale".into()
             } else {
-                "Forecast unavailable".into()
+                "Not enough data for a forecast".into()
             }
         }
         "estimated" => {
@@ -1746,7 +1845,7 @@ fn recorded_rate_row(rate: &Value) -> Option<Row> {
             .as_u64()
             .is_some_and(|n| n > 0)
         {
-            " · partial"
+            " · priced requests only"
         } else {
             ""
         };
@@ -1768,12 +1867,8 @@ fn recorded_rate_row(rate: &Value) -> Option<Row> {
     if let Some(value) = rate["estimatedUSDPerHour"].as_f64() {
         cost.push(format!("Estimated cost ${value}/hour"));
     }
-    let coverage = &rate["coverage"];
-    if let (Some(priced), Some(unpriced)) = (
-        coverage["pricedRequests"].as_u64(),
-        coverage["unpricedRequests"].as_u64(),
-    ) {
-        cost.push(format!("{priced} priced / {unpriced} unpriced"));
+    if let Some(coverage) = PriceCoverage::read(&json!({"costCoverage": rate["coverage"]})) {
+        cost.push(coverage.label());
     }
     if !cost.is_empty() {
         detail.push(cost.join(" · "));
@@ -1823,7 +1918,7 @@ fn quota_window(window: &Value, now: u64) -> Option<QuotaWindow> {
                 details.push(format!("Remaining {}", usd(remaining, 2)));
             }
             if details.is_empty() {
-                details.push("Unreported".into());
+                details.push("Amount not provided".into());
             }
         } else {
             let detail = match (percent, used, limit, unit) {
@@ -1834,7 +1929,7 @@ fn quota_window(window: &Value, now: u64) -> Option<QuotaWindow> {
                 (_, used, limit, unit) => {
                     let label = |value: Option<f64>| {
                         value.map_or_else(
-                            || "Unreported".into(),
+                            || "not provided".into(),
                             |value| grouped_decimal(value.round(), 0),
                         )
                     };
@@ -1945,14 +2040,14 @@ fn matched_quota_windows(
         if let Some(label) = matched.and_then(|estimate| forecast_summary(estimate, now, as_of)) {
             window.details.push(label);
         } else if text(raw, "id").is_some() {
-            let reason = if forecast["quotas"].is_array() {
-                "No matching quota observation"
-            } else {
-                "Not loaded"
-            };
-            window
-                .details
-                .push(format!("Forecast unavailable · {reason}"));
+            window.details.push(
+                if forecast["quotas"].is_array() {
+                    "No forecast: no matching limit observation"
+                } else {
+                    "No forecast: forecasts were not loaded"
+                }
+                .into(),
+            );
         }
         if let Some(pace) = matched.map(|estimate| &estimate["pace"]) {
             match text(pace, "verdict") {
@@ -1975,12 +2070,9 @@ fn matched_quota_windows(
 
 fn quota_snapshots(quota: &Value) -> Vec<&Value> {
     let mut retained = std::collections::BTreeMap::new();
-    for snapshot in entries(&quota["providers"]).filter(|snapshot| {
-        snapshot["source"] != "local_session" && snapshot["status"] != "unsupported"
-            || snapshot["source"] == "response_stream"
-                && snapshot["stability"] == "observed"
-                && text(snapshot, "message").is_some_and(|message| !message.trim().is_empty())
-    }) {
+    for snapshot in
+        entries(&quota["providers"]).filter(|snapshot| snapshot["source"] != "local_session")
+    {
         let Some(provider) = text(snapshot, "providerID") else {
             continue;
         };
@@ -2149,27 +2241,11 @@ fn quota_rows(quota: &Value, now: u64) -> Vec<Row> {
         .into_iter()
         .zip(labels)
         .map(|(provider, (label, account))| {
+            let status = wording::provider_limit_status(provider, now, utc_timestamp);
             let mut provider_row = row(
                 label,
-                record(
-                    provider,
-                    &[
-                        ("source", "Source"),
-                        ("stability", "Stability"),
-                        ("message", "Status detail"),
-                    ],
-                ),
+                status.map(|status| status.message).into_iter().collect(),
             );
-            if provider["status"] == "stale" {
-                let time = provider["updatedAt"]
-                    .as_u64()
-                    .filter(|at| *at > 0 && *at <= now)
-                    .map(utc_timestamp);
-                provider_row.lines.push(time.map_or_else(
-                    || "Last success unknown".into(),
-                    |at| format!("Last success {at}"),
-                ));
-            }
             provider_row.quota = Some(QuotaProvider {
                 account,
                 status: text(provider, "status").map(str::to_owned),
@@ -2249,6 +2325,7 @@ fn ledger(value: &Value, now: u64) -> Ledger {
         steps: total["logical"].as_u64(),
         tokens,
         cost: spend(total),
+        coverage: PriceCoverage::read(total),
         days,
         models,
     }
@@ -2311,7 +2388,8 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
         Some("preparing") => {
             report.preparing = true;
             report.freshness = Freshness::Loading;
-            report.status = Some("Preparing usage…".into());
+            report.status =
+                Some("Preparing this report. It appears when the runtime publishes it.".into());
             return report;
         }
         _ => {
@@ -2384,7 +2462,8 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
     };
     if missing {
         report.preparing = true;
-        report.status = Some("Preparing requested reports…".into());
+        report.status =
+            Some("Preparing these sections. They appear when the runtime publishes them.".into());
     }
     match query.view {
         View::Overview => {
@@ -2436,7 +2515,7 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
                 _ => "",
             };
             let availability = if local.is_none() {
-                Some("Recorded consumption unavailable".into())
+                Some("Recorded consumption was not included in this report.".into())
             } else if rates.is_empty() {
                 Some("No recorded consumption".into())
             } else {
@@ -2450,11 +2529,11 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
             report.status = match text(quota, "status") {
                 Some("preparing") => {
                     report.preparing = true;
-                    Some("Provider quotas are preparing…".into())
+                    Some("Checking provider limits".into())
                 }
                 Some("ready") if has_provider_quotas => None,
-                Some("ready") => Some("No provider quotas reported.".into()),
-                _ => Some("Provider quotas could not be loaded. Refresh to retry.".into()),
+                Some("ready") => Some("No provider accounts are configured.".into()),
+                _ => Some("Provider limits could not be loaded. Use Refresh to try again.".into()),
             };
         }
         View::Stats => {
@@ -2523,7 +2602,7 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
                     if value["monthly"].is_object() {
                         "No usage yet"
                     } else {
-                        "Not reported"
+                        "Monthly models were not included in this report"
                     }
                     .into()
                 });
@@ -2551,7 +2630,7 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
                 if breakdown["rowCount"] == 0
                     && breakdown["rows"].as_array().is_some_and(Vec::is_empty)
                 {
-                    report.status = Some("No usage recorded in this range.".into());
+                    report.status = Some(query.empty_period(now));
                 }
                 let group = query.group_key();
                 let request_accounting = matches!(group, Some("prompt" | "task"));
@@ -2697,7 +2776,7 @@ mod tests {
             assert_eq!(row.label, expected["identity"].as_str().unwrap());
             assert_eq!(row.lines[0], expected["tokens"].as_str().unwrap());
             let suffix = if expected["partial"] == true {
-                " · partial"
+                " · priced requests only"
             } else {
                 ""
             };
@@ -2736,7 +2815,7 @@ mod tests {
             (
                 json!({"localScope":"backend"}),
                 "Recorded consumption · Backend",
-                "Recorded consumption unavailable",
+                "Recorded consumption was not included in this report.",
             ),
             (
                 json!({"localScope":"location","localRates":[]}),
@@ -2774,7 +2853,7 @@ mod tests {
         let unrequested = matched_quota_windows(healthy, snapshots, &Value::Null, now);
         assert_eq!(
             unrequested[0].details,
-            ["5%", "Forecast unavailable · Not loaded"]
+            ["5%", "No forecast: forecasts were not loaded"]
         );
         forecast["quotas"].as_array_mut().unwrap().push(json!({
             "providerID":"anthropic","profile":"Healthy","windowID":"seven-day","unit":"percent",
@@ -2783,7 +2862,7 @@ mod tests {
         let reported_healthy = matched_quota_windows(healthy, snapshots, &forecast, now);
         assert_eq!(
             reported_healthy[0].details,
-            ["5%", "Forecast unavailable · No matching quota observation"]
+            ["5%", "No forecast: no matching limit observation"]
         );
     }
 
@@ -2856,11 +2935,15 @@ mod tests {
             {
                 let currency = expected["currency"].as_str().unwrap();
                 let suffix = if expected["partial"] == true {
-                    " · incomplete"
+                    " recorded"
                 } else {
                     ""
                 };
-                let label = format!("Cost {currency}{suffix}");
+                let label = if currency == "$0.00" && expected["partial"] == true {
+                    "Cost Not priced".to_owned()
+                } else {
+                    format!("Cost {currency}{suffix}")
+                };
                 assert_eq!(
                     row.lines
                         .iter()
@@ -2922,7 +3005,7 @@ mod tests {
                 report.rows[2]
                     .lines
                     .iter()
-                    .any(|line| line == "Cost $0.02 · incomplete")
+                    .any(|line| line == "Cost $0.02 recorded")
             );
             assert_eq!(
                 report.rows[0].label,
@@ -3013,11 +3096,11 @@ mod tests {
         assert!(report.status.is_none());
 
         for (status, expected) in [
-            ("ready", "No provider quotas reported."),
-            ("preparing", "Provider quotas are preparing…"),
+            ("ready", "No provider accounts are configured."),
+            ("preparing", "Checking provider limits"),
             (
                 "error",
-                "Provider quotas could not be loaded. Refresh to retry.",
+                "Provider limits could not be loaded. Use Refresh to try again.",
             ),
         ] {
             let report = present(
@@ -3111,7 +3194,7 @@ mod tests {
             windows[5]
                 .details
                 .iter()
-                .any(|line| line.contains("Unreported"))
+                .any(|line| line.contains("not provided"))
         );
         assert_eq!(windows[6].details, ["Unlimited"]);
     }
@@ -3130,12 +3213,8 @@ mod tests {
             100000,
         );
         assert_eq!(report.freshness, Freshness::Stale);
-        assert!(
-            report.rows[0]
-                .lines
-                .iter()
-                .any(|line| line == "Last success 1970-01-01 00:00:05 UTC")
-        );
+        assert!(report.rows[0].lines.iter().any(|line| line
+            == "Last checked successfully at 1970-01-01 00:00:05 UTC. The latest check failed."));
     }
 
     #[test]
@@ -3172,7 +3251,7 @@ mod tests {
             let report = present(&query, &data, now);
             assert_eq!(
                 report.status.as_deref(),
-                Some("Preparing requested reports…"),
+                Some("Preparing these sections. They appear when the runtime publishes them."),
                 "{view:?}"
             );
             assert!(report.activity.is_empty());
@@ -3288,7 +3367,7 @@ mod tests {
         );
         assert_eq!(
             session_spend(&summary(None, vec![model("b", None)], 1)).label(),
-            "$0.00 · incomplete",
+            "Not priced",
             "no priced request is a qualified zero, never a bare $0.00"
         );
         assert_eq!(
@@ -3320,7 +3399,7 @@ mod tests {
         );
         let mut unpriced_only = summary(None, Vec::new(), 2);
         unpriced_only["costCoverage"] = json!({"pricedRequests": 0, "unpricedRequests": 2});
-        assert_eq!(session_spend(&unpriced_only).label(), "$0.00 · incomplete");
+        assert_eq!(session_spend(&unpriced_only).label(), "Not priced");
         let mut unpriced_zero_subtotal = summary(Some(0.0), Vec::new(), 2);
         unpriced_zero_subtotal["costCoverage"] =
             json!({"pricedRequests": 0, "unpricedRequests": 2});
@@ -3381,7 +3460,7 @@ mod tests {
         let ledger = report.ledger.as_ref().expect("Overview reports a ledger");
         assert_eq!(ledger.steps, Some(6));
         assert_eq!(ledger.tokens.as_deref(), Some("≥1.4M input · ≥98K output"));
-        assert_eq!(ledger.cost.label(), "$1.58 · incomplete");
+        assert_eq!(ledger.cost.label(), "$1.58 recorded");
         assert_eq!(ledger.days.len(), 7);
         assert_eq!(ledger.days[0].date, day(6));
         assert_eq!(ledger.days[6].date, day(0));
@@ -3394,7 +3473,7 @@ mod tests {
         assert_eq!(ledger.days[4].spend, Some(Spend::Incomplete(1.16)));
         assert_eq!(
             ledger.days[6].spend.as_ref().map(Spend::label).as_deref(),
-            Some("$0.00 · incomplete")
+            Some("Not priced")
         );
         assert_eq!(ledger.models.len(), 2);
         assert_eq!(ledger.models[0].name, "openai/gpt-5.4-codex");
@@ -3403,7 +3482,7 @@ mod tests {
         assert_eq!(ledger.models[0].output.as_deref(), Some("54K"));
         assert_eq!(ledger.models[0].cost.label(), "$2.84");
         assert_eq!(ledger.models[1].input, None);
-        assert_eq!(ledger.models[1].cost.label(), "$0.00 · incomplete");
+        assert_eq!(ledger.models[1].cost.label(), "Not priced");
         assert_eq!(report.rows[0].label, "Live generation");
         assert!(report.rows.iter().all(|row| row.label != "Total"));
 
@@ -3414,7 +3493,7 @@ mod tests {
         );
         let ledger = bare.ledger.expect("a ready dashboard always has a ledger");
         assert_eq!((ledger.steps, ledger.tokens), (None, None));
-        assert_eq!(ledger.cost.label(), "unreported");
+        assert_eq!(ledger.cost.label(), "No recorded cost");
         assert!(ledger.days.is_empty() && ledger.models.is_empty());
     }
 
@@ -3481,10 +3560,10 @@ mod tests {
             0,
         );
         let lines = |index: usize| report.rows[index].lines.join(" · ");
-        assert!(lines(1).contains("Token usage unreported"));
+        assert!(lines(1).contains("Responses in this scope did not include token counts"));
         assert!(!lines(1).contains("Input 0"));
         assert!(lines(1).contains("Cost $1.0000"));
-        assert!(lines(2).contains("1/2 requests reported"));
+        assert!(lines(2).contains("Token counts from 1 of 2 responses; totals are lower bounds"));
         assert!(lines(2).contains("Total tokens ≥12"));
         assert!(lines(2).contains("Input ≥12"));
         assert!(lines(3).contains("Total tokens 0"));
@@ -3545,7 +3624,7 @@ mod tests {
         for line in [
             "Cache read ≥5",
             "Total tokens ≥20",
-            "Cost $0.50 · incomplete",
+            "Cost $0.50 recorded",
             "Measured median tok/s 12",
             "Measured p90 tok/s 20",
         ] {
@@ -3627,7 +3706,7 @@ mod tests {
                 detail
                     .lines
                     .iter()
-                    .any(|line| line == "Cost $10.00 · incomplete")
+                    .any(|line| line == "Cost $10.00 recorded")
             );
             assert_eq!(
                 detail
@@ -3695,7 +3774,7 @@ mod tests {
                 detail
                     .lines
                     .iter()
-                    .any(|line| line == "Cost $10.00 · incomplete")
+                    .any(|line| line == "Cost $10.00 recorded")
             );
             assert!(detail.lines.iter().any(|line| line == "Total tokens ≥137"));
             assert!(
@@ -3728,11 +3807,11 @@ mod tests {
             for (total, label) in [
                 (
                     json!({"cost":0.5,"costCoverage":{"pricedRequests":2,"unpricedRequests":1}}),
-                    "Cost $0.50 · incomplete",
+                    "Cost $0.50 recorded",
                 ),
                 (
                     json!({"costCoverage":{"pricedRequests":0,"unpricedRequests":1}}),
-                    "Cost $0.00 · incomplete",
+                    "Cost Not priced",
                 ),
             ] {
                 let data = json!({"status":"ready","breakdown":{"total":total,"rows":[]}});
@@ -3754,7 +3833,7 @@ mod tests {
         .unwrap();
         let lines = unit_cost_lines(&unit);
         assert!(
-            lines.iter().any(|line| line == "Total $0.02 · incomplete"),
+            lines.iter().any(|line| line == "Total $0.02 recorded"),
             "{lines:?}"
         );
         assert!(!lines.iter().any(|line| line.starts_with("Children $")));
@@ -3762,7 +3841,7 @@ mod tests {
         assert!(
             unit_cost_lines(&unit)
                 .iter()
-                .any(|line| line == "Total $0.00 · incomplete")
+                .any(|line| line == "Total Not priced")
         );
     }
 
@@ -3775,11 +3854,11 @@ mod tests {
         for (total, label) in [
             (
                 json!({"cost":0.5,"costCoverage":{"pricedRequests":2,"unpricedRequests":1}}),
-                "Total cost $0.50 · incomplete",
+                "Total cost $0.50 recorded",
             ),
             (
                 json!({"costCoverage":{"pricedRequests":0,"unpricedRequests":1}}),
-                "Total cost $0.00 · incomplete",
+                "Total cost Not priced",
             ),
         ] {
             let data = json!({"status":"ready","daily":{"total":total,"rows":[]},"monthly":{"rows":[]},"breakdown":{"rowCount":1}});
@@ -4094,5 +4173,245 @@ mod tests {
         assert!(!invalidated(Some(
             &json!({"kind": "INDEX_NOTICE_MCP_INVALIDATED"})
         )));
+    }
+
+    #[test]
+    fn the_default_overview_request_is_the_canonical_prepared_query() {
+        let now = 1_800_000_123_456;
+        let usage_reports::Query::Dashboard(input) =
+            usage_reports::default_query(usage_reports::View::Overview, now as i64)
+        else {
+            panic!("Overview is a dashboard query")
+        };
+        let canonical: Value =
+            serde_json::from_str(&ycoding_schema::stringify_json(&input.encode())).unwrap();
+        let (operation, request) = Query::default().operation(false, now);
+        assert_eq!(operation, "usage.dashboard");
+        assert_eq!(request["payload"], canonical);
+        let (_, refreshed) = Query::default().operation(true, now);
+        assert_eq!(refreshed["payload"]["refresh"], true);
+        assert_eq!(refreshed["payload"]["daily"], canonical["daily"]);
+    }
+
+    #[test]
+    fn wording_family_scope_reads_recorded_cost_with_one_price_coverage_line() {
+        let family = json!({
+            "scope":"family","logical":4022,"usageReportedRequests":4022,
+            "tokens":{"input":1_000_000,"output":20_000,"reasoning":0,"cache":{"read":300_000,"write":0}},
+            "cacheReadReported":true,"cost":167.6525095,
+            "costCoverage":{"pricedRequests":927,"unpricedRequests":3095}
+        });
+        assert_eq!(scope_spend(&family).label(), "$167.65 recorded");
+        assert_eq!(
+            PriceCoverage::read(&family)
+                .map(PriceCoverage::label)
+                .as_deref(),
+            Some("927 of 4,022 requests priced")
+        );
+        let rows = scope_usage(&family);
+        let value = |label: &str| {
+            rows.iter()
+                .find(|(name, _)| *name == label)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(value("Recorded cost"), Some("$167.65 recorded"));
+        assert_eq!(value("Prices"), Some("927 of 4,022 requests priced"));
+        assert_eq!(value("Tokens"), Some("1,320,000"));
+        assert_eq!(value("Cache read"), Some("300,000"));
+        assert_eq!(
+            rows.iter().filter(|(name, _)| *name == "Prices").count(),
+            1,
+            "coverage appears once per scope"
+        );
+        assert!(
+            rows.iter()
+                .all(|(name, value)| !name.contains("Coverage") && !value.contains('{')),
+            "{rows:?}"
+        );
+        let session = json!({"scope":"session","logical":2,"usageReportedRequests":2,
+            "tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}},
+            "cost":2.5,"costCoverage":{"pricedRequests":2,"unpricedRequests":0}});
+        let rows = scope_usage(&session);
+        assert!(rows.contains(&("Recorded cost", "$2.50".into())));
+        assert!(rows.iter().all(|(name, _)| *name != "Prices"));
+    }
+
+    #[test]
+    fn wording_cost_states_follow_the_state_table() {
+        assert_eq!(Spend::Priced(167.6525095).label(), "$167.65");
+        assert_eq!(Spend::Incomplete(167.6525095).label(), "$167.65 recorded");
+        assert_eq!(Spend::Priced(0.).label(), "$0.00", "pricing confirmed zero");
+        assert_eq!(Spend::Incomplete(0.).label(), "Not priced");
+        assert_eq!(Spend::Unreported.label(), "No recorded cost");
+        assert_eq!(
+            PriceCoverage {
+                priced: 0,
+                total: 12
+            }
+            .label(),
+            "No prices for these 12 requests."
+        );
+        let unpriced =
+            json!({"logical":12,"costCoverage":{"pricedRequests":0,"unpricedRequests":12}});
+        assert_eq!(
+            PriceCoverage::read(&unpriced)
+                .map(PriceCoverage::label)
+                .as_deref(),
+            Some("No prices for these 12 requests.")
+        );
+        assert!(
+            !scope_usage(&unpriced)
+                .iter()
+                .any(|(_, value)| value.contains("$0.00"))
+        );
+        assert_eq!(
+            PriceCoverage::read(&json!({"costCoverage":{"pricedRequests":3,"unpricedRequests":0}})),
+            None
+        );
+        for spend in [
+            Spend::Unreported,
+            Spend::Incomplete(1.),
+            Spend::Incomplete(0.),
+        ] {
+            let label = spend.label().to_lowercase();
+            assert!(
+                !label.contains("unreported") && !label.contains("incomplete"),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn wording_freshness_names_the_update_time_and_zone() {
+        let at = 1_800_000_000_000;
+        assert_eq!(
+            Freshness::Snapshot(at).label(false),
+            format!("Updated {}", utc_timestamp(at))
+        );
+        assert!(utc_timestamp(at).ends_with(" UTC"));
+        assert_eq!(
+            Freshness::Snapshot(at).label(true),
+            format!("Updated {} · Updating", utc_timestamp(at))
+        );
+        for freshness in [
+            Freshness::Unknown,
+            Freshness::Loading,
+            Freshness::Unavailable,
+            Freshness::Stale,
+            Freshness::Partial,
+            Freshness::Empty,
+        ] {
+            let label = freshness.label(false);
+            for banned in ["Loading…", "Unavailable", "Partial data", "Not reported"] {
+                assert!(!label.contains(banned), "{freshness:?}: {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn wording_an_empty_completed_period_names_its_dates() {
+        let now = 1_800_000_000_000;
+        let today = now / DAY;
+        let query = Query {
+            view: View::Daily,
+            days: Some(7),
+            ..Query::default()
+        };
+        let report = present(
+            &query,
+            &json!({"status":"ready","breakdown":{"rows":[],"rowCount":0,"total":{"logical":0}}}),
+            now,
+        );
+        assert_eq!(
+            report.status,
+            Some(format!(
+                "No requests from {} to {} UTC.",
+                date_key((today - 6) * DAY),
+                date_key(today * DAY)
+            ))
+        );
+    }
+
+    #[test]
+    fn wording_provider_limits_follow_the_state_table_for_every_account() {
+        let now = 1_800_000_000_000;
+        let provider = |id: &str, label: &str, status: &str, source: &str, windows: Value| {
+            json!({"providerID":id,"label":label,"status":status,"source":source,
+                "stability":"stable","updatedAt":now - 60_000,"windows":windows})
+        };
+        let window = json!([{"id":"5h","label":"5 hours","unit":"percent","used":40.0}]);
+        let providers = json!([
+            provider(
+                "openai",
+                "OpenAI",
+                "unauthorized",
+                "provider_api",
+                json!([])
+            ),
+            provider("zai", "Z.ai", "unsupported", "provider_api", json!([])),
+            provider(
+                "anthropic",
+                "Anthropic",
+                "available",
+                "response_headers",
+                json!([])
+            ),
+            provider("google", "Google", "stale", "provider_api", window),
+        ]);
+        let report = present(
+            &Query {
+                view: View::Usage,
+                ..Query::default()
+            },
+            &json!({"status":"ready","quota":{"status":"ready","providers":providers,
+                "forecast":{"localRates":[]}}}),
+            now,
+        );
+        let message = |label: &str| {
+            report
+                .rows
+                .iter()
+                .find(|row| row.label == label && row.quota.is_some())
+                .and_then(|row| row.lines.first().cloned())
+        };
+        assert_eq!(
+            message("OpenAI").as_deref(),
+            Some("Sign in to OpenAI to see limits")
+        );
+        assert_eq!(
+            message("Z.ai").as_deref(),
+            Some("Z.ai does not provide limits for this account type.")
+        );
+        assert_eq!(
+            message("Anthropic").as_deref(),
+            Some("Limits appear after the first response that includes quota data.")
+        );
+        assert_eq!(
+            message("Google"),
+            Some(format!(
+                "Last checked successfully at {}. The latest check failed.",
+                utc_timestamp(now - 60_000)
+            ))
+        );
+        let google = report
+            .rows
+            .iter()
+            .find(|row| row.label == "Google")
+            .unwrap();
+        assert_eq!(google.quota.as_ref().unwrap().windows.len(), 1);
+    }
+
+    #[test]
+    fn wording_token_coverage_explains_its_lower_bound() {
+        let unreported = json!({"logical":3,"usageReportedRequests":0});
+        let partial = json!({"logical":3,"usageReportedRequests":1});
+        assert_eq!(
+            coverage(&unreported).and_then(Coverage::note).as_deref(),
+            Some("Responses in this scope did not include token counts")
+        );
+        assert_eq!(
+            coverage(&partial).and_then(Coverage::note).as_deref(),
+            Some("Token counts from 1 of 3 responses; totals are lower bounds")
+        );
     }
 }

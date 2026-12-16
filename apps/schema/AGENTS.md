@@ -16,7 +16,7 @@ It does not own wire messages or operation descriptors (`protocol/ycoding/v5`, b
 | --- | --- |
 | `src/lossless_string.rs`, `src/domain_json.rs` | UTF-16-exact strings and the JSON parser and serializer |
 | `src/domain.rs` | `DomainDecode` and `DomainEncode`, `JsonPath`, path-aware decode errors, constrained scalar helpers |
-| `src/atelier.rs` | Bounded, display-only `ycoding-ui` composition from assistant Markdown; never tool evidence or executable actions |
+| `src/atelier.rs`, `src/atelier/` | Bounded, display-only `ycoding-ui` composition from assistant Markdown: v1 `composition`, v2 records (`spec`), evaluation (`eval`) and the incremental compiler (`stream`) specified in [`specs/ycoding-ui.md`](../../specs/ycoding-ui.md); never tool evidence or executable actions |
 | `src/schema.rs`, `src/money.rs` | Numeric, path and money brands |
 | `src/identifier.rs`, `src/*_id.rs` | The shared ID generator and the branded Session, message, Project, Workspace and integration IDs |
 | `src/event.rs` | Event envelope, definitions, `latest` and `durable_map` helpers |
@@ -27,7 +27,7 @@ It does not own wire messages or operation descriptors (`protocol/ycoding/v5`, b
 | `src/voice.rs` | Ephemeral conversational voice types shared by native clients and the runtime; no durable events |
 | `src/permission.rs`, `src/guardrail.rs`, `src/question.rs`, `src/form.rs` | Decision request and reply shapes |
 | `tests/*.rs` | Typed round trips and contract checks; one Cargo target per file |
-| `tests/fixtures/`, `tests/generate-*.ts` | Parity vectors and their Bun generators |
+| `tests/fixtures/`, `tests/generate-*.ts` | Parity vectors and their Bun generators; `tests/fixtures/ui-v2/` is the hand-written `ycoding-ui` golden corpus (`<case>.md` input, `<case>.json` expected) shared with `apps/shared/test/atelier-v2.test.ts` |
 | `examples/` | `public_durable_versions` prints the public durable version map; `event_fixture_contract` validates event JSON from stdin |
 
 [`README.md`](./README.md) specifies the codec and the porting conventions in detail.

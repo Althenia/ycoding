@@ -584,10 +584,8 @@ impl Desktop {
         };
         let language = if options.structured {
             if serde_json::from_str::<serde_json::Value>(&source).is_err() {
-                controls = controls.child(label(
-                    "Incomplete or invalid JSON · captured text",
-                    palette.warning_ink,
-                ));
+                controls =
+                    controls.child(label("Captured text · not valid JSON", palette.warning_ink));
                 "text"
             } else {
                 "JSON"

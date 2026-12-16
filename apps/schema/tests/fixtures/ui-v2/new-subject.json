@@ -1,0 +1,68 @@
+{
+  "segments": [
+    [
+      "text",
+      "Quick estimate:\n"
+    ],
+    [
+      "block",
+      "paint"
+    ]
+  ],
+  "blocks": [
+    {
+      "id": "paint",
+      "revision": 1,
+      "state": "open",
+      "kind": "tool",
+      "parts": 0
+    }
+  ],
+  "issues": [],
+  "evaluations": [
+    {
+      "block": "paint",
+      "set": [],
+      "expect": {
+        "area": "10.0 m²",
+        "litres": "2.00 L",
+        "cans": "1",
+        "ceiling": "off",
+        "coats": "Two",
+        "width": "4.0 m"
+      }
+    },
+    {
+      "block": "paint",
+      "set": [
+        [
+          "ceiling",
+          true
+        ],
+        [
+          "coats",
+          3
+        ]
+      ],
+      "expect": {
+        "area": "22.0 m²",
+        "litres": "6.60 L",
+        "cans": "3",
+        "ceiling": "on"
+      }
+    },
+    {
+      "block": "paint",
+      "set": [
+        [
+          "width",
+          4.26
+        ]
+      ],
+      "expect": {
+        "width": "4.3 m",
+        "area": "10.8 m²"
+      }
+    }
+  ]
+}

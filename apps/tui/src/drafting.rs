@@ -2746,7 +2746,11 @@ fn unit_lines(unit: &Value, unavailable: bool) -> Vec<String> {
         "{}{}{}",
         labelled(label, cost).unwrap_or_else(|| label.to_owned()),
         if settled { "" } else { " · so far" },
-        if complete { "" } else { " · incomplete" }
+        if complete {
+            ""
+        } else {
+            " · not every request priced"
+        }
     );
     let split = [
         labelled("Main", &unit["main"]["cost"]),
@@ -2776,16 +2780,13 @@ fn unit_lines(unit: &Value, unavailable: bool) -> Vec<String> {
         };
         lines.extend(labelled(&name, &helper["cost"]));
     }
-    lines.push(format!(
-        "{} priced · {} unpriced{}",
-        cost["pricedRequests"].as_u64().unwrap_or(0),
-        cost["unpricedRequests"].as_u64().unwrap_or(0),
-        if cost["provenance"] == "current_catalog" {
-            " · current-catalog estimate"
-        } else {
-            ""
-        }
-    ));
+    lines.extend(
+        ycoding_client::wording::PriceCoverage::read(&serde_json::json!({"costCoverage": cost}))
+            .map(ycoding_client::wording::PriceCoverage::label),
+    );
+    if cost["provenance"] == "current_catalog" {
+        lines.push("Estimated cost from the current price catalog".into());
+    }
     let reason = [
         (unit["attribution"] != "complete").then(|| {
             format!(
@@ -2793,7 +2794,7 @@ fn unit_lines(unit: &Value, unavailable: bool) -> Vec<String> {
                 unit["attribution"].as_str().unwrap_or_default()
             )
         }),
-        (unit["history"] == "partial").then(|| "Incomplete retained history".to_owned()),
+        (unit["history"] == "partial").then(|| "Totals cover retained history only".to_owned()),
         unavailable.then(|| "Latest lookup unavailable; showing previous result".to_owned()),
     ]
     .into_iter()

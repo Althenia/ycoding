@@ -211,10 +211,10 @@ describe("Settings Keep machine awake", () => {
 
   test("old, silent, unsupported, failed, and machine-error answers stay explicit instead of pretending to be Off", async () => {
     for (const [mode, state, disabled, expected] of [
-      ["old", "Unavailable", true, /Update YCoding/],
-      ["silent", "Unavailable", true, /did not answer.*Update YCoding/],
+      ["old", "Read failed", true, /Update YCoding/],
+      ["silent", "No answer", true, /did not answer.*Update YCoding/],
       ["unsupported", "Unsupported", true, /only on macOS/],
-      ["failed", "Unavailable", true, /Machine request failed/],
+      ["failed", "Read failed", true, /Machine request failed/],
       ["error", "Error", false, /ended unexpectedly/],
     ] as const) {
       const page = await open(mode, "dark", 390)
@@ -272,7 +272,7 @@ describe("Settings Keep machine awake", () => {
       await page.evaluate(`${control}.click()`)
       await until(page, `${count("set")} === 1`)
       await page.evaluate(`window.keepAwakeFixture.drop()`)
-      await until(page, `${label} === 'Unavailable' && ${control}.disabled`)
+      await until(page, `${label} === 'Machine offline' && ${control}.disabled`)
       await page.evaluate(`window.keepAwakeFixture.reconnect()`)
       await until(page, `${label} === 'Off' && ${detail}.includes('unconfirmed')`)
       await page.evaluate(`window.keepAwakeFixture.releaseSet('on')`)

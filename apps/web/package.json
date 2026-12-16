@@ -27,11 +27,13 @@
     "@ycoding-ai/remote": "workspace:*",
     "marked": "catalog:",
     "phaser": "4.2.1",
-    "solid-js": "catalog:"
+    "solid-js": "catalog:",
+    "three": "0.187.0"
   },
   "devDependencies": {
     "@tsconfig/bun": "catalog:",
     "@types/bun": "catalog:",
+    "@types/three": "0.187.0",
     "typescript": "catalog:",
     "vite": "catalog:",
     "vite-plugin-solid": "catalog:"

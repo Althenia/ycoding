@@ -125,7 +125,7 @@ export function teamActiveCount(data: ActivityData): number | undefined {
 
 export function teamActivityLabel(data: ActivityData): string {
   const counts = activityCounts(data)
-  if (counts.total === undefined) return "Activity unreported"
+  if (counts.total === undefined) return "Activity counts not received"
   return `${counts.partial ? "At least " : ""}${counts.total} active`
 }
 
@@ -206,7 +206,7 @@ export function usageSlots(task: TeamSubagent, economics: { readonly loading?: b
       : accounted && economics.accountingUnsupported === true ? { key, label, state: "unsupported", value: accountingUnsupportedText }
         : { key, label, state: economics.loading === true ? "loading" : "unreported", value: "—" }
   const context = task.contextTotal === undefined ? undefined
-    : `${task.contextTotal.toLocaleString("en-US")} / ${task.contextLimit === undefined ? "unreported" : task.contextLimit.toLocaleString("en-US")}`
+    : `${task.contextTotal.toLocaleString("en-US")} / ${task.contextLimit === undefined ? "no limit received" : task.contextLimit.toLocaleString("en-US")}`
   const meter = task.contextTotal === undefined || task.contextLimit === undefined || task.contextLimit <= 0 ? undefined : Math.min(1, task.contextTotal / task.contextLimit)
   const cache = formatCacheHit(task.cacheHitRatio)
   return [
@@ -346,7 +346,7 @@ export function swarmSummary(counts: SwarmCounts): string {
     ...(counts.failed > 0 ? [`${counts.failed} failed`] : []), ...(counts.blocked > 0 ? [`${counts.blocked} blocked`] : []), ...(counts.finished > 0 ? [`${counts.finished} finished`] : [])].join(" · ")
 }
 
-export const swarmStateLabel = (member: Pick<SwarmMember, "state">) => member.state ?? "unreported"
+export const swarmStateLabel = (member: Pick<SwarmMember, "state">) => member.state ?? "no status received"
 
 export type SwarmFeedEntry = {
   readonly eventID: string
@@ -372,7 +372,7 @@ export function swarmStatusRow(counts: SwarmCounts) {
 }
 
 export const swarmColumnLabels: Readonly<Record<SwarmColumn, string>> = {
-  active: "Active", waiting: "Waiting", blocked: "Blocked", failed: "Failed", idle: "Idle", finished: "Finished", unreported: "Unreported",
+  active: "Active", waiting: "Waiting", blocked: "Blocked", failed: "Failed", idle: "Idle", finished: "Finished", unreported: "No status received",
 }
 
 export function swarmBoardColumns(index: SwarmIndex): readonly { readonly key: SwarmColumn; readonly label: string; readonly members: readonly SwarmMember[] }[] {

@@ -5,7 +5,7 @@ use gpui::{Bounds, Pixels, SharedString, Stateful, canvas as drawing, point};
 use super::*;
 use crate::{
     atelier::{self, Canvas, DiffKind, Direction, Gate, Lane, Placed, Sheet, Status, View},
-    presentation::ShellPalette,
+    presentation::{ShellPalette, tokens},
 };
 
 pub(super) mod board;
@@ -33,21 +33,22 @@ impl Desktop {
         submit: Rc<dyn Fn(Intent)>,
         composer: AnyElement,
     ) -> AnyElement {
-        let width = f32::from(window.viewport_size().width)
-            - self.meeting_width(window)
-            - if self.atelier_view != View::Focus
-                && self.companion.docked
-                && self.companion.state.open
-            {
-                320.
-            } else {
-                0.
-            };
-        let layout = self
-            .reading
-            .layout(width, self.atelier_view, state.project_panel);
-        let sessions = (layout.left > 0. && !self.atelier_switcher)
-            .then(|| self.reading_sessions(state, palette, window, cx));
+        gpui_view::intelligent::store(&self.transcript_ui)
+            .enter(state.chat.selected_session.as_deref().unwrap_or("session"));
+        let frames = self.shown_frames(window);
+        let viewport = f32::from(window.viewport_size().width) - self.meeting_width(window);
+        let companion = frames[1]
+            .filter(|frame| {
+                frame.dock.is_some() && !frame.overlay && self.atelier_view != View::Focus
+            })
+            .map_or(0., |frame| frame.rect.width);
+        let width = crate::workbench::center_width(viewport, &frames);
+        let layout = self.reading.layout(
+            viewport - companion,
+            width,
+            self.atelier_view,
+            state.project_panel,
+        );
         let confirmed = view::displayable(&state.chat.transcript, &state.connection);
         self.transcript_ui
             .sync_previews(state, self.atelier_view, self.application.as_ref(), cx);
@@ -287,7 +288,7 @@ impl Desktop {
                 })
         };
         let changes = changes.map(|panel| panel.track_focus(&self.reading_focus));
-        let wrap = |desk: AnyElement| layout.render(sessions, desk, changes);
+        let wrap = |desk: AnyElement| layout.render(desk, changes);
         let use_canvas = self.atelier_view == View::Canvas && has_history;
         let timeline_inset =
             if self.atelier_view == View::Timeline && layout.right > 0. && !state.project_panel {
@@ -464,8 +465,7 @@ impl Desktop {
                         div()
                             .id("atelier-board-count")
                             .scene_probe("atelier-board-count")
-                            .font_family("Menlo")
-                            .text_size(px(12.))
+                            .text_size(px(tokens::LABEL.size))
                             .text_color(rgb(palette.secondary_ink))
                             .child(if self.board.filter != board::Filter::All {
                                 format!("{} of {total} prompts", board.groups.len())
@@ -541,8 +541,7 @@ impl Desktop {
                                         .flex_none()
                                         .w(px(stage_width))
                                         .mx_auto()
-                                        .font_family("Menlo")
-                                        .text_size(px(12.))
+                                        .text_size(px(crate::presentation::tokens::LABEL.size))
                                         .child(button)
                                 }))
                                 .when(groups.is_empty() && total > 0, |scroll| {
@@ -633,8 +632,7 @@ impl Desktop {
                             Action::TimelineLatest,
                         )
                         .flex_none()
-                        .font_family("Menlo")
-                        .text_size(px(11.))
+                        .text_size(px(tokens::LABEL.size))
                         .bg(rgb(palette.sheet))
                         .border_1()
                         .border_color(rgb(palette.divider))
@@ -865,7 +863,7 @@ impl Desktop {
                         Lane::Prompt => (palette.recess, palette.divider),
                         Lane::Agents => (palette.current, palette.accent_line),
                         Lane::Artifacts => (palette.success_tonal, palette.success_line),
-                        Lane::Gate => (palette.danger_tonal, palette.danger_graphic),
+                        Lane::Gate => (palette.warning_tonal, palette.warning_graphic),
                     };
                     window.paint_quad(gpui::fill(target, rgb(edge)));
                     window.paint_quad(gpui::fill(
@@ -1011,14 +1009,15 @@ impl Desktop {
                 Action::AtelierGate(first.clone()),
             )
             .scene_probe(&format!("atelier-needs-you-{count}"))
-            .text_size(px(12.))
-            .font_family("Menlo")
-            .font_weight(gpui::FontWeight::BOLD)
-            .px_2()
+            .text_size(px(tokens::LABEL.size))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .px(px(tokens::RELATED))
             .py_1()
             .flex_none()
-            .text_color(rgb(palette.danger_ink))
-            .rounded(px(6.))
+            .text_color(rgb(palette.warning_ink))
+            .bg(rgb(palette.warning_tonal))
+            .border_color(rgb(palette.warning_graphic))
+            .rounded(px(tokens::RADIUS_CONTROL))
             .hover(move |style| style.bg(rgb(palette.hover)))
             .into_any_element(),
         )
@@ -1112,12 +1111,12 @@ impl Desktop {
                     Lane::Gate => Some("action required".to_owned()),
                 };
                 let tint = match lane {
-                    Lane::Gate => palette.danger_ink,
+                    Lane::Gate => palette.warning_ink,
                     Lane::Agents => palette.current_ink,
                     _ => palette.secondary_ink,
                 };
                 track = track.scene_probe(lane.label()).child(
-                    shell::mono()
+                    div()
                         .scene_probe(&format!("lane-title-{}", lane.label()))
                         .flex()
                         .items_center()
@@ -1125,8 +1124,9 @@ impl Desktop {
                         .gap_1()
                         .px_1()
                         .h(px(16. * scale))
-                        .text_size(px(10.5 * scale))
+                        .text_size(px(tokens::LABEL.size * scale))
                         .line_height(px(16. * scale))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(rgb(if lane == Lane::Gate {
                             tint
                         } else {
@@ -1156,6 +1156,15 @@ impl Desktop {
                         zoom,
                         pulse.filter(|_| is_working),
                     );
+                    let card = if matches!(placed.sheet, Sheet::Agent) {
+                        card.children(gpui_view::intelligent::board_lines(
+                            &self.transcript_ui,
+                            &unit.blocks,
+                            palette,
+                        ))
+                    } else {
+                        card
+                    };
                     let action = match &placed.sheet {
                         Sheet::Gate(raised) => self.state.connection.revision().map(|revision| {
                             Action::OpenRequest(RequestKey {
@@ -1249,7 +1258,7 @@ impl Desktop {
                                     super::shell::GATE_REST_BREATH,
                                 )))
                                 .shadow(super::shell::gate_glow(
-                                    palette.danger_graphic,
+                                    palette.warning_graphic,
                                     super::shell::GATE_REST_BREATH,
                                 ))
                         });
@@ -1596,7 +1605,7 @@ fn sheet_label(placed: &Placed, unit: &atelier::Unit) -> String {
 }
 
 fn gate_header(gate: &Gate, palette: ShellPalette) -> Div {
-    shell::state_mark(gate.kind, palette.danger_ink, palette.danger_graphic)
+    shell::state_mark(gate.kind, palette.warning_ink, palette.warning_graphic)
         .px_3()
         .py_2()
 }
@@ -1605,8 +1614,8 @@ fn kicker(label: impl Into<SharedString>, palette: ShellPalette) -> Div {
     div()
         .min_w_0()
         .truncate()
-        .font_family("Menlo")
-        .text_size(px(11.))
+        .text_size(px(tokens::LABEL.size))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(rgb(palette.secondary_ink))
         .child(label.into())
 }
@@ -1643,10 +1652,9 @@ fn sheet_body(
             .items_center()
             .gap_1p5()
             .flex_none()
-            .font_family("Menlo")
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(rgb(ink))
-            .text_size(px(11. * scale))
+            .text_size(px(tokens::LABEL.size * scale))
             .child({
                 let dot = div().size(px(6.)).rounded_full();
                 if let Some(phase) = pulse.cloned() {
@@ -2157,7 +2165,7 @@ fn paint_pending(
     if progress <= 0. {
         return;
     }
-    let color = palette.danger_graphic;
+    let color = palette.warning_graphic;
     let total = length(curve);
     let visible = total * progress;
     let partial;
@@ -2207,7 +2215,7 @@ fn paint_pending(
                 window,
                 at,
                 1.4 + 2.2 * fade,
-                super::shell::alpha(palette.danger_ink, 0.8 * fade),
+                super::shell::alpha(palette.warning_ink, 0.8 * fade),
             );
             if step == 0 {
                 disc(window, at, 8., super::shell::alpha(color, 0.24));
@@ -2319,7 +2327,7 @@ fn wires(
                             window,
                             &curve,
                             7.,
-                            shell::alpha(palette.danger_graphic, 0.22),
+                            shell::alpha(palette.warning_graphic, 0.22),
                         );
                     }
                     #[cfg(feature = "visual-fixture")]
@@ -2344,7 +2352,7 @@ fn wires(
                 let curve = bezier(start, end, a, b);
                 let color = match link.tone {
                     atelier::Tone::Structure => palette.accent_graphic,
-                    atelier::Tone::Pending => palette.danger_graphic,
+                    atelier::Tone::Pending => palette.warning_graphic,
                     atelier::Tone::Settled => palette.success_graphic,
                 };
                 let partial;

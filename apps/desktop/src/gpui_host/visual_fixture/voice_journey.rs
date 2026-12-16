@@ -231,15 +231,24 @@ impl Journey {
             let entry = geometry
                 .get("voice-entry")
                 .ok_or("No anchor for voice panel")?;
+            let attach = geometry
+                .get("composer-attach")
+                .ok_or("No Attach control beside the microphone")?;
             check(
-                (panel[0] + panel[2] + 1. - entry[0] - entry[2]).abs() < 0.5
-                    && panel[1] >= entry[1] + entry[3],
-                || format!("Voice panel is not anchored to entry: {entry:?}, {panel:?}"),
+                (attach[1] - entry[1]).abs() < 0.5 && entry[0] >= attach[0] + attach[2],
+                || format!("Microphone is not beside Attach: {attach:?}, {entry:?}"),
+            )?;
+            check(
+                panel[1] + panel[3] <= entry[1]
+                    && panel[0] <= entry[0]
+                    && entry[0] <= panel[0] + panel[2],
+                || format!("Voice panel is not anchored above the composer: {entry:?}, {panel:?}"),
             )?;
             for part in [
                 "voice-gemini",
                 "voice-openai",
                 "voice-mute",
+                "voice-unmute",
                 "voice-interrupt",
                 "voice-close",
             ] {
@@ -311,7 +320,7 @@ impl Journey {
         self.fixture.emit(VoiceState::Muted)?;
         self.status(cx, "Microphone muted").await?;
         self.capture(cx, "04-muted", Some(&base))?;
-        self.click(cx, "voice-mute")?;
+        self.click(cx, "voice-unmute")?;
         self.until(cx, "unmute command", |_, _| {
             self.fixture.calls.borrow().len() == 3
         })
@@ -332,14 +341,15 @@ impl Journey {
         ])?;
         self.fixture.emit(VoiceState::Listening)?;
         self.status(cx, "Listening").await?;
-        self.click(cx, "voice-stop")?;
-        self.status(cx, "Stopping voice…").await?;
+        self.click(cx, "voice-end")?;
+        self.status(cx, "Ending voice chat…").await?;
         draw_scene(self.window.into(), cx)?;
         check(probe("voice-start").is_none(), || {
             "Start was available before Stop settled".into()
         })?;
         self.fixture.emit(VoiceState::Ended)?;
-        self.status(cx, "Voice ended.").await?;
+        self.status(cx, "Voice chat ended. The microphone is off.")
+            .await?;
         self.click(cx, "voice-start")?;
         self.status(cx, "Connecting…").await?;
         self.fixture.emit(VoiceState::Failed(

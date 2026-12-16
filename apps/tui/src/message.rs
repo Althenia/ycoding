@@ -68,6 +68,7 @@ pub(crate) struct MarkdownRow {
     pub links: Vec<terminal::LinkSpan>,
     pub image: Option<ImageTarget>,
     pub table: Option<usize>,
+    pub block: Option<Arc<str>>,
     pub copy: terminal::CopyMeta,
     pub decoration: bool,
 }
@@ -79,6 +80,7 @@ impl MarkdownRow {
             links: Vec::new(),
             image: None,
             table: None,
+            block: None,
             copy: terminal::CopyMeta::Normal,
             decoration: false,
         }
@@ -89,7 +91,7 @@ impl MarkdownRow {
 pub(crate) struct MarkdownCache {
     width: usize,
     theme: String,
-    parts: Vec<Option<(String, Vec<MarkdownRow>)>>,
+    parts: Vec<Option<(String, bool, Vec<MarkdownRow>)>>,
     #[cfg(test)]
     rebuilds: usize,
 }
@@ -97,8 +99,8 @@ pub(crate) struct MarkdownCache {
 impl MarkdownCache {
     pub(crate) fn heap_bytes(&self, shared: &mut terminal::SharedBytes) -> usize {
         let mut bytes = self.theme.capacity()
-            + self.parts.capacity() * size_of::<Option<(String, Vec<MarkdownRow>)>>();
-        for (text, rows) in self.parts.iter().flatten() {
+            + self.parts.capacity() * size_of::<Option<(String, bool, Vec<MarkdownRow>)>>();
+        for (text, _, rows) in self.parts.iter().flatten() {
             bytes += text.capacity() + rows.capacity() * size_of::<MarkdownRow>();
             for row in rows {
                 bytes += row.glyphs.capacity() * size_of::<Glyph>()
@@ -113,6 +115,7 @@ impl MarkdownCache {
                         .iter()
                         .map(|link| link.url.capacity())
                         .sum::<usize>()
+                    + row.block.as_ref().map_or(0, |block| block.len())
                     + row.copy.heap_bytes(shared)
                     + match &row.image {
                         Some(ImageTarget::Url(url) | ImageTarget::Attachment(url)) => {
@@ -126,7 +129,14 @@ impl MarkdownCache {
         bytes
     }
 
-    fn rows(&mut self, index: usize, text: &str, width: usize, theme: &str) -> &[MarkdownRow] {
+    fn rows(
+        &mut self,
+        index: usize,
+        text: &str,
+        live: bool,
+        width: usize,
+        theme: &str,
+    ) -> &[MarkdownRow] {
         if self.width != width || self.theme != theme {
             self.parts.clear();
             self.width = width;
@@ -137,18 +147,19 @@ impl MarkdownCache {
         }
         if self.parts[index]
             .as_ref()
-            .is_none_or(|(source, _)| source != text)
+            .is_none_or(|(source, was_live, _)| source != text || *was_live != live)
         {
             self.parts[index] = Some((
                 text.to_owned(),
-                layout_markdown(text, width.min(140), theme, Some(width)),
+                live,
+                layout_markdown(text, width.min(140), theme, Some(width), live),
             ));
             #[cfg(test)]
             {
                 self.rebuilds += 1;
             }
         }
-        &self.parts[index].as_ref().unwrap().1
+        &self.parts[index].as_ref().unwrap().2
     }
 
     #[cfg(test)]
@@ -156,7 +167,7 @@ impl MarkdownCache {
         self.parts
             .iter()
             .flatten()
-            .flat_map(|(_, rows)| rows)
+            .flat_map(|(_, _, rows)| rows)
             .map(|row| std::mem::size_of_val(row.glyphs.as_slice()))
             .sum()
     }
@@ -499,6 +510,7 @@ fn wrap_linked(glyphs: &[LinkedGlyph], width: usize) -> Vec<MarkdownRow> {
                 links,
                 image: None,
                 table: None,
+                block: None,
                 copy,
                 decoration: false,
             }
@@ -1716,10 +1728,100 @@ fn blocks(text: &str) -> Vec<Block> {
 }
 
 fn markdown_rows(text: &str, width: usize, theme: &str) -> Vec<MarkdownRow> {
-    layout_markdown(text, width, theme, None)
+    layout_markdown(text, width, theme, None, false)
+}
+
+fn answer_row(spans: &[crate::answer::Span]) -> Vec<Glyph> {
+    spans
+        .iter()
+        .flat_map(|(text, fg, bold)| glyphs(text, *fg, *bold))
+        .collect()
 }
 
 fn layout_markdown(
+    text: &str,
+    width: usize,
+    theme: &str,
+    table_width: Option<usize>,
+    live: bool,
+) -> Vec<MarkdownRow> {
+    use ycoding_schema::atelier::Segment;
+    let Some(compiled) = crate::answer::compiled(text, live) else {
+        return layout_plain(text, width, theme, table_width);
+    };
+    let mut rows = Vec::new();
+    let mut tables = 0;
+    for segment in &compiled.segments {
+        if matches!(segment, Segment::Text(text) if text.trim().is_empty()) {
+            continue;
+        }
+        if !rows.is_empty() {
+            rows.push(MarkdownRow::plain(Vec::new()));
+        }
+        let spans = match segment {
+            Segment::Text(text) => {
+                let mut seen = 0;
+                for mut row in layout_plain(text, width, theme, table_width) {
+                    if let Some(table) = row.table {
+                        seen = seen.max(table + 1);
+                        row.table = Some(tables + table);
+                    }
+                    rows.push(row);
+                }
+                tables += seen;
+                continue;
+            }
+            Segment::Block(id) => {
+                let Some(block) = compiled.block(id) else {
+                    continue;
+                };
+                let id: Arc<str> = Arc::from(id.as_str());
+                for spans in
+                    crate::answer::summary(block, crate::answer::rejected(&compiled, block))
+                {
+                    for line in wrap(&answer_row(&spans), width) {
+                        rows.push(MarkdownRow {
+                            block: Some(id.clone()),
+                            ..MarkdownRow::plain(line)
+                        });
+                    }
+                }
+                continue;
+            }
+            Segment::Legacy(index) => compiled
+                .legacy
+                .get(*index)
+                .map(crate::answer::legacy)
+                .unwrap_or_default(),
+            Segment::Issue(index) => compiled
+                .issues
+                .get(*index)
+                .map(|issue| {
+                    vec![vec![(
+                        format!("⚠ {}", issue.code.message()),
+                        WARNING,
+                        false,
+                    )]]
+                })
+                .unwrap_or_default(),
+            Segment::Pending => vec![vec![(
+                "Preparing interactive answer…".to_owned(),
+                SUBDUED,
+                false,
+            )]],
+        };
+        for row in spans {
+            rows.extend(
+                wrap(&answer_row(&row), width)
+                    .into_iter()
+                    .map(MarkdownRow::plain),
+            );
+        }
+    }
+    rows
+}
+
+fn layout_plain(
     text: &str,
     width: usize,
     theme: &str,
@@ -4671,7 +4773,7 @@ fn provider_error(error: &Value) -> String {
             "The provider rejected the request. Sensitive details omitted."
         }
         Some("provider.invalid-output") => {
-            "The provider returned an incomplete or invalid response. Retry the request."
+            "The provider returned a response that could not be read. Retry the request."
         }
         _ => "Provider request failed. Sensitive details omitted.",
     }
@@ -4987,13 +5089,39 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
                     frame.lines.push(line);
                     frame.blank();
                 }
+                let hint = answer_row(&crate::answer::hint(context.app));
+                let mut previous: Option<Arc<str>> = None;
                 for row in context.markdown_cache.rows(
                     index,
                     field(part, "text").unwrap_or_default(),
+                    crate::answer::live(message),
                     frame.width.saturating_sub(2).max(1),
                     crate::history::theme(context.app),
                 ) {
                     frame.linked_row(0, row);
+                    let opens = row.block.is_some() && row.block != previous;
+                    previous.clone_from(&row.block);
+                    if opens {
+                        frame.linked_row(
+                            0,
+                            &MarkdownRow {
+                                block: row.block.clone(),
+                                decoration: true,
+                                ..MarkdownRow::plain(hint.clone())
+                            },
+                        );
+                    }
+                    if let Some(block) = &row.block {
+                        let rows = if opens { 2 } else { 1 };
+                        let count = frame.lines.len();
+                        for line in &mut frame.lines[count - rows..] {
+                            line.hit = Some(Hit::Toggle {
+                                message: frame.message.to_owned(),
+                                part: format!("text:{index}"),
+                                target: format!("block:{block}"),
+                            });
+                        }
+                    }
                     if let Some(table) = row.table
                         && let Some(line) = frame.lines.last_mut()
                     {
@@ -6248,24 +6376,24 @@ mod tests {
     #[test]
     fn markdown_cache_reuses_unchanged_parts_and_invalidates_inputs() {
         let mut cache = super::MarkdownCache::default();
-        let settled = cache.rows(0, "**settled**", 80, "ycoding").to_vec();
-        let partial = cache.rows(1, "stream", 80, "ycoding").to_vec();
+        let settled = cache.rows(0, "**settled**", false, 80, "ycoding").to_vec();
+        let partial = cache.rows(1, "stream", false, 80, "ycoding").to_vec();
         assert_eq!(cache.rebuilds(), 2);
-        assert_eq!(cache.rows(0, "**settled**", 80, "ycoding"), settled);
-        assert_eq!(cache.rows(1, "stream", 80, "ycoding"), partial);
+        assert_eq!(cache.rows(0, "**settled**", false, 80, "ycoding"), settled);
+        assert_eq!(cache.rows(1, "stream", false, 80, "ycoding"), partial);
         assert_eq!(cache.rebuilds(), 2);
         assert_eq!(
-            cache.rows(1, "streaming", 80, "ycoding"),
+            cache.rows(1, "streaming", false, 80, "ycoding"),
             super::markdown_rows("streaming", 80, "ycoding")
         );
         assert_eq!(cache.rebuilds(), 3);
         assert_eq!(
-            cache.rows(0, "**settled**", 40, "ycoding"),
+            cache.rows(0, "**settled**", false, 40, "ycoding"),
             super::markdown_rows("**settled**", 40, "ycoding")
         );
         assert_eq!(cache.rebuilds(), 4);
         assert_eq!(
-            cache.rows(0, "**settled**", 40, "github"),
+            cache.rows(0, "**settled**", false, 40, "github"),
             super::markdown_rows("**settled**", 40, "github")
         );
         assert_eq!(cache.rebuilds(), 5);
@@ -7141,7 +7269,7 @@ width boundary|t14
         let mut cache = super::MarkdownCache::default();
         for end in (1..=full.len()).filter(|end| full.is_char_boundary(*end)) {
             let partial = &full[..end];
-            let rows = cache.rows(0, partial, 80, "ycoding").to_vec();
+            let rows = cache.rows(0, partial, false, 80, "ycoding").to_vec();
             let images = rows.iter().filter(|row| row.image.is_some()).count();
             assert_eq!(images, usize::from(end >= close), "{partial:?}");
             assert_eq!(

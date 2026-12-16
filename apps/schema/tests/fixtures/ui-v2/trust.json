@@ -1,0 +1,178 @@
+{
+  "segments": [
+    [
+      "text",
+      "Checks:\n"
+    ],
+    [
+      "issue",
+      0
+    ],
+    [
+      "block",
+      "calc"
+    ],
+    [
+      "issue",
+      3
+    ],
+    [
+      "issue",
+      5
+    ],
+    [
+      "issue",
+      6
+    ],
+    [
+      "issue",
+      7
+    ],
+    [
+      "issue",
+      8
+    ],
+    [
+      "issue",
+      9
+    ],
+    [
+      "issue",
+      10
+    ],
+    [
+      "issue",
+      11
+    ],
+    [
+      "issue",
+      12
+    ],
+    [
+      "issue",
+      13
+    ],
+    [
+      "legacy",
+      0
+    ],
+    [
+      "issue",
+      17
+    ],
+    [
+      "text",
+      "Prose survives.\n"
+    ],
+    [
+      "issue",
+      18
+    ]
+  ],
+  "blocks": [
+    {
+      "id": "calc",
+      "revision": 2,
+      "state": "invalid",
+      "kind": "tool",
+      "parts": 0,
+      "reason": "The source data was revoked."
+    }
+  ],
+  "legacy": [
+    "old"
+  ],
+  "issues": [
+    {
+      "code": "malformed",
+      "block": null
+    },
+    {
+      "code": "duplicate",
+      "block": "calc"
+    },
+    {
+      "code": "revision",
+      "block": "calc"
+    },
+    {
+      "code": "reference",
+      "block": null
+    },
+    {
+      "code": "unsupported",
+      "block": "calc"
+    },
+    {
+      "code": "unsupported",
+      "block": null
+    },
+    {
+      "code": "cycle",
+      "block": "loop"
+    },
+    {
+      "code": "unit",
+      "block": "units"
+    },
+    {
+      "code": "type",
+      "block": "typed"
+    },
+    {
+      "code": "reference",
+      "block": "missing"
+    },
+    {
+      "code": "limit",
+      "block": null
+    },
+    {
+      "code": "malformed",
+      "block": null
+    },
+    {
+      "code": "malformed",
+      "block": null
+    },
+    {
+      "code": "malformed",
+      "block": null
+    },
+    {
+      "code": "reference",
+      "block": "calc"
+    },
+    {
+      "code": "transition",
+      "block": "calc"
+    },
+    {
+      "code": "transition",
+      "block": "calc"
+    },
+    {
+      "code": "malformed",
+      "block": null
+    },
+    {
+      "code": "partial",
+      "block": null
+    }
+  ],
+  "evaluations": [
+    {
+      "block": "calc",
+      "set": [
+        [
+          "x",
+          3
+        ]
+      ],
+      "expect": {
+        "y": "6.00",
+        "z": "5.00"
+      }
+    }
+  ]
+}

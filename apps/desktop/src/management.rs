@@ -42,7 +42,7 @@ impl<'a> PluginInventory<'a> {
 
     pub fn message(&self) -> Option<&'static str> {
         match self {
-            Self::Missing => Some("Not reported"),
+            Self::Missing => Some("The runtime did not send a plugin list."),
             Self::Empty => Some("No entries reported."),
             Self::Failed => Some(PLUGINS_READ_FAILED),
             Self::Loaded(_) => None,
@@ -422,11 +422,11 @@ pub fn dots_status_rows(view: &SystemView) -> Vec<(&'static str, String)> {
     {
         Some(DisplayValue::Flag(true)) => yes,
         Some(DisplayValue::Flag(false)) => no,
-        _ => "Not reported",
+        _ => "Not provided by the runtime",
     };
     let state = |item: Option<&DisplayValue>, key| {
         item.and_then(|item| text(item, key)).map_or_else(
-            || "Not reported".to_owned(),
+            || "Not provided by the runtime".to_owned(),
             |state| {
                 let mut chars = state.chars();
                 chars
@@ -976,7 +976,7 @@ mod tests {
         let mut state = view();
         assert_eq!(
             PluginInventory::from_view(None).message(),
-            Some("Not reported")
+            Some("The runtime did not send a plugin list.")
         );
         assert_eq!(
             PluginInventory::from_view(Some(&state)).message(),
@@ -1242,7 +1242,7 @@ mod tests {
                 ("Configuration", "Ready"),
                 ("Dots connection", "Unavailable"),
                 ("Computer attachment", "Attached"),
-                ("Computer readiness", "Not reported"),
+                ("Computer readiness", "Not provided by the runtime"),
                 ("Task availability", "Cannot run tasks"),
                 ("Connection detail", "No Dots connection"),
                 ("Computer", "Fixture desk"),

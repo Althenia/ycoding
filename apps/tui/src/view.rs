@@ -1659,6 +1659,8 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
         scrap_frame(size)
     } else if let Modal::Image(preview) = &app.modal {
         crate::image_view::preview_frame(app, preview, size)
+    } else if let Modal::Answer(explore) = &app.modal {
+        crate::answer::frame(app, explore, size)
     } else {
         workspace_frame(app, size)
     };
@@ -2855,6 +2857,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         | Modal::Attachments(_)
         | Modal::AttachmentLoading(_)
         | Modal::Image(_)
+        | Modal::Answer(_)
         | Modal::Terminals(_)
         | Modal::Shells(_)
         | Modal::Decisions(_)
@@ -2944,6 +2947,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             | Modal::Attachments(_)
             | Modal::AttachmentLoading(_)
             | Modal::Image(_)
+            | Modal::Answer(_)
             | Modal::Shells(_)
             | Modal::Changes { .. }
             | Modal::Decisions(_)

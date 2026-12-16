@@ -119,6 +119,7 @@ pub enum Run {
     ToggleSwitcher,
     ToggleCompanion,
     CompanionWindow,
+    Workbench(crate::workbench::Command),
     CheckForUpdates,
 }
 
@@ -157,6 +158,64 @@ fn action(id: &str, group: Group, label: &str, keywords: &str, run: Run) -> Acti
         keywords: keywords.into(),
         run,
     }
+}
+
+fn workbench_actions() -> Vec<Action> {
+    use crate::workbench::{Command, Edge, Op, PanelId};
+    let mut actions = PanelId::ALL
+        .into_iter()
+        .flat_map(|panel| {
+            let name = panel.label();
+            let docks = Edge::ALL.map(|edge| {
+                (
+                    format!("dock-{}", edge.label()),
+                    format!("Dock {name} panel {}", edge.label()),
+                    Op::Dock(edge),
+                )
+            });
+            [
+                (
+                    "toggle".into(),
+                    format!("Show or hide {name} panel"),
+                    Op::Toggle,
+                ),
+                ("float".into(), format!("Float {name} panel"), Op::Float),
+                ("move".into(), format!("Move {name} panel"), Op::Move),
+                ("resize".into(), format!("Resize {name} panel"), Op::Resize),
+                (
+                    "collapse".into(),
+                    format!("Collapse {name} panel"),
+                    Op::Collapse,
+                ),
+                ("expand".into(), format!("Expand {name} panel"), Op::Expand),
+                (
+                    "restore".into(),
+                    format!("Restore {name} panel"),
+                    Op::Restore,
+                ),
+                ("close".into(), format!("Close {name} panel"), Op::Close),
+            ]
+            .into_iter()
+            .chain(docks)
+            .map(move |(id, label, op)| {
+                action(
+                    &format!("workbench-{}-{id}", name.to_lowercase()),
+                    Group::Customize,
+                    &label,
+                    "workbench layout panel dock float move resize keyboard",
+                    Run::Workbench(Command::Panel(panel, op)),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    actions.push(action(
+        "workbench-reset",
+        Group::Customize,
+        "Reset workbench layout",
+        "workbench layout panels default reset",
+        Run::Workbench(Command::Reset),
+    ));
+    actions
 }
 
 fn detailed(mut action: Action, detail: &str) -> Action {
@@ -603,6 +662,7 @@ pub fn actions(context: &Context<'_>) -> Vec<Action> {
             "companion window float pop out",
             Run::CompanionWindow,
         ));
+        list.extend(workbench_actions());
     }
     list.push(detailed(
         action(
@@ -832,6 +892,7 @@ pub enum Effect {
     AtelierCycle(bool),
     ToggleCompanion,
     CompanionWindow,
+    Workbench(crate::workbench::Command),
     ToggleThinking,
     SteerDraft,
     ToggleAnimations,
@@ -906,6 +967,7 @@ pub fn effect(run: &Run, scope: &crate::commands::Scope<'_>) -> Option<Effect> {
         Run::ToggleSwitcher => Some(Effect::ToggleSwitcher),
         Run::ToggleCompanion => Some(Effect::ToggleCompanion),
         Run::CompanionWindow => Some(Effect::CompanionWindow),
+        Run::Workbench(command) => Some(Effect::Workbench(*command)),
         Run::CheckForUpdates => Some(Effect::Intent(Box::new(Intent::CheckForUpdates))),
         Run::Gate { key, answer } if scope.revision == Some(key.revision) => Some(Effect::Gate {
             key: key.clone(),

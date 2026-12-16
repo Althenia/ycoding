@@ -28,13 +28,11 @@
 .focus-inspector__header [role="tablist"] {
   flex:1;
   display:flex;
-  flex-wrap:wrap;
+  flex-wrap:nowrap;
   column-gap:var(--yc-space-4);
   padding-inline-start:var(--yc-space-3);
   min-inline-size:0;
 }
-.focus-inspector__header [role="tablist"]::before { content:""; order:1; flex-basis:100%; block-size:0; }
-.focus-inspector__header :is([aria-label="Changes"], [aria-label="Context"]) { order:2; }
 .focus-inspector__header button {
   display:inline-flex; align-items:center; justify-content:center;
   min-block-size:var(--focus-tab-height); padding:0; border:0;
@@ -43,12 +41,10 @@
 .focus-inspector__header [aria-selected="true"] { color:var(--yc-ink); font-weight:var(--yc-weight-semibold); box-shadow:inset 0 -2px var(--yc-accent-graphic); }
 .focus-inspector__header .reader-panel__collapse { min-inline-size:var(--yc-space-10); }
 @container focus-inspector (width < 412px) {
-  .focus-inspector__header { background:linear-gradient(to bottom, var(--yc-plane-chrome) calc(var(--focus-tab-height) - 1px), var(--yc-line-divider) 0 var(--focus-tab-height), var(--yc-plane-chrome) 0); }
   .focus-changes .focus-heading h3 { flex-basis:100%; }
 }
 @container focus-inspector (width >= 412px) {
   .focus-inspector__header { --focus-tab-height:var(--yc-space-10); }
-  .focus-inspector__header [role="tablist"]::before { display:none; }
 }
 @container focus-inspector (width < 300px) {
   .focus-inspector__header [role="tablist"] { column-gap:var(--yc-space-2); font-size:var(--yc-size-2xs); }
@@ -180,3 +176,28 @@
 }
 @media (hover:hover) { .focus-inspector button:enabled:hover { color:var(--yc-ink); text-decoration:underline; } }
 @media (forced-colors:active) { .focus-inspector__header [aria-selected="true"] { text-decoration:underline; } }
+.focus-context h3 { margin-block-end:var(--yc-space-1); }
+.focus-context__figure { color:var(--yc-ink); font-variant-numeric:tabular-nums; }
+.focus-context__categories { display:flex; flex-wrap:wrap; align-items:center; gap:var(--yc-space-2) var(--yc-space-4); }
+.focus-context__categories .focus-ring { flex:none; margin-block:var(--yc-space-2); }
+.focus-context table { inline-size:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+.focus-context__legend { flex:1 1 12rem; min-inline-size:0; }
+.focus-context :is(.focus-context__legend, .focus-context__children) :is(th, td) { padding-block:var(--yc-space-1); border-block-end:var(--yc-border-width) solid var(--yc-line-divider); text-align:end; font-weight:var(--yc-weight-regular); overflow-wrap:anywhere; }
+.focus-context :is(.focus-context__legend, .focus-context__children) th[scope="row"], .focus-context__children thead th:first-child { text-align:start; }
+.focus-context__children thead th { color:var(--yc-ink-secondary); font:var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); }
+.focus-context__history { display:block; inline-size:100%; block-size:6rem; margin-block:var(--yc-space-2); overflow:visible; }
+.focus-context__history polyline { fill:none; stroke:var(--yc-accent-graphic); stroke-width:0.8; vector-effect:non-scaling-stroke; }
+.focus-context__history circle { fill:var(--yc-accent-graphic); }
+.focus-context__history line { stroke:var(--yc-line-field); stroke-width:1; stroke-dasharray:2 2; vector-effect:non-scaling-stroke; }
+.focus-context__history line[data-mark="compaction"] { stroke:var(--yc-warning-graphic); stroke-dasharray:none; }
+.focus-context__history :focus-visible { outline:2px solid var(--yc-focus); }
+.focus-inspector__header [role="tab"] { flex:none; white-space:nowrap; }
+.focus-inspector__more { position:relative; flex:none; padding-inline-end:var(--yc-space-3); }
+.focus-inspector__more > button { gap:var(--yc-space-1); }
+.focus-inspector__more [role="menu"] {
+  position:absolute; inset-inline-end:var(--yc-space-2); inset-block-start:100%; z-index:var(--yc-z-header);
+  display:grid; min-inline-size:10rem; padding-block:var(--yc-space-1);
+  border:var(--yc-border-width) solid var(--yc-line-field); border-radius:var(--yc-radius-card);
+  background:var(--yc-plane-chrome); box-shadow:var(--yc-elevation-sheet);
+}
+.focus-inspector__more [role="menuitem"] { justify-content:start; padding-inline:var(--yc-space-3); }

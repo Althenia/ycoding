@@ -8,7 +8,7 @@ export type PushStatus = "unsupported" | "unavailable" | "blocked" | "off" | "ne
 export function pushStatusView(status: PushStatus) {
   switch (status) {
     case "unsupported": return { label: "Unsupported", detail: "Use a secure browser with Push support. On iPhone or iPad, install YCoding to your Home Screen.", disabled: true, pressed: false }
-    case "unavailable": return { label: "Unavailable", detail: "This server has not enabled Web Push.", disabled: true, pressed: false }
+    case "unavailable": return { label: "Not enabled", detail: "This server has not enabled Web Push.", disabled: true, pressed: false }
     case "blocked": return { label: "Blocked", detail: "Allow notifications for this site in your browser settings.", disabled: true, pressed: false }
     case "on": return { label: "Turn off", detail: "Push is registered on this device for the System alerts chosen above.", disabled: false, pressed: true }
     case "needs-setup": return { label: "Re-enable", detail: "Push is off because this device has no active subscription. Re-enable alerts to this device.", disabled: false, pressed: false }

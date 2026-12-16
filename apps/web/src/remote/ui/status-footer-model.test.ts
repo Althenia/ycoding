@@ -91,12 +91,11 @@ describe("status footer items", () => {
     expect(items.find((item) => item.key === "goal")).toEqual({ key: "goal", text: "Goal 3", tone: "accent" })
   })
 
-  test("a missing cache ratio reads cache unreported, never zero, and a reported one is a whole percent", () => {
+  test("a missing cache ratio omits the cache meter, never zero, and a reported one is a whole percent", () => {
     const contextWindow = { model, used: 42_000, limit: 100_000 }
     const unreported = footerStatus(session({ model, contextWindow }), undefined)
     expect(unreported.meters).toEqual([
       { key: "context", text: "ctx 42%", tone: "success" },
-      { key: "cache", text: "cache unreported", tone: "label" },
     ])
     expect(unreported.meters.map((item) => item.text).join(" ")).not.toMatch(/cache 0%/)
     const reported = footerStatus(session({ model, contextWindow: { ...contextWindow, stepDiagnostics: { uncachedInput: 10, output: 5, reasoning: 0, hitRatio: 0.876 } } }), undefined)
@@ -121,12 +120,12 @@ describe("Session cost (root DESIGN.md R6)", () => {
     expect(sessionCostText({ cost: 0.14, costCoverage: coverage(3, 0) })).toBe("$0.14")
     expect(sessionCostText({ cost: 0, costCoverage: coverage(2, 0) })).toBe("$0.00")
   })
-  test("a partially priced Session shows its known subtotal qualified incomplete, and $0.00 · incomplete when nothing is priced", () => {
-    expect(sessionCostText({ cost: 0.14, costCoverage: coverage(3, 1) })).toBe("$0.14 · incomplete")
-    expect(sessionCostText({ costCoverage: coverage(0, 2) })).toBe("$0.00 · incomplete")
+  test("a partially priced Session shows its recorded subtotal, and names unpriced requests instead of $0.00", () => {
+    expect(sessionCostText({ cost: 0.14, costCoverage: coverage(3, 1) })).toBe("$0.14 recorded")
+    expect(sessionCostText({ costCoverage: coverage(0, 2) })).toBe("No prices for these 2 requests")
   })
   test("a failed refresh keeps the last known amount but never claims it complete", () => {
-    expect(sessionCostText({ cost: 0.14, costCoverage: coverage(3, 0) }, true)).toBe("$0.14 · incomplete")
+    expect(sessionCostText({ cost: 0.14, costCoverage: coverage(3, 0) }, true)).toBe("$0.14 · last confirmed")
   })
   test("missing usage or coverage, no requests, or a contradictory total hide the item instead of showing a bare $0.00", () => {
     expect(sessionCostText(undefined)).toBeUndefined()

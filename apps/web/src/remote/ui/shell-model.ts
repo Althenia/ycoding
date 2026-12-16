@@ -183,10 +183,10 @@ export function groupRailSessions(sessions: readonly SessionInfoView[], view?: S
   for (const session of sessions) {
     const project = projectOf?.(session.id)
     const signal = sessionRowSignal(session, view).kind
-    const status = session.archived ? "Archived" : signal === "idle" && session.running === undefined && view?.id !== session.id ? "Status unreported" : signal[0]!.toUpperCase() + signal.slice(1)
-    const environment = session.scope === "standalone" ? "Standalone" : session.scope === "bound" ? "Bound" : "Environment unreported"
+    const status = session.archived ? "Archived" : signal === "idle" && session.running === undefined && view?.id !== session.id ? "Status not received" : signal[0]!.toUpperCase() + signal.slice(1)
+    const environment = session.scope === "standalone" ? "Standalone" : session.scope === "bound" ? "Bound" : "Environment not received"
     const key = JSON.stringify([deviceID ?? null, project?.id ?? null, status, session.scope ?? null, session.workspaceID ?? null, session.directory ?? null])
-    const label = `${project ? `${project.name} (${project.id})` : "Project unreported"} · ${status} · ${environment}${session.directory ? ` · ${session.directory}` : ""}`
+    const label = `${project ? `${project.name} (${project.id})` : "Project not recorded"} · ${status} · ${environment}${session.directory ? ` · ${session.directory}` : ""}`
     const group = groups.get(key)
     if (group) group.sessions.push(session)
     else groups.set(key, { label, sessions: [session] })

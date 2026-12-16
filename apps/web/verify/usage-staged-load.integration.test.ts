@@ -472,7 +472,7 @@ test("several clock ticks with no entry and no Refresh start zero fetches", asyn
     for (let tick = 0; tick < 5; tick++) await page.evaluate("stageTick()")
     await page.evaluate("document.dispatchEvent(new Event('visibilitychange')); window.dispatchEvent(new Event('focus')); window.dispatchEvent(new Event('online'))")
     await page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))) )")
-    expect(await page.evaluate("document.querySelector('.usage-head__freshness').textContent", decodeString)).toBe("Stale provider data")
+    expect(await page.evaluate("document.querySelector('.usage-head__freshness').textContent", decodeString)).toBe("Some limits are stale")
     expect(await page.evaluate("document.querySelector('.usage-provider__freshness time').textContent", decodeString)).toBe("5m ago")
     record("clock ticks and focus", { fetches: await count(page), elapsedClockMinutes: 5 })
     expect(await count(page)).toBe(1)
@@ -527,7 +527,7 @@ test("while the transport is closed staged data stays visible, Refresh is disabl
     await page.evaluate("stageLink(false)")
     await until(page, "stageSnapshot().refresh?.disabled === true")
     for (const section of [".usage-quotas", "#usage-breakdown-panel"]) {
-      expect(await page.evaluate(`document.querySelector('${section}').textContent`, decodeString)).toContain("Stale · offline")
+      expect(await page.evaluate(`document.querySelector('${section}').textContent`, decodeString)).toContain("Offline · showing the last saved")
     }
     const closed = await snapshot(page)
     record("transport closed", { fetches: await count(page), visible: summary(closed), refresh: field(closed, "refresh") })

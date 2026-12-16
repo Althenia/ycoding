@@ -2,7 +2,7 @@ import { approvalModeWord, executionModeWord } from "../autonomy"
 import { contextWindowDisplay, type ModelRefView, type SessionView } from "../projection"
 import type { SessionUsageTotal } from "../usage-read"
 import { activityCounts, type TeamPanelData } from "./team-model"
-import { money } from "./usage-model"
+import { pricedCostText } from "./usage-accounting"
 
 /** A plain-text status item: a role tone, never a filled chip (root DESIGN.md R16, R23). */
 export type FooterItem = { readonly key: string; readonly text: string; readonly tone: "lead" | "label" | "accent" | "success" | "warning" | "danger" }
@@ -71,19 +71,19 @@ export function footerStatus(view: SessionView | undefined, team: TeamPanelData 
   ], previous?.tail)
   const meters = footerItems(view === undefined ? [] : [
     ...(context ? [{ key: "context", text: `ctx ${context.usedPercent}%`, tone: "success" as const }] : []),
-    { key: "cache", text: hit === undefined ? "cache unreported" : `cache ${Math.round(hit * 100)}%`, tone: hit === undefined ? "label" as const : "accent" as const },
+    ...(hit === undefined ? [] : [{ key: "cache", text: `cache ${Math.round(hit * 100)}%`, tone: "accent" as const }]),
   ], previous?.meters)
   return previous?.tail === tail && previous.meters === meters ? previous : { tail, meters }
 }
 
 /**
- * The Session's own cost for the top row (root DESIGN.md R6). A partial or stale total keeps its known subtotal qualified
- * `incomplete`; missing coverage, no requests, or a priced count without an amount hide the item rather than show a bare $0.00.
+ * The Session's own cost for the top row (root DESIGN.md R6). A partly priced total reads `recorded`, an unpriced one names its
+ * request count, and a total kept after a failed lookup reads `last confirmed`; missing coverage hides the item.
  */
 export function sessionCostText(total: SessionUsageTotal | undefined, unavailable = false) {
   const coverage = total?.costCoverage
   if (coverage === undefined || coverage.pricedRequests + coverage.unpricedRequests === 0) return undefined
   if ((total?.cost === undefined) !== (coverage.pricedRequests === 0)) return undefined
-  const amount = money(total?.cost ?? 0)
-  return coverage.unpricedRequests > 0 || unavailable ? `${amount} · incomplete` : amount
+  const text = pricedCostText({ ...coverage, known: total?.cost, ...(coverage.unpricedRequests === 0 ? { total: total?.cost } : {}) })
+  return unavailable ? `${text} · last confirmed` : text
 }

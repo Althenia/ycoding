@@ -757,7 +757,7 @@ impl Workspaces {
         let (status, ink) = if entry.available {
             ("Available", crate::projects::SUCCESS)
         } else {
-            ("Unavailable", ERROR)
+            ("Folder not found on this computer", ERROR)
         };
         canvas.text(left, row, right, status, ink, true);
         row += 2;

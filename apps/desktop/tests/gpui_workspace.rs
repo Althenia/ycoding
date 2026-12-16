@@ -779,3 +779,49 @@ fn workspaces_list_selects_a_directory_and_shows_its_project_working_copies(
     assert!(cx.debug_bounds("workspace-detail-0").is_some());
     assert!(actions.borrow().is_empty(), "selection reads nothing");
 }
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn workbench_layout_and_window_survive_a_native_relaunch_and_reset_at_640x480_and_1360x860() {
+    let executable = std::env::current_exe().expect("test executable");
+    let fixture = executable
+        .ancestors()
+        .map(|directory| directory.join("examples/visual_scene"))
+        .find(|example| example.is_file())
+        .expect("build the fixture first: cargo build --locked -p ycoding-desktop --features visual-fixture --example visual_scene");
+    for viewport in ["640x480", "1360x860"] {
+        let output = std::env::temp_dir().join(format!(
+            "ycoding-workbench-journey-{}-{viewport}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&output);
+        for phase in ["arrange", "relaunch"] {
+            let run = std::process::Command::new(&fixture)
+                .args(["--offscreen", "--workbench-journey"])
+                .arg(&output)
+                .arg(viewport)
+                .output()
+                .expect("run the workbench journey");
+            assert!(
+                run.status.success(),
+                "{viewport} {phase}: {}{}",
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr)
+            );
+            let report: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(output.join(format!("{phase}.json"))).expect("journey report"),
+            )
+            .expect("journey report JSON");
+            assert!(report["error"].is_null(), "{viewport} {phase}: {report}");
+        }
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output.join("relaunch.json")).unwrap()).unwrap();
+        for result in ["relaunchRestores", "resetScoped"] {
+            assert!(
+                !report["results"][result].is_null(),
+                "{viewport}: {result} missing"
+            );
+        }
+        std::fs::remove_dir_all(&output).expect("remove the journey's temporary preferences");
+    }
+}

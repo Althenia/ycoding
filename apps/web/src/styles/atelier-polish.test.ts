@@ -15,10 +15,14 @@ describe("Atelier polish tokens (R13)", () => {
     }
   })
 
-  test("the focus glow is a crisp cobalt edge plus a soft glow derived from the focus color, and the gate glow from the gate color", async () => {
+  test("the focus glow is a crisp cobalt edge plus a soft glow derived from the focus color, and the gate glow from the attention (warning) color of pending decisions", async () => {
     const root = declarationsWhere(await readStylesheet("tokens.css"), (rule) => rule.header === ":root" && rule.conditions.length === 0)
     expect(root["--yc-focus-glow"]).toStartWith("0 0 0 1px var(--yc-focus), 0 0 0 4px color-mix(in srgb, var(--yc-focus)")
-    for (const token of ["gate-glow", "gate-glow-peak", "gate-glow-low"]) expect(root[`--yc-elevation-${token}`]).toContain("var(--yc-danger-graphic)")
+    const dark = declarationsWhere(await readStylesheet("tokens.css"), (rule) => rule.header !== ":root" && rule.declarations["--yc-elevation-gate-glow"] !== undefined)
+    for (const token of ["gate-glow", "gate-glow-peak", "gate-glow-low"]) for (const value of [root[`--yc-elevation-${token}`], dark[`--yc-elevation-${token}`]]) {
+      expect(value).toContain("var(--yc-warning-graphic)")
+      expect(value).not.toContain("danger")
+    }
   })
 })
 
@@ -30,7 +34,7 @@ describe("Atelier sheets, tabs and focus", () => {
     expect(hover?.conditions).toEqual(["@media (hover: hover)"])
     expect(hover?.declarations).toMatchObject({ "box-shadow": "var(--yc-elevation-lifted)", transform: "translateY(calc(-1px * var(--yc-motion-travel)))" })
     expect(base(board, '.sheet.board-sheet:not([data-kind="gate"]):active').transform).toBe("none")
-    expect(base(board, '.sheet.board-sheet[data-kind="gate"]')).toMatchObject({ "border-color": "var(--yc-danger-graphic)", "box-shadow": "var(--yc-elevation-raised), var(--yc-elevation-gate-glow)" })
+    expect(base(board, '.sheet.board-sheet[data-kind="gate"]')).toMatchObject({ "border-color": "var(--yc-warning-graphic)", "box-shadow": "var(--yc-elevation-raised), var(--yc-elevation-gate-glow)" })
     expect(base(board, ".sheet.board-sheet::before")).toMatchObject({ "inline-size": "3px", background: "var(--sheet-hue)" })
   })
 
@@ -233,9 +237,9 @@ describe("Pending decision wires (R14)", () => {
     for (const part of [".canvas__wire-glow", ".canvas__wire-halo", ".canvas__wire-spark", ".canvas__arrowhead path", '.board-sheet[data-kind="gate"]', ".needs-you", ".canvas__wire[data-leaving]"]) expect(off?.header).toContain(part)
   })
 
-  test("Needs you and its count are plain terracotta text, never a pill (root R16)", async () => {
+  test("Needs you and its count are plain amber text, never a pill (root R16)", async () => {
     const board = (await ui("board.css")).rules
     expect(base(board, ".needs-you")).toMatchObject({ border: "0", "border-radius": "0", background: "transparent", "box-shadow": "none", animation: "none", "font-variant-numeric": "tabular-nums" })
-    expect(base(board, ".needs-you__count")).toMatchObject({ "border-radius": "0", background: "transparent", color: "var(--yc-danger-ink)" })
+    expect(base(board, ".needs-you__count")).toMatchObject({ "border-radius": "0", background: "transparent", color: "var(--yc-warning-ink)" })
   })
 })

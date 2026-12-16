@@ -1,0 +1,229 @@
+{
+  "segments": [
+    [
+      "text",
+      "Here is how a tower cooler moves heat away from the CPU.\n"
+    ],
+    [
+      "block",
+      "cooler"
+    ],
+    [
+      "text",
+      "Moving the workload slider blends power and fan speed between the presets."
+    ]
+  ],
+  "blocks": [
+    {
+      "id": "cooler",
+      "revision": 1,
+      "state": "open",
+      "kind": "simulator",
+      "parts": 5
+    }
+  ],
+  "issues": [],
+  "evaluations": [
+    {
+      "block": "cooler",
+      "set": [],
+      "expect": {
+        "temp": "60.5 °C",
+        "workload": "Build",
+        "power": "60 W",
+        "fan": "60 %"
+      }
+    },
+    {
+      "block": "cooler",
+      "set": [
+        [
+          "workload",
+          0
+        ]
+      ],
+      "expect": {
+        "temp": "33.7 °C",
+        "workload": "Idle",
+        "power": "12 W",
+        "fan": "25 %"
+      }
+    },
+    {
+      "block": "cooler",
+      "set": [
+        [
+          "workload",
+          2
+        ]
+      ],
+      "expect": {
+        "temp": "68.2 °C",
+        "workload": "Stress test",
+        "power": "95 W",
+        "fan": "85 %"
+      }
+    },
+    {
+      "block": "cooler",
+      "set": [
+        [
+          "workload",
+          0.5
+        ]
+      ],
+      "expect": {
+        "power": "36 W",
+        "fan": "43 %",
+        "temp": "49.4 °C",
+        "workload": "Build"
+      }
+    },
+    {
+      "block": "cooler",
+      "set": [
+        [
+          "workload",
+          0.4
+        ]
+      ],
+      "expect": {
+        "workload": "Idle"
+      }
+    },
+    {
+      "block": "cooler",
+      "set": [
+        [
+          "time",
+          0
+        ]
+      ],
+      "expect": {
+        "temp": "24.0 °C"
+      }
+    },
+    {
+      "block": "cooler",
+      "set": [
+        [
+          "workload",
+          0
+        ],
+        [
+          "time",
+          0
+        ]
+      ],
+      "expect": {
+        "temp": "24.0 °C"
+      }
+    },
+    {
+      "block": "cooler",
+      "set": [
+        [
+          "power",
+          80
+        ],
+        [
+          "fan",
+          75
+        ]
+      ],
+      "expect": {
+        "temp": "65.8 °C"
+      }
+    },
+    {
+      "block": "cooler",
+      "set": [
+        [
+          "workload",
+          9
+        ]
+      ],
+      "expect": {
+        "workload": "Stress test",
+        "temp": "68.2 °C"
+      }
+    }
+  ],
+  "checks": [
+    {
+      "block": "cooler",
+      "set": [
+        [
+          "fan",
+          0
+        ],
+        [
+          "power",
+          60
+        ]
+      ],
+      "expect": {
+        "fan-floor": false
+      }
+    },
+    {
+      "block": "cooler",
+      "set": [],
+      "expect": {
+        "fan-floor": true
+      }
+    }
+  ],
+  "texts": [
+    {
+      "block": "cooler",
+      "view": "story",
+      "set": [
+        [
+          "workload",
+          2
+        ]
+      ],
+      "expect": "Stress test: 95 W at 85 % fan reaches 68.2 °C after 60 s."
+    }
+  ],
+  "charts": [
+    {
+      "block": "cooler",
+      "view": "curve",
+      "set": [],
+      "points": 121,
+      "samples": [
+        [
+          0,
+          "0",
+          "24.0"
+        ],
+        [
+          60,
+          "60",
+          "60.5"
+        ],
+        [
+          120,
+          "120",
+          "62.3"
+        ]
+      ]
+    }
+  ],
+  "differences": [
+    {
+      "current": 65.8,
+      "baseline": 68.2,
+      "absolute": "-2.40",
+      "relative": "-0.035"
+    },
+    {
+      "current": 5,
+      "baseline": 0,
+      "absolute": "5.00",
+      "relative": null
+    }
+  ]
+}

@@ -74,10 +74,10 @@ export function generationFigures(live: UsageLive, monthly: UsageReport | undefi
       note: total === undefined ? "" : `${grouped.format(total.tokens.reasoning)} reasoning tokens` },
     { id: "cache", label: "Cache usage", value: total === undefined || total.tokens.cache.read === 0 && total.cacheReadReported !== true ? "" : `${grouped.format(total.tokens.cache.read)} read`,
       note: total === undefined ? "" : `${grouped.format(total.tokens.cache.write)} written` },
-    { id: "cost", label: "Estimated cost", value: total === undefined ? "" : reportCostText(total),
+    { id: "cost", label: "Cost", value: total === undefined ? "" : reportCostText(total),
       note: total?.costProvenance === "current_catalog" ? "Estimate at current catalog prices" : total?.costProvenance === "recorded" ? "Recorded provider cost" : "An estimate, not a bill" },
     { id: "outcomes", label: "Request outcomes", value: outcomes === undefined ? "" : `${grouped.format(outcomes.completed)} completed · ${grouped.format(outcomes.failed)} failed · ${grouped.format(outcomes.cancelled)} cancelled`,
-      note: outcomes === undefined ? "No outcome data recorded" : finished !== total!.logical ? "Incomplete outcome coverage" : finished === 0 ? "No finished requests" : `${oneDecimal.format(outcomes.failed / finished * 100)}% failed` },
+      note: outcomes === undefined ? "No outcome data recorded" : finished !== total!.logical ? `Outcomes recorded for ${finished} of ${total!.logical} requests` : finished === 0 ? "No finished requests" : `${oneDecimal.format(outcomes.failed / finished * 100)}% failed` },
   ]
 }
 

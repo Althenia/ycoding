@@ -142,7 +142,6 @@ pub(super) struct Panels {
 }
 
 pub(super) struct Layout {
-    pub(super) left: f32,
     pub(super) center: f32,
     pub(super) right: f32,
     focus: bool,
@@ -216,11 +215,10 @@ impl Panels {
         })
     }
 
-    pub(super) fn layout(&self, width: f32, view: View, project: bool) -> Layout {
-        let left = if self.left { 248. } else { 0. };
+    pub(super) fn layout(&self, room: f32, center: f32, view: View, project: bool) -> Layout {
         let right = if !self.right && !project {
             0.
-        } else if width < 1200. {
+        } else if room < 1200. {
             320.
         } else if view == View::Timeline && !project {
             506.
@@ -228,9 +226,8 @@ impl Panels {
             440.
         };
         Layout {
-            left,
             right,
-            center: width,
+            center,
             focus: view == View::Focus,
         }
     }
@@ -263,14 +260,9 @@ fn panel_entry(panel: Div, id: &'static str) -> AnyElement {
 }
 
 impl Layout {
-    pub(super) fn render(
-        &self,
-        left: Option<Div>,
-        center: AnyElement,
-        right: Option<Div>,
-    ) -> AnyElement {
-        let panel = |body: Div, width: f32, start: bool| {
-            let body = if !start && self.focus {
+    pub(super) fn render(&self, center: AnyElement, right: Option<Div>) -> AnyElement {
+        let panel = |body: Div, width: f32| {
+            let body = if self.focus {
                 div()
                     .scene_probe("reading-float")
                     .rounded(px(8.))
@@ -287,16 +279,9 @@ impl Layout {
                     .w(px(width))
                     .occlude()
                     .absolute()
-                    .when(start, |p| p.top_0().left_0().h_full())
-                    .when(!start && !self.focus, |p| p.top_0().right_0().h_full())
-                    .when(!start && self.focus, |p| {
-                        p.top(px(8.)).bottom(px(8.)).right(px(8.))
-                    }),
-                if start {
-                    "reading-left-in"
-                } else {
-                    "reading-right-in"
-                },
+                    .when(!self.focus, |p| p.top_0().right_0().h_full())
+                    .when(self.focus, |p| p.top(px(8.)).bottom(px(8.)).right(px(8.))),
+                "reading-right-in",
             )
         };
         div()
@@ -314,8 +299,7 @@ impl Layout {
                     .overflow_hidden()
                     .child(center),
             )
-            .children(left.map(|body| panel(body, self.left, true)))
-            .children(right.map(|body| panel(body, self.right, false)))
+            .children(right.map(|body| panel(body, self.right)))
             .into_any_element()
     }
 }
@@ -734,7 +718,7 @@ impl Desktop {
                     let session_id = member.session_id.clone();
                     let tx = self.sender.clone();
                     let status = if member.state.trim().is_empty() {
-                        "Unreported".into()
+                        "No state from the runtime".into()
                     } else {
                         crate::team::state_label(&view::safe_text(&member.state))
                     };
@@ -898,9 +882,10 @@ impl Desktop {
                 div()
                     .flex()
                     .items_center()
-                    .h(px(64.))
+                    .justify_end()
+                    .gap_1()
+                    .h(px(48.))
                     .px_4()
-                    .child(label("SESSIONS", palette).flex_1())
                     .child(new)
                     .child(self.icon_button(
                         "reading-close-sessions",

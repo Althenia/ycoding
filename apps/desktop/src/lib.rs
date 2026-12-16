@@ -48,6 +48,8 @@ pub mod settings;
 pub mod shortcuts;
 pub mod slash;
 pub mod stash;
+#[cfg(test)]
+mod surface_inventory_tests;
 pub mod team;
 pub mod timeline;
 pub mod ui;
@@ -58,6 +60,9 @@ pub mod usage;
 mod view;
 #[cfg(target_os = "macos")]
 pub mod voice;
+pub mod workbench;
+#[cfg(test)]
+mod workbench_tests;
 pub mod workspace;
 
 pub use application::{ApplicationError, DesktopApplication};

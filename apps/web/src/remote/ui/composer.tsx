@@ -25,6 +25,7 @@ import { SharedComposerSurface } from "./shared-workspace"
 import { PendingTray } from "./pending-tray"
 import { EvidenceContext } from "./evidence-context"
 import { EvidenceTray } from "./evidence-desk"
+import { AnswerContextTray, answerChips, answerContextBlocked, answerPrompt, clearAnswerChips } from "./intelligent/answer-context"
 import { RemotePathPicker, type PathSelection } from "./path-picker"
 import type { PaletteModelBinding } from "./command-palette-model"
 import "./composer.css"
@@ -64,6 +65,7 @@ export function MiniComposer(props: {
   const remote = useRemote()
   const evidence = useContext(EvidenceContext)
   const context = () => !props.allowEmpty && props.target && "sessionID" in props.target && props.target.sessionID === remote.state().activeSessionID && evidence?.attached().length ? evidence : undefined
+  const answerView = () => !props.allowEmpty && props.target && "sessionID" in props.target && props.target.sessionID === remote.state().view?.id ? remote.state().view : undefined
   const [drafts, setDrafts] = createSignal<Record<string, { readonly agent?: string; readonly attachments: readonly ComposerAttachment[]; readonly parts: readonly MentionPart[] }>>({})
   const emptyAttachments: readonly ComposerAttachment[] = []
   const emptyParts: readonly MentionPart[] = []
@@ -99,7 +101,7 @@ export function MiniComposer(props: {
   const interruptAction = () => props.running && props.onInterrupt && !hasSubmission()
   const sendUnavailable = () => {
     const desk = context()
-    return props.sendDisabled || reading() > 0 || !hasSubmission() || !!desk && (desk.preparing() || desk.attached().some(item => !desk.current(item)))
+    return props.sendDisabled || reading() > 0 || !hasSubmission() || answerContextBlocked(answerView()) || !!desk && (desk.preparing() || desk.attached().some(item => !desk.current(item)))
   }
   const [dragging, setDragging] = createSignal(false)
   const parts = () => draft()?.parts ?? emptyParts
@@ -759,8 +761,9 @@ export function MiniComposer(props: {
         setDragging(false)
         if (!event.defaultPrevented && event.dataTransfer) receiveFiles(event.dataTransfer, event)
       }}
-      tray={<Show when={attachments().length || context()}><div class="composer__attachments" aria-label="Attachments">
+      tray={<Show when={attachments().length || context() || answerChips(answerView()).length}><div class="composer__attachments" aria-label="Attachments">
         <Show when={context()}>{desk => <EvidenceTray desk={desk()} />}</Show>
+        <AnswerContextTray view={answerView()} />
         <For each={attachments()}>{(item) => <div class="composer__attachment" classList={{ "composer__attachment--image": attachmentIsImage(item) }}><Show when={attachmentIsImage(item)}><img src={item.uri} alt={`${item.name} preview`} draggable={false} /></Show><span class="composer__attachment-name">{item.name}</span><span class="composer__attachment-size">{item.size < 1024 ? `${item.size} B` : `${(item.size / 1024).toFixed(1)} KiB`}</span><button type="button" aria-label={`Remove ${item.name}`} onClick={() => { setAttachments((items) => items.filter((entry) => entry.id !== item.id)); setAttachmentError(undefined) }}><Icon name="close" /></button></div>}</For><Show when={attachments().length}><span class="composer__attachments-summary">{attachmentCapacitySummary(attachments())}</span></Show></div></Show>}
       fieldRef={(element) => { inputWrap = element }} accessories={<Show when={!props.allowEmpty}><PendingTray /></Show>} field={<>
         <Show when={glowWanted()}><span class="composer-glow" aria-hidden="true" /></Show>
@@ -923,8 +926,8 @@ export function Composer(props: { readonly footer?: JSX.Element; readonly glow?:
       }
       const result = value.kind === "command" ? await remote.store.runCommand(value.input)
         : value.kind === "prompt" ? evidence?.attached().length
-          ? await evidence.submit(sessionID, value.input.text, (text, evidenceCurrent) => remote.store.sendPrompt({ ...value.input, text, evidenceCurrent }))
-          : await remote.store.sendPrompt(value.input)
+          ? await evidence.submit(sessionID, answerPrompt(remote.state().view, value.input.text), (text, evidenceCurrent) => remote.store.sendPrompt({ ...value.input, text, evidenceCurrent }))
+          : await remote.store.sendPrompt({ ...value.input, text: answerPrompt(remote.state().view, value.input.text) })
           : value.kind === "compact" ? await remote.store.compactSession()
           : value.kind === "goal" ? await remote.store.setGoal(value.input.goal)
             : value.kind === "skill" ? await remote.store.activateSkill(value.input.skill)
@@ -934,6 +937,7 @@ export function Composer(props: { readonly footer?: JSX.Element; readonly glow?:
                   : value.kind === "keepAwake" ? await toggleKeepAwake()
                     : false
       if (result && remote.state().drafts[sessionID] === draft) remote.store.setDraft(sessionID, "")
+      if (result && value.kind === "prompt") clearAnswerChips(remote.state().view)
       return result
     }} />
     <Show when={suggestion()} keyed>{(request) => <SuggestDialog returnFocus={request.returnFocus} onClose={() => setSuggestion(undefined)} onConfirm={(memory) => { void remote.store.requestPrediction({ memory, ...(request.hint ? { hint: request.hint } : {}) }) }} />}</Show>

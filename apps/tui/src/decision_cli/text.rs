@@ -180,7 +180,7 @@ fn work(value: &Value, family: bool) -> Vec<String> {
         "background" => "Work continues in the background without a decision.".into(),
         "unconfirmed" => "Work unconfirmed: retained history shows an open execution that the connected service does not report as active; it may run in another service process or have ended without a terminal event.".into(),
         "completed" => "Work completed: an accepted completion receipt is current.".into(),
-        "incomplete" => format!("Work incomplete: {}{}.", if receipt.is_some() { "the completion receipt was superseded" } else { "no accepted completion receipt" }, if open != 0 { format!("; {open} open todo{}", if open == 1 {""} else {"s"}) } else { String::new() }),
+        "incomplete" => format!("Work not finished: {}{}.", if receipt.is_some() { "the completion receipt was superseded" } else { "no accepted completion receipt" }, if open != 0 { format!("; {open} open todo{}", if open == 1 {""} else {"s"}) } else { String::new() }),
         "idle" => "Work idle: nothing is running and no settlement was observed.".into(),
         _ => return vec!["Work not assessed: the Session state could not be read before the deadline.".into()],
     };

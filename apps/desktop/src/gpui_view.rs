@@ -5,10 +5,12 @@ use gpui::{
     ScrollHandle, SharedString, Stateful, Toggled, Window, div, prelude::*, px, rgb,
 };
 
+use crate::presentation::tokens;
 use crate::ui::{self, Intent, PendingDelivery, PendingInputAction, Read};
 mod artifact_viewer;
 mod composition;
 mod desk;
+pub mod intelligent;
 mod project_page;
 mod team_page;
 mod transcript_focus;
@@ -18,6 +20,7 @@ mod usage_page;
 mod workspace_page;
 pub use crate::view::RailFilter;
 pub use crate::view::RequestKey;
+pub(crate) use desk::page_title;
 pub use transcript_focus::{focus_sheet, gate_decision, live_activity, running_tool};
 pub use transcript_selection::TranscriptUi;
 use transcript_selection::{
@@ -80,10 +83,10 @@ pub(crate) fn disabled_button(id: String, text: &str, label: String) -> Stateful
         .id(id)
         .role(Role::Button)
         .aria_label(format!("{label}, unavailable"))
-        .px_2()
+        .px(px(tokens::RELATED))
         .py_1()
-        .rounded(px(6.))
-        .opacity(0.6)
+        .rounded(px(tokens::RADIUS_CONTROL))
+        .text_color(rgb(frame_palette().tertiary_ink))
         .child(text.to_owned())
 }
 
@@ -119,14 +122,18 @@ fn action_button_with_context(
                 Toggled::False
             })
         })
-        .when(pressed == Some(true), |button| {
-            button.font_weight(gpui::FontWeight::SEMIBOLD)
-        })
         .focusable()
         .tab_stop(true)
-        .px_2()
+        .px(px(tokens::RELATED))
         .py_1()
-        .rounded(px(6.))
+        .rounded(px(tokens::RADIUS_CONTROL))
+        .when(pressed == Some(true), |button| {
+            button
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .bg(rgb(palette.current))
+                .shadow(crate::gpui_host::shell::edge(palette.accent_line))
+                .text_color(rgb(palette.current_ink))
+        })
         .cursor_pointer()
         .active(move |style| style.bg(rgb(palette.selected)))
         .focus_visible(move |style| style.shadow(crate::gpui_host::shell::glow(palette)))
@@ -181,11 +188,11 @@ pub fn connection_banner(
         .flex_1()
         .min_w_0()
         .child(
-            mono()
+            div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_size(px(11.))
+                .text_size(px(tokens::LABEL.size))
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(rgb(palette.danger_ink))
                 .child(
@@ -593,8 +600,7 @@ pub(crate) fn dots_origin_badge(
         .id(id)
         .flex_none()
         .self_center()
-        .font_family("Menlo")
-        .text_size(px(11.))
+        .text_size(px(tokens::LABEL.size))
         .text_color(rgb(palette.secondary_ink))
         .child("Dots")
 }
@@ -613,8 +619,7 @@ pub(crate) fn dot_thread_badge(
         .id(owned)
         .flex_none()
         .self_center()
-        .font_family("Menlo")
-        .text_size(px(11.))
+        .text_size(px(tokens::LABEL.size))
         .text_color(rgb(palette.secondary_ink))
         .child("Dot")
 }
@@ -645,8 +650,7 @@ pub(crate) fn dot_status_badge(
         .self_center()
         .items_center()
         .gap(px(6.))
-        .font_family("Menlo")
-        .text_size(px(12.))
+        .text_size(px(tokens::LABEL.size))
         .font_weight(gpui::FontWeight::BOLD)
         .text_color(rgb(ink))
         .child(div().size(px(6.)).rounded_full().bg(rgb(dot)))
@@ -1650,8 +1654,7 @@ fn attachment_chip(
         .px_0()
         .py(px(2.))
         .rounded(px(4.))
-        .font_family(desk::MONO)
-        .text_size(px(12.))
+        .text_size(px(tokens::LABEL.size))
         .text_color(rgb(palette.secondary_ink))
         .hover(move |style| style.text_color(rgb(palette.current_ink)))
 }
@@ -1788,8 +1791,7 @@ impl RenderOnce for ToolWell {
                     .child(
                         div()
                             .flex_none()
-                            .font_family(desk::MONO)
-                            .text_size(px(12.))
+                            .text_size(px(tokens::LABEL.size))
                             .text_color(rgb(if self.failed {
                                 palette.danger_ink
                             } else {

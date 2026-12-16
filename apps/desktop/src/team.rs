@@ -7,7 +7,7 @@ pub const TITLE: &str = "Master-Session Team View";
 pub const EMPTY: &str = "No direct subagents reported.";
 pub const NO_SELECTION: &str = "Select a reported direct child to inspect it.";
 pub const NO_BLOCKERS: &str = "No waiting or failed direct subagents in the loaded results.";
-pub const TOKENS_UNREPORTED: &str = "Tokens unreported";
+pub const TOKENS_UNREPORTED: &str = "No token counts";
 pub const OPEN_CHILD: &str = "Open Dedicated Child Session";
 pub const COLUMNS: [&str; 5] = [
     "State & Agent",
@@ -180,7 +180,7 @@ pub fn summary(team: Option<&Team>) -> String {
             count(team.total),
             count(team.active)
         ),
-        None => "0 loaded · Direct subagent total unreported · Active count unreported".into(),
+        None => "0 loaded · Subagent total not provided · Active count not provided".into(),
     }
 }
 
@@ -199,7 +199,7 @@ pub fn blocker_text(child: &TeamChild) -> &str {
 }
 
 pub fn agent(child: &TeamChild) -> &str {
-    child.agent.as_deref().unwrap_or("Agent unreported")
+    child.agent.as_deref().unwrap_or("Agent not recorded")
 }
 
 pub fn state_label(state: &str) -> String {
@@ -213,7 +213,7 @@ pub fn model(child: &TeamChild) -> String {
     match (&child.provider, &child.model) {
         (Some(provider), Some(model)) => format!("{provider}/{model}"),
         (None, Some(model)) => model.clone(),
-        _ => "Model unreported".into(),
+        _ => "Model not recorded".into(),
     }
 }
 
@@ -232,7 +232,7 @@ pub fn effort(child: &TeamChild) -> String {
 
 pub fn elapsed(child: &TeamChild, now: u64) -> String {
     let Some(created) = child.created else {
-        return "Elapsed unreported".into();
+        return "Elapsed time not recorded".into();
     };
     let settled = matches!(
         child.status.as_str(),
@@ -410,7 +410,7 @@ mod tests {
         );
         assert_eq!(
             summary(None),
-            "0 loaded · Direct subagent total unreported · Active count unreported"
+            "0 loaded · Subagent total not provided · Active count not provided"
         );
         let blocked: Vec<_> = blockers(&team)
             .iter()
@@ -432,7 +432,7 @@ mod tests {
         assert_eq!(detail[5], ("Effort / Profile", "high".into()));
         assert_eq!(
             detail[6],
-            ("Elapsed / Tokens", "1m 0s · Tokens unreported".into())
+            ("Elapsed / Tokens", "1m 0s · No token counts".into())
         );
         assert_eq!(detail[7].1, "Progress not reported");
         assert_eq!(detail[8].1, "Which branch?");
@@ -442,7 +442,7 @@ mod tests {
                 "explore · Completed".to_owned(),
                 "Task ses_c".into(),
                 "openai/gpt-5 · Default effort / profile".into(),
-                "2.5 s · Tokens unreported".into()
+                "2.5 s · No token counts".into()
             ]
         );
         assert_eq!(pending(&team.children[0]), "No pending question reported.");
@@ -497,9 +497,6 @@ mod tests {
         );
         assert_eq!(team.next, None);
         assert_eq!(&row(&team.children[1], 9_000)[3], "2.5 s · 1.3K tokens");
-        assert_eq!(
-            &row(&team.children[2], 9_000)[3],
-            "2.5 s · Tokens unreported"
-        );
+        assert_eq!(&row(&team.children[2], 9_000)[3], "2.5 s · No token counts");
     }
 }

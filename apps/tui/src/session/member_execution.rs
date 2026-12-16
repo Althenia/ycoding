@@ -129,7 +129,7 @@ fn readback(data: &Value, count: u64, master: &str) -> Result<Vec<String>, Strin
                 "unchanged"
             };
             let mode = wire::field(member, "execution");
-            let execution = mode.unwrap_or("unreported");
+            let execution = mode.unwrap_or("execution mode not provided");
             Ok(match wire::field(member, "error") {
                 Some(error) => format!("{id} · failed · {execution} · {changed}: {error}"),
                 None if mode.is_none() => {
@@ -273,7 +273,7 @@ mod tests {
         for line in [
             "ses_one · full_access · changed",
             "ses_two · sandboxed · unchanged",
-            r"ses_three · failed · unreported · unchanged: Unable to read\u{1b}",
+            r"ses_three · failed · execution mode not provided · unchanged: Unable to read\u{1b}",
         ] {
             assert!(panel.contains(line), "{panel}");
         }

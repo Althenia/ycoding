@@ -120,7 +120,7 @@ pub(crate) fn usage_intent(app: &App) -> Option<Intent> {
 /// The reported cost, easing over the ease token when it changes rather than jumping.
 pub(crate) fn cost(app: &App) -> (String, Color) {
     let Some(summary) = app.usage_summary() else {
-        return ("usage unreported".into(), SUBDUED);
+        return ("no recorded cost".into(), SUBDUED);
     };
     let models = summary["models"].as_array().map_or(&[][..], Vec::as_slice);
     let unpriced = crate::usage::incomplete_cost(summary);
@@ -140,13 +140,16 @@ pub(crate) fn cost(app: &App) -> (String, Color) {
         current
     });
     let label = match shown {
-        Some(cost) if unpriced => format!("{} · incomplete", crate::rail::money(cost)),
+        Some(cost) if unpriced && cost > 0.0 => {
+            ycoding_client::wording::recorded(&crate::rail::money(cost))
+        }
+        Some(_) if unpriced => ycoding_client::wording::NOT_PRICED.into(),
         Some(cost) if models.len() > 1 => {
             format!("{} · {} models", crate::rail::money(cost), models.len())
         }
         Some(cost) => crate::rail::money(cost),
-        None if unpriced => "$0.00 · incomplete".into(),
-        None => return ("usage unreported".into(), SUBDUED),
+        None if unpriced => ycoding_client::wording::NOT_PRICED.into(),
+        None => return ("no recorded cost".into(), SUBDUED),
     };
     (label, TEXT)
 }

@@ -396,7 +396,7 @@ impl BrowserStatus {
                 control: None,
                 ..
             } => Some((
-                "Current tab is stale or unreported. Stop and start fresh before browser actions.",
+                "The current tab is out of date or was not reported by the browser. Stop and start fresh before browser actions.",
                 WARNING,
             )),
             _ if self.has_mode_conflict() => Some((
@@ -527,7 +527,7 @@ impl IsolatedBrowser {
                     ..
                 } => (
                     match state {
-                        isolated_browser::State::Unavailable => "Unavailable",
+                        isolated_browser::State::Unavailable => "Not available on this runtime",
                         isolated_browser::State::Starting => "Starting",
                         isolated_browser::State::Ready => "Ready",
                         isolated_browser::State::Paused => "Paused",
@@ -1182,7 +1182,7 @@ pub(crate) fn keep_awake_label(status: Option<&Value>) -> String {
     let lid = match status["lid"].as_str() {
         Some("held") => "held elsewhere".to_owned(),
         Some(value) => value.to_owned(),
-        None => "unreported".to_owned(),
+        None => "not provided".to_owned(),
     };
     let defer = status["deferHold"] == true;
     let system = status["system"].as_str();
@@ -1221,7 +1221,7 @@ fn assertion(status: Option<&Value>) -> String {
     let field = |key: &str| {
         status
             .and_then(|status| status[key].as_str())
-            .unwrap_or("unreported")
+            .unwrap_or("not provided")
             .to_owned()
     };
     format!(
@@ -1778,7 +1778,7 @@ fn allow(status: &Value, revision: u64) -> Option<DotsOp> {
 
 fn dots_items(dots: &Dots, online: bool, writing: bool) -> (Vec<Item>, Vec<Option<DotsOp>>) {
     let status = dots.status.as_ref();
-    let unreported = |value: Option<&str>| value.unwrap_or("Unreported").to_owned();
+    let provided = |value: Option<&str>| value.unwrap_or("Not provided by the runtime").to_owned();
     let enabled = status.and_then(|status| status["access"]["enabled"].as_bool());
     let computer_value = status
         .map(|status| &status["computer"])
@@ -1789,7 +1789,7 @@ fn dots_items(dots: &Dots, online: bool, writing: bool) -> (Vec<Item>, Vec<Optio
             match enabled {
                 Some(true) => "On",
                 Some(false) => "Off",
-                None => "Unreported",
+                None => "Not provided by the runtime",
             }
         ),
         format!(
@@ -1797,23 +1797,23 @@ fn dots_items(dots: &Dots, online: bool, writing: bool) -> (Vec<Item>, Vec<Optio
             match status.and_then(|status| status["configuration"]["ready"].as_bool()) {
                 Some(true) => "Ready",
                 Some(false) => "Not ready",
-                None => "Unreported",
+                None => "Not provided by the runtime",
             }
         ),
         format!(
             "Profile: {}",
-            unreported(status.and_then(|status| wire::field(&status["configuration"], "profile")))
+            provided(status.and_then(|status| wire::field(&status["configuration"], "profile")))
         ),
         format!(
             "Computer: {}",
-            unreported(status.and_then(|status| wire::field(&status["connection"], "hostname")))
+            provided(status.and_then(|status| wire::field(&status["connection"], "hostname")))
         ),
     ];
     let reported = status.and_then(|status| wire::field(&status["connection"], "state"));
     details.push(format!(
         "Connection: {}{}",
         reported.map_or_else(
-            || "Unreported".to_owned(),
+            || "Not provided by the runtime".to_owned(),
             |state| {
                 let mut chars = state.chars();
                 chars
@@ -1834,9 +1834,9 @@ fn dots_items(dots: &Dots, online: bool, writing: bool) -> (Vec<Item>, Vec<Optio
             match computer["state"].as_str() {
                 Some("attached") => "Attached",
                 Some("detached") => "Not attached",
-                Some("unavailable") => "Unavailable",
+                Some("unavailable") => "Not available to Dots",
                 Some("removed") => "Removed",
-                _ => "Unreported",
+                _ => "Not provided by the runtime",
             }
         ));
         if let Some(readiness) = computer["readiness"].as_str() {
@@ -1856,7 +1856,7 @@ fn dots_items(dots: &Dots, online: bool, writing: bool) -> (Vec<Item>, Vec<Optio
             ));
         }
     } else {
-        details.push("Executor: Unreported".into());
+        details.push("Executor: Not provided by the runtime".into());
     }
     if let Some(failure) = &dots.write_failure {
         details.push(format!("Dots change not confirmed: {failure}"));
@@ -3247,7 +3247,7 @@ mod tests {
             ),
         );
         let screen = render(&app, size);
-        assert!(screen.contains("Unavailable"));
+        assert!(screen.contains("Not available on this runtime"));
         assert!(screen.contains("Isolated browser requires macOS arm64"));
         assert!(matches!(key(&mut app, Key::Char('p'), size), Next::None));
         let closed = isolated_browser_request(key(&mut app, Key::Char('r'), size));
@@ -3805,7 +3805,7 @@ mod tests {
         let cases = [
             (
                 json!({"mode": "isolated", "state": "ready"}),
-                "stale or unreported",
+                "out of date or was not reported",
                 "p pause",
             ),
             (

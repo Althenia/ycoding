@@ -26,8 +26,8 @@ test("labels every reported subagent fact once, in a stable order", () => {
 
 test("names an unreported cache side or context limit instead of showing zero", () => {
   expect(read(subagentMetrics(undefined, { cacheHitRatio: 1, contextTotal: 10 }))).toEqual([
-    "Step cache: 100% hit · read unreported · write unreported",
-    "Context: 10 / unreported",
+    "Step cache: 100% hit · no read count · no write count",
+    "Context: 10 / no limit received",
   ])
 })
 
@@ -40,9 +40,9 @@ test("shows a partial cost as its known amount and an unpriced one as $0.00 with
   const task = accountedTask("ses_child", 0.25, 20)
   const withCost = (cost: typeof task.total.cost, status: typeof task.status = "so-far") => ({ accounting: { ...task, status, total: { ...task.total, cost } } })
   const cost = (value: Parameters<typeof withCost>[0], status?: typeof task.status) => read(subagentMetrics(undefined, withCost(value, status))).at(-1)
-  expect(cost({ known: 0.25, pricedRequests: 1, unpricedRequests: 1, provenance: "recorded" })).toBe("Cost (inclusive): $0.25 · so far · incomplete")
-  expect(cost({ pricedRequests: 0, unpricedRequests: 1 })).toBe("Cost (inclusive): $0.00 · so far · incomplete")
-  expect(cost({ pricedRequests: 0, unpricedRequests: 1 }, "settled")).toBe("Cost (inclusive): $0.00 · incomplete")
+  expect(cost({ known: 0.25, pricedRequests: 1, unpricedRequests: 1, provenance: "recorded" })).toBe("Cost (inclusive): $0.25 recorded · so far")
+  expect(cost({ pricedRequests: 0, unpricedRequests: 1 })).toBe("Cost (inclusive): No price for this request · so far")
+  expect(cost({ pricedRequests: 0, unpricedRequests: 1 }, "settled")).toBe("Cost (inclusive): No price for this request")
 })
 
 test("shows the child's own speed once and keeps it absent before output", () => {

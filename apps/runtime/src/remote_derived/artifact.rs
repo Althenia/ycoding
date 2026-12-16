@@ -11,6 +11,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use ycoding_core::exec::budgets::{AllocationLease, BudgetRegistry, CacheOwner};
+use ycoding_core::platform::{git, worktree};
 use ycoding_core::ycoding_schema::{
     JsonObject, JsonValue, LosslessString, llm, parse_json, session, session_message,
 };
@@ -27,6 +28,8 @@ const MAX_LEGACY_HISTORY_MESSAGES: usize = 128;
 const SAMPLE_CHUNK: usize = 4096;
 const FULL_HASH_MAX_BYTES: u64 = 512 * 1024;
 const LARGE_FILE_SAMPLES: usize = 9;
+const MANAGED_WORKTREES_PREFIX: &str = "~/.ycoding/data/worktrees/";
+const WORKTREE_LIST_OUTPUT_LIMIT: usize = 1024 * 1024;
 
 #[derive(Debug)]
 struct TaskArtifactManifest {
@@ -188,6 +191,7 @@ struct ArtifactContext {
     session_id: String,
     session_dir: PathBuf,
     tasks_root: Option<PathBuf>,
+    worktrees_root: Option<PathBuf>,
     os_home: Option<PathBuf>,
     authorized_child_owners: HashSet<String>,
     recorded_task_owners: HashSet<String>,
@@ -354,11 +358,16 @@ async fn load_context(invocation: &Invocation) -> Result<ArtifactContext, Failur
         .to_utf8()
         .map_err(|_| target::error(1, "Invalid Session directory"))?;
     let tasks_root = core.roots.as_ref().map(|roots| roots.data.join("tasks"));
+    let worktrees_root = core
+        .roots
+        .as_ref()
+        .map(|roots| roots.data.join("worktrees"));
     let os_home = core.roots.as_ref().map(|roots| roots.os_home.clone());
     Ok(ArtifactContext {
         session_id: id.clone(),
         session_dir: PathBuf::from(directory),
         tasks_root,
+        worktrees_root,
         os_home,
         authorized_child_owners: HashSet::new(),
         recorded_task_owners: HashSet::new(),
@@ -860,6 +869,16 @@ fn resolve_by_id(context: &ArtifactContext, artifact_id: &str) -> Result<Resolve
         let relative = parse_safe_relative(rel)?;
         return resolve_session_relative(context, relative);
     }
+    if let Some(rest) = artifact_id.strip_prefix("worktree:") {
+        let (name, rel) = rest
+            .split_once(':')
+            .ok_or_else(|| target::error(1, "Invalid artifactID"))?;
+        validate_single_segment(name)?;
+        let relative = parse_safe_relative(rel)?;
+        let root = own_managed_worktree(context, None, name)
+            .ok_or_else(|| target::error(12, "Artifact path is not allowed"))?;
+        return managed_worktree_target(context, name, root, relative);
+    }
     Err(target::error(1, "Invalid artifactID"))
 }
 
@@ -873,11 +892,135 @@ fn resolve_by_path(context: &ArtifactContext, raw: &str) -> Result<ResolvedTarge
         return resolve_task_path(context, &owner, &relative);
     }
 
+    if let Some(target) = match_managed_worktree_path(context, &cleaned)? {
+        return Ok(target);
+    }
+
     if let Some(relative) = match_session_path(context, &cleaned)? {
         return resolve_session_relative(context, relative);
     }
 
     Err(target::error(12, "Artifact path is not allowed"))
+}
+
+fn match_managed_worktree_path(
+    context: &ArtifactContext,
+    cleaned: &str,
+) -> Result<Option<ResolvedTarget>, Failure> {
+    let not_allowed = || target::error(12, "Artifact path is not allowed");
+    let Some(worktrees_root) = context.worktrees_root.as_ref() else {
+        return Ok(None);
+    };
+    if let Some(rest) = managed_worktree_rest(worktrees_root, cleaned) {
+        let in_worktrees = parse_safe_relative(&rest)?;
+        let mut parts = in_worktrees.components();
+        let (Some(Component::Normal(key)), Some(Component::Normal(name))) =
+            (parts.next(), parts.next())
+        else {
+            return Err(not_allowed());
+        };
+        let name = name.to_str().ok_or_else(not_allowed)?;
+        let root = own_managed_worktree(context, Some(key.to_str().ok_or_else(not_allowed)?), name)
+            .ok_or_else(not_allowed)?;
+        return managed_worktree_target(context, name, root, parts.as_path().to_path_buf())
+            .map(Some);
+    }
+    if cleaned.starts_with('~') || Path::new(cleaned).is_absolute() {
+        return Ok(None);
+    }
+    let Ok(relative) = parse_safe_relative(cleaned) else {
+        return Ok(None);
+    };
+    let Some(Component::Normal(first)) = relative.components().next() else {
+        return Ok(None);
+    };
+    let Some(name) = first.to_str() else {
+        return Ok(None);
+    };
+    if std::fs::symlink_metadata(context.session_dir.join(name)).is_ok() {
+        return Ok(None);
+    }
+    let Some(root) = own_managed_worktree(context, None, name) else {
+        return Ok(None);
+    };
+    let inside = relative.strip_prefix(name).map_err(|_| not_allowed())?;
+    managed_worktree_target(context, name, root, inside.to_path_buf()).map(Some)
+}
+
+fn managed_worktree_rest(worktrees_root: &Path, cleaned: &str) -> Option<String> {
+    if let Some(rest) = cleaned.strip_prefix(MANAGED_WORKTREES_PREFIX) {
+        return Some(rest.to_owned());
+    }
+    let candidate = Path::new(cleaned);
+    [
+        Some(worktrees_root.to_path_buf()),
+        std::fs::canonicalize(worktrees_root).ok(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|root| {
+        candidate
+            .strip_prefix(root)
+            .ok()
+            .and_then(Path::to_str)
+            .map(ToOwned::to_owned)
+    })
+}
+
+fn own_managed_worktree(
+    context: &ArtifactContext,
+    key: Option<&str>,
+    name: &str,
+) -> Option<PathBuf> {
+    let worktrees_root = context.worktrees_root.as_ref()?;
+    if !worktree::valid_name(name) {
+        return None;
+    }
+    let service = git::Service::new(WORKTREE_LIST_OUTPUT_LIMIT);
+    let repository = service.discover(&context.session_dir).ok()??;
+    let own_key = worktree::repository_key(&repository, "artifact", &context.session_dir).ok()?;
+    if key.is_some_and(|key| key != own_key) {
+        return None;
+    }
+    let root = worktrees_root.join(&own_key).join(name);
+    let canonical = std::fs::canonicalize(&root).ok()?;
+    worktree::list(&service, &repository)
+        .ok()?
+        .iter()
+        .any(|entry| {
+            !entry.main
+                && std::fs::canonicalize(&entry.directory).is_ok_and(|path| path == canonical)
+        })
+        .then_some(root)
+}
+
+fn managed_worktree_target(
+    context: &ArtifactContext,
+    name: &str,
+    root: PathBuf,
+    relative: PathBuf,
+) -> Result<ResolvedTarget, Failure> {
+    reject_private_task_path(&relative)?;
+    let rel_str = path_to_posix(&relative)?;
+    let display_name = relative
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(&rel_str)
+        .to_owned();
+    Ok(ResolvedTarget {
+        artifact_id: format!("worktree:{name}:{rel_str}"),
+        owner_session_id: context.session_id.clone(),
+        run_id: None,
+        display_name,
+        resolved_path: root.join(&relative).to_string_lossy().into_owned(),
+        root_dir: root,
+        relative_path: relative,
+        is_task_artifact: false,
+        manifest_status: None,
+        manifest_report_entry: None,
+        expired: false,
+        legacy_scope: LegacyScope::Unrestricted,
+    })
 }
 
 fn resolve_session_relative(
@@ -2429,7 +2572,8 @@ fn open_relative(directory: &File, relative: &Path) -> io::Result<File> {
         };
         if fd < 0 {
             let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ELOOP) {
+            let linked_parent = parts.peek().is_some() && err.raw_os_error() == Some(libc::ENOTDIR);
+            if err.raw_os_error() == Some(libc::ELOOP) || linked_parent {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "Symlink traversal is not allowed",
@@ -2495,6 +2639,7 @@ mod tests {
             session_id: session_id.to_owned(),
             session_dir,
             tasks_root: Some(tasks_root),
+            worktrees_root: None,
             os_home: None,
             authorized_child_owners: children,
             recorded_task_owners: recorded_set,
@@ -2509,6 +2654,204 @@ mod tests {
         contents: &[session_message::AssistantContent],
     ) -> Vec<LegacyRecordedOutput> {
         collect_legacy_outputs(owner, changes, std::iter::once(contents))
+    }
+
+    fn git(directory: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(directory)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn repository_with_managed_worktree(checkout: &Path, data: &Path, name: &str) -> PathBuf {
+        std::fs::create_dir_all(checkout).unwrap();
+        git(checkout, &["init", "-q"]);
+        git(checkout, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let service = ycoding_core::platform::git::Service::new(1024 * 1024);
+        let repository = service.discover(checkout).unwrap().unwrap();
+        ycoding_core::platform::worktree::create_managed(&service, &repository, data, name)
+            .unwrap()
+            .worktree
+    }
+
+    fn worktree_context(root: &Path, checkout: PathBuf) -> ArtifactContext {
+        let data = root.join(".ycoding").join("data");
+        ArtifactContext {
+            os_home: Some(root.to_path_buf()),
+            worktrees_root: Some(data.join("worktrees")),
+            ..make_context("ses_owner", checkout, data.join("tasks"), &[], &[])
+        }
+    }
+
+    fn failure_code<T>(result: Result<T, Failure>) -> Option<i32> {
+        match result {
+            Err(Failure::Connector { code, .. }) => Some(code),
+            _ => None,
+        }
+    }
+
+    fn repository_key_of(worktree: &Path) -> String {
+        worktree
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn resolves_lists_and_reads_a_report_in_the_sessions_managed_worktree() {
+        let root = temp_root("managed-worktree");
+        let checkout = root.join("checkout");
+        let data = root.join(".ycoding").join("data");
+        let worktree = repository_with_managed_worktree(&checkout, &data, "renewal-live");
+        let suite = worktree.join("playwright-report").join("suite");
+        std::fs::create_dir_all(suite.join("data")).unwrap();
+        std::fs::write(suite.join("index.html"), b"<html>report</html>").unwrap();
+        std::fs::write(suite.join("data").join("trace.js"), b"trace").unwrap();
+        let key = repository_key_of(&worktree);
+        let ctx = worktree_context(&root, checkout);
+        let entry = "playwright-report/suite/index.html";
+        let absolute = data
+            .join("worktrees")
+            .join(&key)
+            .join("renewal-live")
+            .join(entry);
+        let forms = [
+            absolute.to_str().unwrap().to_owned(),
+            format!("~/.ycoding/data/worktrees/{key}/renewal-live/{entry}"),
+            format!("renewal-live/{entry}"),
+        ];
+        let observed: Vec<_> = forms
+            .iter()
+            .map(|path| {
+                let resolved = resolve_blocking(&ctx, Some(path), None, None)
+                    .map_err(|error| format!("resolve {path}: {error:?}"))?;
+                let artifact_id = lossless_utf8(&resolved.artifact_id).unwrap();
+                let by_path = read_blocking(&ctx, path, None, None, None, 0, 64)
+                    .map_err(|error| format!("read {path}: {error:?}"))?;
+                let by_id = read_blocking(&ctx, path, None, Some(&artifact_id), None, 0, 64)
+                    .map_err(|error| format!("read id {path}: {error:?}"))?;
+                let companion = read_blocking(&ctx, path, Some("data/trace.js"), None, None, 0, 64)
+                    .map_err(|error| format!("companion {path}: {error:?}"))?;
+                Ok::<_, String>((
+                    lossless_utf8(&resolved.kind).unwrap(),
+                    lossless_utf8(&resolved.resolved_path).unwrap(),
+                    by_path.data,
+                    by_id.data,
+                    companion.data,
+                ))
+            })
+            .collect();
+        let listing = list_for_test(
+            &ctx,
+            Some("renewal-live/playwright-report/suite"),
+            None,
+            None,
+            None,
+            10,
+        )
+        .map(|page| {
+            page.items
+                .iter()
+                .map(|item| lossless_utf8(&item.name).unwrap())
+                .collect::<Vec<_>>()
+        });
+        std::fs::remove_dir_all(root).unwrap();
+        for result in observed {
+            let (kind, resolved_path, by_path, by_id, companion) = result.unwrap();
+            assert_eq!(kind, "report");
+            assert!(resolved_path.ends_with(&format!("{key}/renewal-live/{entry}")));
+            assert_eq!(by_path, b"<html>report</html>");
+            assert_eq!(by_id, b"<html>report</html>");
+            assert_eq!(companion, b"trace");
+        }
+        assert_eq!(listing.unwrap(), vec!["data", "index.html"]);
+    }
+
+    #[test]
+    fn denies_worktrees_of_other_repositories_and_users_and_private_or_linked_paths() {
+        let root = temp_root("foreign-worktree");
+        let checkout = root.join("checkout");
+        let data = root.join(".ycoding").join("data");
+        let own = repository_with_managed_worktree(&checkout, &data, "renewal-live");
+        let foreign = repository_with_managed_worktree(&root.join("other"), &data, "foreign");
+        std::fs::write(own.join("report.txt"), b"own").unwrap();
+        std::fs::write(own.join(".env"), b"SECRET=1").unwrap();
+        std::fs::write(foreign.join("secret.txt"), b"foreign").unwrap();
+        std::os::unix::fs::symlink(&foreign, own.join("escape")).unwrap();
+        let own_key = repository_key_of(&own);
+        let foreign_key = repository_key_of(&foreign);
+        let unregistered = data.join("worktrees").join(&own_key).join("ghost");
+        std::fs::create_dir_all(&unregistered).unwrap();
+        std::fs::write(unregistered.join("note.txt"), b"ghost").unwrap();
+        let ctx = worktree_context(&root, checkout);
+        let denied = [
+            foreign.join("secret.txt").to_str().unwrap().to_owned(),
+            format!("~/.ycoding/data/worktrees/{foreign_key}/foreign/secret.txt"),
+            format!(
+                "/Users/someone-else/.ycoding/data/worktrees/{own_key}/renewal-live/report.txt"
+            ),
+            unregistered.join("note.txt").to_str().unwrap().to_owned(),
+            "renewal-live/.env".to_owned(),
+            "renewal-live/escape/secret.txt".to_owned(),
+        ];
+        let observed: Vec<_> = denied
+            .iter()
+            .map(|path| {
+                (
+                    path.clone(),
+                    failure_code(resolve_blocking(&ctx, Some(path), None, None)),
+                    failure_code(read_blocking(&ctx, path, None, None, None, 0, 64)),
+                )
+            })
+            .collect();
+        let foreign_relative = failure_code(read_blocking(
+            &ctx,
+            "foreign/secret.txt",
+            None,
+            None,
+            None,
+            0,
+            64,
+        ));
+        let forged_id = failure_code(read_blocking(
+            &ctx,
+            "secret.txt",
+            None,
+            Some("worktree:foreign:secret.txt"),
+            None,
+            0,
+            64,
+        ));
+        let own_read = read_blocking(&ctx, "renewal-live/report.txt", None, None, None, 0, 64)
+            .map(|result| result.data);
+        std::fs::remove_dir_all(root).unwrap();
+        for (path, resolved, read) in observed {
+            assert_eq!(
+                (path.as_str(), resolved, read),
+                (path.as_str(), Some(12), Some(12))
+            );
+        }
+        assert_eq!(foreign_relative, Some(7));
+        assert_eq!(forged_id, Some(12));
+        assert_eq!(own_read.unwrap(), b"own");
     }
 
     fn list_for_test(

@@ -18,6 +18,7 @@ pub(crate) enum Icon {
     Sliders,
     Refresh,
     Clip,
+    Microphone,
     Hand,
     Pin,
 }
@@ -176,6 +177,19 @@ pub(crate) fn icon(icon: Icon, dimension: f32, color: u32) -> impl IntoElement {
                     path.arc_to(radii(3.2), px(0.), false, true, p(3.5, 8.));
                     path.line_to(p(8., 3.5));
                 }
+                Icon::Microphone => {
+                    path.move_to(p(6., 4.5));
+                    path.arc_to(radii(2.), px(0.), false, true, p(10., 4.5));
+                    path.line_to(p(10., 8.));
+                    path.arc_to(radii(2.), px(0.), false, true, p(6., 8.));
+                    path.close();
+                    path.move_to(p(3.5, 7.5));
+                    path.arc_to(radii(4.5), px(0.), false, false, p(12.5, 7.5));
+                    path.move_to(p(8., 12.));
+                    path.line_to(p(8., 14.5));
+                    path.move_to(p(5.5, 14.5));
+                    path.line_to(p(10.5, 14.5));
+                }
                 Icon::Hand => {
                     path.move_to(p(5., 8.));
                     path.line_to(p(5., 3.5));
@@ -211,7 +225,8 @@ impl gpui::Render for Hint {
             .text_color(rgb(self.1.ink))
             .text_size(px(12.))
             .border_1()
-            .border_color(rgb(self.1.divider))
+            .border_color(rgb(self.1.subtle))
+            .shadow(crate::gpui_host::shell::lifted(self.1))
             .child(self.0.clone())
     }
 }

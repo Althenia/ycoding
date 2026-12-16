@@ -233,7 +233,7 @@ for (const width of [390, 1280]) test(`Session activity order and background-she
       const rect = document.querySelector(selector).getBoundingClientRect()
       return [rect.x, rect.y, rect.width, rect.height].map(Math.round)
     })`)
-    await activity("unreported", null)
+    await activity("not received", null)
     await page.evaluate(`document.fonts.ready.then(() => { window.activityTrigger = ${team}; window.activityTrigger.focus({preventScroll:true}) })`)
     const loading = await geometry()
     holdShells = false; shellPage.resolve({ ok: true, value: { data: [{ id: "sh_fixture", ownerID: "ses_running", command: "fixture", status: "running", startedAt: 1 }] } })

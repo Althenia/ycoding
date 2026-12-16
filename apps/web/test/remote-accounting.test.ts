@@ -53,8 +53,8 @@ test("Team accounting refreshes despite retained diagnostics and qualifies a fai
     relay.pushEvent("ses_a", { id: "evt_cost_failure", created: 10, type: "session.execution.succeeded", data: { sessionID: "ses_a" } })
     await settle(() => store.state().team?.tasks[0]?.accountingUnavailable === true)
     const previous = store.state().team!.tasks[0]!
-    expect(usageSlots(previous, {})[1]?.value).toBe("$0.25 · incomplete")
-    expect(accountingPresentation(previous.accounting!, previous.accountingUnavailable).reason).toContain("Latest lookup unavailable")
+    expect(usageSlots(previous, {})[1]?.value).toBe("$0.25 · last confirmed")
+    expect(accountingPresentation(previous.accounting!, previous.accountingUnavailable).reason).toContain("The latest cost lookup failed")
     source.failed = false; source.cost = 2
     await clock.advanceBy(5_000)
     relay.pushEvent("ses_a", { id: "evt_cost_recovery", created: 11, type: "session.execution.succeeded", data: { sessionID: "ses_a" } })
@@ -83,7 +83,7 @@ test("Team cost reads use frozen recursive task results while context/cache stay
     await waitFor(() => store.state().team?.tasks[0]?.accounting !== undefined)
     const row = store.state().team!.tasks[0]!
     expect(row.accounting).toEqual(partial)
-    expect(usageSlots(row, {}).map((slot) => slot.value)).toEqual(["20", "$0.25 · so far · incomplete", "800 / 2,000", "75% hit"])
+    expect(usageSlots(row, {}).map((slot) => slot.value)).toEqual(["20", "at least $0.25 recorded · so far", "800 / 2,000", "75% hit"])
     expect(relay.requests.filter((request) => request.operation === "session.taskCosts").map((request) => request.input)).toEqual([{ sessionIDs: ["ses_child"] }])
     expect(store.state().team?.tasks).toHaveLength(1)
   } finally { store.dispose(); await relay.stop() }
@@ -180,13 +180,13 @@ test("the open Session reads its own usage total, rereads after usage changes on
     expect(reads().map((request) => [request.sessionID, request.input])).toEqual([["ses_a", { group: "model", scope: "session", limit: 1 }]])
     source.cost = 0.2; source.unpriced = 1
     usage("evt_usage_1")
-    await settle(() => text() === "$0.20 · incomplete")
-    expect(text()).toBe("$0.20 · incomplete")
+    await settle(() => text() === "$0.20 recorded")
+    expect(text()).toBe("$0.20 recorded")
     expect(reads()).toHaveLength(2)
     source.failed = true
     usage("evt_usage_2")
     await settle(() => store.state().sessionUsage?.unavailable === true)
-    expect(text()).toBe("$0.20 · incomplete")
+    expect(text()).toBe("$0.20 recorded · last confirmed")
     source.failed = false; source.unpriced = 0
     usage("evt_usage_3")
     await settle(() => text() === "$0.20")
@@ -226,7 +226,7 @@ test("INDEX_NOTICE_USAGE_UPDATED refreshes the open Session cost only for matchi
   const text = () => store.state().sessionUsage?.sessionID === "ses_a" ? sessionCostText(store.state().sessionUsage?.total, store.state().sessionUsage?.unavailable) : undefined
   try {
     await store.load(); await waitFor(() => store.state().transport.kind === "open"); await store.selectSession("ses_a")
-    await settle(() => text() === "$0.00 · incomplete")
+    await settle(() => text() === "No prices for these 2 requests")
     expect(reads()).toHaveLength(1)
 
     source.cost = 438.37; source.priced = 1; source.unpriced = 1
@@ -234,10 +234,10 @@ test("INDEX_NOTICE_USAGE_UPDATED refreshes the open Session cost only for matchi
     indexHandlers?.onIndexNotices?.([{ kind: "INDEX_NOTICE_QUOTA_PACE" }])
     await clock.advanceBy(10_000); await Bun.sleep(20)
     expect(reads()).toHaveLength(1)
-    expect(text()).toBe("$0.00 · incomplete")
+    expect(text()).toBe("No prices for these 2 requests")
 
     indexHandlers?.onIndexNotices?.([{ kind: "INDEX_NOTICE_USAGE_UPDATED", session_id: "ses_a" }])
-    await settle(() => text() === "$438.37 · incomplete")
+    await settle(() => text() === "$438.37 recorded")
     expect(reads()).toHaveLength(2)
 
     source.cost = 438.41; source.priced = 2; source.unpriced = 0

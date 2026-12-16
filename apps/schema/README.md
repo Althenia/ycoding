@@ -25,6 +25,9 @@ This codec does not define Protobuf presence, finite-number field constraints, o
 
 Across blocks, at most 16 nonblank records and 64 KiB of content lines (excluding line endings) are considered. The per-line limit is 16 KiB. A depth check before JSON parsing permits the record object and two levels of arrays. Assistant text over 256 KiB is not parsed. An unfinished block reports a partial composition while keeping complete valid records. Invalid records, duplicate IDs after the first accepted occurrence and unsupported versions or kinds are omitted with an issue; a closed empty block also reports an issue.
 
+
+Version 2 records (`"v":2`) describe blocks with stable IDs, typed inputs, a bounded expression graph, views and procedural scenes. `atelier::compile` and the incremental `atelier::Compiler` read v1 and v2 records in order with prose; `atelier::spec` decodes and validates records and `atelier::eval` evaluates a block locally. [`specs/ycoding-ui.md`](../../specs/ycoding-ui.md) specifies the format and limits.
+
 ## Parity fixtures and checks
 
 Regenerate the deterministic input corpus and independently Bun-produced expected serializations from the repository root:

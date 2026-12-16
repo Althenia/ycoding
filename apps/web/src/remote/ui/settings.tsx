@@ -365,7 +365,7 @@ export function LatencySettings(): JSX.Element {
             <input type="checkbox" aria-labelledby="telemetry-consent-label" aria-describedby="telemetry-consent-help telemetry-consent-status"
               checked={remote.state().telemetryConsent.consent?.enabled ?? remote.state().telemetryConsent.status === "enabled"} disabled={remote.state().transport.kind !== "open" || ["loading", "unsupported", "failed"].includes(remote.state().telemetryConsent.status)}
               onChange={(event) => { void remote.store.setTelemetryConsent(event.currentTarget.checked) }} />
-            <span>{remote.state().telemetryConsent.consent?.enabled ?? remote.state().telemetryConsent.status === "enabled" ? "On" : remote.state().telemetryConsent.status === "disabled" || remote.state().telemetryConsent.consent?.enabled === false ? "Off" : remote.state().telemetryConsent.status === "undecided" ? "Not decided" : "Unavailable"}</span>
+            <span>{remote.state().telemetryConsent.consent?.enabled ?? remote.state().telemetryConsent.status === "enabled" ? "On" : remote.state().telemetryConsent.status === "disabled" || remote.state().telemetryConsent.consent?.enabled === false ? "Off" : remote.state().telemetryConsent.status === "undecided" ? "Not decided" : "Status not received"}</span>
           </label>
           <span class="field__hint" id="telemetry-consent-help">Save usage, speed, and latency for each provider, model, and profile on this machine only. Nothing leaves your machine.</span>
           <span class="field__hint" id="telemetry-consent-status" role="status" aria-live="polite">{remote.state().telemetryConsent.error ?? (remote.state().telemetryConsent.status === "unsupported" ? "Update YCoding on this machine to manage telemetry consent." : remote.state().telemetryConsent.status === "failed" ? "Could not confirm the telemetry setting." : "")}</span>
@@ -374,7 +374,7 @@ export function LatencySettings(): JSX.Element {
       <div class="defs__row">
         <span class="defs__key">Measurements</span>
         <span class="defs__value">Queue time is local pacing. Settlement time includes network, relay, machine, response assembly, or time until a timeout or disconnect; it does not isolate model time or screen paint.
-          {report().longTasksSupported ? " Browser long tasks show main-thread blocks of at least 50 ms." : " Browser long tasks are unreported here."}</span>
+          {report().longTasksSupported ? " Browser long tasks show main-thread blocks of at least 50 ms." : " This browser does not report long tasks."}</span>
       </div>
       <div class="defs__row">
         <label class="defs__key" for="latency-report">Report</label>
@@ -592,7 +592,7 @@ export function DeviceSettings(): JSX.Element {
                   {device.status === "revoked" ? "Disconnected" : device.online ? "Online" : "Offline"}
                 </span>
                 <span class="device__last-seen" role="cell">
-                  {device.lastSeenAt === undefined ? "Not reported" : new Date(device.lastSeenAt).toLocaleString()}
+                  {device.lastSeenAt === undefined ? "Never seen" : new Date(device.lastSeenAt).toLocaleString()}
                 </span>
                 <Show when={device.status === "active"}>
                   <span class="device__action" role="cell">

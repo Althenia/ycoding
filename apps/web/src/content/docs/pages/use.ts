@@ -433,9 +433,9 @@ export const usePages: readonly DocPage[] = [
       {
         heading: "Voice chat",
         blocks: [
-          { kind: "paragraph", text: "In Remote, use a connected root Session bound to a workspace. Within a Project, only the active Master can use voice. Open Voice chat beside the text composer, choose Gemini Live or OpenAI Realtime, and select Start voice. Allow microphone access when your browser asks. This is a live conversation with spoken replies, not dictation into the text box. The provider is configured on the connected machine; the browser does not ask for a provider key." },
-          { kind: "paragraph", text: "You can keep typing while voice is on. Mute mic pauses microphone input without stopping replies. Speak over a reply or choose Interrupt playback to cut off the reply without interrupting Session work. Stop voice ends the conversation and releases the microphone. Changing Session or leaving it also stops voice." },
-          { kind: "paragraph", text: "If access is denied or lost, check your browser's microphone permission and device, then choose Start voice again. Voice does not restart on its own. Public YCoding pages do not get microphone access." },
+          { kind: "paragraph", text: "In Remote, use a connected root Session bound to a workspace. Within a Project, only the active Master can use voice. Open Voice chat beside the text composer, choose Gemini Live or OpenAI Realtime, and select Start voice chat. Allow microphone access when your browser asks. This is a live conversation with spoken replies, not dictation into the text box. The provider is configured on the connected machine; the browser does not ask for a provider key." },
+          { kind: "paragraph", text: "You can keep typing while voice is on. Mute microphone pauses microphone input without stopping replies, and Unmute microphone resumes it. Speak over a reply or choose Interrupt playback to cut off the reply without interrupting Session work. End voice chat ends the conversation and releases the microphone without stopping Session work. Changing Session or leaving it also stops voice." },
+          { kind: "paragraph", text: "If access is denied or lost, check your browser's microphone permission and device, then choose Start voice chat again. Voice does not restart on its own. Public YCoding pages do not get microphone access." },
         ],
       },
       {

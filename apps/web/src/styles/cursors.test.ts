@@ -14,6 +14,8 @@ test("the design system owns cursor values for existing web interactions", async
     "--yc-cursor-zoom-in": "zoom-in",
     "--yc-cursor-adjust-x": "ew-resize",
     "--yc-cursor-resize-y": "ns-resize",
+    "--yc-cursor-resize-nesw": "nesw-resize",
+    "--yc-cursor-resize-nwse": "nwse-resize",
   })
 })
 

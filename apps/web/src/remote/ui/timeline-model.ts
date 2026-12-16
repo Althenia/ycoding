@@ -1,4 +1,5 @@
 import { commandPreview } from "@ycoding-ai/remote/atelier"
+import { answerProse } from "./intelligent/answer"
 import { formatPartDuration, toolElapsed, toolTone, type AssistantPart, type RemoteMessageView } from "../projection"
 import { toolDisplayName } from "../presentation/tool-display"
 import { attachedUnitTasks, type BoardChanges, type BoardGate, type BoardTask } from "./board-model"
@@ -22,6 +23,7 @@ export type TimelineNode = {
   readonly messageID?: string
   readonly gateKey?: string
   readonly sessionID?: string
+  readonly answer?: { readonly ordinal: number; readonly text: string }
 }
 
 export type TimelineLane = {
@@ -140,7 +142,7 @@ function rawEvents(input: SwimlaneInput, messages: readonly RemoteMessageView[],
     if (message.kind !== "assistant") return artifacts
     const replyState = message.error !== undefined ? "failed" : running && message.completed === undefined ? "running" : "done"
     const parts = message.parts.flatMap((part): readonly Raw[] => {
-      if (part.kind === "text") return part.text.trim() === "" ? [] : [{ id: `reply:${message.id}:${part.ordinal}`, kind: "reply", label: message.agent ?? "Reply", summary: firstLine(part.text), state: replyState, messageID: message.id, ...(message.completed === undefined ? {} : { time: message.completed }) }]
+      if (part.kind === "text") return part.text.trim() === "" ? [] : [{ id: `reply:${message.id}:${part.ordinal}`, kind: "reply", label: message.agent ?? "Reply", summary: firstLine(answerProse(part.text)), state: replyState, messageID: message.id, ...(message.completed === undefined ? {} : { time: message.completed }), ...(part.text.includes("```ycoding-ui") ? { answer: { ordinal: part.ordinal, text: part.text } } : {}) }]
       if (part.kind !== "tool" || isProcessPart(part)) return []
       const child = childOf(part)
       if (child === undefined) {
@@ -240,7 +242,7 @@ export function swimlanes(input: SwimlaneInput): Swimlanes {
     const column = event.kind === "gate" && lane !== undefined && !lane.merged ? lane.column : 0
     const at = event.time !== undefined && unit.started !== undefined && event.time >= unit.started ? event.time - unit.started : undefined
     const summary = event.kind === "tool" ? [`Tool ${++toolNumber}`, event.summary].filter(Boolean).join(" · ") : event.summary
-    return { id: event.id, kind: event.kind, unitID: unit.id, column, label: event.label, state: event.state, ...(event.check ? { check: true } : {}), ...(event.attachments?.length ? { attachments: event.attachments } : {}), ...(summary === undefined ? {} : { summary }), ...(at === undefined ? {} : { at }), ...(event.messageID === undefined ? {} : { messageID: event.messageID }), ...(event.gateKey === undefined ? {} : { gateKey: event.gateKey }), ...(event.sessionID === undefined ? {} : { sessionID: event.sessionID }) }
+    return { id: event.id, kind: event.kind, unitID: unit.id, column, label: event.label, state: event.state, ...(event.check ? { check: true } : {}), ...(event.attachments?.length ? { attachments: event.attachments } : {}), ...(summary === undefined ? {} : { summary }), ...(at === undefined ? {} : { at }), ...(event.messageID === undefined ? {} : { messageID: event.messageID }), ...(event.gateKey === undefined ? {} : { gateKey: event.gateKey }), ...(event.sessionID === undefined ? {} : { sessionID: event.sessionID }), ...(event.answer === undefined ? {} : { answer: event.answer }) }
   })
   return {
     nodes,

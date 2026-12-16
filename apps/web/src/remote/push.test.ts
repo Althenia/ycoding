@@ -67,7 +67,7 @@ test("push support distinguishes secure installed capability and permission deni
 
 test("push Settings labels every capability and permission state without claiming delivery while blocked", () => {
   expect(pushStatusView("unsupported")).toMatchObject({ label: "Unsupported", disabled: true, pressed: false })
-  expect(pushStatusView("unavailable")).toMatchObject({ label: "Unavailable", disabled: true, pressed: false })
+  expect(pushStatusView("unavailable")).toMatchObject({ label: "Not enabled", disabled: true, pressed: false })
   expect(pushStatusView("blocked")).toMatchObject({ label: "Blocked", disabled: true, pressed: false })
   expect(pushStatusView("off")).toMatchObject({ label: "Turn on", disabled: false, pressed: false })
   expect(pushStatusView("off").detail).toBe("Turn on to receive the System alerts chosen above on this device when YCoding is closed.")

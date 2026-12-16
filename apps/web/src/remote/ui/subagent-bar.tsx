@@ -61,8 +61,8 @@ export function subagentMetrics(modelLabel: string | undefined, economics: Subag
   const cache = economics?.cacheHitRatio === undefined && economics?.cacheRead === undefined && economics?.cacheWrite === undefined ? undefined
     : [
       economics?.cacheHitRatio === undefined ? undefined : formatCacheHit(economics.cacheHitRatio),
-      economics?.cacheRead === undefined ? "read unreported" : `${count(economics.cacheRead)} read`,
-      economics?.cacheWrite === undefined ? "write unreported" : `${count(economics.cacheWrite)} write`,
+      economics?.cacheRead === undefined ? "no read count" : `${count(economics.cacheRead)} read`,
+      economics?.cacheWrite === undefined ? "no write count" : `${count(economics.cacheWrite)} write`,
     ].filter((part) => part !== undefined).join(" · ")
   return [
     { key: "model", label: "Model", value: modelLabel },
@@ -70,7 +70,7 @@ export function subagentMetrics(modelLabel: string | undefined, economics: Subag
     { key: "tokens", label: "Tokens (inclusive)", value: economics?.accounting === undefined ? undefined : count(tokenCount(economics.accounting.total.tokens)) },
     { key: "cache", label: "Step cache", value: cache },
     { key: "cost", label: "Cost (inclusive)", value: economics?.accounting === undefined ? undefined : inclusiveCostText(economics.accounting, economics.accountingUnavailable) },
-    { key: "context", label: "Context", value: economics?.contextTotal === undefined ? undefined : `${count(economics.contextTotal)} / ${economics.contextLimit === undefined ? "unreported" : count(economics.contextLimit)}` },
+    { key: "context", label: "Context", value: economics?.contextTotal === undefined ? undefined : `${count(economics.contextTotal)} / ${economics.contextLimit === undefined ? "no limit received" : count(economics.contextLimit)}` },
   ].flatMap((metric) => metric.value === undefined ? [] : [{ key: metric.key, label: metric.label, value: metric.value }])
 }
 
@@ -102,7 +102,7 @@ export function SubagentBar(props: {
         <Show when={props.economics?.speed}>{(speed) => <span class="subagent-bar__speed" data-tooltip={speed().description}>{speed().label}</span>}</Show>
         <span class={`subagent-bar__status subagent-bar__status--${props.status ?? "unreported"}`}>
           <span class="subagent-bar__mark" aria-hidden="true"><Show when={props.status !== undefined ? statusIcon[props.status] : undefined} fallback={<span class="status-dot" />}>{(name) => <Icon name={name()} size={12} />}</Show></span>
-          {props.status ?? "Status unreported"}
+          {props.status ?? "Status not received"}
         </span>
       </div>
       <nav class="subagent-bar__navigation" aria-label="Subagent navigation">

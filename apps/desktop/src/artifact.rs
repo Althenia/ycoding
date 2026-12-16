@@ -26,7 +26,7 @@ impl ArtifactErrorKind {
             Self::Generating => "Generating",
             Self::Denied => "Access denied",
             Self::Changed => "Changed",
-            Self::Error => "Unavailable",
+            Self::Error => "Could not open this artifact",
         }
     }
 }

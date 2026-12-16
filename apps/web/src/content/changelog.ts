@@ -22,6 +22,66 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.3.3",
+    date: "2026-12-17",
+    title: "Interactive answers, workbench layouts and clearer usage",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "Assistant answers can include interactive views. Adjust sliders, toggles and presets to recompute values, charts and tables, then save scenarios and compare them with a baseline. On Web and Desktop you can orbit, zoom and explode 3D assemblies, and isolate or hide their parts.",
+      },
+      {
+        tag: "Added",
+        text: "In the terminal, Leader+J opens the latest interactive answer for keyboard exploration, and O opens it in the Web companion when Remote is on.",
+      },
+      {
+        tag: "Added",
+        text: "Desktop panels form a workbench. Dock Sessions and the Companion left, right or bottom, or float, resize, collapse and expand them with the mouse or keyboard. Desktop remembers the layout and each window's size, display and maximized state, and Reset workbench layout restores the defaults.",
+      },
+      {
+        tag: "Added",
+        text: "Web Reading Room panels dock, float and resize the same way. The layout survives closing the browser, is kept per profile and machine, and the phone layout is stored separately.",
+      },
+      {
+        tag: "Changed",
+        text: "Usage shows a partially priced cost as a recorded amount with its price coverage, such as \"$167.65 recorded\" and \"927 of 4,022 requests priced\", instead of an unreported or incomplete label. \"Not priced\" means no request has a price.",
+      },
+      {
+        tag: "Changed",
+        text: "Provider limits refresh on a steady schedule even with Usage closed. Each provider shows as soon as its check finishes, so a slow provider no longer delays the others. After sleep a missed check runs once, and Refresh returns at once.",
+      },
+      {
+        tag: "Changed",
+        text: "Web Usage keeps every provider listed and says why limits are missing, for example asking you to sign in.",
+      },
+      {
+        tag: "Changed",
+        text: "Context opens readable without a click: current use with remaining tokens and percent, estimated input by category and the context history.",
+      },
+      {
+        tag: "Changed",
+        text: "Desktop windows shrink to 480×360 points, open at 1360×860 on first launch and reopen on the display you last used. Desktop uses the visual system shared with Web, and pending decisions on both now use the amber attention color.",
+      },
+      {
+        tag: "Changed",
+        text: "Desktop voice chat starts from the Voice chat microphone beside Attach in the composer. Start, mute, unmute, interrupting playback and ending are separate controls.",
+      },
+      {
+        tag: "Fixed",
+        text: "Evidence links to files in a managed worktree of the Session's own repository open in Web and Desktop instead of showing \"Artifact not found\".",
+      },
+      {
+        tag: "Fixed",
+        text: "Desktop shows interactive views in long answers intact instead of truncating or redacting them with the answer text.",
+      },
+      {
+        tag: "Fixed",
+        text: "Opening a subagent from the phone Team panel keeps keyboard focus on the Team control, and the New project form spaces its sections evenly.",
+      },
+    ],
+  },
+  {
     version: "0.3.2",
     date: "2026-12-16",
     title: "Evidence previews, session controls and remote reconnects",

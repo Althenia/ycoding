@@ -9,7 +9,7 @@ pub const SHARING_UNAVAILABLE: &str = "Session sharing is unavailable in the cur
 pub const NO_PARENT: &str = "This Session has no parent.";
 pub const NO_SIBLINGS: &str = "No subagent Sessions are available.";
 pub const SIBLINGS_INCOMPLETE: &str =
-    "The subagent list is incomplete. Open Activity to select a Session.";
+    "Some subagents are not loaded yet. Open Activity to select a Session.";
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Scope<'a> {

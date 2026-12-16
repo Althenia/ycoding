@@ -1,7 +1,18 @@
 use serde::Serialize;
 use serde_json::Value;
 use ycoding_protocol::transcript::segment_revision;
-pub use ycoding_schema::atelier::{Component, Composition, composition};
+pub use ycoding_schema::atelier::{
+    Block, BlockState, Compiled, Compiler, Component, Composition, Issue, Segment, compile,
+    composition, eval, spec,
+};
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct BlockKey {
+    pub session_id: String,
+    pub message_id: String,
+    pub part_id: String,
+    pub block_id: String,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Evidence {
@@ -270,6 +281,50 @@ mod tests {
         assert_eq!(calculate(&component, f64::NAN), None);
         component.operation = Some("execute".into());
         assert_eq!(calculate(&component, 3.0), None);
+    }
+
+    #[test]
+    fn live_v2_deltas_keep_block_identity_and_reconcile_with_the_durable_text() {
+        let scene = r#"{"v":2,"op":"create","id":"pair","kind":"assembly","title":"Gear pair","fallback":"Two gears.","scene":{"units":"mm","parts":[{"id":"a","label":"A","shape":{"type":"sphere","radius":1}}]}}"#;
+        let calculator = r#"{"v":2,"op":"create","id":"calc","kind":"tool","title":"Double","fallback":"Doubles x.","inputs":[{"id":"x","type":"slider","label":"X","min":0,"max":10,"step":1,"default":3}],"nodes":[{"id":"y","label":"Y","round":0,"expr":{"op":"mul","args":[{"ref":"x"},2]}}]}"#;
+        let text = format!(
+            "Intro\n```ycoding-ui\n{scene}\n```\nMiddle\n```ycoding-ui\n{calculator}\n```\nEnd"
+        );
+        let mut live = LiveOverlay::new();
+        let mut compiler = Compiler::new();
+        let mut first_seen = None;
+        for (index, piece) in text.as_bytes().chunks(5).enumerate() {
+            let piece = std::str::from_utf8(piece).unwrap();
+            let buffer = live
+                .apply_delta("ses_a", "msg_a", DeltaPart::Text(0), piece, false)
+                .unwrap();
+            compiler.push(piece);
+            let snapshot = compiler.snapshot();
+            if first_seen.is_none() && snapshot.block("pair").is_some() {
+                first_seen = Some(index);
+                assert!(snapshot.block("calc").is_none());
+            }
+            let rebuilt = compile(buffer);
+            assert_eq!(rebuilt.blocks, snapshot.blocks);
+        }
+        assert!(first_seen.is_some());
+        let durable = compile(&text);
+        assert_eq!(compiler.finish(), durable);
+        let key = |block: &Block| BlockKey {
+            session_id: "ses_a".into(),
+            message_id: "msg_a".into(),
+            part_id: "prt_text".into(),
+            block_id: block.id.clone(),
+        };
+        let keys: Vec<BlockKey> = durable.blocks.iter().map(key).collect();
+        assert_eq!(keys[1].block_id, "calc");
+        let spec = &durable.block("calc").unwrap().spec;
+        let state = eval::defaults(spec);
+        let values = eval::evaluate(spec, &state);
+        assert_eq!(
+            eval::display(spec, &state, &values, "y").as_deref(),
+            Some("6")
+        );
     }
 
     #[test]

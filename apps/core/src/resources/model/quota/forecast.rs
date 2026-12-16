@@ -25,6 +25,22 @@ pub struct Publication {
     pub location: usage_forecast::Info,
 }
 
+impl Publication {
+    pub fn provider_only(&self) -> Self {
+        let without_local = |forecast: &usage_forecast::Info| usage_forecast::Info {
+            local_rates: None,
+            ..forecast.clone()
+        };
+        Self {
+            accounting_revision: None,
+            providers: self.providers.clone(),
+            primary: self.primary.clone(),
+            backend: without_local(&self.backend),
+            location: without_local(&self.location),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Semantics {
     FixedReset,

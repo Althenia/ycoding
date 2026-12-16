@@ -701,8 +701,8 @@ test("summarizes runtime observations without exposing raw JSON inline", () => {
   const session = "Authoritative current Session state (JSON):\n{\"autonomy\":{\"mode\":\"normal\",\"permissions\":\"auto\",\"guardrails\":\"auto\",\"answers\":\"auto\",\"goal\":{\"text\":\"Ship\",\"status\":\"active\",\"iteration\":1,\"noProgress\":0,\"maxNoProgress\":3}},\"todos\":[{}]}"
   expect(noticeSummary("session-state", session)).toBe("Session state · Autonomous Auto · goal · 1 task")
   expect(noticeSummary("session-state", "Authoritative current Session state (JSON):\n{\"autonomy\":{\"mode\":\"normal\",\"defer\":{},\"permissions\":\"manual\",\"guardrails\":\"manual\",\"answers\":\"manual\"},\"todos\":[]}")).toBe("Session state · Autonomous Manual · deferred · 0 tasks")
-  expect(noticeSummary("session-state", "Authoritative current Session state (JSON):\n{\"autonomy\":{\"mode\":\"normal\",\"yolo\":false},\"todos\":[]}")).toBe("Session state · autonomy unreported · 0 tasks")
-  expect(noticeSummary("session-state", "Authoritative current Session state (JSON):\n{\"todos\":[]}")).toBe("Session state · autonomy unreported · 0 tasks")
+  expect(noticeSummary("session-state", "Authoritative current Session state (JSON):\n{\"autonomy\":{\"mode\":\"normal\",\"yolo\":false},\"todos\":[]}")).toBe("Session state · autonomy modes not received · 0 tasks")
+  expect(noticeSummary("session-state", "Authoritative current Session state (JSON):\n{\"todos\":[]}")).toBe("Session state · autonomy modes not received · 0 tasks")
   expect(noticeSummary("team-view", "Internal orchestration context (JSON). Use it to coordinate work. Do not surface subagent status unless the user explicitly asks; report a failure only when it blocks the requested outcome:\n{\"children\":[{\"state\":\"running\"},{\"state\":\"running\"}]}" )).toBe("TeamView · 2 running")
   expect(noticeSummary("session-state", "Authoritative current Session state (JSON):\n{" )).toBe("Session state · unavailable")
   expect(noticeSummary(undefined, session)).toBeUndefined()

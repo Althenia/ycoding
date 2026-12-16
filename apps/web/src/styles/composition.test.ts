@@ -263,6 +263,8 @@ describe("responsive contract", () => {
     expect(form["inline-size"]).toBe("min(100%, 64rem)")
     expect(form["margin-inline"]).toBe("auto")
     expect(form["max-inline-size"]).toBeUndefined()
+    expect(form.gap).toBe("var(--yc-space-8)")
+    expect(declarationsWhere(projects, (rule) => rule.header === ".project-create__layout, .project-create__fields" && rule.conditions.length === 0).gap).toBe("var(--yc-space-8) var(--yc-space-6)")
     for (const block of [".app--settings .page-head", ".app--settings .pane"]) {
       expect(listed(block)["inline-size"]).toBe("min(100%, 64rem)")
       expect(listed(block)["margin-inline"]).toBe("auto")

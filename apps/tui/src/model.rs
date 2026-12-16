@@ -618,7 +618,7 @@ fn context_window(model: &Value, profile: Option<&str>) -> String {
         None => None,
     };
     let Some(limit) = limit else {
-        return "Unavailable".into();
+        return "Context window not provided".into();
     };
     for (unit, suffix) in [(1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")] {
         let whole = limit / unit;
@@ -643,13 +643,13 @@ fn row_metadata(pick: &Pick, stage: &Stage, width: usize, title: &str) -> String
     let title_room = cell_width(&safe(title)).min(visible.div_ceil(2));
     let budget = visible.saturating_sub(title_room).min(48);
     let context = context_window(model, profile);
-    let context = if context == "Unavailable" && budget < 18 {
+    let context = if context == "Context window not provided" && budget < 18 {
         "—"
     } else {
         &context
     };
     if matches!(pick, Pick::Model(_)) {
-        return if context == "Unavailable" || context == "—" {
+        return if context == "Context window not provided" || context == "—" {
             String::new()
         } else {
             trim_cells(context, budget)
@@ -1214,8 +1214,11 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("context");
-        assert_eq!(context_window(&mixed, None), "Unavailable");
-        assert_eq!(context_window(&mixed, Some("Work")), "Unavailable");
+        assert_eq!(context_window(&mixed, None), "Context window not provided");
+        assert_eq!(
+            context_window(&mixed, Some("Work")),
+            "Context window not provided"
+        );
         mixed["profiles"]
             .as_array_mut()
             .unwrap()
@@ -1740,7 +1743,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            !text.contains("Unavailable")
+            !text.contains("Context window not provided")
                 && !text.contains("provider default")
                 && !text.contains("Default"),
             "{text}"

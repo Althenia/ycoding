@@ -28,7 +28,7 @@ export type RecentSessionCard = {
   readonly time: string
 }
 
-const statusLabels = { running: "Running", waiting: "Waiting", failed: "Failed", idle: "Idle", unreported: "Status unreported" } as const
+const statusLabels = { running: "Running", waiting: "Waiting", failed: "Failed", idle: "Idle", unreported: "Status not received" } as const
 
 export function relativeTime(at: number, now: number): string {
   const elapsed = Math.max(0, now - at)

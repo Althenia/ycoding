@@ -16,7 +16,12 @@ beforeAll(async () => {
     await Bun.sleep(100)
   }
   browser = await launchBrowser(chrome, 1440, 1200)
-})
+  const warmup = await browser.openPage()
+  try {
+    await warmup.navigate(`http://127.0.0.1:${port}/`)
+    await wait(warmup, `document.querySelector('.nav__link') !== null`)
+  } finally { await warmup.close() }
+}, 30_000)
 
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
@@ -65,12 +70,18 @@ test("cursor inheritance preserves legend actions, disabled native parts, image 
   } finally { await page.close() }
 })
 
-test("public links and actual remote composer controls consume the shared cursor roles", async () => {
+test("public links consume the shared cursor roles", async () => {
   const page = await browser.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/`)
     await wait(page, `document.querySelector('.nav__link') !== null`)
     expect(await page.evaluate(`getComputedStyle(document.querySelector('.nav__link')).cursor`)).toBe("pointer")
+  } finally { await page.close() }
+})
+
+test("actual remote composer controls consume the shared cursor roles", async () => {
+  const page = await browser.openPage()
+  try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&theme=dark&responseProbe=1`)
     await wait(page, `document.querySelector('.composer__input') !== null`)
     expect(await page.evaluate(`getComputedStyle(document.querySelector('.composer__input')).cursor`)).toBe("text")
@@ -84,9 +95,21 @@ test("public links and actual remote composer controls consume the shared cursor
     await page.evaluate(`document.querySelector('button[aria-label="Model settings"]').click()`)
     await wait(page, `document.querySelector('[role="slider"]') !== null`)
     expect(await page.evaluate(`getComputedStyle(document.querySelector('[role="slider"]')).cursor`)).toBe("ew-resize")
+  } finally { await page.close() }
+})
+
+test("usage chart marks consume the shared cursor roles", async () => {
+  const page = await browser.openPage()
+  try {
     await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html`)
     await wait(page, `document.querySelector('.usage-chart__bar') !== null && document.querySelector('.usage-donut__arc') !== null`)
     expect(await page.evaluate(`['.usage-chart__bar','.usage-donut__arc'].map((selector)=>getComputedStyle(document.querySelector(selector)).cursor)`)).toEqual(["pointer", "pointer"])
+  } finally { await page.close() }
+})
+
+test("phone composer sheet and Session companion consume the shared cursor roles", async () => {
+  const page = await browser.openPage()
+  try {
     await page.setViewport(390, 844)
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&theme=light&responseProbe=1`)
     await wait(page, `document.querySelector('.composer__mobile-trigger')?.getBoundingClientRect().height > 0`)

@@ -84,6 +84,24 @@ export const contextBreakdownCategories = [
 
 export type StepDiagnosticsView = { readonly uncachedInput: number; readonly output: number; readonly reasoning: number; readonly cacheRead?: number; readonly cacheWrite?: number; readonly hitRatio?: number }
 type ContextWindowView = { readonly model: ModelRefView; readonly used: number; readonly limit: number; readonly estimated?: true; readonly breakdown?: ContextBreakdownView; readonly stepDiagnostics?: StepDiagnosticsView }
+export type ContextPoint = { readonly at: number; readonly used?: number; readonly limit?: number; readonly model?: string; readonly compaction?: true }
+
+export const contextHistoryLimit = 240
+const modelKey = (model: ModelRefView | undefined) => model === undefined ? undefined : `${model.providerID}/${model.id}`
+
+function contextPoint(at: number, model: ModelRefView | undefined, window: ContextWindowView | undefined): ContextPoint {
+  return window === undefined ? { at, model: modelKey(model) } : { at, used: window.used, limit: window.limit, model: modelKey(window.model) }
+}
+
+export function boundContextHistory(points: readonly ContextPoint[]): readonly ContextPoint[] {
+  const marker = (index: number) => points[index]!.compaction || points[index]!.used === undefined || points[index]!.model !== points[index - 1]?.model || points[index]!.limit !== points[index - 1]?.limit
+  if (points.length <= contextHistoryLimit) return points
+  const older = points.length - contextHistoryLimit / 2
+  const merge = points.findIndex((_, index) => index > 0 && index + 1 < older && !marker(index) && !marker(index + 1))
+  if (merge < 0) return boundContextHistory(points.slice(points.length - contextHistoryLimit))
+  const kept = points[merge]!.used! >= points[merge + 1]!.used! ? points[merge]! : points[merge + 1]!
+  return boundContextHistory([...points.slice(0, merge), kept, ...points.slice(merge + 2)])
+}
 
 const positiveInteger = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined
 
@@ -486,6 +504,7 @@ export type SessionView = {
   readonly model?: ModelRefView
   readonly generationSpeed?: GenerationSpeedHistoryView
   readonly contextWindow?: ContextWindowView
+  readonly contextHistory?: readonly ContextPoint[]
   readonly status: "idle" | "running" | "interrupted" | "failed"
   readonly archived?: boolean
   readonly lastError?: { readonly code: string; readonly message: string }
@@ -859,7 +878,7 @@ export function noticeSummary(source: string | undefined, text: string): string 
     if (source === "session-state") {
       const count = Array.isArray(value.todos) ? value.todos.length : 0
       const autonomy = readAutonomyState({ data: value.autonomy })
-      return ["Session state", ...(autonomy === undefined ? ["autonomy unreported"] : autonomyModeParts(autonomy)), `${count} ${count === 1 ? "task" : "tasks"}`].join(" · ")
+      return ["Session state", ...(autonomy === undefined ? ["autonomy modes not received"] : autonomyModeParts(autonomy)), `${count} ${count === 1 ? "task" : "tasks"}`].join(" · ")
     }
     const children = Array.isArray(value.children) ? value.children : []
     const states = children.flatMap((child) => isRecord(child) && typeof child.state === "string" ? [child.state] : [])
@@ -1280,7 +1299,8 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
       const contextWindow = readAssistantContext({ model, tokens: data.tokens, metadata: event.metadata, diagnostics: {
         contextLimit: data.contextLimit, contextBreakdown: data.contextBreakdown, providerCache: data.providerCache } })
       const subscription = model?.providerID === "antigravity" || claudeContextEstimate(model, data.providerCache)
-      return { ...next, ...(contextWindow === undefined && !subscription ? {} : { contextWindow }), activeAt }
+      const contextHistory = boundContextHistory([...next.contextHistory ?? [], contextPoint(event.created ?? now, model, contextWindow)])
+      return { ...next, ...(contextWindow === undefined && !subscription ? {} : { contextWindow }), contextHistory, activeAt }
     }
     case "session.text.started":
       return withTextPart(view, data, now, (part) => part)
@@ -1389,6 +1409,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
       return stringField(data.jobID) === undefined ? view : {
         ...withCompaction(view, data, "completed", event.created ?? now),
         contextWindow: undefined,
+        contextHistory: boundContextHistory([...view.contextHistory ?? [], { at: event.created ?? now, compaction: true }]),
       }
     case "session.compaction.failed":
       return withCompaction(view, data, "failed", event.created ?? now, readError(data.error)?.message)
@@ -2308,6 +2329,7 @@ export type SessionSnapshot = {
   readonly messages: readonly RemoteMessageView[]
   readonly generationSpeed?: GenerationSpeedHistoryView
   readonly contextWindow?: ContextWindowView
+  readonly contextHistory?: readonly ContextPoint[]
   readonly before?: string
   readonly headToken?: string
   readonly headUnchanged?: true
@@ -2368,6 +2390,13 @@ export function readSnapshot(payload: unknown, verifiedRows?: WeakMap<object, Re
   const assistant = payload.messages.findLast((item, index) => index > compactionIndex && isRecord(item) &&
     item.type === "assistant" && (isRecord(item.tokens) || isRecord(item.time) && numberField(item.time.completed) !== undefined))
   const contextWindow = readAssistantContext(assistant)
+  const contextHistory = boundContextHistory(payload.messages.flatMap((item): ContextPoint[] => {
+    if (!isRecord(item) || !isRecord(item.time)) return []
+    const completed = numberField(item.time.completed)
+    if (completed === undefined) return []
+    if (item.type === "compaction") return item.status === "completed" ? [{ at: completed, compaction: true }] : []
+    return item.type === "assistant" ? [contextPoint(completed, readModelRef(item.model), readAssistantContext(item))] : []
+  }))
   const generationSpeed = readGenerationSpeed(payload.generationSpeed)
   const rawPrediction = isRecord(payload.prediction) ? payload.prediction : undefined
   const predictionSource = rawPrediction === undefined ? undefined : stringField(rawPrediction.sourceMessageID)
@@ -2390,6 +2419,7 @@ export function readSnapshot(payload: unknown, verifiedRows?: WeakMap<object, Re
     ...(stringField(session.agent) === undefined ? {} : { agent: stringField(session.agent) }),
     ...(model === undefined ? {} : { model }),
     ...(contextWindow === undefined ? {} : { contextWindow }),
+    ...(contextHistory.length === 0 ? {} : { contextHistory }),
     ...(generationSpeed === undefined ? {} : { generationSpeed }),
     ...(prediction === undefined ? {} : { prediction }),
     ...(archived || validSession ? { archived } : {}),

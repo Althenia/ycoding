@@ -1,6 +1,18 @@
 use super::{Action as HostAction, *};
 use crate::voice::{Conversation, Provider, Scope, State as VoiceState};
 
+pub(super) const ENTRY_LABEL: &str = "Voice chat";
+const MUTE: (&str, &str) = ("voice-mute", "Mute microphone");
+const UNMUTE: (&str, &str) = ("voice-unmute", "Unmute microphone");
+
+fn primary_control(active: bool) -> (&'static str, &'static str) {
+    if active {
+        ("voice-end", "End voice chat")
+    } else {
+        ("voice-start", "Start voice chat")
+    }
+}
+
 fn provider_label(provider: Provider) -> &'static str {
     match provider {
         Provider::GeminiLive => "Gemini Live",
@@ -98,16 +110,18 @@ impl Voice {
 
     pub(super) fn status(&self) -> &str {
         if self.stopping {
-            return "Stopping voice…";
+            return "Ending voice chat…";
         }
         match &self.state {
-            None => "Microphone off until you start. Your speech provider may charge separately.",
+            None => {
+                "Choose a provider, then Start voice chat. The microphone stays off until then. Your speech provider may charge separately."
+            }
             Some(VoiceState::Connecting) => "Connecting…",
             Some(VoiceState::Listening) => "Listening",
             Some(VoiceState::Speaking) => "Speaking",
             Some(VoiceState::Muted) => "Microphone muted",
             Some(VoiceState::Failed(message)) => message,
-            Some(VoiceState::Ended) => "Voice ended.",
+            Some(VoiceState::Ended) => "Voice chat ended. The microphone is off.",
         }
     }
 
@@ -133,7 +147,7 @@ fn display_failure(message: &str) -> String {
         bounded.push('…');
     }
     if bounded.trim().is_empty() {
-        "Voice could not continue. Try again.".into()
+        "Voice chat stopped without a reason from the device. Start voice chat to try again.".into()
     } else {
         bounded
     }
@@ -311,42 +325,25 @@ impl Desktop {
     pub(super) fn voice_entry(
         &self,
         palette: presentation::ShellPalette,
-        compact: bool,
     ) -> Option<gpui::Stateful<Div>> {
         let scope = self.voice_scope()?;
         let open = self.voice.open();
         Some(
-            self.button(
+            self.icon_chip(
                 "voice-entry",
-                "Voice",
-                Some(open),
+                ENTRY_LABEL,
+                super::icons::Icon::Microphone,
+                palette,
                 HostAction::Voice(Action::Toggle(scope)),
             )
-            .aria_label("Voice conversation")
             .aria_expanded(open)
             .track_focus(&self.voice.entry_focus)
-            .h(px(32.))
-            .w(px(if compact { 48. } else { 56. }))
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .px_0()
-            .py_0()
-            .text_color(rgb(if open {
-                palette.current_ink
-            } else {
-                palette.ink
-            }))
-            .hover(move |style| style.bg(rgb(palette.hover))),
+            .tooltip(super::icons::hint(ENTRY_LABEL, palette))
+            .when(open, |entry| entry.bg(rgb(palette.current))),
         )
     }
 
-    pub(super) fn voice_panel(
-        &self,
-        palette: presentation::ShellPalette,
-        right: f32,
-    ) -> Option<Div> {
+    pub(super) fn voice_panel(&self, palette: presentation::ShellPalette) -> Option<Div> {
         if !self.voice.open() {
             return None;
         }
@@ -372,24 +369,20 @@ impl Desktop {
             .flex_none()
             .items_center()
         };
+        let (primary_id, primary_label) = primary_control(active);
         let primary = if active {
             action(
-                "voice-stop",
-                "Stop voice",
+                primary_id,
+                primary_label,
                 None,
                 !self.voice.stopping,
                 Action::Stop(generation),
             )
             .text_color(rgb(palette.danger_ink))
         } else {
-            let label = if self.voice.failed() {
-                "Retry voice"
-            } else {
-                "Start voice"
-            };
             action(
-                "voice-start",
-                label,
+                primary_id,
+                primary_label,
                 None,
                 self.voice.choice.is_some(),
                 Action::Start(generation),
@@ -437,9 +430,11 @@ impl Desktop {
             column()
                 .scene_probe("voice-panel")
                 .absolute()
-                .right(px(right))
-                .top(px(48.))
+                .left_0()
+                .bottom(gpui::relative(1.))
+                .mb_2()
                 .w(px(372.))
+                .max_w_full()
                 .p_3()
                 .gap_2()
                 .rounded(px(8.))
@@ -458,11 +453,11 @@ impl Desktop {
                             div()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_size(px(16.))
-                                .child("Voice conversation"),
+                                .child(ENTRY_LABEL),
                         )
                         .child(
                             action("voice-close", "Close", None, true, Action::Close)
-                                .aria_label("Close voice"),
+                                .aria_label("Close voice chat"),
                         ),
                 )
                 .child(
@@ -491,21 +486,20 @@ impl Desktop {
                         .flex()
                         .items_center()
                         .gap_1()
-                        .child(
-                            action(
-                                "voice-mute",
-                                if muted { "Unmute" } else { "Mute" },
-                                Some(muted),
-                                self.voice.can_mute(),
-                                Action::Mute(generation, !muted),
-                            )
-                            .aria_label(if muted {
-                                "Unmute microphone"
-                            } else {
-                                "Mute microphone"
-                            })
-                            .min_w(px(60.)),
-                        )
+                        .child(action(
+                            MUTE.0,
+                            MUTE.1,
+                            None,
+                            self.voice.can_mute() && !muted,
+                            Action::Mute(generation, true),
+                        ))
+                        .child(action(
+                            UNMUTE.0,
+                            UNMUTE.1,
+                            None,
+                            self.voice.can_mute() && muted,
+                            Action::Mute(generation, false),
+                        ))
                         .child(action(
                             "voice-interrupt",
                             "Interrupt playback",
@@ -516,7 +510,8 @@ impl Desktop {
                             Action::Interrupt(generation),
                         ))
                         .child(div().flex_1())
-                        .child(primary),
+                        .child(primary)
+                        .flex_wrap(),
                 ),
         )
     }
@@ -524,7 +519,16 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::display_failure;
+    use super::*;
+
+    #[test]
+    fn voice_chat_controls_name_each_separate_action() {
+        assert_eq!(ENTRY_LABEL, "Voice chat");
+        assert_eq!(primary_control(false), ("voice-start", "Start voice chat"));
+        assert_eq!(primary_control(true), ("voice-end", "End voice chat"));
+        assert_eq!(MUTE, ("voice-mute", "Mute microphone"));
+        assert_eq!(UNMUTE, ("voice-unmute", "Unmute microphone"));
+    }
 
     #[test]
     fn voice_failure_is_redacted_and_bounded_without_cutting_a_character() {
@@ -534,7 +538,7 @@ mod tests {
         assert!(display.ends_with('…'));
         assert_eq!(
             display_failure("\t\n"),
-            "Voice could not continue. Try again."
+            "Voice chat stopped without a reason from the device. Start voice chat to try again."
         );
     }
 }

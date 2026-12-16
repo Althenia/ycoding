@@ -130,7 +130,7 @@ export function FocusActivity(props: { readonly onOpenSession: (sessionID: strin
       <Show when={team()?.sideChatStatus === "unsupported" || team()?.sideChatStatus === "error"}><p class="focus-row">Side chats unavailable.</p></Show>
       <Show when={team()?.sideChatNext}><div class="focus-row"><button type="button" disabled={team()?.sideChatLoading} onClick={() => void remote.store.loadMoreSideChats()}>Load more side chats</button></div></Show>
     </Show>
-    <div class="focus-row focus-heading"><h3>Bridge activity</h3><span>Unavailable</span></div>
+    <div class="focus-row focus-heading"><h3>Bridge activity</h3><span>Not sent by this machine</span></div>
     <Show when={!props.running && history().length}><h3 class="focus-meta">Recorded activity</h3>
       <For each={history()}>{node => <div class="focus-row">{node.label} · {node.state}<Show when={node.summary}><p>{node.summary}</p></Show></div>}</For>
     </Show>

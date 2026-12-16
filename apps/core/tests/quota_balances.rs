@@ -567,6 +567,11 @@ async fn scheduled_organization_usage_keeps_tokens_and_requests_separate_from_cr
         handler,
     )
     .await;
+    let started = std::time::Instant::now();
+    let clock = tick.clone();
+    let service = service.with_clock(Arc::new(move || {
+        started + std::time::Duration::from_secs(clock.load(Ordering::SeqCst) * 300)
+    }));
     let accounting = Store::disposable(
         Options::core(),
         ycoding_store::native::catalog(ycoding_store::native::DatabaseKind::Core),
@@ -583,7 +588,7 @@ async fn scheduled_organization_usage_keeps_tokens_and_requests_separate_from_cr
         tick.store(i, Ordering::SeqCst);
         let now = 1_800_000_000_000 + i as i64 * 300_000;
         service.ensure_loaded_demand(&location, 1).unwrap();
-        assert!(service.needs_publish_at(&location, 1, now).unwrap());
+        assert!(service.needs_publish(&location, 1).unwrap());
         assert!(
             service
                 .publish(

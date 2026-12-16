@@ -60,7 +60,7 @@ test("every terminal attempt, including one before the preview limit, has its ow
   expect(html).toMatch(/<button[^>]+aria-label="Inspect command 1:[^"]+exit 1/)
   expect(html).toContain("Failed · exit 1")
   expect(html).toContain("Done · exit 0")
-  expect(html).toContain("Command unreported")
+  expect(html).toContain("Command not recorded")
   expect(html).toContain("Inspect command 1: bun test · Failed")
   expect(html).not.toContain("fixture-argument")
   expect(html).not.toContain("fixture dir")

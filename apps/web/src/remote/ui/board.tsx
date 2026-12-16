@@ -16,6 +16,8 @@ import { liveStatusLine, stepsLabel } from "./unit-status"
 import type { PromptUnit, UnitStatus } from "./prompt-units"
 import { ATELIER_PANEL_ID, ATELIER_VIEWS, atelierTabID, atelierTabTarget, type AtelierView } from "./atelier-view"
 import "./board.css"
+import { answerProse } from "./intelligent/answer"
+import { AnswerBoard } from "./intelligent/continuity"
 
 const statusWord: Readonly<Record<UnitStatus, string>> = { running: "Running", done: "Done", failed: "Failed", interrupted: "Interrupted" }
 
@@ -98,7 +100,7 @@ function duration(unit: PromptUnit): string | undefined {
 }
 
 function taskStatus(state: string | undefined): string {
-  return state === undefined ? "Status unreported" : `${state[0]!.toUpperCase()}${state.slice(1)}`
+  return state === undefined ? "Status not received" : `${state[0]!.toUpperCase()}${state.slice(1)}`
 }
 
 /** Real images go through the transcript's managed-image read and preview; other files show their name only. */
@@ -135,7 +137,7 @@ function SheetBody(props: { readonly sheet: CanvasSheet; readonly handlers: Shee
     const unit = sheet.unit
     return <>
       <header class="board-sheet__head"><p class="board-sheet__kicker board-sheet__kicker--agent"><span class="board-sheet__pulse" aria-hidden="true" />{unit.agent ?? "Agent"}<Show when={unit.model}>{(model) => <span class="board-sheet__more"> · {model()}</span>}</Show></p><StatusMark status={unit.status} label={statusWord[unit.status]} /></header>
-      <Show when={unit.status === "running"} fallback={<p class="board-sheet__summary">{unit.final?.text ?? (unit.error ? unit.error : "No answer reported")}</p>}>
+      <Show when={unit.status === "running"} fallback={<><p class="board-sheet__summary">{unit.final ? answerProse(unit.final.text) : unit.error ? unit.error : "No answer reported"}</p><Show when={unit.final}>{final => <AnswerBoard messageID={final().messageID} ordinal={final().ordinal} text={final().text} />}</Show></>}>
         <p class="board-sheet__summary board-sheet__live" role="status">{liveStatusLine(unit, props.handlers.now())}</p>
       </Show>
       <Show when={unit.recent.length > 0}>

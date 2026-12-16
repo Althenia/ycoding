@@ -327,7 +327,7 @@ async fn missing_stage_returns_preparing_without_provider_resolution_or_pricing_
 }
 
 #[compio::test]
-async fn dashboard_waits_for_matching_accounting_while_quota_only_reads_remain_available() {
+async fn dashboard_shows_provider_limits_without_matching_accounting_and_never_mixes_local_rates() {
     let _world = WORLD_USAGE.lock().await;
     use ycoding_core::{
         resources::{credential, model::quota},
@@ -544,14 +544,32 @@ async fn dashboard_waits_for_matching_accounting_while_quota_only_reads_remain_a
             else {
                 panic!("quota object expected")
             };
-            assert_eq!(
-                quota
+            let field = |object: &[(Vec<u16>, Domain)], key: &str| {
+                object
                     .iter()
-                    .find(|(name, _)| name == &"status".encode_utf16().collect::<Vec<_>>())
-                    .unwrap()
-                    .1,
-                Domain::Text("preparing".encode_utf16().collect())
+                    .find(|(name, _)| name == &key.encode_utf16().collect::<Vec<_>>())
+                    .map(|(_, value)| value.clone())
+            };
+            let provider_only = phase != "invalidated";
+            assert_eq!(
+                field(quota, "status"),
+                Some(Domain::Text(
+                    if provider_only { "ready" } else { "preparing" }
+                        .encode_utf16()
+                        .collect()
+                )),
+                "{phase}"
             );
+            if provider_only {
+                let Some(Domain::Object(forecast)) = field(quota, "forecast") else {
+                    panic!("{phase}: provider-only quota keeps its forecast object")
+                };
+                assert_eq!(
+                    field(&forecast, "localRates"),
+                    None,
+                    "{phase}: local rates from another accounting revision never render"
+                );
+            }
         }
         let descriptor = operation("providerUsage.get");
         let Settled::Result(result) = dispatcher

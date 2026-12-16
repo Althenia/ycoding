@@ -207,7 +207,7 @@ fn entry(app: &App, item: Item, width: usize) -> CompactOption {
             WARNING,
         ),
         Item::Speak if state.can_speak() => ("Speak…", "Review first".into(), WARNING),
-        Item::Speak => ("Speak…", "Unavailable".into(), SUBDUED),
+        Item::Speak => ("Speak…", "Not available in this meeting".into(), SUBDUED),
         Item::Leave => ("Leave meeting", "Keep chat".into(), ERROR),
         Item::Refresh => ("Refresh", String::new(), SUBDUED),
         Item::New => ("New Meeting", String::new(), INFO),
@@ -554,7 +554,7 @@ fn body(app: &App, width: usize) -> Vec<(String, Color, bool)> {
         for (heading, key) in [("SUMMARY", "summary"), ("PLAN", "plan")] {
             add(heading, INFO, true);
             add(
-                field(&state.notes, key).unwrap_or("Not reported"),
+                field(&state.notes, key).unwrap_or("No notes yet"),
                 TEXT,
                 false,
             );
@@ -566,7 +566,7 @@ fn body(app: &App, width: usize) -> Vec<(String, Color, bool)> {
             add(heading, INFO, true);
             let items = state.notes[key].as_array().map_or(&[][..], Vec::as_slice);
             if items.is_empty() {
-                add("Not reported", SUBDUED, false);
+                add("None recorded yet", SUBDUED, false);
             }
             for item in items {
                 if let Some(text) = field(item, "text") {

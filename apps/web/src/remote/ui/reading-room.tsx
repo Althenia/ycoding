@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createRenderEffect, createSignal, on, onCleanup, onMount, type JSX } from "solid-js"
 import { browserStorage, readStored, writeStored } from "../../lib/storage"
 import { CustomSelect } from "../../ui/custom-select"
 import { Icon } from "../../ui/icon"
@@ -15,6 +15,8 @@ import { FocusInspector } from "./focus-inspector"
 import { promptUnits } from "./prompt-units"
 import { createTimelineHistory } from "./timeline"
 import { historyKey, relativeStamp, swimlanes, type TimelineNode } from "./timeline-model"
+import { defaultWorkbench, migrateReadingPanels, panelOpen, readWorkbench, withOpen, workbenchKey, type PanelLayout, type SheetLayout, type WorkbenchLayout } from "./workbench-layout"
+import { measureWorkarea, WorkbenchPanelFrame, WorkbenchSheetHeader, type Workarea } from "./workbench-panel"
 import "./reading-room.css"
 
 type Side = "sessions" | "changes"
@@ -22,42 +24,69 @@ type Side = "sessions" | "changes"
 export function createReadingRoom(atelier: AtelierViewStore, active: () => boolean, phone: () => boolean) {
   const remote = useRemote()
   const state = () => remote.state()
-  const [sessions, setSessions] = createSignal(false)
-  const [changes, setChanges] = createSignal(false)
+  const [layout, setLayout] = createSignal(defaultWorkbench())
+  const [saveFailed, setSaveFailed] = createSignal(false)
   const [selected, select] = createSignal<string>()
   const timeline = () => atelier.view() === "timeline"
   const enabled = () => active() && atelier.view() !== "board"
+  const view = () => atelier.view()
   const label = (side: Side) => side === "sessions" ? "Sessions" : timeline() ? "Inspector" : "Changes"
-  const opened = (side: Side) => side === "sessions" ? sessions() : changes()
+  const storage = browserStorage("localStorage")
+  const key = createMemo(() => state().activeDeviceID === undefined ? undefined : workbenchKey(state().owner?.id, state().activeDeviceID!))
+  createRenderEffect(on(key, (current) => {
+    if (current === undefined) return
+    setSaveFailed(false)
+    setLayout(readWorkbench(readStored(storage, current, (value) => value)) ??
+      migrateReadingPanels(readStored(browserStorage("sessionStorage"), "ycoding.reading-panels", (value) => value), state().activeDeviceID!))
+  }))
+  const save = () => {
+    const current = key()
+    if (current !== undefined) setSaveFailed(!writeStored(storage, current, JSON.stringify(layout())))
+  }
+  const panel = (side: Side) => layout().wide[side]
+  const sheet = (side: Side) => layout().compact[side]
+  const update = (side: Side, change: (current: PanelLayout) => PanelLayout, persist = true) => {
+    setLayout((current) => ({ ...current, wide: { ...current.wide, [side]: change(current.wide[side]) } }))
+    if (persist) save()
+  }
+  const updateSheet = (side: Side, change: (current: SheetLayout) => SheetLayout, persist = true) => {
+    setLayout((current) => ({ ...current, compact: { ...current.compact, [side]: change(current.compact[side]) } }))
+    if (persist) save()
+  }
+  const opened = (side: Side) => enabled() && panelOpen(phone() ? sheet(side) : panel(side), view())
+  const sessions = () => opened("sessions")
+  const changes = () => opened("changes")
+  const setOpen = (side: Side, open: boolean) => phone() ? updateSheet(side, (current) => withOpen(current, view(), open)) : update(side, (current) => withOpen(current, view(), open))
   const trigger = (side: Side) => document.querySelector<HTMLButtonElement>(phone() ? ".reader-switch__menu" : `.reader-switch [aria-controls="reader-${side}"]`)
   const close = (side: Side) => {
-    if (side === "sessions") setSessions(false)
-    if (side === "changes") setChanges(false)
+    setOpen(side, false)
     trigger(side)?.focus({ preventScroll: true })
   }
   const toggle = (side: Side) => {
     if (opened(side)) return close(side)
-    if (side === "sessions") setSessions(true)
-    if (side === "changes") setChanges(true)
-    if (!phone()) queueMicrotask(() => document.querySelector<HTMLElement>(`#reader-${side} ${side === "sessions" ? "input[type=search]" : ".reader-panel__collapse"}`)?.focus({ preventScroll: true }))
+    setOpen(side, true)
+    if (!phone()) queueMicrotask(() => {
+      const panel = document.getElementById(`reader-${side}`)
+      const target = side === "sessions" ? panel?.querySelector<HTMLElement>("input[type=search]") : panel?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]') ?? panel?.querySelector<HTMLElement>(".reader-panel__grip")
+      target?.focus({ preventScroll: true })
+    })
   }
-  const storage = browserStorage("sessionStorage")
-  const key = "ycoding.reading-panels"
-  const scope = createMemo(() => enabled() && state().activeSessionID
-    ? JSON.stringify([state().activeDeviceID, state().activeSessionID, atelier.view(), phone()])
-    : undefined)
-  createEffect(on(scope, (current, previous) => {
-    const saved = current && !previous && !phone() ? readStored(storage, key, value => value) : undefined
-    setSessions(saved === `${current}:left` || saved === `${current}:both`)
-    setChanges(saved === `${current}:right` || saved === `${current}:both`)
-    select(undefined)
-    if (previous) writeStored(storage, key, "")
-  }))
-  createEffect(() => {
-    const current = scope()
-    if (!current || phone()) return
-    const intent = sessions() && changes() ? "both" : sessions() ? "left" : changes() ? "right" : "closed"
-    writeStored(storage, key, `${current}:${intent}`)
+  const tab = (side: Side) => phone() ? sheet(side).tab : panel(side).tab
+  const setTab = (side: Side, value: string) => {
+    if (tab(side) === value) return
+    if (phone()) updateSheet(side, (current) => ({ ...current, tab: value }))
+    else update(side, (current) => ({ ...current, tab: value }))
+  }
+  const reset = () => {
+    setLayout(defaultWorkbench())
+    save()
+    trigger("sessions")?.focus({ preventScroll: true })
+  }
+  const session = createMemo(() => JSON.stringify([state().activeDeviceID, state().activeSessionID]))
+  createEffect(on(session, () => select(undefined), { defer: true }))
+  onMount(() => {
+    window.addEventListener("pagehide", save)
+    onCleanup(() => window.removeEventListener("pagehide", save))
   })
   const decisions = createMemo(() => active() ? actionableDecisions({ view: state().view, team: state().team, activeSessionID: state().activeSessionID }) : [])
   const identity = createMemo(() => JSON.stringify([state().activeDeviceID, state().activeSessionID, state().view?.sourceEpoch]))
@@ -87,7 +116,8 @@ export function createReadingRoom(atelier: AtelierViewStore, active: () => boole
     atelier.set("focus")
     atelier.remember(id, { anchor: { top: 0, key: node.messageID ?? node.unitID }, origin: { view: "timeline", sheet: `event:${node.id}` } })
   }
-  return { enabled, phone, timeline, sessions, changes, label, opened, trigger, close, toggle, select, graph, events, current, open, decisions, evidence, explore, history }
+  return { enabled, phone, timeline, sessions, changes, label, opened, trigger, close, toggle, select, graph, events, current, open, decisions, evidence, explore, history,
+    panel, sheet, update, updateSheet, tab, setTab, reset, saveFailed }
 }
 
 export type ReadingRoom = ReturnType<typeof createReadingRoom>
@@ -161,25 +191,41 @@ function ReaderEvidence(props: { readonly room: ReadingRoom }): JSX.Element {
 
 export function ReaderPanels(props: { readonly room: ReadingRoom; readonly sessions: () => JSX.Element; readonly newChat: () => JSX.Element }): JSX.Element {
   const room = props.room
+  const [workarea, setWorkarea] = createSignal<Workarea>()
+  const [sheetHeight, setSheetHeight] = createSignal<number>()
   const content = (side: Side) => side === "sessions" ? props.sessions() :
     <Show when={room.timeline()} fallback={<FocusInspector room={room} />}><ReaderEvidence room={room} /></Show>
+  const area = (element: HTMLDivElement) => {
+    const measure = () => { if (element.parentElement) setWorkarea(measureWorkarea(element.parentElement)) }
+    const observer = new ResizeObserver(measure)
+    onMount(() => {
+      const host = element.parentElement
+      if (!host) return
+      observer.observe(host)
+      const composer = host.querySelector(".composer__body")
+      if (composer) observer.observe(composer)
+      window.addEventListener("resize", measure)
+      measure()
+    })
+    onCleanup(() => {
+      observer.disconnect()
+      window.removeEventListener("resize", measure)
+    })
+  }
+  const sheetStyle = (side: Side) => {
+    const height = sheetHeight() ?? (room.sheet(side).expanded ? 1 : room.sheet(side).height)
+    return { "block-size": `calc((var(--overlay-viewport-height, 100dvh) - env(safe-area-inset-top)) * ${height})` }
+  }
   return <>
+  <Show when={!room.phone()}><div ref={area} class="reader-workarea" aria-hidden="true" style={workarea() ? { "block-size": `${workarea()!.height}px` } : undefined} /></Show>
+  <Show when={room.saveFailed()}><p class="reader-layout-status" role="status">Layout changes will be lost when this window closes.</p></Show>
   <Show when={!room.changes() && (!room.phone() || !room.sessions()) && room.evidence.visible()}><EvidenceDesk desk={room.evidence} phone={room.phone()} /></Show>
   <For each={["sessions", "changes"] as const}>{side => <Show when={room.opened(side)}>
-    <Show when={!room.phone()} fallback={<Modal class="overlay--sheet reader-sheet" label={room.label(side)} returnFocus={room.trigger(side)!} onClose={() => room.close(side)}>
+    <Show when={!room.phone()} fallback={<Modal class="overlay--sheet reader-sheet" label={room.label(side)} surfaceStyle={sheetStyle(side)} returnFocus={room.trigger(side)!} onClose={() => room.close(side)}
+      header={<WorkbenchSheetHeader room={room} side={side} onHeight={setSheetHeight} />}>
       <div id={`reader-${side}`} class="reader-panel__body">{content(side)}</div>
     </Modal>}>
-      <aside class="reader-panel" id={`reader-${side}`} aria-label={room.label(side)} onKeyDown={event => {
-        if (event.key !== "Escape" || event.defaultPrevented) return
-        event.preventDefault()
-        event.stopPropagation()
-        room.close(side)
-      }}>
-        <Show when={side === "sessions" || room.timeline()}><header><h2>{room.label(side)}</h2><Show when={side === "sessions"}>{props.newChat()}</Show>
-          <button class="reader-panel__collapse" type="button" aria-label={`Collapse ${room.label(side)}`} onClick={() => room.close(side)}><Icon name="panel-left" size={16} /></button>
-        </header></Show>
-        <div class="reader-panel__body">{content(side)}</div>
-      </aside>
+      <WorkbenchPanelFrame room={room} side={side} workarea={workarea} actions={side === "sessions" ? props.newChat() : undefined}>{content(side)}</WorkbenchPanelFrame>
     </Show>
   </Show>}</For></>
 }

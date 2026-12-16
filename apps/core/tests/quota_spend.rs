@@ -74,24 +74,9 @@ const NOW: i64 = 1790598896000;
 const DAY: i64 = 86_400_000;
 
 fn store() -> ycoding_store::Store {
-    use ycoding_store::{project, resources, session};
-    let tables = Box::leak(
-        project::TABLES
-            .iter()
-            .chain(session::TABLES)
-            .chain(resources::TABLES)
-            .chain(ycoding_store::usage_cells::TABLES)
-            .copied()
-            .chain([
-                ycoding_store::TableDeclaration::of::<ycoding_store::analytics::DeliveryTable>(),
-                ycoding_store::TableDeclaration::of::<ycoding_store::analytics::IntentTable>(),
-            ])
-            .collect::<Vec<_>>()
-            .into_boxed_slice(),
-    );
     ycoding_store::Store::disposable(
         ycoding_store::Options::core(),
-        ycoding_store::Catalog::new(1, tables),
+        ycoding_store::native::catalog(ycoding_store::native::DatabaseKind::Core),
         ycoding_store::Metadata::new([12; 16], 1),
     )
     .unwrap()
@@ -165,6 +150,16 @@ fn put_session_requests(store: &ycoding_store::Store, rows: Vec<(&'static str, O
     }).unwrap().wait().unwrap();
 }
 
+fn drain_cells(store: &ycoding_store::Store) {
+    while !ycoding_store::usage_cells::maintain(&store.client()).unwrap() {}
+    while ycoding_store::usage_cells::consume(&store.client())
+        .unwrap()
+        .position
+        .behind()
+        > 0
+    {}
+}
+
 fn spend(store: &ycoding_store::Store) -> Vec<(String, Option<f64>)> {
     use ycoding_store::{TableSpec, resources, usage_cells};
     let _reports = report_support::start(store.client());
@@ -172,7 +167,7 @@ fn spend(store: &ycoding_store::Store) -> Vec<(String, Option<f64>)> {
         ycoding_core::session::store::Service::new(store.client()),
         None,
     );
-    while !ycoding_store::usage_cells::maintain(&store.client()).unwrap() {}
+    drain_cells(store);
     while store.client().analytics().unwrap().maintain().unwrap()
         == ycoding_store::analytics::Maintenance::Pending
     {}
@@ -266,7 +261,7 @@ fn local_spend_reads_usage_analytics_rows_without_a_retained_session_or_request_
 fn local_spend_ignores_session_request_rows_when_no_analytics_fact_exists() {
     let store = store();
     put_session_requests(&store, analytics_rows());
-    assert!(spend(&store).is_empty());
+    assert_eq!(spend(&store), Vec::<(String, Option<f64>)>::new());
 }
 
 #[test]
@@ -338,6 +333,7 @@ fn retained_mixed_sign_requests_keep_today_positive_spend_exact() {
         .collect::<Vec<_>>();
     rows.extend([("openai", Some(3.0), NOW), ("openai", Some(-1.0), NOW)]);
     put_analytics(&store, rows);
+    drain_cells(&store);
     let snapshot = store.snapshot().unwrap();
     let mut after = None;
     let mut retained = 0;
@@ -412,7 +408,7 @@ fn deleting_the_final_recorded_zero_removes_local_spend_presence() {
         .unwrap()
         .wait()
         .unwrap();
-    assert!(spend(&store).is_empty());
+    assert_eq!(spend(&store), Vec::<(String, Option<f64>)>::new());
 }
 
 #[test]
@@ -437,7 +433,7 @@ fn catalog_only_price_corrections_do_not_fabricate_recorded_local_spend() {
             }))
         })),
     );
-    while !ycoding_store::usage_cells::maintain(&store.client()).unwrap() {}
+    drain_cells(&store);
     while store.client().analytics().unwrap().maintain().unwrap()
         == ycoding_store::analytics::Maintenance::Pending
     {}

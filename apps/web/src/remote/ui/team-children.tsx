@@ -48,7 +48,7 @@ export function TeamChildren(props: {
     <Show when={query().isSuccess && children().length === 0 && !cyclic()}><p role="status">No child subagents have been reported.</p></Show>
     <ul class="team-children__list"><For each={children().map(task => task.sessionID)}>{id => {
       const task = () => children().find(task => task.sessionID === id)!
-      return <li><button type="button" class="team-view__button" data-child-id={id} aria-label={`Inspect ${task().description}`} onClick={() => props.onInspect(task())}><strong>{task().description}</strong><span>{task().agent ?? "Agent unreported"} · {task().state}</span></button></li>
+      return <li><button type="button" class="team-view__button" data-child-id={id} aria-label={`Inspect ${task().description}`} onClick={() => props.onInspect(task())}><strong>{task().description}</strong><span>{task().agent ?? "Agent not recorded"} · {task().state}</span></button></li>
     }}</For></ul>
     <Show when={query().data?.next}>{next => <button type="button" class="team-view__button" disabled={query().isFetching} onClick={() => props.onCursor(next())}>Load older descendants</button>}</Show>
     <Show when={props.cursor()}><button type="button" class="team-view__button" disabled={query().isFetching} onClick={() => props.onCursor(undefined)}>First children</button></Show>

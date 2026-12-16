@@ -704,16 +704,14 @@ impl SliceTracker {
     }
 
     pub fn can_admit(&self, next_item_bytes: usize, now: Instant) -> bool {
-        if self.items == 0 {
-            return true;
-        }
-        if self.items >= self.max_items {
-            return false;
-        }
-        if self.bytes.saturating_add(next_item_bytes) > self.max_bytes {
-            return false;
-        }
-        now.saturating_duration_since(self.started) < self.max_slice
+        self.can_hold(next_item_bytes)
+            && (self.items == 0 || now.saturating_duration_since(self.started) < self.max_slice)
+    }
+
+    pub fn can_hold(&self, next_item_bytes: usize) -> bool {
+        self.items == 0
+            || (self.items < self.max_items
+                && self.bytes.saturating_add(next_item_bytes) <= self.max_bytes)
     }
 
     pub fn record(&mut self, item_bytes: usize) {
@@ -855,6 +853,18 @@ mod tests {
         slice.record(2 * MIB as usize);
         assert!(!slice.can_admit(64, t0));
         assert_eq!(slice.items(), 1);
+
+        let mut scanned = SliceTracker::new(3, 1_000, BatchPolicy::PILOT.max_slice, t0);
+        scanned.record(100);
+        let late = t0 + Duration::from_secs(1);
+        assert!(!scanned.can_admit(100, late));
+        assert!(scanned.can_hold(100));
+        scanned.record(100);
+        scanned.record(100);
+        assert!(!scanned.can_hold(100));
+        let mut bytes = SliceTracker::new(8, 150, BatchPolicy::PILOT.max_slice, t0);
+        bytes.record(100);
+        assert!(!bytes.can_hold(100));
     }
 
     #[test]

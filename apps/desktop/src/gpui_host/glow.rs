@@ -34,13 +34,8 @@ pub(crate) fn mode(running: bool, gated: bool, animate: bool) -> Glow {
     }
 }
 
-pub(crate) fn daylight(palette: ShellPalette) -> bool {
-    let channel = |shift: u32| ((palette.canvas >> shift) & 0xff) as f32;
-    (channel(16) + channel(8) + channel(0)) / 3. > 127.
-}
-
 pub(crate) fn halo_strength(palette: ShellPalette) -> f32 {
-    if daylight(palette) {
+    if palette.daylight() {
         HALO_DAYLIGHT
     } else {
         HALO_DARK
@@ -126,7 +121,7 @@ pub(crate) fn around(card: Div, glow: Glow, palette: ShellPalette) -> AnyElement
 
 fn working_ink(palette: ShellPalette, phase: f32) -> u32 {
     let color = hue(phase);
-    if !daylight(palette) {
+    if !palette.daylight() {
         return color;
     }
     let channel =
@@ -197,7 +192,7 @@ mod tests {
     fn daylight_halos_are_weaker_than_dark_ones() {
         let dark = crate::presentation::shell_palette("dark", true);
         let light = crate::presentation::shell_palette("light", false);
-        assert!(!daylight(dark) && daylight(light));
+        assert!(!dark.daylight() && light.daylight());
         assert!(halo_strength(light) < halo_strength(dark));
         assert!((halo_strength(dark) - 0.95).abs() < f32::EPSILON);
     }

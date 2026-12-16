@@ -68,7 +68,7 @@ test("overview figures label estimates, averages, percentiles, and unreported va
   expect(figures.get("requests")!.value).toBe("16")
   expect(figures.get("tokens")!.value).toBe("1,000 in · 400 out")
   expect(figures.get("cache")).toMatchObject({ value: "300 read", note: "20 written" })
-  expect(figures.get("cost")).toMatchObject({ value: "$3.50", note: "Estimate at current catalog prices" })
+  expect(figures.get("cost")).toMatchObject({ value: "$3.50 estimated", note: "Estimate at current catalog prices" })
   expect(figures.get("outcomes")).toMatchObject({ value: "12 completed · 3 failed · 1 cancelled", note: "18.8% failed" })
 })
 
@@ -91,7 +91,7 @@ test("absent speed, outcomes, cache, and totals render empty values, never zero 
 test("partial outcome coverage preserves reported counts without a complete failure rate", () => {
   const outcomes = { completed: 1, failed: 1, cancelled: 0 }
   const figure = generationFigures(live(), report([], { logical: 3, outcomes })).find((entry) => entry.id === "outcomes")!
-  expect(figure).toMatchObject({ value: "1 completed · 1 failed · 0 cancelled", note: "Incomplete outcome coverage" })
+  expect(figure).toMatchObject({ value: "1 completed · 1 failed · 0 cancelled", note: "Outcomes recorded for 2 of 3 requests" })
   const now = Date.UTC(2026, 9, 28, 12)
   const daily = { group: "day", rows: [{ key: "2026-10-28", label: "2026-10-28", ...metrics, logical: 3, outcomes }], total: metrics, rowCount: 1 } as unknown as UsageReport
   expect(trendDays(daily, now).at(-1)!.errorRate).toBeUndefined()

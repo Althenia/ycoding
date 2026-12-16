@@ -58,11 +58,7 @@ pub async fn read(
     }
     if let usage_dashboard::Info::Ready(ready) = &mut data {
         let (quota, selected) = crate::provider_usage::dashboard(&invocation, refresh).await;
-        if selected.is_none_or(|selected| {
-            accounting_matches(&ready.revision, selected.accounting_revision.as_ref())
-        }) {
-            ready.quota = quota;
-        }
+        ready.quota = matching_quota(&ready.revision, quota, selected.as_deref());
     }
     let cancelled = invocation.cancelled.clone();
     ycoding_core::exec::spawn_read_blocking(move || {
@@ -79,6 +75,25 @@ pub async fn read(
 
 fn accounting_matches(revision: &LosslessString, selected: Option<&LosslessString>) -> bool {
     selected == Some(revision)
+}
+
+fn matching_quota(
+    revision: &LosslessString,
+    quota: usage_dashboard::Quota,
+    selected: Option<&ycoding_core::resources::model::quota::forecast::Publication>,
+) -> usage_dashboard::Quota {
+    match selected {
+        Some(publication)
+            if !accounting_matches(revision, publication.accounting_revision.as_ref()) =>
+        {
+            let providers_only = publication.provider_only();
+            usage_dashboard::Quota::Ready {
+                providers: providers_only.providers,
+                forecast: providers_only.backend,
+            }
+        }
+        _ => quota,
+    }
 }
 
 fn wire(value: &usage_dashboard::Info) -> Result<v5::UsageDashboardInfo, Failure> {
@@ -342,6 +357,72 @@ mod tests {
         ] {
             assert!(decode(&broken.replace("$T", TOKENS)).is_err(), "{broken}");
         }
+    }
+
+    fn publication(
+        accounting: Option<&str>,
+    ) -> ycoding_core::resources::model::quota::forecast::Publication {
+        let forecast = |scope: &str| {
+            ycoding_core::ycoding_schema::usage_forecast::Info::decode(
+                &ycoding_core::ycoding_schema::parse_json(&format!(
+                    r#"{{"asOf":4,"localScope":"{scope}","localRates":[{{"providerID":"openai","observedFrom":1,"observedTo":2,"tokensPerMinute":12,"coverage":{{"pricedRequests":1,"unpricedRequests":0}}}}],"quotas":[]}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        ycoding_core::resources::model::quota::forecast::Publication {
+            accounting_revision: accounting.map(Into::into),
+            providers: vec![
+                ycoding_core::ycoding_schema::provider_usage::Snapshot::decode(
+                    &ycoding_core::ycoding_schema::parse_json(
+                        r#"{"providerID":"openai","label":"OpenAI","status":"available","source":"provider_api","stability":"stable","updatedAt":3,"windows":[{"id":"five-hour","label":"5 hours","unit":"percent","used":40,"limit":100,"remaining":60,"resetAt":9}]}"#,
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+            ],
+            primary: Default::default(),
+            backend: forecast("backend"),
+            location: forecast("location"),
+        }
+    }
+
+    #[test]
+    fn provider_limits_render_without_matching_accounting_and_never_mix_revisions() {
+        let revision: LosslessString = "accounting-current".into();
+        for accounting in [None, Some("accounting-previous")] {
+            let selected = publication(accounting);
+            let usage_dashboard::Quota::Ready {
+                providers,
+                forecast,
+            } = matching_quota(
+                &revision,
+                usage_dashboard::Quota::Preparing,
+                Some(&selected),
+            )
+            else {
+                panic!("{accounting:?}: valid limits must render")
+            };
+            assert_eq!(providers, selected.providers, "{accounting:?}");
+            assert_eq!(
+                forecast.local_rates, None,
+                "{accounting:?}: no mixed forecast"
+            );
+        }
+        let current = publication(Some("accounting-current"));
+        let combined = usage_dashboard::Quota::Ready {
+            providers: current.providers.clone(),
+            forecast: current.backend.clone(),
+        };
+        assert_eq!(
+            matching_quota(&revision, combined.clone(), Some(&current)),
+            combined
+        );
+        assert_eq!(
+            matching_quota(&revision, usage_dashboard::Quota::Preparing, None),
+            usage_dashboard::Quota::Preparing
+        );
     }
 
     #[test]

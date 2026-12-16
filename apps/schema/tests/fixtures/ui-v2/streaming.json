@@ -1,0 +1,64 @@
+{
+  "segments": [
+    [
+      "text",
+      "A gear pair trades speed for torque — here are the parts. ✓\n"
+    ],
+    [
+      "block",
+      "gearbox"
+    ],
+    [
+      "text",
+      "The driven gear has twice the teeth, so it turns at half speed.\n"
+    ],
+    [
+      "block",
+      "ratio"
+    ],
+    [
+      "text",
+      "In short: double the teeth, half the speed.\n日本語 conclusion."
+    ]
+  ],
+  "blocks": [
+    {
+      "id": "gearbox",
+      "revision": 1,
+      "state": "open",
+      "kind": "assembly",
+      "parts": 2
+    },
+    {
+      "id": "ratio",
+      "revision": 2,
+      "state": "final",
+      "kind": "simulator",
+      "parts": 0,
+      "title": "Output speed (half)"
+    }
+  ],
+  "issues": [],
+  "evaluations": [
+    {
+      "block": "ratio",
+      "set": [],
+      "expect": {
+        "out": "600 rpm"
+      }
+    }
+  ],
+  "texts": [
+    {
+      "block": "ratio",
+      "view": "story",
+      "set": [
+        [
+          "rpm",
+          1500
+        ]
+      ],
+      "expect": "1,500 rpm in gives 750 rpm out."
+    }
+  ]
+}

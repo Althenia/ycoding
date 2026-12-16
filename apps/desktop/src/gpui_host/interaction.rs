@@ -349,7 +349,7 @@ fn chrome_dialog(
             palette,
         ));
     }
-    shell::paper(column(), palette)
+    shell::overlay(column(), palette)
         .id("chrome-interaction-proposal")
         .debug_selector(|| "chrome-interaction-proposal".into())
         .role(Role::Dialog)

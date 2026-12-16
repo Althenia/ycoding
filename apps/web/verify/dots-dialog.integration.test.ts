@@ -92,7 +92,7 @@ test.each(["off", "unavailable"])("unready configuration or status %s disables a
     await open(page, `dotsCapability=${state}`)
     await wait(page, `document.querySelector('.dots-connection').textContent.includes(${JSON.stringify(state === "off" ? "Configure Dots" : "Dots status is unavailable")})`)
     expect(await page.evaluate(`document.querySelector('${action}').disabled`)).toBe(true)
-    expect(await page.evaluate(fact("Access"))).toBe(state === "off" ? "Off" : "Unreported")
+    expect(await page.evaluate(fact("Access"))).toBe(state === "off" ? "Off" : "Status not received")
     expect(await page.evaluate(`document.querySelector('.dots-connection__actions button:last-child').textContent`)).toBe("Refresh")
   } finally { await page.close() }
 }, 60_000)
@@ -153,7 +153,7 @@ test("loading and reconnect discard obsolete pending feedback and reread without
   try {
     await open(page, "dotsRead=hold&dotsOutcome=hold")
     await wait(page, `document.querySelector('.dots-connection').textContent.includes('Loading Dots connection')`)
-    expect(await page.evaluate(fact("Access"))).toBe("Unreported")
+    expect(await page.evaluate(fact("Access"))).toBe("Status not received")
     expect(await page.evaluate(`document.querySelector('${action}').disabled`)).toBe(true)
     await page.evaluate(`window.dotsFixture.release()`)
     await wait(page, `!document.querySelector('${action}').disabled`)

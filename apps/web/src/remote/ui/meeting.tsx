@@ -269,7 +269,7 @@ export function MeetingBar(props: Desk & { connected: boolean; generation: numbe
   const problem = () => props.meeting.readError() || textOf(snapshot().reason) || props.meeting.error()
   const mode = () => participation.find(item => item.value === textOf(snapshot().mode))?.label ?? "Unknown mode"
   const audio = () => snapshot().muted ? "Muted" : !snapshot().speakingEnabled ? "Speech off" : snapshot().speaking ? "Speaking" : "Speech enabled"
-  const latency = () => snapshot().latencyMs === undefined ? "Not reported" : `${snapshot().latencyMs} ms`
+  const latency = () => snapshot().latencyMs === undefined ? "No latency measured" : `${snapshot().latencyMs} ms`
 
   onMount(() => {
     const visibility = () => setVisible(!document.hidden)

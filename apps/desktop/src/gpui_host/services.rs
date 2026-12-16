@@ -637,8 +637,7 @@ impl Desktop {
                                 .gap_1()
                                 .child(
                                     div()
-                                        .font_family("Menlo")
-                                        .text_size(px(11.))
+                                        .text_size(px(crate::presentation::tokens::LABEL.size))
                                         .text_color(rgb(palette.tertiary_ink))
                                         .child("PROVIDER DETAIL"),
                                 )
@@ -849,8 +848,7 @@ impl Desktop {
         let label = |text: &str| {
             div()
                 .pt_2()
-                .font_family("Menlo")
-                .text_size(px(11.))
+                .text_size(px(crate::presentation::tokens::LABEL.size))
                 .text_color(rgb(palette.tertiary_ink))
                 .child(text.to_uppercase())
         };
@@ -869,8 +867,7 @@ impl Desktop {
         };
         let toggle = |button: gpui::Stateful<Div>, active: bool| {
             button
-                .font_family("Menlo")
-                .text_size(px(12.))
+                .text_size(px(crate::presentation::tokens::LABEL.size))
                 .font_weight(if active {
                     gpui::FontWeight::BOLD
                 } else {
@@ -895,8 +892,7 @@ impl Desktop {
                     .justify_between()
                     .px(px(20.))
                     .py(px(12.))
-                    .font_family("Menlo")
-                    .text_size(px(11.))
+                    .text_size(px(crate::presentation::tokens::LABEL.size))
                     .text_color(rgb(palette.tertiary_ink))
                     .child("CONFIGURED")
                     .child(match servers.len() {
@@ -919,7 +915,7 @@ impl Desktop {
             let Some(name) = text(server, "name") else {
                 continue;
             };
-            let status = text(server, "status").unwrap_or("Status unreported");
+            let status = text(server, "status").unwrap_or("No status from the runtime");
             let (ink, dot) = match status.to_ascii_lowercase().as_str() {
                 "connected" => (palette.success_ink, palette.success_graphic),
                 "failed" | "error" | "needs_auth" | "needs_client_registration" => {
@@ -1132,8 +1128,7 @@ fn provider_registry_panel(
                 .justify_between()
                 .px(px(20.))
                 .py(px(12.))
-                .font_family("Menlo")
-                .text_size(px(11.))
+                .text_size(px(crate::presentation::tokens::LABEL.size))
                 .text_color(rgb(palette.tertiary_ink))
                 .child("REGISTRY")
                 .child(match shown.len() {

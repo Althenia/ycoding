@@ -108,7 +108,7 @@ describe("Dots connection display", () => {
   test("separates access, configured profile and actual transport", () => {
     for (const state of ["unavailable", "off", "connecting", "connected", "error"] as const) {
       expect(dotsConnectionView({ ...input, status: { ...status, connection: { ...status.connection, state } } })).toMatchObject({
-        computer: "test-computer", profile: "native-test", configuration: "Ready", access: "On", transport: { unavailable: "Unavailable", off: "Off", connecting: "Connecting", connected: "Connected", error: "Error" }[state], action: "Disconnect", canChange: true,
+        computer: "test-computer", profile: "native-test", configuration: "Ready", access: "On", transport: { unavailable: "Not available on this machine", off: "Off", connecting: "Connecting", connected: "Connected", error: "Error" }[state], action: "Disconnect", canChange: true,
       })
     }
     expect(dotsConnectionView({ ...input, status: { ...status, access: { enabled: false, revision: 3 }, connection: { state: "connected" } } })).toMatchObject({ access: "Off", transport: "Connected", action: "Connect" })
@@ -118,12 +118,12 @@ describe("Dots connection display", () => {
   })
   test("keeps configuration and connection errors separate and permits disconnect when configuration breaks", () => {
     expect(dotsConnectionView({ ...input, status: { ...status, configuration: { ready: false, message: "Select an OAuth profile" }, connection: { state: "error", message: "Native transport stopped" } } })).toMatchObject({
-      profile: "Unreported", configuration: "Not ready", configurationMessage: "Select an OAuth profile", transport: "Error", connectionMessage: "Native transport stopped", action: "Disconnect", canChange: true,
+      profile: "No profile received", configuration: "Not ready", configurationMessage: "Select an OAuth profile", transport: "Error", connectionMessage: "Native transport stopped", action: "Disconnect", canChange: true,
     })
     expect(dotsConnectionView({ ...input, status: { ...status, access: { enabled: false, revision: 3 }, configuration: { ready: false } } })).toMatchObject({ action: "Connect", canChange: false })
   })
   test("missing, pending, offline and failed reads never invent current access or permit changes", () => {
-    expect(dotsConnectionView({ ...input, status: undefined })).toMatchObject({ access: "Unreported", transport: "Unreported", profile: "Unreported", canChange: false })
+    expect(dotsConnectionView({ ...input, status: undefined })).toMatchObject({ access: "Status not received", transport: "Status not received", profile: "No profile received", canChange: false })
     for (const override of [{ online: false }, { loading: true }, { pending: true }, { error: "Read failed" }] as const) expect(dotsConnectionView({ ...input, ...override }).canChange).toBe(false)
     expect(dotsConnectionView({ ...input, pending: true }).notice).toBe("Changing Dots access…")
     expect(dotsConnectionView({ ...input, online: false }).notice).toContain("Reconnect")
@@ -161,7 +161,7 @@ describe("Dots connection display", () => {
       dotsConnectionView({ ...input, status: { ...status, access: { enabled, revision: 3 }, ...(computer ? { computer } : {}) } })
     expect(view({ state: "attached" }).executor).toEqual({ label: "Attached" })
     expect(view({ state: "detached" }).executor).toEqual({ label: "Not attached" })
-    expect(view({ state: "unavailable", message: "Executor is starting" }).executor).toEqual({ label: "Unavailable", message: "Executor is starting" })
+    expect(view({ state: "unavailable", message: "Executor is starting" }).executor).toEqual({ label: "Not available on this machine", message: "Executor is starting" })
     expect(view({ state: "attached", message: "Ignored when healthy" }).executor).toEqual({ label: "Attached", message: "Ignored when healthy" })
     expect(view({ state: "attached" }, false).executor).toBeUndefined()
     expect(view({ state: "detached" }, false).executor).toBeUndefined()
@@ -443,7 +443,7 @@ describe("sessionProjectLabel", () => {
 
   test("falls back only to reported identity", () => {
     expect(sessionProjectLabel({ projectID: "prj_auth" })).toBe("prj_auth")
-    expect(sessionProjectLabel({})).toBe("Not reported")
+    expect(sessionProjectLabel({})).toBe("No project recorded")
   })
 })
 
@@ -880,7 +880,7 @@ describe("shell output paging", () => {
     expect(paging.label).toBe("Retry")
     expect(paging.canRequest).toBe(true)
     expect(paging.status.kind).toBe("stalled")
-    expect(paging.status.kind === "stalled" ? paging.status.label : "").toContain("incomplete character")
+    expect(paging.status.kind === "stalled" ? paging.status.label : "").toContain("partial character")
   })
 })
 

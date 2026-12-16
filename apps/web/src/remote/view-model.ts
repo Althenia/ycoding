@@ -67,19 +67,19 @@ export function providerProfileMethod(profile: Pick<ProviderAuthInfo["profiles"]
 export function dotsConnectionView(input: { readonly status?: RemoteDotsStatus; readonly computer?: string; readonly online: boolean; readonly loading: boolean; readonly refreshing: boolean; readonly pending: boolean; readonly error?: string }) {
   const status = input.status
   return {
-    computer: status?.connection.hostname ?? input.computer ?? "Unreported",
+    computer: status?.connection.hostname ?? input.computer ?? "No hostname received",
     name: status?.connection.name,
-    profile: status?.configuration.profile ?? "Unreported",
-    configuration: status ? status.configuration.ready ? "Ready" : "Not ready" : "Unreported",
+    profile: status?.configuration.profile ?? "No profile received",
+    configuration: status ? status.configuration.ready ? "Ready" : "Not ready" : "Status not received",
     configurationMessage: status && !status.configuration.ready ? status.configuration.message ?? "Configure dots.enabled and dots.profile on this machine, then Refresh." : status?.configuration.message,
-    access: status ? status.access.enabled ? "On" : "Off" : "Unreported",
+    access: status ? status.access.enabled ? "On" : "Off" : "Status not received",
     accessScope: "Dot threads can read and write local files and run commands with host-user access, without per-operation YCoding approvals. Direct YCoding Session tools keep their own target policy. Access covers every existing and future eligible Session on this backend. You are responsible for these actions. Turn access Off to revoke it without interrupting admitted work.",
-    transport: status ? { unavailable: "Unavailable", off: "Off", connecting: "Connecting", connected: "Connected", error: "Error" }[status.connection.state] : "Unreported",
+    transport: status ? { unavailable: "Not available on this machine", off: "Off", connecting: "Connecting", connected: "Connected", error: "Error" }[status.connection.state] : "Status not received",
     connectionMessage: status?.connection.message,
     action: status?.access.enabled ? "Disconnect" : "Connect",
     canChange: input.online && !!status && !input.loading && !input.pending && !input.error && (status.access.enabled || status.configuration.ready),
     executor: status?.access.enabled && status.computer ? {
-      label: { attached: "Attached", detached: "Not attached", unavailable: "Unavailable", removed: "Removed" }[status.computer.state],
+      label: { attached: "Attached", detached: "Not attached", unavailable: "Not available on this machine", removed: "Removed" }[status.computer.state],
       ...(status.computer.message === undefined ? {} : { message: status.computer.message }),
       ...(status.computer.name === undefined ? {} : { name: status.computer.name }),
       ...(status.computer.readiness === undefined ? {} : { readiness: { connected: "Connected", offline: "Offline", unknown: "Unknown" }[status.computer.readiness] }),
@@ -444,7 +444,7 @@ export function capturedChangesVisible(status: SessionView["status"] | undefined
 export function sessionProjectLabel(session: { readonly projectID?: string; readonly directory?: string }): string {
   const directory = session.directory?.replace(/[\\/]+$/, "")
   if (directory !== undefined && directory.length > 0) return directory.split(/[\\/]/).at(-1) ?? directory
-  return session.projectID ?? "Not reported"
+  return session.projectID ?? "No project recorded"
 }
 
 export function workspaceLabels(
@@ -924,7 +924,7 @@ export type ShellOutputPaging = {
 
 const shellOutputLoadingLabel = "Loading output from the device…"
 const shellOutputStalledLabel =
-  "The device held back an incomplete character, so this page added no output."
+  "The device held back a partial character, so this page added no output."
 
 export function shellOutputPaging(
   output: ShellOutputView | undefined,

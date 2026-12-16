@@ -243,7 +243,7 @@ pub(crate) fn bar(app: &App, width: usize) -> Option<(Vec<Line>, usize)> {
     let found = matches(app);
     let count = if pending_pages(app) {
         if app.find.page_failed {
-            "Search incomplete"
+            "Search stopped: older history could not be read"
         } else {
             "Searching…"
         }

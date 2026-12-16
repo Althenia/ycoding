@@ -26,7 +26,7 @@ const view: SwarmBoardView = {
 
 test("board renders hierarchy, explicit owners, dependencies, handoffs and results", () => {
   const html = renderToString(() => createComponent(SwarmBoard, { view: () => view, onOpenSession: () => {} }))
-  for (const text of ["Master · main agent", "supervisor", "member", "subagent", "Independent member", "Owner: Builder · Session ses_member", "Task Session: Tester · ses_child", "Dependencies: Independent", "Dependencies: Build", "Awaiting checks", "msg_result", "From: Lead · To: Tester", "10:30", "Request Session unreported."]) expect(html).toContain(text)
+  for (const text of ["Master · main agent", "supervisor", "member", "subagent", "Independent member", "Owner: Builder · Session ses_member", "Task Session: Tester · ses_child", "Dependencies: Independent", "Dependencies: Build", "Awaiting checks", "msg_result", "From: Lead · To: Tester", "10:30", "The requesting Session was not recorded."]) expect(html).toContain(text)
   expect(html.indexOf('data-session-id="ses_master"')).toBeLessThan(html.indexOf('data-session-id="ses_supervisor"'))
   expect(html.indexOf('data-session-id="ses_supervisor"')).toBeLessThan(html.indexOf('data-session-id="ses_member"'))
   expect(html.indexOf('data-session-id="ses_member"')).toBeLessThan(html.indexOf('data-session-id="ses_child"'))
@@ -55,10 +55,10 @@ test("board keeps review target, keyboard controls and narrow layout in the brow
       for (let index = 0; index < 80 && !await page.evaluate(`!!document.querySelector('.swarm-board')`); index++) await Bun.sleep(50)
       expect(await page.evaluate(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`)).toBe(true)
       expect(await page.evaluate(`document.querySelector('[data-session-id="ses_master"] > ul > [data-session-id="ses_unowned"]') !== null`)).toBe(true)
-      await page.evaluate(`document.querySelector('[aria-label="Reviews"] button').focus()`)
+      await page.evaluate(`document.querySelector('[aria-label="Reviews"] [aria-label="Open request Session"]').focus()`)
       await page.pressKey("Enter", "Enter", 13, "\r")
       expect(await page.evaluate(`document.body.dataset.opened`)).toBe("ses_child")
-      expect(await page.evaluate(`document.querySelectorAll('[aria-label="Reviews"] button').length`)).toBe(1)
+      expect(await page.evaluate(`document.querySelectorAll('[aria-label="Reviews"] [aria-label="Open request Session"]').length`)).toBe(1)
     } finally { await page.close() }
   } finally { await browser.close(); await server.close() }
 }, 30_000)

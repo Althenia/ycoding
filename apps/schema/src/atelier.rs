@@ -3,6 +3,12 @@ use crate::{
     parse_json,
 };
 
+pub mod eval;
+pub mod spec;
+pub mod stream;
+
+pub use stream::{Block, BlockState, Compiled, Compiler, Issue, Segment, compile};
+
 const MARKER: &str = "```ycoding-ui";
 const PARTIAL: &str = "Partial UI composition";
 const UNSUPPORTED: &str = "Unsupported UI component";

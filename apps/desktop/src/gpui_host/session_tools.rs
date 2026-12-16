@@ -1796,7 +1796,7 @@ fn tool_panel(
     let escape = buttons.emit.clone();
     let palette = buttons.palette;
     div().size_full().flex().flex_col().p_4().child(
-        shell::paper(div(), palette)
+        shell::overlay(div(), palette)
             .relative()
             .id("session-tools")
             .scene_probe("session-tools")

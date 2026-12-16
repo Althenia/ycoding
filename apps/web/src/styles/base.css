@@ -100,6 +100,22 @@ dialog[inert]::backdrop {
   cursor: var(--yc-cursor-pan);
 }
 
+:where([data-cursor="resize-x"]) {
+  cursor: var(--yc-cursor-adjust-x);
+}
+
+:where([data-cursor="resize-y"]) {
+  cursor: var(--yc-cursor-resize-y);
+}
+
+:where([data-cursor="resize-nesw"]) {
+  cursor: var(--yc-cursor-resize-nesw);
+}
+
+:where([data-cursor="resize-nwse"]) {
+  cursor: var(--yc-cursor-resize-nwse);
+}
+
 :where([data-cursor="panning"]) {
   --yc-cursor-pan: var(--yc-cursor-panning);
   --yc-cursor-action: var(--yc-cursor-panning);

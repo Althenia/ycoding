@@ -20,7 +20,7 @@ test("cost shows the known amount, keeps an explicit zero, and is empty when not
   expect(costText({ total: 5, known: 5, pricedRequests: 2, unpricedRequests: 0 })).toBe("$5.00")
   expect(costText({ pricedRequests: 0, unpricedRequests: 2 })).toBe("")
   expect(costText(undefined)).toBe("")
-  expect(costCoverage({ ...partial, provenance: "current_catalog" })).toBe("1 priced · 2 unpriced · current-catalog estimate")
+  expect(costCoverage({ ...partial, provenance: "current_catalog" })).toBe("1 of 3 requests priced · estimated from current catalog prices")
 })
 
 test("joined parts drop empty values", () => {
@@ -30,17 +30,17 @@ test("joined parts drop empty values", () => {
 })
 
 test("prompt cost separates children and helpers and qualifies running and historical coverage", () => {
-  expect(unitCostLines(unit)).toEqual(["Prompt cost $0.00 · so far · incomplete", "Main $0.00 · Children $0.00", "Decision $0.00", "1 priced · 2 unpriced", "Historical attribution is partial"])
+  expect(unitCostLines(unit)).toEqual(["Prompt cost $0.00 recorded · so far", "Main $0.00 · Children $0.00", "Decision $0.00", "1 of 3 requests priced", "Historical attribution is partial"])
   expect(unitCostLines({ ...unit, settled: true, complete: true, cost: zero })[0]).toBe("Prompt cost $0.00")
-  expect(unitCostLines(unit, "Task cost (inclusive)")[0]).toBe("Task cost (inclusive) $0.00 · so far · incomplete")
+  expect(unitCostLines(unit, "Task cost (inclusive)")[0]).toBe("Task cost (inclusive) $0.00 recorded · so far")
 })
 
 test("prompt cost lines drop parts and helpers with no cost and keep the headline, coverage and reason", () => {
   const missing = { pricedRequests: 0, unpricedRequests: 2 }
-  expect(unitCostLines({ ...unit, cost: missing, settled: true }, "Task cost (inclusive)")[0]).toBe("Task cost (inclusive) $0.00 · incomplete")
-  expect(unitCostLines({ ...unit, children: missing, helpers: [{ label: "Decision", cost: missing }, { label: "Title", cost: zero }] })).toEqual(["Prompt cost $0.00 · so far · incomplete", "Main $0.00", "Title $0.00", "1 priced · 2 unpriced", "Historical attribution is partial"])
-  expect(unitCostLines({ ...unit, cost: { ...missing, provenance: "current_catalog" }, main: missing, children: missing, helpers: [{ label: "Decision", cost: missing }], reason: "" })).toEqual(["Prompt cost $0.00 · so far · incomplete", "0 priced · 2 unpriced · current-catalog estimate"])
-  expect(unitCostLines({ ...unit, settled: true, complete: true, cost: zero, main: missing, children: missing, helpers: [] })).toEqual(["Prompt cost $0.00", "1 priced · 0 unpriced", "Historical attribution is partial"])
+  expect(unitCostLines({ ...unit, cost: missing, settled: true }, "Task cost (inclusive)")[0]).toBe("Task cost (inclusive) No prices for these 2 requests")
+  expect(unitCostLines({ ...unit, children: missing, helpers: [{ label: "Decision", cost: missing }, { label: "Title", cost: zero }] })).toEqual(["Prompt cost $0.00 recorded · so far", "Main $0.00", "Title $0.00", "1 of 3 requests priced", "Historical attribution is partial"])
+  expect(unitCostLines({ ...unit, cost: { ...missing, provenance: "current_catalog" }, main: missing, children: missing, helpers: [{ label: "Decision", cost: missing }], reason: "" })).toEqual(["Prompt cost No prices for these 2 requests · so far", "0 of 2 requests priced · estimated from current catalog prices"])
+  expect(unitCostLines({ ...unit, settled: true, complete: true, cost: zero, main: missing, children: missing, helpers: [] })).toEqual(["Prompt cost $0.00", "1 of 1 requests priced", "Historical attribution is partial"])
 })
 
 test("pruned and synthetic anchors never mount or transfer to a newer resident prompt", () => {
@@ -75,14 +75,14 @@ const cold = { state: "insufficient" as const, unit: "percent", evidence: "insuf
 const estimated = { ...cold, state: "estimated" as const, method: "quota-delta-ema" as const, evidence: "medium" as const, ratePerHour: 10.25, projectedUsedAtReset: 60, observedFrom: 0, observedTo: 600_000, updatedAt: 600_000, reason: undefined }
 
 test("the default forecast status is one concise line that names the state, never the diagnostics", () => {
-  expect(forecastStatus(cold, 0)).toBe("Forecast unavailable")
+  expect(forecastStatus(cold, 0)).toBe("Not enough quota observations for a forecast")
   expect(forecastStatus({ ...cold, reason: "No increase observed" }, 0)).toBe("No increase observed")
   expect(forecastStatus({ ...cold, reason: "Quota observations are stale" }, 0)).toBe("Forecast stale")
   expect(forecastStatus({ ...cold, reason: "Quota window has expired" }, 0)).toBe("Forecast expired")
   expect(forecastStatus({ ...cold, reason: "Quota observations are stale and the window has expired" }, 0)).toBe("Forecast expired")
   expect(forecastStatus({ ...cold, state: "unlimited", reason: undefined }, 0)).toBe("Unlimited")
   expect(forecastStatus({ ...cold, state: "exhausted", reason: undefined }, 0)).toBe("Exhausted")
-  expect(forecastStatus({ ...cold, reason: undefined }, 0)).toBe("Forecast unavailable")
+  expect(forecastStatus({ ...cold, reason: undefined }, 0)).toBe("Not enough quota observations for a forecast")
 })
 
 test("an estimated status leads with the run-out, else the projection, else the burn, plus its evidence level", () => {
@@ -137,12 +137,12 @@ test("recorded consumption details keep exact rates, windows, coverage, observat
   expect(lines).toContain("Rate 12,345.678 tokens/min")
   expect(lines).toContain("5m 15,000.25 tokens/min · 60m 9,876.5 tokens/min")
   expect(lines).toContain("Estimated cost rate $1.23456/hour")
-  expect(lines).toContain("40 priced · 0 unpriced")
+  expect(lines).toContain("40 of 40 requests priced")
   expect(lines).toContain("Observed 1970-01-01T00:00:00.000Z – 1970-01-01T01:00:00.000Z")
   const sparse = consumptionRow({ ...rate, profile: undefined, tokensPerMinute5: undefined, tokensPerMinute60: undefined, estimatedUSDPerHour: undefined, coverage: { pricedRequests: 0, unpricedRequests: 7 } }).details
   expect(sparse.some((line) => line.startsWith("5m") || line.startsWith("Estimated cost rate"))).toBe(false)
   expect(sparse).toContain("Profile provider default at request time")
-  expect(sparse).toContain("0 priced · 7 unpriced")
+  expect(sparse).toContain("0 of 7 requests priced")
   expect(consumptionRow({ ...rate, tokensPerMinute60: undefined }).details).toContain("5m 15,000.25 tokens/min")
   expect(consumptionRow({ ...rate, tokensPerMinute5: undefined }).details).toContain("60m 9,876.5 tokens/min")
 })

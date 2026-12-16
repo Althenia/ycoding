@@ -27,12 +27,12 @@ export function VoiceControl(props: { readonly sessionID?: string; readonly owne
     const current = state()
     if (current.kind === "error") return current.message
     if (current.kind === "permission") return "Waiting for microphone permission…"
-    if (current.kind === "connecting") return "Connecting voice…"
+    if (current.kind === "connecting") return "Connecting voice chat…"
     if (current.kind === "live") {
       if (current.muted) return current.playing ? "Playing reply · muted" : "Microphone muted"
       return current.playing ? "Playing reply" : current.thinking ? "Preparing reply…" : "Listening"
     }
-    return connected() ? "Voice off" : "Connect to this Session to start voice."
+    return connected() ? "Voice chat is off. Choose a provider, then Start voice chat." : "Connect to this Session to start voice chat."
   }
   const position = () => {
     const anchor = trigger.getBoundingClientRect()
@@ -78,13 +78,15 @@ export function VoiceControl(props: { readonly sessionID?: string; readonly owne
           <button type="button" class="button button--primary" aria-disabled={!connected() || !provider() || busy()} onClick={() => {
             const selected = provider()
             if (connected() && props.sessionID && selected && !busy()) void voice.start(props.sessionID, selected)
-          }}>Start voice</button>
-          <button type="button" class="button button--secondary" aria-disabled={state().kind !== "live"} aria-pressed={isMuted(state())} onClick={() => {
-            const current = state()
-            if (current.kind === "live") voice.mute(!current.muted)
-          }}>Mute mic</button>
+          }}>Start voice chat</button>
+          <button type="button" class="button button--secondary" aria-disabled={state().kind !== "live" || isMuted(state())} onClick={() => {
+            if (state().kind === "live" && !isMuted(state())) voice.mute(true)
+          }}>Mute microphone</button>
+          <button type="button" class="button button--secondary" aria-disabled={!isMuted(state())} onClick={() => {
+            if (isMuted(state())) voice.mute(false)
+          }}>Unmute microphone</button>
           <button type="button" class="button button--secondary" aria-disabled={!isPlaying(state())} onClick={voice.interrupt}>Interrupt playback</button>
-          <button type="button" class="button button--danger" aria-disabled={!busy()} onClick={() => { if (busy()) voice.stop() }}>Stop voice</button>
+          <button type="button" class="button button--danger" aria-disabled={!busy()} onClick={() => { if (busy()) voice.stop() }}>End voice chat</button>
         </div>
       </div>
     </div>

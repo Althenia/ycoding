@@ -159,7 +159,7 @@ export function InteractionControl(props: {
         <Show when={pip.supported}>
           <button type="button" class="interaction-control__button" aria-label={pip.phase() === "denied" ? "Picture-in-picture unavailable" : "Open picture-in-picture"} disabled={pip.disabled()} onClick={(event) => void pip.open(event.currentTarget)}>
             <span class="interaction-control__pip-label" data-denied={pip.phase() === "denied"}>
-              <span>Picture-in-picture</span><span>Unavailable</span>
+              <span>Picture-in-picture</span><span>Blocked by the browser</span>
             </span><Icon name="external" size={14} />
           </button>
           <span class="visually-hidden" role="status">{pip.phase() === "denied" ? "Picture-in-picture unavailable" : ""}</span>

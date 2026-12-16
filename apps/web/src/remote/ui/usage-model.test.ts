@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { breakdownRowNote, compactUsageTotal, reportNeedsNewerConnector, unsupportedReportMessage, dailySpend, dayCostText, donutGeometry, matchingQuotaForecast, modelIdentity, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, reportKey, reportCostText, reportIdentity, reportLabel, spendCostText, spendMetrics, tooltipPosition, tokenFigure, usageBounds, usageCoverage, settleUsageSection, usageReportInputs, usageStatsInputs, usageScopeLabel, visibleProviders, type UsageProvider } from "./usage-model"
+import { breakdownRowNote, compactUsageTotal, reportNeedsNewerConnector, unsupportedReportMessage, dailySpend, dayCostText, donutGeometry, matchingQuotaForecast, modelIdentity, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, reportKey, reportCostText, reportIdentity, reportLabel, spendCostText, spendMetrics, tooltipPosition, tokenFigure, providerLimitStatus, usageBounds, usageCoverage, settleUsageSection, usageReportInputs, usageStatsInputs, usageScopeLabel, visibleProviders, type UsageProvider } from "./usage-model"
 
 const tokens = { input: 900, output: 100, reasoning: 20, cache: { read: 300, write: 40 } }
 const row = (label: string, cost?: number, costProvenance?: "recorded" | "current_catalog") => ({
@@ -11,7 +11,7 @@ test("request coverage distinguishes unavailable, partial, and reported zero", (
   expect(usageCoverage({ ...empty, usageReportedRequests: 0 })).toBe("No requests reported token usage")
   expect(usageCoverage({ ...empty, usageReportedRequests: 1 })).toBe("Token usage partial: 1/2 requests reported")
   expect(usageCoverage({ ...empty, usageReportedRequests: 2 })).toBeUndefined()
-  expect(reportCostText({ usageReportedRequests: 0, costCoverage: { pricedRequests: 0, unpricedRequests: 2 } })).toBe("$0.00 · incomplete")
+  expect(reportCostText({ usageReportedRequests: 0, costCoverage: { pricedRequests: 0, unpricedRequests: 2 } })).toBe("No prices for these 2 requests")
 })
 
 test("a quota forecast uses its own observation in a uniquely paired dashboard window", () => {
@@ -67,10 +67,10 @@ test("provider token distributions preserve free, unpriced, partial and unpaged 
   const report = { group: "model" as const, rows, total, rowCount: 3 }
   const labels = new Map(providerDistribution(report, [], "tokens").segments.map((segment) => [segment.providerID, segment.costLabel]))
   expect(labels.get("free")).toBe("$0.00")
-  expect(labels.get("unknown")).toBe("$0.00 · incomplete")
-  expect(labels.get("partial")).toBe("$1.00 · incomplete")
+  expect(labels.get("unknown")).toBe("No prices for these 2 requests")
+  expect(labels.get("partial")).toBe("$1.00 recorded")
   const paged = providerDistribution({ ...report, rows: [rows[0], rows[2]], nextOffset: 2 }, [], "tokens")
-  expect(paged.segments.find((segment) => segment.providerID === "other")?.costLabel).toBe("$0.00 · incomplete")
+  expect(paged.segments.find((segment) => segment.providerID === "other")?.costLabel).toBe("No prices for these 2 requests")
   expect(paged.total).toBe(4080)
 })
 
@@ -104,7 +104,7 @@ test("daily spend uses UTC days, all token buckets, zeroes unknown cost, and lab
   expect(reportKey({ group: "model", limit: 25, sort: "cost", order: "desc" })).toBe(reportKey({ order: "desc", sort: "cost", limit: 25, group: "model" }))
 })
 
-test("quota cards include snapshots with windows or a stale or error observation, and hide unsupported and unauthorized no-quota ones", () => {
+test("Provider limits keep every configured account, including sign-in and no-limit providers", () => {
   const snapshot = (providerID: string, status: UsageProvider["status"], windows: UsageProvider["windows"], message?: string): UsageProvider => ({
     providerID, label: providerID, status, windows, message, source: "provider_api", stability: "stable", updatedAt: 1,
   })
@@ -114,8 +114,8 @@ test("quota cards include snapshots with windows or a stale or error observation
     snapshot("unsupported", "unsupported", window), snapshot("unauthorized", "unauthorized", window),
     snapshot("unauthorized-message", "unauthorized", [], "Reconnect this provider"), snapshot("unauthorized-empty", "unauthorized", []),
     snapshot("available-empty", "available", []), snapshot("stale-empty", "stale", []), snapshot("error-empty", "error", []),
-  ]).map((item) => item.providerID)).toEqual(["connected", "stale", "failed", "unauthorized", "stale-empty", "error-empty"])
-  expect(visibleProviders([snapshot("unsupported", "unsupported", [])])).toEqual([])
+  ]).map((item) => item.providerID)).toEqual(["connected", "stale", "failed", "unsupported", "unauthorized", "unauthorized-message", "unauthorized-empty", "available-empty", "stale-empty", "error-empty"])
+  expect(visibleProviders([snapshot("unsupported", "unsupported", [])]).map((item) => item.providerID)).toEqual(["unsupported"])
 })
 
 test("provider filter options list each provider once, named by its first shown quota card", () => {
@@ -130,16 +130,15 @@ test("provider filter options list each provider once, named by its first shown 
   expect(providerFilterOptions([])).toEqual([])
 })
 
-test("typed unsupported snapshots stay hidden even when response-observed, while reported windows remain visible", () => {
+test("typed unsupported and response-only snapshots stay visible with their own explanation", () => {
   const pending: UsageProvider = {
     providerID: "anthropic", label: "Claude", status: "unsupported", source: "response_stream", stability: "observed",
     updatedAt: 1, windows: [], message: "Quota is reported after the next response",
   }
-  expect(visibleProviders([pending])).toEqual([])
-  expect(visibleProviders([{ ...pending, source: "provider_api" }])).toEqual([])
-  expect(visibleProviders([{ ...pending, stability: "stable" }])).toEqual([])
-  expect(visibleProviders([{ ...pending, message: undefined }])).toEqual([])
-  expect(visibleProviders([{ ...pending, message: "   " }])).toEqual([])
+  expect(visibleProviders([pending])).toEqual([pending])
+  expect(providerLimitStatus(pending, "UTC")?.text).toBe("Limits appear after the first response that includes quota data.")
+  expect(providerLimitStatus({ ...pending, source: "provider_api" }, "UTC")?.text).toBe("Claude does not provide limits for this account type.")
+  expect(providerLimitStatus({ ...pending, status: "available" }, "UTC")?.text).toBe("Limits appear after the first response that includes quota data.")
   expect(visibleProviders([{ ...pending, providerID: "disconnected", status: "unauthorized", windows: [{ id: "window", label: "Window", unit: "percent", used: 10 }] }]).map((item) => item.providerID)).toEqual(["disconnected"])
   const observed: UsageProvider = { ...pending, status: "available", message: undefined, windows: [{ id: "window", label: "5-hour window", unit: "percent", used: 0 }] }
   expect(visibleProviders([observed]).map((item) => item.providerID)).toEqual(["anthropic"])
@@ -247,15 +246,15 @@ test("frozen report dimensions and filters preserve provider/profile identity an
 
 test("report, daily and summary costs qualify unpriced requests independently of token reporting", () => {
   expect(reportCostText({ cost: 0, costCoverage: { pricedRequests: 1, unpricedRequests: 0 } })).toBe("$0.00")
-  expect(reportCostText({ cost: 0, costCoverage: { pricedRequests: 1, unpricedRequests: 1 } })).toBe("$0.00 · incomplete")
-  expect(reportCostText({ cost: 2.5, costCoverage: { pricedRequests: 1, unpricedRequests: 1 } })).toBe("$2.50 · incomplete")
+  expect(reportCostText({ cost: 0, costCoverage: { pricedRequests: 1, unpricedRequests: 1 } })).toBe("$0.00 recorded")
+  expect(reportCostText({ cost: 2.5, costCoverage: { pricedRequests: 1, unpricedRequests: 1 } })).toBe("$2.50 recorded")
   expect(reportCostText({ cost: 2.5 })).toBe("$2.50")
-  expect(reportCostText({ costCoverage: { pricedRequests: 0, unpricedRequests: 1 } })).toBe("$0.00 · incomplete")
+  expect(reportCostText({ costCoverage: { pricedRequests: 0, unpricedRequests: 1 } })).toBe("No price for this request")
   expect(reportCostText({})).toBe("")
   const days = dailySpend({ group: "day", rows: [{ ...row("2026-10-15"), costCoverage: { pricedRequests: 0, unpricedRequests: 3 } }], rowCount: 1, total: row("total") }, Date.UTC(2026, 9, 15))
-  expect(spendCostText(days.at(-1)!)).toBe("$0.00 · incomplete")
-  expect(dayCostText(days.at(-1)!)).toBe("$0.00 · incomplete")
-  expect(spendCostText(spendMetrics(days))).toBe("$0.00 · incomplete")
+  expect(spendCostText(days.at(-1)!)).toBe("No prices for these 3 requests")
+  expect(dayCostText(days.at(-1)!)).toBe("No prices for these 3 requests")
+  expect(spendCostText(spendMetrics(days))).toBe("No prices for these 3 requests")
   expect(spendCostText(days.at(-2)!)).toBe("No retained requests")
   expect(dayCostText(days.at(-2)!)).toBe("")
   const freeDays = dailySpend({ group: "day", rows: [{ ...row("2026-10-15", 0, "recorded"), costCoverage: { pricedRequests: 1, unpricedRequests: 0 } }], rowCount: 1, total: row("total") }, Date.UTC(2026, 9, 15))
@@ -371,7 +370,7 @@ test("quota presentation removes local spend without losing provider windows or 
   expect(visibleProviders([{ ...base, status: "error", windows: [], message: "Provider usage refresh failed" }])).toHaveLength(1)
   for (const providerID of ["openai", "anthropic"]) {
     const unauthorized: UsageProvider = { ...base, providerID, source: "provider_internal_api", status: "unauthorized", windows: [], message: "Provider usage credentials are unauthorized" }
-    expect(visibleProviders([unauthorized])).toEqual([])
+    expect(visibleProviders([unauthorized])).toEqual([unauthorized])
     expect(visibleProviders([{ ...unauthorized, windows: [{ id: "week", label: "Week", unit: "percent", used: 25 }] }])).toHaveLength(1)
   }
 })

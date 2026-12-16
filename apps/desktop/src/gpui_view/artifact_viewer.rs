@@ -351,7 +351,7 @@ fn render_drawer(
                 let showing = entries.len();
                 let total = usize::try_from(*total_count).unwrap_or(showing);
                 let summary = if *loading_more {
-                    format!("Showing {showing} of {total} items · Loading…")
+                    format!("Showing {showing} of {total} items · Reading more entries")
                 } else if subpath.is_empty() {
                     format!("Showing {showing} of {total} items")
                 } else {
@@ -424,7 +424,7 @@ fn render_drawer(
         .bg(rgb(palette.sheet))
         .border_1()
         .border_color(rgb(palette.subtle))
-        .shadow(super::desk::raised(palette))
+        .shadow(super::desk::lifted(palette))
         .flex()
         .flex_col()
         .min_h_0()

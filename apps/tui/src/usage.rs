@@ -17,6 +17,7 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 use ycoding_client::usage::{Coverage, coverage};
+use ycoding_client::wording::{self, PriceCoverage};
 use ycoding_client::{Client, Location, Scope};
 
 /// The leading rows the Usage page hides under the top bar: the blank row and the title row.
@@ -2744,14 +2745,11 @@ impl Usage {
             items.push(glyphs(&[span(&note, WARNING)]));
         }
         let cost = cost_label(total);
-        if let Some(missing) = total["costCoverage"]["unpricedRequests"]
-            .as_u64()
-            .filter(|count| *count > 0)
-        {
-            items.push(glyphs(&[span(&format!("{missing} unpriced"), WARNING)]));
+        if let Some(prices) = PriceCoverage::read(total) {
+            items.push(glyphs(&[span(&prices.label(), WARNING)]));
         }
         if !cost.is_empty() {
-            let ink = if cost.contains("incomplete") {
+            let ink = if incomplete_cost(total) {
                 WARNING
             } else {
                 TEXT
@@ -3018,18 +3016,14 @@ impl Usage {
                     if !tokens.is_empty() {
                         second.push(span(" · ", SUBDUED));
                         second.push(span(&format!("{tokens} tokens"), TEXT));
-                    } else if let Some(note) = coverage(row).and_then(Coverage::note) {
+                    } else if coverage(row) == Some(Coverage::Unreported) {
                         second.push(span(" · ", SUBDUED));
-                        second.push(span(&note, SUBDUED));
+                        second.push(span("no token counts", SUBDUED));
                     }
                     let cost = table_cost(row);
                     if !cost.is_empty() {
                         second.push(span(" · ", SUBDUED));
-                        let ink = if cost.ends_with(" · incomplete") {
-                            WARNING
-                        } else {
-                            TEXT
-                        };
+                        let ink = if incomplete_cost(row) { WARNING } else { TEXT };
                         second.push(span(&cost, ink));
                     }
                     let mut first = glyphs(&[span(mark, INFO)]);
@@ -3199,13 +3193,13 @@ impl Usage {
             Figure {
                 caption: "TOTAL COST",
                 value: if cost.is_empty() {
-                    "unreported".into()
+                    wording::NO_RECORDED_COST.into()
                 } else {
                     cost.clone()
                 },
                 ink: match cost.as_str() {
                     "" => SUBDUED,
-                    value if value.ends_with(" · incomplete") => WARNING,
+                    _ if incomplete_cost(total) => WARNING,
                     _ => TEXT,
                 },
                 note: "retained estimate".into(),
@@ -3966,14 +3960,14 @@ fn details_lines(row: &Value, group: &str) -> Vec<(String, Color)> {
             .into_iter()
             .map(|line| (line, SUBDUED)),
     );
-    let coverage = &row["costCoverage"];
-    if coverage.is_object() {
+    if let Some(prices) = PriceCoverage::read(row) {
+        lines.push((prices.label(), TEXT));
+    } else if let Some(priced) = row["costCoverage"]["pricedRequests"]
+        .as_u64()
+        .filter(|priced| *priced > 0)
+    {
         lines.push((
-            format!(
-                "{} priced · {} unpriced",
-                js_number(number(&coverage["pricedRequests"])),
-                js_number(number(&coverage["unpricedRequests"]))
-            ),
+            format!("All {} requests priced", wording::grouped(priced)),
             TEXT,
         ));
     }
@@ -4012,7 +4006,11 @@ fn outcome_line(row: &Value) -> Option<String> {
     let tail = if !rate.is_empty() {
         format!(" · error rate {rate}")
     } else if total != number(&row["logical"]) {
-        " · incomplete coverage".to_owned()
+        format!(
+            " · outcomes recorded for {} of {} requests",
+            format_number(total),
+            format_number(number(&row["logical"]))
+        )
     } else {
         String::new()
     };
@@ -4151,20 +4149,19 @@ fn figures(items: &[Figure], measure: usize) -> Vec<Vec<Glyph>> {
 
 fn overview_figures(summary: &Value) -> [Figure; 4] {
     let tokens = &summary["tokens"];
-    let unreported = |value: String| {
+    let shown = |value: String, missing: &str| {
         if value.is_empty() {
-            ("unreported".to_owned(), SUBDUED)
+            (missing.to_owned(), SUBDUED)
         } else {
             (value, TEXT)
         }
     };
-    let cost = cost_label(summary);
-    let (spend, spend_ink) = match unreported(cost.clone()) {
-        (value, _) if cost.contains("incomplete") => (value, WARNING),
+    let (spend, spend_ink) = match shown(cost_label(summary), wording::NO_RECORDED_COST) {
+        (value, _) if incomplete_cost(summary) => (value, WARNING),
         other => other,
     };
-    let (total, total_ink) = unreported(token_total(summary, compact_number));
-    let (read, read_ink) = unreported(cache_read(summary, compact_number));
+    let (total, total_ink) = shown(token_total(summary, compact_number), "No token counts");
+    let (read, read_ink) = shown(cache_read(summary, compact_number), "No cache counts");
     [
         Figure {
             caption: "SPEND",
@@ -4344,11 +4341,11 @@ impl Column {
             Self::CacheRead => (cache_read(row, compact_number), SUBDUED),
             Self::CacheWrite => (token(&tokens["cache"]["write"]), SUBDUED),
             Self::Tokens if coverage(row) == Some(Coverage::Unreported) => {
-                ("unreported".into(), SUBDUED)
+                ("No counts".into(), SUBDUED)
             }
             Self::Tokens => (token_total(row, compact_number), TEXT),
             Self::Cost => match table_cost(row) {
-                cost if cost.ends_with(" · incomplete") => (cost, WARNING),
+                cost if incomplete_cost(row) => (cost, WARNING),
                 cost => (cost, TEXT),
             },
             Self::Timing(index) => (
@@ -5023,13 +5020,17 @@ pub(crate) fn incomplete_cost(summary: &Value) -> bool {
             && summary["scope"].is_string())
 }
 
+fn recorded_subtotal(cost: Option<f64>, money: fn(f64) -> String) -> String {
+    match cost {
+        Some(cost) if cost > 0.0 => wording::recorded(&money(cost)),
+        _ => wording::NOT_PRICED.into(),
+    }
+}
+
 pub(crate) fn session_cost(summary: &Value) -> Option<String> {
     let cost = summary["cost"].as_f64();
     if incomplete_cost(summary) {
-        return Some(format!(
-            "{} · incomplete",
-            crate::rail::money(cost.unwrap_or_default())
-        ));
+        return Some(recorded_subtotal(cost, crate::rail::money));
     }
     cost.map(crate::rail::money)
 }
@@ -5048,7 +5049,7 @@ fn table_cost(value: &Value) -> String {
 fn cost_label(value: &Value) -> String {
     let cost = value["cost"].as_f64();
     if incomplete_cost(value) {
-        return format!("{} · incomplete", money(cost.unwrap_or_default()));
+        return recorded_subtotal(cost, money);
     }
     if !value["costCoverage"].is_object() {
         return cost
@@ -5302,7 +5303,7 @@ fn window_value(window: &Value) -> String {
         return format!("{} credits", intl(used));
     }
     if unit == "percent" {
-        return used.map_or("Not reported".into(), |used| {
+        return used.map_or("Usage not provided by the provider".into(), |used| {
             format!("{}% used", js_number((used * 100.0).round() / 100.0))
         });
     }
@@ -5317,7 +5318,7 @@ fn window_value(window: &Value) -> String {
             }
             (_, _, Some(remaining)) => format!("{} left", money_fixed(remaining)),
             (Some(used), _, _) => format!("{} used", money_fixed(used)),
-            _ => "Not reported".into(),
+            _ => "Amount not provided by the provider".into(),
         };
     }
     if let Some(remaining) = remaining {
@@ -5327,7 +5328,7 @@ fn window_value(window: &Value) -> String {
     match (used, limit) {
         (Some(used), Some(limit)) => format!("{} / {} {unit}", intl(used), intl(limit)),
         (Some(used), None) => format!("{} {unit}", intl(used)),
-        _ => "Not reported".into(),
+        _ => "Amount not provided by the provider".into(),
     }
 }
 
@@ -5429,7 +5430,7 @@ fn forecast_lines(forecast: &Value, now: f64, as_of: f64) -> Vec<String> {
         match state {
             "unlimited" => "Unlimited",
             "exhausted" => "Exhausted",
-            "insufficient" => "Forecast unavailable",
+            "insufficient" => "Not enough data for a forecast",
             _ => "Estimated forecast",
         }
         .to_owned(),
@@ -5526,11 +5527,9 @@ fn recorded_lines(rate: &Value) -> Vec<String> {
     if let Some(value) = rate["estimatedUSDPerHour"].as_f64() {
         cost.push(format!("Estimated cost ${}/hour", js_number(value)));
     }
-    cost.push(format!(
-        "{} priced / {} unpriced",
-        js_number(number(&rate["coverage"]["pricedRequests"])),
-        js_number(number(&rate["coverage"]["unpricedRequests"]))
-    ));
+    cost.extend(
+        PriceCoverage::read(&json!({"costCoverage": rate["coverage"]})).map(PriceCoverage::label),
+    );
     vec![
         format!(
             "{}{profile}{model}",
@@ -6049,14 +6048,14 @@ mod tests {
         let mixed = row("Hydrogen", Some(438.37), 1, 1);
         let unknown = row("Unknown", None, 0, 1);
         let free = row("Free", Some(0.0), 1, 0);
-        assert_eq!(table_cost(&mixed), "$438.37 · incomplete");
-        assert_eq!(table_cost(&unknown), "$0.00 · incomplete");
+        assert_eq!(table_cost(&mixed), "$438.37 recorded");
+        assert_eq!(table_cost(&unknown), "Not priced");
         assert_eq!(table_cost(&free), "$0.00");
         assert_eq!(table_cost(&row("Empty", None, 0, 0)), "");
         assert!(
             details_lines(&mixed, "model")
                 .iter()
-                .any(|(line, _)| line == "1 priced · 1 unpriced")
+                .any(|(line, _)| line == "1 of 2 requests priced")
         );
         let (mut usage, _) = Usage::open();
         usage.view = 2;
@@ -6065,10 +6064,10 @@ mod tests {
         for width in [70, 105] {
             let frame = usage.frame((width, 34), 1_800_000_000_000.0, &Keymap::default());
             let text = crate::testing::grid(&frame).rows().join("\n");
-            assert_eq!(text.matches("$438.37 · incomplete").count(), 2, "{text}");
-            assert_eq!(text.matches("$0.00 · incomplete").count(), 1, "{text}");
-            assert_eq!(text.matches("$0.00").count(), 2, "{text}");
-            assert!(text.contains("2 unpriced"), "{text}");
+            assert_eq!(text.matches("$438.37 recorded").count(), 2, "{text}");
+            assert_eq!(text.matches("Not priced").count(), 1, "{text}");
+            assert_eq!(text.matches("$0.00").count(), 1, "{text}");
+            assert!(text.contains("2 of 4 requests priced"), "{text}");
         }
     }
 
@@ -6081,7 +6080,7 @@ mod tests {
             })
         };
         assert_eq!(super::token_total(&row(0, None), super::format_number), "");
-        assert_eq!(super::cost_label(&row(0, None)), "$0.00 · incomplete");
+        assert_eq!(super::cost_label(&row(0, None)), "Not priced");
         assert_eq!(
             super::token_total(&row(1, None), super::format_number),
             "≥0"
@@ -6108,11 +6107,11 @@ mod tests {
             "≥12 tokens",
             "0 tokens",
             "18 tokens",
-            "2/5 requests reported",
+            "Token counts from 2 of 5",
         ] {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }
-        assert!(text.contains("Token usage unreported"), "{text}");
+        assert!(text.contains("no token counts"), "{text}");
 
         let frame = usage.frame((105, 34), 1_800_000_000_000.0, &Keymap::default());
         let rows = crate::testing::grid(&frame).rows();
@@ -6123,11 +6122,15 @@ mod tests {
                 .unwrap()
                 .to_owned()
         };
-        assert_eq!(tokens("No sample"), "unreported");
+        assert_eq!(tokens("No sample"), "counts");
         assert_eq!(tokens("One sample"), "≥12");
         assert_eq!(tokens("Measured zero"), "0");
         assert_eq!(tokens("Older record"), "18");
-        assert!(row_of(&rows, "TOTAL").1.contains("2/5 requests reported"));
+        assert!(
+            row_of(&rows, "TOTAL")
+                .1
+                .contains("Token counts from 2 of 5")
+        );
     }
 
     #[test]

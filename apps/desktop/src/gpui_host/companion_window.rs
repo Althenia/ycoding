@@ -121,8 +121,8 @@ pub(super) fn card(
                         .flex_col()
                         .gap_2()
                         .child(
-                            mono()
-                                .text_size(px(11.))
+                            div()
+                                .text_size(px(crate::presentation::tokens::LABEL.size))
                                 .text_color(rgb(palette.current_ink))
                                 .child(kicker),
                         )
@@ -171,7 +171,7 @@ pub(super) fn card(
                                     ("full access", palette.warning_ink)
                                 }
                             };
-                            mono().text_size(px(12.)).text_color(rgb(ink)).child(label)
+                            div().text_size(px(12.)).text_color(rgb(ink)).child(label)
                         })),
                 ),
         )
@@ -187,10 +187,10 @@ pub(super) fn card(
                 .border_1()
                 .border_color(rgb(palette.divider))
                 .child(
-                    mono()
+                    div()
                         .flex()
                         .justify_between()
-                        .text_size(px(11.))
+                        .text_size(px(crate::presentation::tokens::LABEL.size))
                         .text_color(rgb(palette.secondary_ink))
                         .child("latest reply")
                         .children(reply.age),

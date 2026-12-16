@@ -86,7 +86,7 @@ export function createVoiceSession(options: Options) {
   const failed = (attempt: VoiceAttempt, message: string) => {
     if (active === attempt) finish({ kind: "error", message })
   }
-  const connectionLost = "Voice connection ended. Start voice again to reconnect."
+  const connectionLost = "Voice connection ended. Start voice chat again to reconnect."
   const interrupt = () => {
     const attempt = active
     if (!attempt?.stream || state.kind !== "live") return

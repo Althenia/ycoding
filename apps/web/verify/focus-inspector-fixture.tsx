@@ -21,6 +21,7 @@ const unavailable = scenario === "unavailable"
 const width = params.get("width")
 if (width !== "320" && width !== "440") throw new Error("Specify inspector width")
 document.documentElement.style.setProperty("--fixture-width", `${width}px`)
+Object.keys(localStorage).filter(key => key.startsWith("ycoding.workbench")).forEach(key => localStorage.removeItem(key))
 localStorage.setItem(ATELIER_VIEW_KEY, "focus")
 localStorage.setItem("ycoding.theme", "dark")
 

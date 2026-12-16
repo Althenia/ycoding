@@ -15,7 +15,10 @@ export function accountingPresentation(unit: RemoteUsagePromptCost | RemoteUsage
     complete: !unavailable && unit.attribution === "complete" && unit.history === "retained" && unit.total.cost.total !== undefined && unit.total.cost.unpricedRequests === 0,
     cost: unit.total.cost, main: unit.main.cost, children: unit.children.cost,
     helpers: unit.helpers.map((helper) => ({ label: helper.source === "prompt" ? "Prompt generator" : helper.source[0]!.toUpperCase() + helper.source.slice(1), cost: helper.cost })),
-    reason: [unit.attribution === "complete" ? undefined : `${unit.attribution} attribution`, unit.history === "partial" ? "Incomplete retained history" : undefined, unavailable ? "Latest lookup unavailable; showing previous result" : undefined].filter(Boolean).join(" · ") || undefined,
+    lowerBound: unit.attribution !== "complete" || unit.history === "partial",
+    reason: [unit.attribution === "complete" ? undefined : unit.attribution === "partial" ? "Some requests could not be attributed; amounts are lower bounds" : "Requests could not be attributed; amounts are lower bounds",
+      unit.history === "partial" ? "Older history was removed by retention; amounts are lower bounds" : undefined,
+      unavailable ? "The latest cost lookup failed; showing the last confirmed result" : undefined].filter(Boolean).join(" · ") || undefined,
   }
 }
 
@@ -27,6 +30,7 @@ export type UnitCostPresentation = {
   readonly main: CostPresentation
   readonly children: CostPresentation
   readonly helpers: readonly { readonly label: string; readonly cost: CostPresentation }[]
+  readonly lowerBound?: boolean
   readonly reason?: string
 }
 
@@ -77,21 +81,30 @@ export function costText(cost: CostPresentation | undefined) {
   return amount === undefined ? "" : currency(amount)
 }
 
+export function pricedCostText(cost: CostPresentation) {
+  const requests = cost.pricedRequests + cost.unpricedRequests
+  if (cost.pricedRequests === 0) return requests === 0 ? currency(cost.total ?? 0) : requests === 1 ? "No price for this request" : `No prices for these ${count(requests)} requests`
+  const amount = costText(cost) || currency(0)
+  if (cost.unpricedRequests > 0) return `${amount} recorded`
+  return cost.provenance === "current_catalog" ? `${amount} estimated` : amount
+}
+
 export const joinParts = (parts: readonly (string | undefined)[], separator = " · ") => parts.filter((part) => part !== undefined && part !== "").join(separator)
 
 export function inclusiveCostText(task: RemoteUsageTaskCost, unavailable = false) {
-  return joinParts([costText(task.total.cost) || currency(0), task.status === "so-far" ? "so far" : undefined, accountingPresentation(task, unavailable).complete ? undefined : "incomplete"])
+  const unit = accountingPresentation(task, unavailable)
+  return joinParts([`${unit.lowerBound ? "at least " : ""}${pricedCostText(task.total.cost)}`, task.status === "so-far" ? "so far" : undefined, unavailable ? "last confirmed" : undefined])
 }
 
 export function costCoverage(cost: CostPresentation) {
-  return `${count(cost.pricedRequests)} priced · ${count(cost.unpricedRequests)} unpriced${cost.provenance === "current_catalog" ? " · current-catalog estimate" : ""}`
+  return `${count(cost.pricedRequests)} of ${count(cost.pricedRequests + cost.unpricedRequests)} requests priced${cost.provenance === "current_catalog" ? " · estimated from current catalog prices" : ""}`
 }
 
 export function unitCostLines(unit: Omit<UnitCostPresentation, "inputID">, label = "Prompt cost") {
   const named = (name: string, cost: CostPresentation) => costText(cost) === "" ? undefined : `${name} ${costText(cost)}`
   const split = joinParts([named("Main", unit.main), named("Children", unit.children)])
   return [
-    joinParts([`${label} ${costText(unit.cost) || currency(0)}`, unit.settled ? undefined : "so far", unit.complete ? undefined : "incomplete"]),
+    joinParts([`${label} ${unit.lowerBound ? "at least " : ""}${pricedCostText(unit.cost)}`, unit.settled ? undefined : "so far"]),
     ...(split === "" ? [] : [split]),
     ...unit.helpers.flatMap((helper) => named(helper.label, helper.cost) ?? []),
     costCoverage(unit.cost),
@@ -139,7 +152,7 @@ export function forecastStatus(forecast: ForecastPresentation, asOf: number) {
     if (forecast.reason?.startsWith("No increase observed")) return "No increase observed"
     if (forecast.reason && /expired/i.test(forecast.reason)) return "Forecast expired"
     if (forecast.reason && /stale/i.test(forecast.reason)) return "Forecast stale"
-    return "Forecast unavailable"
+    return "Not enough quota observations for a forecast"
   }
   if (forecast.exhaustionAt === undefined && forecast.ratePerHour === 0) return "No increase observed"
   const outcome = forecast.exhaustionAt !== undefined

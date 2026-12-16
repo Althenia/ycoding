@@ -430,7 +430,7 @@ function PartView(props: { readonly parts: () => readonly AssistantPart[]; reado
   return (
     <>
       <Show when={answer()}>{text =>
-        <div class="transcript-message__text" data-streaming={props.streaming() ? "" : undefined}><Markdown text={text().text} assistant={{ messageID: props.messageID, ordinal: text().ordinal }} /></div>
+        <div class="transcript-message__text" data-streaming={props.streaming() ? "" : undefined}><Markdown text={text().text} assistant={{ messageID: props.messageID, ordinal: text().ordinal }} streaming={props.streaming()} /></div>
       }</Show>
       <Show when={kind() === "reasoning"}>
         <ReasoningPart text={reasoning} parts={props.parts} />

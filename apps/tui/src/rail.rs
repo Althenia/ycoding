@@ -496,7 +496,7 @@ fn shell_outcome(state: &Value, status: &str) -> (String, Color) {
     if field(result, "shellID").is_some() {
         return ("background".into(), SUBDUED);
     }
-    ("unreported".into(), SUBDUED)
+    ("no result recorded".into(), SUBDUED)
 }
 
 fn changes(builder: &mut Builder, app: &App) {
@@ -1148,7 +1148,7 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
                 grouped(total),
                 grouped(limit)
             ),
-            _ => "unreported".to_owned(),
+            _ => "not measured".to_owned(),
         };
         builder.row(
             if antigravity && window.is_some() {
@@ -1162,7 +1162,7 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
     }
     match hit {
         Some(hit) => builder.row("Step cache", &format!("{}%", number(hit)), SUCCESS),
-        None => builder.row("Step cache", "unreported", SUBDUED),
+        None => builder.row("Step cache", "no counts", SUBDUED),
     }
     for (label, flag, key) in [
         ("Step cache read", "readReported", "cacheRead"),
@@ -1170,7 +1170,7 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
     ] {
         match diagnostics.and_then(|value| step_cache_count(value, flag, key)) {
             Some(count) => builder.row(label, &grouped(count), TEXT),
-            None => builder.row(label, "unreported", SUBDUED),
+            None => builder.row(label, "no counts", SUBDUED),
         }
     }
     if let Some(value) = diagnostics
@@ -1208,25 +1208,35 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
         for entry in models {
             let (value, ink) = match entry["cost"].as_f64() {
                 Some(cost) => (money(cost), TEXT),
-                None => ("unpriced".to_owned(), SUBDUED),
+                None => (ycoding_client::wording::NOT_PRICED.to_owned(), SUBDUED),
             };
             let label = fit(&spend_label(&entry["model"]), value.width());
             builder.row(&label, &value, ink);
         }
         match total {
-            Some(total) if unpriced => builder.row("Total", &format!("≥{}", money(total)), TEXT),
+            Some(total) if unpriced => builder.row(
+                "Total",
+                &ycoding_client::wording::recorded(&money(total)),
+                TEXT,
+            ),
             Some(total) => builder.row("Total", &money(total), TEXT),
-            None if unpriced => builder.row("Total", "$0.00 · incomplete", SUBDUED),
-            None => builder.row("Total", "unpriced", SUBDUED),
+            None if unpriced => builder.row("Total", ycoding_client::wording::NOT_PRICED, SUBDUED),
+            None => builder.row("Total", ycoding_client::wording::NO_RECORDED_COST, SUBDUED),
         }
         if let Some((scope, tree)) = tree {
             let label = format!("{scope} total");
             let unpriced = crate::usage::incomplete_cost(tree);
             match tree["cost"].as_f64() {
-                Some(cost) if unpriced => builder.row(&label, &format!("≥{}", money(cost)), TEXT),
+                Some(cost) if unpriced => builder.row(
+                    &label,
+                    &ycoding_client::wording::recorded(&money(cost)),
+                    TEXT,
+                ),
                 Some(cost) => builder.row(&label, &money(cost), TEXT),
-                None if unpriced => builder.row(&label, "$0.00 · incomplete", SUBDUED),
-                None => builder.row(&label, "unpriced", SUBDUED),
+                None if unpriced => {
+                    builder.row(&label, ycoding_client::wording::NOT_PRICED, SUBDUED)
+                }
+                None => builder.row(&label, ycoding_client::wording::NO_RECORDED_COST, SUBDUED),
             }
         }
     }
@@ -1574,8 +1584,8 @@ fn rail_shows_last_step_cache_without_accumulating_session_or_family() {
     let text = render_text(&app);
     assert!(text.contains("SESSION ESTIMATED COST"), "{text}");
     assert!(!text.contains("SESSION CACHE"), "{text}");
-    assert!(row(&text, "unpriced-synthetic", "unpriced"), "{text}");
-    assert!(row(&text, "Total", "≥$1.25"), "{text}");
+    assert!(row(&text, "unpriced-synthetic", "Not priced"), "{text}");
+    assert!(row(&text, "Total", "$1.25 recorded"), "{text}");
     assert!(!text.contains("145,000"), "{text}");
     assert!(row(&text, "Step cache read", "40,000"), "{text}");
     assert!(!text.contains("Family total"), "{text}");
@@ -1604,12 +1614,12 @@ fn rail_shows_last_step_cache_without_accumulating_session_or_family() {
     assert!(row(&text, "gpt · personal", "$2.00"), "{text}");
     assert!(row(&text, "gpt · work", "$1.00"), "{text}");
     assert!(row(&text, "Total", "$3.00"), "{text}");
-    assert!(row(&text, "Family total", "≥$15.00"), "{text}");
+    assert!(row(&text, "Family total", "$15.00 recorded"), "{text}");
     let diagnostics = app.diagnostics.as_mut().unwrap();
     diagnostics["cache"] = serde_json::json!({"readReported": false, "writeReported": true});
     diagnostics["tokens"] = serde_json::json!({"cacheRead": 0, "cacheWrite": 8});
     let text = render_text(&app);
-    assert!(row(&text, "Step cache read", "unreported"), "{text}");
+    assert!(row(&text, "Step cache read", "no counts"), "{text}");
     assert!(row(&text, "Step cache write", "8"), "{text}");
     assert!(
         !text.contains("456,789") && !text.contains("987,654"),

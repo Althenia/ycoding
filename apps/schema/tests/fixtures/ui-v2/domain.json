@@ -1,0 +1,83 @@
+{
+  "segments": [
+    [
+      "block",
+      "domain"
+    ]
+  ],
+  "blocks": [
+    {
+      "id": "domain",
+      "revision": 1,
+      "state": "open",
+      "kind": "tool",
+      "parts": 0
+    }
+  ],
+  "issues": [],
+  "evaluations": [
+    {
+      "block": "domain",
+      "set": [],
+      "expect": {
+        "ratio": "unavailable",
+        "after": "unavailable",
+        "safe": "0.00",
+        "root": "unavailable",
+        "log": "1.609",
+        "interp": "45.0",
+        "mean": "3.3",
+        "rounded": "-3",
+        "clamped": "4",
+        "big": "unavailable"
+      }
+    },
+    {
+      "block": "domain",
+      "set": [
+        [
+          "base",
+          2
+        ],
+        [
+          "now",
+          9
+        ]
+      ],
+      "expect": {
+        "ratio": "4.50",
+        "after": "5.50",
+        "safe": "4.50",
+        "root": "1.732",
+        "interp": "60.0",
+        "rounded": "-5",
+        "big": "unavailable"
+      }
+    },
+    {
+      "block": "domain",
+      "set": [
+        [
+          "now",
+          0
+        ]
+      ],
+      "expect": {
+        "log": "unavailable",
+        "big": "1",
+        "rounded": "0"
+      }
+    }
+  ],
+  "failures": [
+    {
+      "block": "domain",
+      "set": [],
+      "expect": {
+        "ratio": "domain",
+        "after": "upstream",
+        "root": "domain"
+      }
+    }
+  ]
+}

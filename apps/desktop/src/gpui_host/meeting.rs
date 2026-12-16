@@ -300,17 +300,23 @@ impl Desktop {
             Some(application.snapshot().meeting.directory.clone())
         };
         let path = self.layout_path.clone();
-        let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
+        let (window_bounds, display_id) = super::workbench::window_options(
+            &path,
+            "meeting",
+            crate::workbench::DEFAULT_WINDOW,
+            cx,
+        );
         let root = cx.entity();
         cx.defer(move |cx| {
             let error = Rc::new(RefCell::new(None));
             let issue = error.clone();
             let opened = cx.open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_bounds: Some(window_bounds),
+                    display_id,
                     show: !offscreen_fixture(cx),
                     focus: !offscreen_fixture(cx),
-                    window_min_size: Some(size(px(1000.), px(600.))),
+                    window_min_size: Some(super::workbench::minimum_window()),
                     titlebar: Some(TitlebarOptions {
                         title: Some("YCoding · Meeting".into()),
                         ..Default::default()

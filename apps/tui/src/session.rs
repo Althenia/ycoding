@@ -357,6 +357,7 @@ pub(crate) enum Modal {
     Attachments(usize),
     AttachmentLoading(u64),
     Image(crate::pictures::Preview),
+    Answer(Box<crate::answer::Explore>),
     Chrome(usize),
     Voice,
     Projects(Box<crate::projects::Projects>),
@@ -1464,6 +1465,7 @@ enum Action {
     McpToggle(String, &'static str),
     Copy(String),
     OpenUrl(String),
+    Companion(crate::answer::Link),
     Attachment(String, u64),
     Clipboard,
     ClipboardText,
@@ -4926,6 +4928,19 @@ impl App {
                                 message,
                                 part,
                                 target,
+                            } if target.starts_with("block:") => {
+                                crate::answer::open_at(
+                                    self,
+                                    &message,
+                                    &part,
+                                    &target["block:".len()..],
+                                );
+                                return Action::None;
+                            }
+                            Hit::Toggle {
+                                message,
+                                part,
+                                target,
                             } if target.starts_with("table:") => {
                                 let copied = target
                                     .strip_prefix("table:")
@@ -5778,6 +5793,12 @@ impl App {
                 crate::image_view::key(self, &key);
                 return Action::None;
             }
+            Modal::Answer(_) => {
+                return match crate::answer::key(self, &key) {
+                    crate::answer::Outcome::Companion(link) => Action::Companion(link),
+                    crate::answer::Outcome::Stay | crate::answer::Outcome::Close => Action::None,
+                };
+            }
             Modal::AttachmentLoading(_) => {
                 if key == Key::Escape {
                     self.modal = Modal::None;
@@ -6196,6 +6217,12 @@ impl App {
                         Some(command) => self.run(command),
                         None => continue,
                     }
+                }
+                "messages_explore" if session && idle => {
+                    if !crate::answer::open(self) {
+                        self.status("No interactive answer in the loaded conversation", false);
+                    }
+                    Action::None
                 }
                 "messages_menu" if session && idle => {
                     let menu = self.focused_message_menu(dimensions);
@@ -9637,7 +9664,7 @@ fn next_visual(app: &App, size: (usize, usize), now: Instant) -> Option<Instant>
         }
         return next;
     }
-    if matches!(app.modal, Modal::Image(_) | Modal::Scrap) {
+    if matches!(app.modal, Modal::Image(_) | Modal::Answer(_) | Modal::Scrap) {
         return next;
     }
     if matches!(app.modal, Modal::None)
@@ -12193,6 +12220,10 @@ async fn connected(
                                 let remote=app.remote_runtime;
                                 jobs.spawn_blocking(move || Reply::Link(crate::services::open_link(&url,std::path::Path::new(&directory),remote)));
                             }
+                            Action::Companion(link)=>{
+                                let client=client.clone();
+                                jobs.spawn(async move {Reply::Link(crate::answer::open_companion(&client,link).await)});
+                            }
                             Action::Attachment(digest,serial)=>if let Some(id)=app.id.clone() {
                                 let client=client.clone();let epoch=app.epoch.clone();
                                 jobs.spawn(async move {let result=crate::attachment::read(&client,&id,&digest).await;Reply::Attachment(id,epoch,serial,result)});
@@ -13383,6 +13414,8 @@ mod review_dialog_tests;
 #[cfg(test)]
 mod decision_dock_design_tests;
 
+#[cfg(test)]
+mod answer_tests;
 #[cfg(test)]
 mod sheet_tests;
 
@@ -18141,7 +18174,7 @@ mod tests {
             );
             assert!(copy.starts_with("− CONTEXT"), "{copy:?}");
             assert!(copy.contains("Step cache"), "{copy:?}");
-            assert!(copy.contains("unreported"), "{copy:?}");
+            assert!(copy.contains("no counts"), "{copy:?}");
         }
     }
 
@@ -20849,8 +20882,7 @@ mod tests {
         );
         assert!(
             text.lines()
-                .any(|row| row.contains("Session estimated cost")
-                    && row.contains("$0.00 · incomplete")),
+                .any(|row| row.contains("Session estimated cost") && row.contains("Not priced")),
             "{text}"
         );
         app.usage.as_mut().unwrap()["logical"] = json!(0);

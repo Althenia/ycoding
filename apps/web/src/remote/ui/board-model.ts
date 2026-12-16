@@ -167,7 +167,7 @@ export const boardDetail = (zoom: number) => zoom <= 0.85 ? "overview" : zoom >=
 
 export const boardSheetKey = (sheet: CanvasSheet) => sheet.kind === "subagent" ? JSON.stringify([sheet.unitID, sheet.task.sessionID]) : sheet.id
 
-export const shellCommand = (shell: UnitShell) => commandPreview(shell.command) ?? (shell.command ? "Run command" : "Command unreported")
+export const shellCommand = (shell: UnitShell) => commandPreview(shell.command) ?? (shell.command ? "Run command" : "Command not recorded")
 
 export const shellFailed = (shell: UnitShell) => shell.status === "failed" || shell.timeout === true || shell.memoryLimit === true || shell.exit !== undefined && shell.exit !== 0
 
@@ -182,7 +182,7 @@ function matches(sheet: CanvasSheet, query: string): boolean {
   if (has(sheet.kind)) return true
   if (sheet.kind === "prompt") return has(sheet.unit.prompt) || has(sheet.unit.status) || sheet.unit.attachments.some(file => has(file.name))
   if (sheet.kind === "agent") return has(sheet.unit.agent) || has(sheet.unit.model) || has(sheet.unit.activity) || has(sheet.unit.status) || has(sheet.unit.final?.text) || has(sheet.unit.error) || sheet.unit.recent.some(tool => has(tool.summary))
-  if (sheet.kind === "subagent") return has(sheet.task.agent) || has(sheet.task.modelLabel) || has(sheet.task.state ?? "Status unreported") || has(sheet.task.description)
+  if (sheet.kind === "subagent") return has(sheet.task.agent) || has(sheet.task.modelLabel) || has(sheet.task.state ?? "Status not received") || has(sheet.task.description)
   if (sheet.kind === "diff") return sheet.files.some(file => has(file.path))
   if (sheet.kind === "shell") return has("terminal") || sheet.shells.some(shell => has(shellCommand(shell)) || has(shellOutcome(shell)))
   return false

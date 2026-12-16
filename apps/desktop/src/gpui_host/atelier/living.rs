@@ -359,7 +359,7 @@ pub(super) fn paint(
     for (radius, level, tone) in [
         (320., 0.018, palette.accent_graphic),
         (230., 0.022, palette.accent_graphic),
-        (150., 0.026, palette.danger_graphic),
+        (150., 0.026, palette.warning_graphic),
     ] {
         let at = camera.at(
             FIRST.x + 40. + (GATE.x - FIRST.x) * smooth((seconds - 6.) / 3.),
@@ -462,7 +462,7 @@ pub(super) fn paint(
                     frame.y + 95. * scene.camera.scale,
                 ),
                 6. * scene.camera.scale,
-                shell::alpha(scene.palette.danger_graphic, 0.7 * alpha),
+                shell::alpha(scene.palette.warning_graphic, 0.7 * alpha),
             );
         },
     );
@@ -631,7 +631,7 @@ pub(super) fn paint(
     } else {
         0.
     };
-    let gate_edge = lerp_color(palette.danger_graphic, palette.success_graphic, settled);
+    let gate_edge = lerp_color(palette.warning_graphic, palette.success_graphic, settled);
     let lit = rise(seconds, 7.).min(1.);
     if lit > 0.01 {
         let frame = camera.rect(GATE);
@@ -767,7 +767,7 @@ mod tests {
     }
 
     #[test]
-    fn the_gate_color_runs_from_terracotta_to_green() {
+    fn the_gate_color_runs_from_amber_to_green() {
         assert_eq!(lerp_color(0xff0000, 0x00ff00, 0.), 0xff0000);
         assert_eq!(lerp_color(0xff0000, 0x00ff00, 1.), 0x00ff00);
         assert_eq!(lerp_color(0x000000, 0x0000fe, 0.5), 0x00007f);

@@ -13,6 +13,7 @@ import { watchKeyboardChrome } from "../../ui/visual-viewport"
 import { CustomSelect } from "../../ui/custom-select"
 import { BrandMark, ThemeToggle } from "../../ui/site"
 import { isAlertDeviceID, readSessionSearch, sessionSearch } from "../alert"
+import { AnswerLinkNotice, connectAnswers } from "./intelligent/answer-link"
 import { useRemote } from "../context"
 import { voiceScope } from "../voice-session"
 import { createMeetingWorkspace } from "../meeting"
@@ -343,13 +344,14 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   document.addEventListener("keydown", viewShortcut)
   onCleanup(() => document.removeEventListener("keydown", viewShortcut))
   let focusAfterSelection: string | undefined
-  const openSession = (sessionID: string) => {
+  const navigateToSession = (sessionID: string) => {
     const current = state().activeSessionID
     if (current !== undefined && !conversationHidden() && state().history !== undefined) rememberReader(current, atelier.view())
     focusAfterSelection = view() !== "/remote/session" ? sessionID : undefined
     closeNav()
-    void navigate({ to: "/remote/session", search: sessionSearch(sessionID, state().activeDeviceID), replace: newSessionOpen() })
+    return navigate({ to: "/remote/session", search: sessionSearch(sessionID, state().activeDeviceID), replace: newSessionOpen() })
   }
+  const openSession = (sessionID: string) => { void navigateToSession(sessionID) }
   createEffect(() => {
     const route = view()
     const activeSessionID = state().activeSessionID
@@ -365,7 +367,13 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
       if (document.activeElement === target) focusAfterSelection = undefined
     })
   })
-  const openFromTeam = (sessionID: string) => { closeTeam(); openSession(sessionID) }
+  const openFromTeam = (sessionID: string) => {
+    closeTeam()
+    const opened = navigateToSession(sessionID)
+    const refocusTrigger = () => { if (document.activeElement === document.body) companionReturnTarget()?.focus({ preventScroll: true }) }
+    refocusTrigger()
+    void opened.then(refocusTrigger)
+  }
   const openCreatedSession = (sessionID: string) => {
     atelier.focusCreated(sessionID)
     setNewSessionVisited(false)
@@ -424,6 +432,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
       (target.deviceID === undefined || target.deviceID === state().activeDeviceID)
   }
   const [routeError, setRouteError] = createSignal<string>()
+  connectAnswers({ state, atelier, routeError, open: (deviceID, sessionID) => void navigate({ to: "/remote/session", search: sessionSearch(sessionID, deviceID), replace: true }) })
   const ownsSessionDevice = () => {
     const deviceID = requested()?.deviceID
     return routeError() === undefined && (deviceID === undefined || deviceID === state().activeDeviceID)
@@ -511,16 +520,18 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     loadedControlsRoot = team.rootID
     void remote.store.loadTeamControls()
   })
-  const closeTeam = () => {
-    if (!teamOpen()) return
-    setTeamOpen(false)
+  const companionReturnTarget = () => {
     const trigger = companionTrigger
-    const target = trigger && trigger.isConnected && trigger.getClientRects().length > 0 && !trigger.closest("[inert]")
+    return trigger && trigger.isConnected && trigger.getClientRects().length > 0 && !trigger.closest("[inert]")
       ? trigger
       : trigger?.dataset.key
         ? [...document.querySelectorAll<HTMLElement>(`.status-footer__item[data-key="${trigger.dataset.key}"]`)].find((node) => !node.closest("[inert]") && node.getClientRects().length > 0)
         : undefined
-    target?.focus({ preventScroll: true })
+  }
+  const closeTeam = () => {
+    if (!teamOpen()) return
+    setTeamOpen(false)
+    companionReturnTarget()?.focus({ preventScroll: true })
     const layer = teamLayer
     requestAnimationFrame(() => void Promise.allSettled(layer?.getAnimations().map((animation) => animation.finished) ?? []).then(() => { if (!teamOpen()) setTeamVisible(false) }))
   }
@@ -629,6 +640,13 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     const current = providerConnect()
     if (current && (current.deviceID !== state().activeDeviceID || current.generation !== state().generation)) setProviderConnect(undefined)
   })
+  const connectFromUsage = (event: Event) => {
+    const sessionID = state().activeSessionID ?? state().sessions[0]?.id
+    const returnFocus = event instanceof CustomEvent && event.detail?.returnFocus instanceof HTMLElement ? event.detail.returnFocus : undefined
+    if (sessionID !== undefined && returnFocus !== undefined) paletteHandlers.connectProvider({ sessionID }, returnFocus)
+  }
+  window.addEventListener("ycoding:connect-provider", connectFromUsage)
+  onCleanup(() => window.removeEventListener("ycoding:connect-provider", connectFromUsage))
   const paletteSessionSelected = () => selected() && (view() !== "/remote/session" || (ownsSessionDevice() && ownsSessionRoute()))
   const teamView = () => <>
     <Show when={(state().view?.requests.length ?? 0) > 0}>
@@ -656,7 +674,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   </>
   const contextWindow = () => state().view?.contextWindow
   const companionSummary = () => sessionCompanionSummary(state().view, activeSession()?.model)
-  const goalLabel = () => state().view?.autonomy === undefined ? "Unreported" : state().view?.autonomy?.goal?.status === "active" ? "Active" : state().view?.autonomy?.goal ? "Stopped" : "Off"
+  const goalLabel = () => state().view?.autonomy === undefined ? "Not received" : state().view?.autonomy?.goal?.status === "active" ? "Active" : state().view?.autonomy?.goal ? "Stopped" : "Off"
   const teamContent = () => <SharedCompanionSurface
     runningContent={<RunningExecution data={() => state().team!} onOpen={openSession} />}
     active={companionTab()} onSelect={setCompanionTab}
@@ -667,7 +685,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
       <Show when={companionSummary()?.executionLabel}>{(label) => <button type="button" class="companion__pill" data-execution={companionSummary()?.execution} aria-label={`Execution: ${label()}`} aria-description={`Switch to ${executionModeWord(nextExecutionMode(companionSummary()?.execution))}`} disabled={!canCreateSession()} onClick={() => { const view = state().view; if (view?.autonomy) void remote.store.setExecution(nextExecutionMode(view.autonomy.effective?.execution ?? view.autonomy.execution)) }}>{label()}</button>}</Show>
       <Show when={!phoneLayout()}><button type="button" class="companion__close" aria-label="Close Session companion" onClick={closeTeam}><Icon name="close" size={16} /></button></Show>
     </>} beforeTabs={<SessionStatusDetails />}
-    activitySubtitle={<>{state().view?.status ?? "Status unreported"} · {activeDeviceName()} · {activeSession()?.directory ? sessionProjectLabel(activeSession() ?? {}) : "No workspace selected"}</>}
+    activitySubtitle={<>{state().view?.status ?? "Status not received"} · {activeDeviceName()} · {activeSession()?.directory ? sessionProjectLabel(activeSession() ?? {}) : "No workspace selected"}</>}
     onRefresh={() => void remote.store.loadTeamControls(true)}
     activityContent={<>{teamView()}<Show when={state().view?.capturedChanges?.length}><button type="button" class="companion__action" onClick={() => setCompanionTab("changes")}>Changes</button></Show></>}
     changesContent={<>
@@ -1132,6 +1150,7 @@ function Notices(): JSX.Element {
           </div>
         </section>
       </Show>
+      <AnswerLinkNotice />
       <Show when={state().telemetryConsent.error}>
         {(error) => <p class="notice-strip notice-strip--warning" role="alert"><Icon name="alert" size={16} /><span class="notice-strip__body">{error()}</span></p>}
       </Show>
@@ -1418,7 +1437,7 @@ function SessionSummaryRow(props: {
         <For each={originChips()}>{(chip) => <span class="chip" data-origin={chip.origin}>{chip.label}</span>}</For>
       </span>
       <span class="sessions-table__updated" role="cell">
-        {summary().updatedAt === undefined ? "Not reported" : new Date(props.session.updatedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })}
+        {summary().updatedAt === undefined ? "No update time" : new Date(props.session.updatedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })}
       </span>
       <span class="sessions-table__pin" role="cell">
         <SessionPin session={props.session} disabled={props.readOnly} />

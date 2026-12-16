@@ -1361,7 +1361,7 @@ pub(crate) fn message_overlay(
         .p_1()
         .rounded(px(8.))
         .bg(rgb(palette.sheet))
-        .shadow(super::desk::raised(palette))
+        .shadow(super::desk::lifted(palette))
         .border_1()
         .border_color(rgb(palette.subtle))
         .text_color(rgb(palette.ink))
@@ -1482,7 +1482,7 @@ pub(crate) fn feedback_view(
                     .py_1()
                     .rounded(px(6.))
                     .bg(rgb(palette.sheet))
-                    .shadow(super::desk::raised(palette))
+                    .shadow(super::desk::lifted(palette))
                     .border_1()
                     .border_color(rgb(if error {
                         palette.danger_graphic

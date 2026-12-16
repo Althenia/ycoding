@@ -52,11 +52,12 @@ export function keepAwakeAnswer(outcome: RemoteRequestOutcome, kept: Pick<KeepAw
       : { read: "ready", status, ...kept }
   }
   if (outcome.status === "unknown") return { read: "unanswered", ...kept }
+  if (outcome.status === "failed" && outcome.error.code === "unknown_operation") return { read: "error", message: updateAdvice, ...kept }
   return { read: "error", message: describeOutcome(outcome, "Keep machine awake"), ...kept }
 }
 
 export type KeepAwakeView = {
-  readonly label: "On" | "Off" | "Checking" | "Unavailable" | "Unsupported" | "Error"
+  readonly label: "On" | "Off" | "Checking" | "Machine offline" | "No answer" | "Read failed" | "Unsupported" | "Error"
   readonly checked: boolean
   readonly disabled: boolean
   readonly busy: boolean
@@ -69,7 +70,7 @@ export type KeepAwakeView = {
 
 export const keepAwakeBatteryCaution = "On battery this drains the battery and a closed lid traps heat."
 const caveat =
-  `Available on macOS. Controls idle sleep and lid-closed sleep when each part reports On; an unreported part is unconfirmed. Display holds idle display sleep; activity reports renewed user-activity assertions, not an unlocked screen. Verify automatic-lock prevention and lid behavior on this Mac; deliberate locks and managed policy apply. Choosing Sleep still sleeps unless system sleep is On; with system sleep On, a closed lid on battery stays awake until the battery dies and Sleep does not sleep. ${keepAwakeBatteryCaution} YCoding releases its sleep holds when it stops or restarts. It restores your manual choice at startup, and the choice stays on until you turn it off. Deferred Sessions restore their separate holds at startup.`
+  `Available on macOS. Controls idle sleep and lid-closed sleep when each part reports On; a part without a reported state is unconfirmed. Display holds idle display sleep; activity reports renewed user-activity assertions, not an unlocked screen. Verify automatic-lock prevention and lid behavior on this Mac; deliberate locks and managed policy apply. Choosing Sleep still sleeps unless system sleep is On; with system sleep On, a closed lid on battery stays awake until the battery dies and Sleep does not sleep. ${keepAwakeBatteryCaution} YCoding releases its sleep holds when it stops or restarts. It restores your manual choice at startup, and the choice stays on until you turn it off. Deferred Sessions restore their separate holds at startup.`
 const systemText = {
   off: "System sleep control off.",
   on: "System sleep disabled: a closed lid on battery stays awake until the battery dies, and Sleep does not sleep.",
@@ -91,7 +92,7 @@ export function keepAwakeView(input: {
   const failed = [status.display, status.activity].some((value) => value === "error" || value === "unsupported")
   return {
     ...result,
-    detail: `${result.detail} Display ${status.display ?? "unreported"}; activity ${status.activity ?? "unreported"}.${system === undefined ? "" : ` ${systemText[system]}`}`,
+    detail: `${result.detail} Display ${status.display ?? "not received"}; activity ${status.activity ?? "not received"}.${system === undefined ? "" : ` ${systemText[system]}`}`,
     ...((system === "error" || failed) && result.tone !== "danger" ? { tone: "attention" as const, alert: true } : {}),
   }
 }
@@ -111,16 +112,16 @@ function baseView(input: {
     ...value,
   })
   const keepAwake = input.keepAwake
-  if (!input.reachable) return view({ label: "Unavailable", detail: "Select an online machine to use this setting." })
+  if (!input.reachable) return view({ label: "Machine offline", detail: "Select an online machine to use this setting." })
   switch (keepAwake.read) {
     case "idle":
     case "loading":
       return view({ label: "Checking", busy: true, detail: "Checking this machine…" })
     case "unanswered":
-      return view({ label: "Unavailable", retry: true, detail: `This machine did not answer. ${updateAdvice}` })
+      return view({ label: "No answer", retry: true, detail: `This machine did not answer. ${updateAdvice}` })
     case "error":
       return view({
-        label: "Unavailable",
+        label: "Read failed",
         retry: true,
         alert: true,
         tone: "danger",
@@ -158,7 +159,7 @@ function baseView(input: {
       ...base,
       tone: "attention",
       alert: status.lid === "error",
-      detail: `Idle ${status.state}; lid ${status.lid === "held" ? "held by another YCoding process" : status.lid ?? "unreported"}. Held on by a deferred Session. The switch sets your manual preference only; the machine stays awake until the last deferred Session ends defer.${status.lid === "error" ? " Closing the lid may sleep this machine." : ""}`,
+      detail: `Idle ${status.state}; lid ${status.lid === "held" ? "held by another YCoding process" : status.lid ?? "not received"}. Held on by a deferred Session. The switch sets your manual preference only; the machine stays awake until the last deferred Session ends defer.${status.lid === "error" ? " Closing the lid may sleep this machine." : ""}`,
     })
   if (status.lid === "error")
     return view({
@@ -177,6 +178,6 @@ function baseView(input: {
         ? status.lid === "on"
           ? "This machine is being kept awake, lid closed too."
           : "This machine is being kept awake."
-        : "This machine may sleep when idle.") + ` Idle ${status.state}; lid ${status.lid === "held" ? "held by another YCoding process" : status.lid ?? "unreported"}.`,
+        : "This machine may sleep when idle.") + ` Idle ${status.state}; lid ${status.lid === "held" ? "held by another YCoding process" : status.lid ?? "not received"}.`,
   })
 }

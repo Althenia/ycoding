@@ -25,7 +25,8 @@ fn color_of(state: Phase, palette: ShellPalette) -> u32 {
     match state {
         Phase::Done => palette.success_graphic,
         Phase::Running => palette.accent_graphic,
-        Phase::Waiting | Phase::Failed => palette.danger_graphic,
+        Phase::Waiting => palette.warning_graphic,
+        Phase::Failed => palette.danger_graphic,
         Phase::Interrupted => palette.secondary_ink,
     }
 }
@@ -261,9 +262,9 @@ fn paint_graph(
                     window,
                     node,
                     10. + 4. * motion.breath,
-                    shell::alpha(palette.danger_graphic, 0.12 + 0.2 * motion.breath),
+                    shell::alpha(palette.warning_graphic, 0.12 + 0.2 * motion.breath),
                 );
-                diamond(window, node, 7., palette.danger_graphic);
+                diamond(window, node, 7., palette.warning_graphic);
             }
             Event::Merge => ring(window, node, 4., palette.sheet, state_color),
             Event::Cap => disc(window, node, 4., rgb(state_color).into()),
@@ -276,7 +277,7 @@ fn paint_graph(
 fn kicker_color(event: Event, state: Option<Phase>, palette: ShellPalette) -> u32 {
     match event {
         Event::Prompt => palette.current_ink,
-        Event::Gate => palette.danger_ink,
+        Event::Gate => palette.warning_ink,
         Event::Artifact => palette.note_graphic,
         Event::Tool => palette.tool_graphic,
         Event::Cap => palette.danger_ink,
@@ -490,7 +491,7 @@ impl Desktop {
                 }))
                 .border_1()
                 .border_color(rgb(if row.event == Event::Gate {
-                    palette.danger_graphic
+                    palette.warning_graphic
                 } else {
                     palette.divider
                 }))
@@ -520,7 +521,8 @@ impl Desktop {
                             let ink = match state {
                                 Phase::Running => palette.current_ink,
                                 Phase::Done => palette.success_ink,
-                                Phase::Failed | Phase::Waiting => palette.danger_ink,
+                                Phase::Waiting => palette.warning_ink,
+                                Phase::Failed => palette.danger_ink,
                                 Phase::Interrupted => palette.secondary_ink,
                             };
                             shell::state_mark(
@@ -560,13 +562,13 @@ impl Desktop {
                         ElementId::Name(format!("timeline-gate-{}", row.key).into()),
                         move |wrap, delta| {
                             wrap.shadow(shell::gate_glow(
-                                edge.danger_graphic,
+                                edge.warning_graphic,
                                 motion::breath(delta),
                             ))
                         },
                     )
                 } else {
-                    wrap.shadow(shell::gate_glow(edge.danger_graphic, RESTING_BREATH))
+                    wrap.shadow(shell::gate_glow(edge.warning_graphic, RESTING_BREATH))
                         .into_any_element()
                 }
             } else {
@@ -665,6 +667,36 @@ impl Desktop {
                     .child(card),
             );
         }
-        graph.into_any_element()
+        graph
+            .children(gpui_view::intelligent::timeline_cards(
+                &self.transcript_ui,
+                card_left,
+                palette,
+                {
+                    let tx = self.sender.clone();
+                    std::rc::Rc::new(move || {
+                        let _ = tx.try_send(Action::AtelierView(crate::atelier::View::Focus));
+                    })
+                },
+            ))
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::shell_palette;
+
+    #[test]
+    fn a_waiting_gate_reads_as_attention_and_only_a_failure_reads_as_danger() {
+        let palette = shell_palette("dark", true);
+        assert_eq!(color_of(Phase::Waiting, palette), palette.warning_graphic);
+        assert_eq!(
+            kicker_color(Event::Gate, None, palette),
+            palette.warning_ink
+        );
+        assert_eq!(color_of(Phase::Failed, palette), palette.danger_graphic);
+        assert_eq!(kicker_color(Event::Cap, None, palette), palette.danger_ink);
     }
 }

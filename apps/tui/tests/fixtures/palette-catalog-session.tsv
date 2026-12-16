@@ -90,5 +90,5 @@ VCS	Open diff viewer			/diff
 Debug	Open scrap screen			
 Services	Dots connection			/dots
 Dots	Dot threads		⌃x k	/dot-threads /dots-threads /dot
-Machine	Keep machine awake		● off · lid unreported	/keep-awake
+Machine	Keep machine awake		● off · lid not provided	/keep-awake
 Remote	Remote connection		● off	

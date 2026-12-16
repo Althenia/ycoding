@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
 import { Icon } from "../../ui/icon"
 import { useRemote } from "../context"
 import { reviewItemsInScope } from "../projection"
@@ -16,7 +16,15 @@ type Tab = typeof labels[number]
 export function FocusInspector(props: { readonly room: ReadingRoom }): JSX.Element {
   const remote = useRemote()
   const state = remote.state
-  const [selected, select] = createSignal<Tab>("Changes")
+  const restored = labels.find(label => label === props.room.tab("changes"))
+  const [selected, setSelected] = createSignal<Tab>(restored ?? "Changes")
+  const select = (tab: Tab) => {
+    setSelected(tab)
+    props.room.setTab("changes", tab)
+  }
+  const [space, setSpace] = createSignal({ room: Number.POSITIVE_INFINITY, gap: 0, more: 0 })
+  const [more, setMore] = createSignal(false)
+  const widths = new Map<Tab, number>()
   const [output, showOutput] = createSignal<string>()
   const running = createMemo(() => processingGlowActive(state().view) || state().team?.tasks.some(task => task.state === "running") || state().team?.shells.some(shell => shell.status === "running"))
   const tabs = createMemo(() => labels.filter(label => label !== "Running" || running()))
@@ -24,6 +32,16 @@ export function FocusInspector(props: { readonly room: ReadingRoom }): JSX.Eleme
     const view = state().view
     return view?.review?.status === "ready" ? reviewItemsInScope(view).length : undefined
   })
+  const shown = createMemo(() => {
+    const items = tabs()
+    const { room, gap, more } = space()
+    const span = (list: readonly Tab[]) => list.reduce((sum, tab, index) => sum + (widths.get(tab) ?? 72) + (index ? gap : 0), 0)
+    if (span(items) <= room) return items
+    const fits = items.filter((_, index) => span(items.slice(0, index + 1)) <= room - more - gap)
+    if (fits.includes(selected())) return fits
+    return [...fits.slice(0, Math.max(0, fits.length - 1)), selected()]
+  })
+  const overflow = createMemo(() => tabs().filter(tab => !shown().includes(tab)))
   const openSession = (sessionID: string) => window.dispatchEvent(new CustomEvent("ycoding:open-session", { detail: { sessionID, deviceID: state().activeDeviceID } }))
   const live = () => state().live
   const notice = () => {
@@ -62,12 +80,36 @@ export function FocusInspector(props: { readonly room: ReadingRoom }): JSX.Eleme
   }
   return <div ref={root} class="focus-inspector">
     <div class="focus-inspector__header">
-      <div role="tablist" aria-label="Focus inspector">
-        <For each={tabs()}>{tab => <button type="button" role="tab" id={`focus-tab-${tab}`} aria-label={tab}
+      <div role="tablist" aria-label="Focus inspector" ref={list => {
+        const observer = new ResizeObserver(() => {
+          list.querySelectorAll<HTMLElement>('[role="tab"]').forEach(button => {
+            const tab = labels.find(label => label === button.getAttribute("aria-label"))
+            if (tab) widths.set(tab, button.offsetWidth)
+          })
+          const style = getComputedStyle(list)
+          const more = list.parentElement?.querySelector<HTMLElement>(".focus-inspector__more")?.offsetWidth ?? 88
+          setSpace({ room: list.clientWidth - parseFloat(style.paddingInlineStart), gap: parseFloat(style.columnGap) || 0, more })
+        })
+        onMount(() => observer.observe(list))
+        onCleanup(() => observer.disconnect())
+      }}>
+        <For each={shown()}>{tab => <button type="button" role="tab" id={`focus-tab-${tab}`} aria-label={tab}
           aria-description={tab === "Review" && count() ? `${count()} waiting` : undefined} aria-selected={selected() === tab} aria-controls={`focus-panel-${tab}`} tabindex={selected() === tab ? 0 : -1}
           onClick={() => select(tab)} onKeyDown={keydown}>{tab === "Review" && count() ? `Review ${count()}` : tab}</button>}</For>
       </div>
-      <Show when={!props.room.phone()}><button type="button" class="reader-panel__collapse" aria-label="Collapse Changes" onClick={() => props.room.close("changes")}><Icon name="close" size={14} /></button></Show>
+      <Show when={overflow().length}>
+        <div class="focus-inspector__more" onKeyDown={event => {
+          if (event.key !== "Escape" || !more()) return
+          event.preventDefault()
+          event.stopPropagation()
+          setMore(false)
+          event.currentTarget.querySelector<HTMLButtonElement>("button")?.focus()
+        }}>
+          <button type="button" aria-label="More inspector tabs" aria-haspopup="menu" aria-expanded={more()} onClick={() => setMore(!more())}>More<Icon name="chevron-down" size={14} /></button>
+          <Show when={more()}><div role="menu" aria-label="More inspector tabs"><For each={overflow()}>{tab =>
+            <button type="button" role="menuitem" onClick={() => { setMore(false); activate(tab) }}>{tab === "Review" && count() ? `Review ${count()}` : tab}</button>}</For></div></Show>
+        </div>
+      </Show>
     </div>
     <For each={tabs()}>{tab => {
       const visible = () => selected() === tab

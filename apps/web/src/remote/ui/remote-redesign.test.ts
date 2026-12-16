@@ -761,7 +761,7 @@ describe("Ledger accents and floating request cards", () => {
   test("raises a pending request as one gate sheet with an open answer row and a plain-text badge", async () => {
     const css = await readStylesheet("remote.css")
     expect(declared(css, ".request")).toMatchObject({
-      border: "2px solid var(--yc-danger-graphic)",
+      border: "2px solid var(--yc-warning-graphic)",
       "border-radius": "var(--yc-radius-card)",
       background: "var(--yc-plane-sheet)",
       "box-shadow": "var(--yc-elevation-raised), var(--yc-elevation-gate-glow)",

@@ -5,7 +5,7 @@
     {"window":{"label":"tokens","used":94252459504,"limit":100000000000,"unit":"tokens"},"detail":"94.3B / 100B tokens","used":94.3,"level":"danger"},
     {"window":{"label":"budget","used":1.5,"limit":10,"unit":"usd","resetAt":1000},"detail":"$1.50 / $10.00","used":15,"level":"ok","reset":"Reset due"},
     {"window":{"label":"relative","used":42.12,"unit":"percent","resetAt":1001},"detail":"42.1%","used":42.1,"level":"ok","reset":"Resets in 1m"},
-    {"window":{"label":"unknown","used":3,"unit":"tokens"},"detail":"3 / Unreported tokens"},
+    {"window":{"label":"unknown","used":3,"unit":"tokens"},"detail":"3 / not provided tokens"},
     {"window":{"label":"unlimited","unlimited":true,"unit":"tokens","resetAt":1001},"detail":"Unlimited"}
   ],
   "accounting":[

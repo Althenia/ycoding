@@ -110,8 +110,8 @@ test("the todo panel and subagent bar are borderless sheets", async () => {
 test("every pending request is one gate-styled decision card with keyed plain-text choices, and a recorded one stays a flat recess", async () => {
   const sheet = parseStylesheet("transcript.css", await Bun.file(new URL("./transcript.css", import.meta.url)).text())
   const remote = parseStylesheet("remote.css", await Bun.file(new URL("../../styles/remote.css", import.meta.url)).text())
-  expect(rulesFor(remote, ".request")).toMatchObject({ border: "2px solid var(--yc-danger-graphic)", background: "var(--yc-plane-sheet)", "box-shadow": "var(--yc-elevation-raised), var(--yc-elevation-gate-glow)", "border-radius": "var(--yc-radius-card)" })
-  expect(rulesFor(remote, ".request__header")).toMatchObject({ color: "var(--yc-danger-ink)", "font-family": "var(--yc-font-mono)" })
+  expect(rulesFor(remote, ".request")).toMatchObject({ border: "2px solid var(--yc-warning-graphic)", background: "var(--yc-plane-sheet)", "box-shadow": "var(--yc-elevation-raised), var(--yc-elevation-gate-glow)", "border-radius": "var(--yc-radius-card)" })
+  expect(rulesFor(remote, ".request__header")).toMatchObject({ color: "var(--yc-warning-ink)", "font-family": "var(--yc-font-mono)" })
   expect(rulesFor(remote, ".request__header")["text-transform"]).toBeUndefined()
   expect(rulesFor(remote, ".request__header").background).toBeUndefined()
   expect(rulesFor(remote, ".request [data-decision-key]::before")).toMatchObject({ content: '"[" attr(data-decision-key) "]"' })

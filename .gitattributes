@@ -1,3 +1,4 @@
 apps/core/src/**/*.txt text eol=lf
 apps/shared/src/protocol/generated/** linguist-generated
 infra/cloudflare/worker-configuration.d.ts linguist-generated whitespace=-trailing-space
+apps/schema/tests/fixtures/ui-v2/streaming.md -text whitespace=cr-at-eol

@@ -433,7 +433,7 @@ fn the_rail_footer_and_read_states_match_the_reference_text() {
     );
     assert_eq!(
         view::rail_footer(3, true, true),
-        Some(("3 loaded · more".to_owned(), "Loading…"))
+        Some(("3 loaded · more".to_owned(), "Reading more sessions"))
     );
     let page = ui::AtRevision {
         revision: 2,

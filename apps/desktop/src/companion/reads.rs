@@ -313,34 +313,29 @@ pub(super) fn usage_label(usage: &Result<Value>) -> &'static str {
     }
 }
 
+fn table(rows: impl IntoIterator<Item = Vec<String>>) -> crate::ui::DisplayValue {
+    use crate::ui::DisplayValue;
+    DisplayValue::List(
+        rows.into_iter()
+            .map(|cells| DisplayValue::List(cells.into_iter().map(DisplayValue::Text).collect()))
+            .collect(),
+    )
+}
+
 impl Section {
     pub(crate) fn usage(result: Result<Value>) -> Self {
-        let label = usage_label(&result);
-        if label != "Session usage" {
-            return section(label, result);
+        Section {
+            label: usage_label(&result),
+            data: result
+                .map(|summary| {
+                    table(
+                        crate::usage::scope_usage(&summary)
+                            .into_iter()
+                            .map(|(label, value)| vec![label.to_owned(), value]),
+                    )
+                })
+                .map_err(|error| error.to_string()),
         }
-        section(label, result.map(|summary| {
-            let tokens = &summary["tokens"];
-            let cache = &tokens["cache"];
-            let total = [
-                integer(tokens, "input"),
-                integer(tokens, "output"),
-                integer(tokens, "reasoning"),
-                integer(cache, "read"),
-                integer(cache, "write"),
-            ]
-            .into_iter()
-            .try_fold(0u64, |sum, value| sum.checked_add(value.ok()?))
-            .filter(|total| *total > 0 || summary["cacheReadReported"] == true);
-            let cost = match crate::usage::session_spend(&summary) {
-                crate::usage::Spend::Unreported => "Not reported".into(),
-                spend => spend.label(),
-            };
-            json!({
-                "Reported tokens": total.map_or_else(|| "Not reported".into(), crate::team::count),
-                "Cost": cost,
-            })
-        }))
     }
 }
 
@@ -350,8 +345,7 @@ async fn child_costs(
     id: &str,
     child_ids: &[String],
 ) -> Result<Section> {
-    let mut values = Vec::new();
-    let mut partial = false;
+    let mut rows = Vec::new();
     for ids in child_ids.chunks(100) {
         let data = session_data(
             workspace,
@@ -370,17 +364,26 @@ async fn child_costs(
             if !remaining.remove(session) {
                 return Err(INVALID_DATA);
             }
-            values.push(json!({"Session":session,"Costs":crate::usage::unit_cost_lines(task)}));
+            let mut lines = crate::usage::unit_cost_lines(task).into_iter();
+            let cost = lines
+                .next()
+                .map(|line| line.strip_prefix("Total ").unwrap_or(&line).to_owned())
+                .unwrap_or_else(|| ycoding_client::wording::NO_RECORDED_COST.into());
+            rows.push(vec![
+                session.to_owned(),
+                cost,
+                lines.collect::<Vec<_>>().join(" · "),
+            ]);
         }
         if !remaining.is_empty() {
             return Err(INVALID_DATA);
         }
-        partial |= text(&data, "history")? == "partial";
+        text(&data, "history")?;
     }
-    Ok(section(
-        "Loaded child task costs",
-        Ok(json!({"tasks":values,"history":if partial { "partial" } else { "retained" }})),
-    ))
+    Ok(Section {
+        label: "Child task costs",
+        data: Ok(table(rows)),
+    })
 }
 
 async fn context(workspace: &Workspace, lease: &Lease, id: &str) -> Result<Context> {
@@ -503,9 +506,65 @@ pub(crate) fn context_report(items: &[Value]) -> Result<Option<ContextReport>> {
                 .filter(|value| !value.is_empty() && value.len() <= 1024)
                 .map(str::to_owned),
             stale,
+            history: context_history(items),
         }));
     }
     Ok(None)
+}
+
+const CONTEXT_HISTORY_POINTS: usize = 240;
+
+fn context_history(items: &[Value]) -> Vec<ContextPoint> {
+    let mut points = Vec::new();
+    let mut compacted = false;
+    let mut previous: Option<(&Value, Option<u64>)> = None;
+    for item in items {
+        if item["type"] == "compaction"
+            && matches!(
+                item.get("status").and_then(Value::as_str),
+                None | Some("completed")
+            )
+        {
+            compacted = true;
+            continue;
+        }
+        let completed = item["time"]["completed"].as_u64();
+        if item["type"] != "assistant" || completed.is_none() {
+            continue;
+        }
+        let diagnostics = &item["diagnostics"];
+        let limit = diagnostics["contextLimit"]
+            .as_u64()
+            .filter(|limit| *limit > 0);
+        let used = item["metadata"]["ycoding.contextUsed"]
+            .as_u64()
+            .or_else(|| diagnostics["contextUsed"].as_u64())
+            .filter(|_| limit.is_some());
+        let model = &item["model"];
+        let marker = match previous {
+            _ if compacted => Some("Compaction"),
+            Some((prior, _))
+                if prior["id"] != model["id"] || prior["providerID"] != model["providerID"] =>
+            {
+                Some("Model changed")
+            }
+            Some((_, Some(prior))) if limit.is_some_and(|limit| limit != prior) => {
+                Some("Limit changed")
+            }
+            _ => None,
+        };
+        compacted = false;
+        previous = Some((model, limit.or(previous.and_then(|(_, prior)| prior))));
+        points.push(ContextPoint {
+            step: points.len() + 1,
+            used,
+            limit,
+            time: completed,
+            marker,
+        });
+    }
+    let older = points.len().saturating_sub(CONTEXT_HISTORY_POINTS);
+    points.split_off(older)
 }
 
 pub(crate) fn step_cache(items: &[Value]) -> Option<StepCache> {

@@ -5,9 +5,12 @@ use gpui::{
     Window, div, prelude::*, px, relative, rgb,
 };
 use ycoding_client::atelier::{Component, calculate, composition};
+use ycoding_client::atelier::{Segment, compile};
 
 use super::{
-    SceneProbe, Scoper, Section, TranscriptDisclosure, action_button_with_context, scoped_markdown,
+    SceneProbe, Scoper, Section, TranscriptDisclosure, action_button_with_context,
+    intelligent::{BlockView, Store},
+    scoped_markdown,
 };
 use crate::{
     gpui_host::shell,
@@ -21,6 +24,7 @@ pub(super) struct Studio(Rc<RefCell<Views>>);
 
 #[derive(Default)]
 struct Views {
+    blocks: Store,
     records: HashMap<String, Controls>,
     expanded: Option<String>,
     focus: Option<String>,
@@ -45,12 +49,20 @@ impl Studio {
         true
     }
 
+    pub(crate) fn blocks(&self) -> Store {
+        self.0.borrow().blocks.clone()
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         self.0.borrow().expanded.is_some()
     }
 
     pub(crate) fn clear(&self) {
-        *self.0.borrow_mut() = Views::default();
+        let blocks = self.blocks();
+        *self.0.borrow_mut() = Views {
+            blocks,
+            ..Views::default()
+        };
     }
 
     fn update(&self, key: &str, update: impl FnOnce(&mut Controls), cx: &mut App) {
@@ -522,7 +534,17 @@ impl Studio {
         if !text.contains("```ycoding-ui") {
             return None;
         }
+        let compiled = compile(text);
         let parsed = composition(text);
+        if !compiled.blocks.is_empty()
+            || parsed.components.is_empty()
+                && compiled
+                    .segments
+                    .iter()
+                    .any(|segment| matches!(segment, Segment::Pending))
+        {
+            return Some(self.segments(&reply, compiled));
+        }
         if parsed.components.is_empty() && parsed.issue.is_none() {
             return None;
         }
@@ -575,7 +597,7 @@ impl Studio {
                     summary: "Original response".into(),
                     sections: vec![Section::Code {
                         language: "text",
-                        text: text.into(),
+                        text: safe_text(text),
                     }],
                     reasoning: false,
                     theme: reply.theme,
@@ -584,5 +606,89 @@ impl Studio {
                 }))
                 .into_any_element(),
         )
+    }
+
+    fn segments(
+        &self,
+        reply: &Reply<'_>,
+        compiled: ycoding_client::atelier::Compiled,
+    ) -> AnyElement {
+        let id = format!("native-{}-{}-{}", reply.session, reply.message, reply.index);
+        let blocks = self.blocks();
+        blocks.enter(reply.session);
+        let mut stack = div().id(id.clone()).flex().flex_col().min_w_0().gap_3();
+        let mut owned = compiled.blocks;
+        for (index, segment) in compiled.segments.into_iter().enumerate() {
+            let probe_id = format!("segment-{}-{index}", reply.message);
+            stack = match segment {
+                Segment::Text(prose) if prose.trim().is_empty() => stack,
+                Segment::Text(prose) => stack.child(probe(probe_id).child(scoped_markdown(
+                    &format!("{id}-{index}"),
+                    &prose,
+                    reply.theme,
+                    "Assistant table",
+                    Some(&reply.scoper.nested(&format!("segment-{index}"))),
+                ))),
+                Segment::Block(block) => match owned.iter().position(|item| item.id == block) {
+                    Some(position) => {
+                        let block = owned.swap_remove(position);
+                        stack.child(probe(probe_id).child(BlockView {
+                            store: blocks.clone(),
+                            key: format!("{}-{}", reply.message, block.id),
+                            block,
+                            palette: reply.palette,
+                            stale: reply.stale,
+                        }))
+                    }
+                    None => stack,
+                },
+                Segment::Legacy(position) => match compiled.legacy.get(position) {
+                    Some(item) => stack.child(Sheet {
+                        key: format!("{id}-{}", item.id),
+                        item: item.clone(),
+                        studio: self.clone(),
+                        palette: reply.palette,
+                        expanded: false,
+                        stale: reply.stale,
+                    }),
+                    None => stack,
+                },
+                Segment::Issue(position) => stack.child(probe(probe_id).child(mono(
+                    &format!(
+                        "{} · original text retained",
+                        compiled
+                            .issues
+                            .get(position)
+                            .map_or("Malformed UI component", |issue| issue.code.message())
+                    ),
+                    reply.palette.warning_ink,
+                ))),
+                Segment::Pending => stack.child(
+                    probe(probe_id)
+                        .min_h(px(120.))
+                        .rounded(px(8.))
+                        .bg(rgb(reply.palette.recess))
+                        .p_3()
+                        .child(mono(
+                            "Composing an interactive view…",
+                            reply.palette.secondary_ink,
+                        )),
+                ),
+            };
+        }
+        stack
+            .child(probe("model-ui-source".into()).child(TranscriptDisclosure {
+                id: format!("{id}-source").into(),
+                summary: "Original response".into(),
+                sections: vec![Section::Code {
+                    language: "text",
+                    text: safe_text(reply.text),
+                }],
+                reasoning: false,
+                theme: reply.theme,
+                initially_open: false,
+                scoper: Some(reply.scoper.clone()),
+            }))
+            .into_any_element()
     }
 }

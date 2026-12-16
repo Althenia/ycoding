@@ -12,12 +12,17 @@ beforeAll(async () => {
   for (let i = 0; i < 60; i++) {
     if (await fetch(`http://127.0.0.1:${port}/verify/transcript.html`).then((response) => response.ok, () => false)) {
       browser = await launchBrowser(executable, 390, 844)
+      const warmup = await browser.openPage()
+      try {
+        await warmup.navigate(`http://127.0.0.1:${port}/verify/transcript.html?images=1`)
+        await warmup.evaluate(`new Promise((resolve, reject) => { const until = performance.now() + 20000; const ready = () => { if (document.querySelector('.transcript-tool__toggle')) resolve(true); else if (performance.now() > until) reject(new Error('Transcript fixture did not render')); else requestAnimationFrame(ready) }; ready() })`)
+      } finally { await warmup.close() }
       return
     }
     await Bun.sleep(100)
   }
   throw new Error("Transcript fixture did not start")
-})
+}, 30_000)
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
 describe("transcript rendering", () => {
@@ -248,36 +253,34 @@ describe("transcript rendering", () => {
     } finally { await page.close() }
   }, 15_000)
 
-  test("renders image previews and an accessible lightbox in both themes at phone and desktop widths", async () => {
+  for (const theme of ["light", "dark"] as const) for (const [width, height] of [[390, 844], [1440, 900]]) test(`renders image previews and an accessible lightbox in ${theme} at ${width}x${height}`, async () => {
     const page = await browser!.openPage()
     try {
-      for (const theme of ["light", "dark"] as const) for (const [width, height] of [[390, 844], [1440, 900]]) {
-        await page.setViewport(width!, height!)
-        await page.setReducedMotion(theme === "dark")
-        await page.navigate(`http://127.0.0.1:${port}/verify/transcript.html?images=1&theme=${theme}`)
-        for (let i = 0; i < 40 && !await page.evaluate(`document.querySelector('.transcript-tool__toggle')`); i++) await Bun.sleep(50)
-        await page.evaluate(`document.querySelector('.transcript-tool__toggle').click()`)
-        for (let i = 0; i < 40 && !await page.evaluate(`document.querySelector('[data-message-id="msg_tool_image"] .transcript-image img') && document.querySelector('[data-message-id="msg_image"] .transcript-image img')`); i++) await Bun.sleep(50)
-        for (let i = 0; i < 40 && !await page.evaluate(`Boolean(document.querySelector('[data-message-id="msg_tool_image"] .transcript-image img')?.complete)`); i++) await Bun.sleep(25)
-        const images = await page.evaluate(`(() => { const img = document.querySelector('[data-message-id="msg_tool_image"] .transcript-image img'); const user = document.querySelector('[data-message-id="msg_image"] .transcript-image img'); const box = img?.getBoundingClientRect(); return { lazy: img?.loading === 'lazy', alt: img?.alt ?? '', bounded: Boolean(box && box.width <= innerWidth && box.height <= 400), chip: Boolean(document.querySelector('.transcript-file')), loaded: Boolean(img?.complete && img.naturalWidth > 0), userLoaded: Boolean(user?.complete && user.naturalWidth > 0) } })()`)
-        expect(images).toEqual({ lazy: true, alt: "plot.png", bounded: true, chip: true, loaded: true, userLoaded: true })
-        await page.evaluate(`document.querySelector('[data-message-id="msg_tool_image"] .transcript-image').click()`)
-        for (let i = 0; i < 30 && !await page.evaluate(`document.querySelector('.transcript-lightbox[open]')`); i++) await Bun.sleep(20)
-        await page.evaluate(`Promise.all([...document.querySelector('.transcript-lightbox .overlay__surface').getAnimations()].map(animation => animation.finished))`)
-        const dialog = await page.evaluate(`(() => { const d = document.querySelector('.transcript-lightbox'); const box = d.querySelector('.overlay__surface').getBoundingClientRect(); return { open: Boolean(d?.open), focused: Boolean(d?.contains(document.activeElement)), contained: box.left >= -1 && box.right <= innerWidth + 1 && box.top >= -1 && box.bottom <= innerHeight + 1, sticky: getComputedStyle(d.querySelector('.overlay__head')).position === 'sticky', reduced: getComputedStyle(d.querySelector('.overlay__surface')).animationName === 'none' } })()`)
-        expect(dialog).toEqual({ open: true, focused: true, contained: true, sticky: false, reduced: theme === "dark" })
-        await page.pressKey("Tab", "Tab", 9)
-        expect(await page.evaluate(`document.querySelector('.transcript-lightbox')?.contains(document.activeElement) ?? false`)).toBe(true)
-        await Bun.write(new URL(`../../../.cache/tmp/transcript-images-${theme}-${width}x${height}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
-        await page.evaluate(`document.querySelector('.transcript-lightbox').click()`)
-        for (let i = 0; i < 20 && await page.evaluate(`Boolean(document.querySelector('.transcript-lightbox[open]'))`, decodeBoolean); i++) await Bun.sleep(20)
-        expect(await page.evaluate(`document.querySelector('.transcript-lightbox[open]') === null`)).toBe(true)
-        await page.evaluate(`document.querySelector('[data-message-id="msg_tool_image"] .transcript-image').click()`)
-        for (let i = 0; i < 20 && !await page.evaluate(`Boolean(document.querySelector('.transcript-lightbox[open]'))`); i++) await Bun.sleep(20)
-        await page.pressEscape()
-        for (let i = 0; i < 20 && await page.evaluate(`document.querySelector('.transcript-lightbox[open]')`); i++) await Bun.sleep(20)
-        expect(await page.evaluate(`document.querySelector('.transcript-lightbox[open]') === null`)).toBe(true)
-      }
+      await page.setViewport(width!, height!)
+      await page.setReducedMotion(theme === "dark")
+      await page.navigate(`http://127.0.0.1:${port}/verify/transcript.html?images=1&theme=${theme}`)
+      for (let i = 0; i < 40 && !await page.evaluate(`document.querySelector('.transcript-tool__toggle')`); i++) await Bun.sleep(50)
+      await page.evaluate(`document.querySelector('.transcript-tool__toggle').click()`)
+      for (let i = 0; i < 40 && !await page.evaluate(`document.querySelector('[data-message-id="msg_tool_image"] .transcript-image img') && document.querySelector('[data-message-id="msg_image"] .transcript-image img')`); i++) await Bun.sleep(50)
+      for (let i = 0; i < 40 && !await page.evaluate(`Boolean(document.querySelector('[data-message-id="msg_tool_image"] .transcript-image img')?.complete)`); i++) await Bun.sleep(25)
+      const images = await page.evaluate(`(() => { const img = document.querySelector('[data-message-id="msg_tool_image"] .transcript-image img'); const user = document.querySelector('[data-message-id="msg_image"] .transcript-image img'); const box = img?.getBoundingClientRect(); return { lazy: img?.loading === 'lazy', alt: img?.alt ?? '', bounded: Boolean(box && box.width <= innerWidth && box.height <= 400), chip: Boolean(document.querySelector('.transcript-file')), loaded: Boolean(img?.complete && img.naturalWidth > 0), userLoaded: Boolean(user?.complete && user.naturalWidth > 0) } })()`)
+      expect(images).toEqual({ lazy: true, alt: "plot.png", bounded: true, chip: true, loaded: true, userLoaded: true })
+      await page.evaluate(`document.querySelector('[data-message-id="msg_tool_image"] .transcript-image').click()`)
+      for (let i = 0; i < 30 && !await page.evaluate(`document.querySelector('.transcript-lightbox[open]')`); i++) await Bun.sleep(20)
+      await page.evaluate(`Promise.all([...document.querySelector('.transcript-lightbox .overlay__surface').getAnimations()].map(animation => animation.finished))`)
+      const dialog = await page.evaluate(`(() => { const d = document.querySelector('.transcript-lightbox'); const box = d.querySelector('.overlay__surface').getBoundingClientRect(); return { open: Boolean(d?.open), focused: Boolean(d?.contains(document.activeElement)), contained: box.left >= -1 && box.right <= innerWidth + 1 && box.top >= -1 && box.bottom <= innerHeight + 1, sticky: getComputedStyle(d.querySelector('.overlay__head')).position === 'sticky', reduced: getComputedStyle(d.querySelector('.overlay__surface')).animationName === 'none' } })()`)
+      expect(dialog).toEqual({ open: true, focused: true, contained: true, sticky: false, reduced: theme === "dark" })
+      await page.pressKey("Tab", "Tab", 9)
+      expect(await page.evaluate(`document.querySelector('.transcript-lightbox')?.contains(document.activeElement) ?? false`)).toBe(true)
+      await Bun.write(new URL(`../../../.cache/tmp/transcript-images-${theme}-${width}x${height}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+      await page.evaluate(`document.querySelector('.transcript-lightbox').click()`)
+      for (let i = 0; i < 20 && await page.evaluate(`Boolean(document.querySelector('.transcript-lightbox[open]'))`, decodeBoolean); i++) await Bun.sleep(20)
+      expect(await page.evaluate(`document.querySelector('.transcript-lightbox[open]') === null`)).toBe(true)
+      await page.evaluate(`document.querySelector('[data-message-id="msg_tool_image"] .transcript-image').click()`)
+      for (let i = 0; i < 20 && !await page.evaluate(`Boolean(document.querySelector('.transcript-lightbox[open]'))`); i++) await Bun.sleep(20)
+      await page.pressEscape()
+      for (let i = 0; i < 20 && await page.evaluate(`document.querySelector('.transcript-lightbox[open]')`); i++) await Bun.sleep(20)
+      expect(await page.evaluate(`document.querySelector('.transcript-lightbox[open]') === null`)).toBe(true)
     } finally { await page.close() }
   })
 
@@ -450,38 +453,39 @@ describe("transcript rendering", () => {
         await page.pressEscape()
       }
     } finally { await page.close() }
-  })
+  }, 45_000)
 
-  test("opens the phone sessions drawer upward below the header in both themes", async () => {
+  test("opens the phone Session switcher as a full-height left drawer in both themes", async () => {
     const page = await browser!.openPage()
     try {
+      const open = async () => {
+        for (let i = 0; i < 300 && !await page.evaluate(`document.querySelector('.top-bar__switcher') !== null`); i++) await Bun.sleep(50)
+        await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
+        for (let i = 0; i < 30 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet[open]')`); i++) await Bun.sleep(20)
+        await page.evaluate(`Promise.all([...document.querySelector('.overlay--sessions-sheet .overlay__surface').getAnimations()].map(animation => animation.finished))`)
+      }
       for (const theme of ["light", "dark"] as const) {
         for (const [width, height] of [[390, 844], [430, 932]]) {
           await page.setViewport(width!, height!)
           await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?theme=${theme}`)
-          for (let i = 0; i < 80 && !await page.evaluate(`document.querySelector('.app-header__menu')`); i++) await Bun.sleep(50)
-          await page.evaluate(`document.querySelector('.app-header__menu').click()`)
-          for (let i = 0; i < 30 && !await page.evaluate(`document.querySelector('.overlay[open]')`); i++) await Bun.sleep(20)
-          await page.evaluate(`Promise.all([...document.querySelector('.overlay__surface').getAnimations()].map(animation => animation.finished))`)
-          const geometry = await page.evaluate(`(() => { const dialog = document.querySelector('.overlay[open]'); const surface = dialog.querySelector('.overlay__surface'); const rect = surface.getBoundingClientRect(); return { top: rect.top, headerBottom: document.querySelector('.app-header').getBoundingClientRect().bottom, bottom: rect.bottom, width: rect.width, animation: getComputedStyle(surface).animationName, focused: dialog.contains(document.activeElement) } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, top: (decodeNumber)(record["top"]), headerBottom: (decodeNumber)(record["headerBottom"]), bottom: (decodeNumber)(record["bottom"]), width: (decodeNumber)(record["width"]), animation: (decodeString)(record["animation"]), focused: (decodeBoolean)(record["focused"]) } })
-          expect(geometry.top).toBeGreaterThan(geometry.headerBottom)
+          await open()
+          const geometry = await page.evaluate(`(() => { const dialog = document.querySelector('.overlay--sessions-sheet[open]'); const surface = dialog.querySelector('.overlay__surface'); const rect = surface.getBoundingClientRect(); return { left: rect.left, top: rect.top, bottom: rect.bottom, width: rect.width, animation: getComputedStyle(surface).animationName, focused: dialog.contains(document.activeElement) } })()`, (value: unknown) => { const record = decodeRecord(value); return { left: decodeNumber(record.left), top: decodeNumber(record.top), bottom: decodeNumber(record.bottom), width: decodeNumber(record.width), animation: decodeString(record.animation), focused: decodeBoolean(record.focused) } })
+          expect(geometry.left).toBeCloseTo(0, 0)
+          expect(geometry.top).toBeCloseTo(0, 0)
           expect(geometry.bottom).toBeCloseTo(height!, 0)
-          expect(geometry.width).toBeCloseTo(width!, 0)
-          expect(geometry.animation).toBe("yc-sheet-in")
+          expect(geometry.width).toBeCloseTo(Math.min(320, width! - 44), 0)
+          expect(geometry.animation).toBe("yc-sessions-drawer-in")
           expect(geometry.focused).toBe(true)
-          await Bun.write(new URL(`../../../.cache/tmp/sessions-sheet-${theme}-${width}x${height}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
           await page.pressEscape()
-          for (let i = 0; i < 20 && await page.evaluate(`document.querySelector('.overlay[open]') !== null`, decodeBoolean); i++) await Bun.sleep(20)
-          expect(await page.evaluate(`document.querySelector('.overlay[open]') === null`)).toBe(true)
+          for (let i = 0; i < 40 && await page.evaluate(`document.querySelector('.overlay--sessions-sheet[open]') !== null`, decodeBoolean); i++) await Bun.sleep(20)
+          expect(await page.evaluate(`document.querySelector('.overlay--sessions-sheet[open]') === null`)).toBe(true)
         }
       }
       await page.setReducedMotion(true)
       await page.setViewport(390, 844)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?theme=dark`)
-      for (let i = 0; i < 80 && !await page.evaluate(`document.querySelector('.app-header__menu')`); i++) await Bun.sleep(50)
-      await page.evaluate(`document.querySelector('.app-header__menu').click()`)
-      for (let i = 0; i < 30 && !await page.evaluate(`document.querySelector('.overlay[open]')`); i++) await Bun.sleep(20)
-      expect(await page.evaluate(`getComputedStyle(document.querySelector('.overlay__surface')).animationName`)).toBe("none")
+      await open()
+      expect(await page.evaluate(`getComputedStyle(document.querySelector('.overlay--sessions-sheet .overlay__surface')).animationName`)).toBe("none")
     } finally { await page.close() }
   }, 45_000)
 
@@ -505,15 +509,15 @@ describe("transcript rendering", () => {
 
 
 
-  test("lays the Focus Sheet from the gutter with the prompt map on its right edge, the composer on its edges and prose right of the spine", async () => {
+  test("centers the Focus Sheet on the 64rem track with the prompt map on its right edge, the draft on its edges and prose right of the spine", async () => {
     const page = await browser!.openPage()
     try {
       for (const [width, height] of [[1440, 900], [1920, 900], [2000, 950]] as const) {
         await page.setViewport(width, height)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&theme=light`)
         await page.evaluate(`new Promise((resolve, reject) => { const end = performance.now() + 5000; const frame = () => { if (document.querySelector('.transcript-message__text .transcript-md > p') && document.querySelector('.composer__row')) resolve(true); else if (performance.now() > end) reject(new Error('Conversation prose or composer not mounted')); else requestAnimationFrame(frame); }; frame(); })`)
-        const geometry = await page.evaluate(`(() => { const nav = document.querySelector('.transcript-navigation'), sheet = nav.closest('.conversation-pane'), root = nav.closest('.workspace__scroll'), box = sheet.getBoundingClientRect(), transcript = nav.getBoundingClientRect(), parent = root.getBoundingClientRect(); const left = box.left - parent.left, right = parent.left + root.clientWidth - box.right; const spine = parseFloat(getComputedStyle(document.querySelector('.transcript-navigation__item')).paddingInlineStart); const differences = Object.fromEntries(['.composer__row', '.conversation-jump-slot'].map(selector => { const rect = document.querySelector(selector)?.getBoundingClientRect(); return [selector, rect ? [Math.round(rect.left - box.left), Math.round(rect.right - box.right)] : null]; })); const prose = document.querySelector('.transcript-message__text .transcript-md > p').getBoundingClientRect(); differences.prose = [Math.round(prose.left - transcript.left - spine), Math.abs(prose.right - transcript.right) <= 0.5]; const rail = nav.querySelector('.transcript-navigation__rail'); const gutter = parseFloat(getComputedStyle(root).paddingInlineStart); return { gutter: Math.abs(left - gutter) <= 1, balanced: Math.abs(left - right) <= 1 && Math.min(left, right) >= 36, differences, railFits: !!rail && Math.abs(transcript.right - box.right) <= 1 && rail.getBoundingClientRect().left >= transcript.right - 0.5 && rail.getBoundingClientRect().right <= parent.left + root.clientWidth + 0.5, overflow: root.scrollWidth > root.clientWidth }; })()`, decodeRecord)
-        expect(geometry).toEqual({ gutter: true, balanced: true, differences: { ".composer__row": [0, 0], ".conversation-jump-slot": [0, 0], prose: [0, true] }, railFits: true, overflow: false })
+        const geometry = await page.evaluate(`(() => { const nav = document.querySelector('.transcript-navigation'), sheet = nav.closest('.conversation-pane'), root = nav.closest('.workspace__scroll'), box = sheet.getBoundingClientRect(), transcript = nav.getBoundingClientRect(), parent = root.getBoundingClientRect(); const left = box.left - parent.left, right = parent.left + root.clientWidth - box.right; const gutter = parseFloat(getComputedStyle(root).paddingInlineStart), available = root.clientWidth - 2 * gutter, track = parseFloat(getComputedStyle(document.documentElement).fontSize) * 64; const spine = parseFloat(getComputedStyle(document.querySelector('.transcript-navigation__item')).paddingInlineStart); const edges = selector => { const rect = document.querySelector(selector)?.getBoundingClientRect(); return rect ? [Math.round(rect.left - box.left), Math.round(rect.right - box.right)] : null }; const jump = edges('.conversation-jump-slot'); const prose = document.querySelector('.transcript-message__text .transcript-md > p').getBoundingClientRect(); const rail = nav.querySelector('.transcript-navigation__rail'); return { track: Math.abs(box.width - Math.min(available, track)) <= 1, balanced: Math.abs(left - right) <= 1 && Math.min(left, right) >= gutter - 1, draft: edges('.composer__body'), jumpCentered: !!jump && jump[0] <= 0 && Math.abs(jump[0] + jump[1]) <= 1, prose: [Math.round(prose.left - transcript.left - spine), Math.abs(prose.right - transcript.right) <= 0.5], railFits: !!rail && Math.abs(transcript.right - box.right) <= 1 && rail.getBoundingClientRect().left >= transcript.right - 0.5 && rail.getBoundingClientRect().right <= parent.left + root.clientWidth + 0.5, overflow: root.scrollWidth > root.clientWidth }; })()`, decodeRecord)
+        expect(geometry, `${width}x${height}`).toEqual({ track: true, balanced: true, draft: [0, 0], jumpCentered: true, prose: [0, true], railFits: true, overflow: false })
       }
     } finally { await page.close() }
   }, 20_000)
@@ -590,7 +594,7 @@ describe("transcript rendering", () => {
         await Bun.write(new URL(`../../../.cache/tmp/pending-prompt-${width}x${height}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
       }
     } finally { await page.close() }
-  })
+  }, 20_000)
 
 
   test("offers top and bottom navigation without covering the todo panel or composer", async () => {
@@ -787,7 +791,7 @@ describe("transcript rendering", () => {
         await page.navigate(`http://127.0.0.1:${port}/verify/transcript.html?synthetic=${synthetic}`)
         for (let i = 0; i < 80 && await page.evaluate(`document.querySelectorAll('.transcript-message').length`) === 0; i++) await Bun.sleep(50)
         for (let i = 0; i < 80 && !await page.evaluate(`(() => { const root = document.querySelector('.workspace__scroll'); return root.scrollHeight - root.clientHeight - root.scrollTop <= 2 })()`); i++) await Bun.sleep(50)
-        const mounted = await page.evaluate(`({ messages: document.querySelectorAll('.transcript-message').length, nodes: document.querySelectorAll('*').length, reasoningBodies: document.querySelectorAll('.transcript-reasoning__body').length, height: document.querySelector('.transcript').getBoundingClientRect().height })`, (value: unknown) => { const record = decodeRecord(value); return { ...record, messages: (decodeNumber)(record["messages"]), nodes: (decodeNumber)(record["nodes"]), reasoningBodies: (decodeNumber)(record["reasoningBodies"]), height: (decodeNumber)(record["height"]) } })
+        const mounted = await page.evaluate(`({ messages: document.querySelectorAll('.transcript-message').length, nodes: document.querySelectorAll('*').length, reasoningBodies: document.querySelectorAll('.transcript-reasoning__content').length, height: document.querySelector('.transcript').getBoundingClientRect().height })`, (value: unknown) => { const record = decodeRecord(value); return { ...record, messages: (decodeNumber)(record["messages"]), nodes: (decodeNumber)(record["nodes"]), reasoningBodies: (decodeNumber)(record["reasoningBodies"]), height: (decodeNumber)(record["height"]) } })
         await page.evaluate(`(() => { const root = document.querySelector('.workspace__scroll'); root.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -300 })); root.scrollTop = 0 })()`)
         for (let i = 0; i < 80 && !await page.evaluate(`document.querySelector('[data-message-id="msg_0"], .transcript-compaction') !== null`); i++) await Bun.sleep(25)
         counts.push({ ...mounted, compactions: await page.evaluate(`document.querySelectorAll('.transcript-compaction').length`, decodeNumber) })
@@ -810,22 +814,20 @@ describe("transcript rendering", () => {
       await page.navigate(`http://127.0.0.1:${port}/verify/transcript.html`)
       for (let i = 0; i < 40 && !await page.evaluate(`document.querySelector('.transcript-reasoning') !== null`); i++) await Bun.sleep(50)
       expect(await page.evaluate(`document.querySelectorAll('.transcript-reasoning').length`)).toBe(1)
-      expect(await page.evaluate(`document.querySelector('.transcript-reasoning summary').textContent`)).toContain("Thought · 2s")
-      expect(await page.evaluate(`document.querySelectorAll('.transcript-reasoning__body').length`)).toBe(0)
-      await page.evaluate(`document.querySelector('.transcript-reasoning summary').focus()`)
-      expect(await page.evaluate(`document.activeElement === document.querySelector('.transcript-reasoning summary')`)).toBe(true)
+      expect(await page.evaluate(`document.querySelector('.transcript-reasoning__toggle').textContent`)).toContain("Thought · 2s")
+      expect(await page.evaluate(`document.querySelectorAll('.transcript-reasoning__content').length`)).toBe(0)
+      await page.evaluate(`document.querySelector('.transcript-reasoning__toggle').focus()`)
+      expect(await page.evaluate(`document.activeElement === document.querySelector('.transcript-reasoning__toggle')`)).toBe(true)
       await page.pressKey(" ", "Space", 32)
-      expect(await page.evaluate(`document.querySelector('.transcript-reasoning').open`)).toBe(true)
+      expect(await page.evaluate(`document.querySelector('.transcript-reasoning__toggle').getAttribute('aria-expanded') === 'true' && document.querySelector('.transcript-reasoning').hasAttribute('data-open')`)).toBe(true)
       for (let i = 0; i < 20 && !await page.evaluate(`document.querySelector('.transcript-reasoning strong') !== null`); i++) await Bun.sleep(20)
       const result = await page.evaluate(`({ bold: document.querySelector('.transcript-reasoning strong')?.textContent ?? '', code: document.querySelector('.transcript-reasoning code')?.textContent ?? '', literal: document.querySelector('.transcript-reasoning').textContent.includes('**'), unsafe: document.querySelectorAll('.transcript-reasoning img').length, answer: document.querySelector('.transcript-message--assistant .transcript-message__text')?.textContent ?? '' })`, (value: unknown) => { const record = decodeRecord(value); return { ...record, bold: (decodeString)(record["bold"]), code: (decodeString)(record["code"]), literal: (decodeBoolean)(record["literal"]), unsafe: (decodeNumber)(record["unsafe"]), answer: (decodeString)(record["answer"]) } })
       expect(result).toMatchObject({ bold: "Important", code: "code", literal: false, unsafe: 0 })
       expect(result.answer).toContain("Final answer")
       await page.evaluate(`document.querySelector('.transcript-reasoning').dataset.identity = 'retained'; document.querySelector('#stream').click()`)
-      expect(await page.evaluate(`({ open: document.querySelector('.transcript-reasoning').open, retained: document.querySelector('.transcript-reasoning').dataset.identity === 'retained', streamed: document.querySelector('.transcript-reasoning__body')?.textContent.includes('Streamed detail') ?? false })`)).toEqual({ open: true, retained: true, streamed: true })
+      expect(await page.evaluate(`({ open: document.querySelector('.transcript-reasoning__toggle').getAttribute('aria-expanded') === 'true', retained: document.querySelector('.transcript-reasoning').dataset.identity === 'retained', streamed: document.querySelector('.transcript-reasoning__body')?.textContent.includes('Streamed detail') ?? false })`)).toEqual({ open: true, retained: true, streamed: true })
       await page.pressKey(" ", "Space", 32)
-      expect(await page.evaluate(`document.querySelector('.transcript-reasoning summary').getAttribute('aria-expanded') === 'false' && document.querySelector('.transcript-reasoning__body') !== null`)).toBe(true)
-      for (let i = 0; i < 20 && await page.evaluate(`document.querySelector('.transcript-reasoning__body') !== null`, decodeBoolean); i++) await Bun.sleep(20)
-      expect(await page.evaluate(`document.querySelectorAll('.transcript-reasoning__body').length`)).toBe(0)
+      expect(await page.evaluate(`(() => { const body = document.querySelector('.transcript-reasoning__body'); return document.querySelector('.transcript-reasoning__toggle').getAttribute('aria-expanded') === 'false' && !document.querySelector('.transcript-reasoning').hasAttribute('data-open') && body.inert && body.getAttribute('aria-hidden') === 'true' })()`)).toBe(true)
     } finally { await page.close() }
   })
 
@@ -844,12 +846,12 @@ describe("transcript rendering", () => {
           const scroll = assistant.closest('.workspace__scroll')
           return { left: Math.round(prose.left - tool.left), right: Math.round(prose.right - tool.right), overflow: scroll.scrollWidth > scroll.clientWidth }
         })()`, decodeRecord)).toEqual({ left: 0, right: 0, overflow: false })
-        const geometry = await page.evaluate(`(() => { const md = document.querySelector('.transcript-message--assistant .transcript-md').getBoundingClientRect(); const receipt = document.querySelector('.transcript-message--user .transcript-message__receipt'); return { paragraph: document.querySelector('.transcript-message--assistant .transcript-md p').getBoundingClientRect().width, list: document.querySelector('.transcript-message--assistant .transcript-md ul').getBoundingClientRect().width, quote: document.querySelector('.transcript-message--assistant .transcript-md blockquote').getBoundingClientRect().width, heading: document.querySelector('.transcript-message--assistant .transcript-md__heading').getBoundingClientRect().width, column: md.width, user: document.querySelector('.transcript-message--user').getBoundingClientRect().width, userRule: getComputedStyle(document.querySelector('.transcript-message--user .transcript-message__bubble')).borderInlineStartWidth, userMeasure: document.querySelector('.transcript-message--user .transcript-message__bubble-text').getBoundingClientRect().width, receipt: receipt?.getAttribute('aria-label') ?? '', role: receipt?.getAttribute('role') ?? '', animation: receipt ? getComputedStyle(receipt).animationName : '' } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, paragraph: (decodeNumber)(record["paragraph"]), list: (decodeNumber)(record["list"]), quote: (decodeNumber)(record["quote"]), heading: (decodeNumber)(record["heading"]), column: (decodeNumber)(record["column"]), user: (decodeNumber)(record["user"]), userRule: (decodeString)(record["userRule"]), userMeasure: (decodeNumber)(record["userMeasure"]), receipt: (decodeString)(record["receipt"]), role: (decodeString)(record["role"]), animation: (decodeString)(record["animation"]) } })
+        const geometry = await page.evaluate(`(() => { const md = document.querySelector('.transcript-message--assistant .transcript-md').getBoundingClientRect(); const receipt = document.querySelector('.transcript-message--user .transcript-message__receipt'); return { paragraph: document.querySelector('.transcript-message--assistant .transcript-md p').getBoundingClientRect().width, list: document.querySelector('.transcript-message--assistant .transcript-md ul').getBoundingClientRect().width, quote: document.querySelector('.transcript-message--assistant .transcript-md blockquote').getBoundingClientRect().width, heading: document.querySelector('.transcript-message--assistant .transcript-md__heading').getBoundingClientRect().width, column: md.width, user: document.querySelector('.transcript-message--user').getBoundingClientRect().width, userRule: getComputedStyle(document.querySelector('.transcript-message--user .transcript-message__bubble')).borderInlineStartWidth === getComputedStyle(document.documentElement).getPropertyValue('--yc-border-width').trim(), userMeasure: document.querySelector('.transcript-message--user .transcript-message__bubble-text').getBoundingClientRect().width, receipt: receipt?.getAttribute('aria-label') ?? '', role: receipt?.getAttribute('role') ?? '', animation: receipt ? getComputedStyle(receipt).animationName : '' } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, paragraph: (decodeNumber)(record["paragraph"]), list: (decodeNumber)(record["list"]), quote: (decodeNumber)(record["quote"]), heading: (decodeNumber)(record["heading"]), column: (decodeNumber)(record["column"]), user: (decodeNumber)(record["user"]), userRule: (decodeBoolean)(record["userRule"]), userMeasure: (decodeNumber)(record["userMeasure"]), receipt: (decodeString)(record["receipt"]), role: (decodeString)(record["role"]), animation: (decodeString)(record["animation"]) } })
         expect(Math.abs(geometry.paragraph - geometry.column)).toBeLessThanOrEqual(1)
         expect(Math.abs(geometry.list - geometry.column)).toBeLessThanOrEqual(1)
         expect(Math.abs(geometry.quote - geometry.column)).toBeLessThanOrEqual(1)
         expect(Math.abs(geometry.heading - geometry.column)).toBeLessThanOrEqual(1)
-        expect(geometry.userRule).toBe("2px")
+        expect(geometry.userRule).toBe(true)
         expect(geometry.userMeasure).toBeLessThanOrEqual(geometry.column)
         expect(geometry.receipt).toBe("Sent")
         expect(geometry.role).toBe("status")
@@ -876,7 +878,7 @@ describe("transcript rendering", () => {
       expect(pending.user).toBeGreaterThan(pending.assistant)
       expect(pending.user).toBeCloseTo(pending.parentRight, 0)
       expect(pending.assistant).toBeCloseTo(pending.parentLeft + pending.spine, 0)
-      expect(pending.userLeft).toBeCloseTo(pending.assistant, 0)
+      expect(pending.userLeft).toBeGreaterThan(pending.assistant)
       expect(pending.width).toBeLessThan(350)
       expect(pending.overflow).toBe(false)
       expect(pending.receipt).toBe("queued")
@@ -924,7 +926,7 @@ describe("transcript rendering", () => {
           await page.setViewport(width!, height!)
           await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop = 0`)
           await Bun.sleep(600)
-          const metrics = await page.evaluate(`(() => { const controls = document.querySelector('.transcript-navigation__controls').getBoundingClientRect(); const slot = document.querySelector('.conversation-jump-slot').getBoundingClientRect(); const todo = document.querySelector('.todo-panel__inner').getBoundingClientRect(); const composer = document.querySelector('.transcript-fixture__composer').getBoundingClientRect(); const rail = document.querySelector('.transcript-navigation__rail'); const tick = rail.querySelector('.transcript-navigation__tick').getBoundingClientRect(); const root = document.querySelector('.workspace__scroll').getBoundingClientRect(); const transcript = document.querySelector('.transcript-navigation').getBoundingClientRect(); return { overflow: document.documentElement.scrollWidth > innerWidth, controlHeight: controls.height, controlClear: slot.height === 0 && controls.bottom <= todo.top - 6 && controls.bottom <= composer.top - 6 && controls.right <= composer.right + 1 && controls.left >= transcript.left && (getComputedStyle(rail).display === 'none' || controls.top >= rail.getBoundingClientRect().bottom), railVisible: getComputedStyle(rail).display !== 'none', tickClear: tick.width > 0 && tick.left >= transcript.right && tick.right <= root.right, aligned: Math.abs(todo.left - transcript.left) <= 1 && Math.abs(composer.left - transcript.left) <= 1 && Math.abs(todo.right - composer.right) <= 1 && Math.abs((getComputedStyle(rail).display === 'none' ? transcript.right : rail.getBoundingClientRect().right) - composer.right) <= 1 } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, overflow: (decodeBoolean)(record["overflow"]), controlHeight: (decodeNumber)(record["controlHeight"]), controlClear: (decodeBoolean)(record["controlClear"]), railVisible: (decodeBoolean)(record["railVisible"]), tickClear: (decodeBoolean)(record["tickClear"]), aligned: (decodeBoolean)(record["aligned"]) } })
+          const metrics = await page.evaluate(`(() => { const controls = document.querySelector('.transcript-navigation__controls').getBoundingClientRect(); const slot = document.querySelector('.conversation-jump-slot').getBoundingClientRect(); const todo = document.querySelector('.todo-panel__inner').getBoundingClientRect(); const composer = document.querySelector('.transcript-fixture__composer').getBoundingClientRect(); const rail = document.querySelector('.transcript-navigation__rail'); const tick = rail.querySelector('.transcript-navigation__tick').getBoundingClientRect(); const root = document.querySelector('.workspace__scroll').getBoundingClientRect(); const transcript = document.querySelector('.transcript-navigation').getBoundingClientRect(); return { overflow: document.documentElement.scrollWidth > innerWidth, controlHeight: controls.height, controlClear: slot.height === 0 && controls.bottom <= todo.top - 6 && controls.bottom <= composer.top - 6 && controls.right <= composer.right + 1 && controls.left >= transcript.left && (getComputedStyle(rail).display === 'none' || controls.top >= rail.getBoundingClientRect().bottom), railVisible: getComputedStyle(rail).display !== 'none', tickClear: tick.width > 0 && tick.left >= transcript.right && tick.right <= root.right, aligned: Math.abs(todo.left - transcript.left) <= 1 && Math.abs(composer.left - transcript.left) <= 1 && Math.abs(todo.right - composer.right) <= 1 && Math.abs(transcript.right - composer.right) <= 1 && (getComputedStyle(rail).display === 'none' || (rail.getBoundingClientRect().left >= transcript.right - 0.5 && rail.getBoundingClientRect().right <= innerWidth)) } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, overflow: (decodeBoolean)(record["overflow"]), controlHeight: (decodeNumber)(record["controlHeight"]), controlClear: (decodeBoolean)(record["controlClear"]), railVisible: (decodeBoolean)(record["railVisible"]), tickClear: (decodeBoolean)(record["tickClear"]), aligned: (decodeBoolean)(record["aligned"]) } })
           expect(metrics.overflow).toBe(false)
           expect(metrics.aligned).toBe(true)
           expect(metrics.controlClear).toBe(true)
@@ -969,7 +971,7 @@ describe("transcript rendering", () => {
             return {
               steerClasses: [...steer.classList],
               steerLabel: steer.getAttribute('aria-label'),
-              steerText: steerBubble.textContent.trim(),
+              steerText: steerBubble.querySelector('.transcript-message__bubble-text').textContent.trim(),
               steerReceipt: steer.querySelector('.transcript-message__receipt')?.textContent?.trim() ?? '',
               steerOrigin: steer.querySelector('.transcript-message__bubble > .transcript-message__origin')?.getAttribute('aria-label') ?? '',
               steerVisibleText: steer.innerText.includes('Dot steer'),

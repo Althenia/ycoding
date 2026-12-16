@@ -263,7 +263,7 @@ impl Preferences {
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8], prefix: &str) -> Result<(), ()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], prefix: &str) -> Result<(), ()> {
     let parent = path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -293,7 +293,7 @@ fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, ()> {
     read_with_limit(path, PREFERENCES_BYTES)
 }
 
-fn read_with_limit(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, ()> {
+pub(crate) fn read_with_limit(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, ()> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

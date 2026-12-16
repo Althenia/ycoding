@@ -1,7 +1,7 @@
 use gpui::{FontWeight, HighlightStyle, Stateful, StyledText, px};
 
 use super::{
-    shell::{alpha, glow, mono, paper},
+    shell::{self, alpha, glow, mono},
     *,
 };
 use crate::presentation::ShellPalette;
@@ -116,7 +116,7 @@ impl Desktop {
         let width = (f32::from(viewport.width) - 48.).min(896.);
         let height = (f32::from(viewport.height) - 120.).clamp(320., 560.);
         let body = self.models_panel(palette, window, cx);
-        let sheet = paper(div(), palette)
+        let sheet = shell::overlay(div(), palette)
             .id("model-panel")
             .scene_probe("model-panel")
             .role(Role::Dialog)
@@ -258,14 +258,14 @@ impl Desktop {
                 );
             }
             list = list.child(
-                mono()
+                div()
                     .id(format!("palette-group-{}", group.label()))
                     .scene_probe(&format!("palette-group-{}", group.label()))
                     .flex_none()
                     .px(px(INSET))
                     .pt(px(if position == 0 { 6. } else { 4. }))
                     .pb_1()
-                    .text_size(px(10.5))
+                    .text_size(px(crate::presentation::tokens::LABEL.size))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.tertiary_ink))
                     .child(group.label().to_uppercase()),
@@ -293,14 +293,14 @@ impl Desktop {
                             .child("No matching commands"),
                     )
                     .child(
-                        mono()
-                            .text_size(px(12.))
+                        div()
+                            .text_size(px(crate::presentation::tokens::LABEL.size))
                             .text_color(rgb(palette.tertiary_ink))
                             .child(format!("nothing matches “{}”", query.trim())),
                     ),
             );
         }
-        let sheet = paper(div(), palette)
+        let sheet = shell::overlay(div(), palette)
             .id("command-palette")
             .scene_probe("palette-sheet")
             .role(Role::Dialog)

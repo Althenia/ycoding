@@ -300,7 +300,6 @@ impl Globals {
             globals.usage_views.clone(),
             globals.claude.quota.clone(),
             globals.locations.clone(),
-            global,
         );
         globals.composition.run(async {
             *globals.controls.lock().await = Some(globals.control_owner(&client, events)?);

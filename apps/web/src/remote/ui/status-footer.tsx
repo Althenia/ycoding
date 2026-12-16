@@ -65,7 +65,7 @@ export function StatusFooterTail(props: StatusFooterActions & { readonly context
   const activity = createMemo(() => {
     const team = remote.state().team
     const counts = team && activityCounts(team)
-    const say = (n?: number, partial?: boolean) => n === undefined || partial && !n ? "unreported" : `${partial ? "at least " : ""}${n}`
+    const say = (n?: number, partial?: boolean) => n === undefined || partial && !n ? "not received" : `${partial ? "at least " : ""}${n}`
     return `Activity · Active direct subagents: ${say(counts?.subagents, counts?.partialTasks)} · Running shells: ${say(counts?.shells, counts?.partialShells)}`
   })
   return <>

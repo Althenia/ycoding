@@ -45,6 +45,7 @@ pub(crate) mod shell;
 #[cfg(feature = "visual-fixture")]
 pub mod visual_fixture;
 mod voice;
+mod workbench;
 
 pub fn run(application: Box<dyn Application>, layout_path: PathBuf) -> Result<(), String> {
     let application: Rc<dyn Application> = application.into();
@@ -53,12 +54,14 @@ pub fn run(application: Box<dyn Application>, layout_path: PathBuf) -> Result<()
     gpui_platform::application().run(move |cx| {
         let shutdown = application.clone();
         cx.set_quit_mode(QuitMode::LastWindowClosed);
-        let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
+        let (window_bounds, display_id) =
+            workbench::window_options(&layout_path, "main", crate::workbench::DEFAULT_WINDOW, cx);
         let init = startup.clone();
         let window = cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(1000.), px(600.))),
+                window_bounds: Some(window_bounds),
+                display_id,
+                window_min_size: Some(workbench::minimum_window()),
                 titlebar: Some(TitlebarOptions {
                     title: Some("YCoding Desktop".into()),
                     ..Default::default()
@@ -86,9 +89,10 @@ pub fn run(application: Box<dyn Application>, layout_path: PathBuf) -> Result<()
         };
         cx.on_app_quit(move |cx| {
             if let Some(window) = window {
-                let _ = window.update(cx, |root, _, _| {
+                let _ = window.update(cx, |root, window, cx| {
                     if let Some(desktop) = &mut root.0 {
                         desktop.voice.close();
+                        desktop.save_window_state(window, cx);
                     }
                 });
             }
@@ -178,6 +182,9 @@ enum Action {
     },
     Intent(Intent),
     Interaction(interaction::Action),
+    Workbench(crate::workbench::Command),
+    WorkbenchMenu(Option<crate::workbench::PanelId>),
+    WorkbenchKey(String),
     Pane(Pane),
     Filter(RailFilter),
     Search,
@@ -262,6 +269,7 @@ struct KeyboardState {
     palette: bool,
     recording: bool,
     tools: bool,
+    workbench: bool,
 }
 
 type CompletionAnchor = Rc<std::cell::Cell<Option<(Bounds<gpui::Pixels>, Bounds<gpui::Pixels>)>>>;
@@ -383,6 +391,7 @@ struct Desktop {
     focus_updates_on_settings_entry: bool,
     companion: companion::Panel,
     companion_window: Option<gpui::WindowHandle<companion_window::CompanionWindow>>,
+    workbench: workbench::Bench,
     voice: voice::Voice,
     attention: attention::Attention,
     attention_output: AttentionOutput,
@@ -518,6 +527,14 @@ impl Desktop {
             })),
             Rc::new(move |input, editable, modal| {
                 let state = key_state.borrow();
+                if state.workbench
+                    && matches!(
+                        input.key.as_str(),
+                        "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Enter" | "Escape"
+                    )
+                {
+                    return keys.try_send(Action::WorkbenchKey(input.key)).is_ok();
+                }
                 let modal = modal || state.tools;
                 let recording = state.recording && !modal;
                 if recording {
@@ -553,14 +570,21 @@ impl Desktop {
         cx.observe_window_visibility(window, |_, _, _, cx| cx.notify())
             .detach();
         let closing = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
-            let _ = closing.update(cx, |root, _| {
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = closing.update(cx, |root, cx| {
                 if let Some(desktop) = &mut root.0 {
                     desktop.voice.close();
+                    desktop.save_window_state(window, cx);
                 }
             });
             true
         });
+        cx.observe_window_bounds(window, |root, window, _| {
+            if let Some(desktop) = &mut root.0 {
+                desktop.track_window_bounds(window);
+            }
+        })
+        .detach();
         let tick = wake.clone();
         let events = cx.spawn_in(window, async move |root, cx| {
             while let Ok(action) = receiver.recv().await {
@@ -583,6 +607,7 @@ impl Desktop {
                                 root.refresh(window, cx);
                             }
                             root.sync_voice_scope(window, cx);
+                            root.sync_workbench();
                             root.page_find();
                             root.update_inputs();
                             if root.next_tick(watching).is_some() {
@@ -645,7 +670,17 @@ impl Desktop {
             };
         let settings_path = layout_path.with_file_name("settings.json");
         let (appearance, presentation_notice) = settings::load_presentation(&settings_path);
-        let companion = companion::Panel::new(&appearance, window, cx);
+        let mut companion = companion::Panel::new(&appearance, window, cx);
+        let workbench = workbench::Bench::load(
+            &layout_path,
+            workbench::scope(&state, meeting.is_some()),
+            companion.state.open,
+        );
+        companion.state.open = workbench.state.layout.companion.open
+            && appearance.companion == presentation::CompanionLaunch::Auto;
+        if let Some(tab) = workbench.companion_tab() {
+            companion.state.tab = tab;
+        }
         let drafts = DraftSlots {
             owner: state.chat.selected_session.clone(),
             ..Default::default()
@@ -771,6 +806,7 @@ impl Desktop {
             focus_updates_on_settings_entry: false,
             companion,
             companion_window: None,
+            workbench,
             voice: voice::Voice::new(cx),
             attention_output: AttentionOutput::new(attention, wake),
             attention: Default::default(),
@@ -784,10 +820,16 @@ impl Desktop {
             tool_sequence: 0,
             new_assistance: None,
         };
+        root.track_window_bounds(window);
+        root.reading.left = root.workbench.state.layout.sessions.open;
         let inspect = root.sender.clone();
         root.transcript_ui.inspect = Some(Rc::new(move |key| {
             let _ = inspect.try_send(Action::Evidence(evidence::Action::Inspect(key)));
         }));
+        gpui_view::intelligent::persist_scenarios(
+            &root.transcript_ui,
+            root.layout_path.with_file_name("scenarios.json"),
+        );
         if root.meeting.is_some() {
             root.atelier_view = crate::atelier::View::Focus;
             root.draft.directory = root
@@ -1433,6 +1475,7 @@ impl Desktop {
             palette: self.palette.is_open(),
             recording: self.shortcuts.recording() && self.state.page == Page::Settings,
             tools: self.tools.is_some() || self.appearance_dialog.is_some(),
+            workbench: self.workbench.state.keyboard(),
         };
         let (announcement, error) = view::connection_announcement(
             &self.state.connection,
@@ -1898,6 +1941,9 @@ impl Desktop {
                 window.focus(&self.atelier_tabs[index], cx);
             }
             Action::Picker => self.picker_open = !self.picker_open,
+            Action::Workbench(command) => self.workbench_command(command, window, cx),
+            Action::WorkbenchMenu(panel) => self.workbench_menu(panel),
+            Action::WorkbenchKey(key) => self.workbench_key(&key, window, cx),
             Action::Waiting => {
                 self.rail_filter = RailFilter::Waiting;
                 if !self.atelier_switcher {
@@ -2959,14 +3005,24 @@ impl Desktop {
         let root = cx.entity();
         let main = window.window_handle();
         let sender = self.sender.clone();
-        let bounds = Bounds::centered(None, size(px(560.), px(460.)), cx);
+        let (window_bounds, display_id) = workbench::window_options(
+            &self.layout_path,
+            "companion",
+            crate::workbench::Size {
+                width: 560.,
+                height: 460.,
+            },
+            cx,
+        );
+        let layout = self.layout_path.clone();
         // Opening a window builds and draws its root view; defer so the companion's first
         // render can read this Root after the current update releases it.
         cx.defer(move |cx| {
             let owner = root.clone();
             let opened = cx.open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_bounds: Some(window_bounds),
+                    display_id,
                     window_min_size: Some(size(px(420.), px(360.))),
                     show: !offscreen_fixture(cx),
                     focus: !offscreen_fixture(cx),
@@ -2983,7 +3039,13 @@ impl Desktop {
                 },
             );
             let (handle, notice) = match opened {
-                Ok(handle) => match handle.update(cx, |companion, _, _| companion.ready()) {
+                Ok(handle) => match handle.update(cx, |companion, window, cx| {
+                    window.on_window_should_close(cx, move |window, cx| {
+                        let _ = workbench::persist_window(&layout, "companion", None, window, cx);
+                        true
+                    });
+                    companion.ready()
+                }) {
                     Ok(Ok(())) => (Some(handle), None),
                     Ok(Err(error)) => {
                         let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -3122,12 +3184,19 @@ impl Desktop {
             window,
             cx,
             move |root, _, _| {
+                let deleted = (change == ui::SessionManage::Delete)
+                    .then(|| root.state.chat.session.as_ref().map(|row| row.id.clone()))
+                    .flatten();
                 if view::manage_session(&root.state, change).as_ref() == Ok(&intent)
                     && (!from_draft || root.draft.text() == text)
                     && root.write(intent)
-                    && from_draft
                 {
-                    root.draft.await_command(&root.state);
+                    if let Some(session) = deleted {
+                        gpui_view::intelligent::forget_session(&root.transcript_ui, &session);
+                    }
+                    if from_draft {
+                        root.draft.await_command(&root.state);
+                    }
                 }
             },
         );
@@ -3525,6 +3594,7 @@ impl Desktop {
             }
             palette::Effect::NewMeeting => self.open_meeting(window, cx),
             palette::Effect::CompanionWindow => self.open_companion_window(window, cx),
+            palette::Effect::Workbench(command) => self.workbench_command(command, window, cx),
             palette::Effect::Goal(objective) => self.goal_command(objective, window, cx),
             palette::Effect::ManageSession(change) => {
                 self.manage_session(change, false, window, cx)
@@ -3917,17 +3987,10 @@ impl Desktop {
         let submit: Rc<dyn Fn(Intent)> = Rc::new(move |intent| {
             let _ = tx.try_send(Action::Intent(intent));
         });
-        let show_companion = state.page == Page::Chat
-            && self.companion.state.open
-            && self.chrome_proposal.is_none()
-            && self.system.is_none();
-        let docked =
-            self.companion.docked && !(atelier && self.atelier_view == crate::atelier::View::Focus);
-        let bar_width = if show_companion && docked {
-            width - 320.
-        } else {
-            width
-        };
+        let frames = self.shown_frames(window);
+        let show_companion = frames[1].is_some();
+        let docked = frames[1].is_some_and(|frame| frame.dock.is_some() && !frame.overlay);
+        let bar_width = crate::workbench::center_width(width, &frames);
         let top_bar = if self.meeting.is_some() {
             self.meeting_header(palette, animate).into_any_element()
         } else {
@@ -4064,22 +4127,36 @@ impl Desktop {
             )
             .child(page)
             .children(self.panel_menu(bar_width, palette));
-        let content = if show_companion {
-            let full = self.companion_full_changes();
-            let available = width;
-            companion::layout(
-                content,
-                self.companion_panel(palette, available, window, cx),
-                docked,
-                full,
+        let sessions = frames[0].map(|frame| {
+            (
+                frame,
+                self.reading_sessions(&state, palette, window, cx)
+                    .size_full()
+                    .into_any_element(),
             )
-            .into_any_element()
-        } else {
-            content.into_any_element()
-        };
+        });
+        let companion = frames[1].map(|frame| {
+            (
+                frame,
+                self.companion_panel(palette, frame.rect.width, window, cx)
+                    .size_full()
+                    .into_any_element(),
+            )
+        });
+        let content = self.workbench_view(
+            content.into_any_element(),
+            [sessions, companion],
+            palette,
+            window,
+            cx,
+        );
         let tx = self.sender.clone();
         let escape_target = tx.clone();
-        let escape = if self.chrome_proposal.is_some() {
+        let escape = if self.workbench.state.gesture().is_some() {
+            Some(Action::WorkbenchKey("Escape".into()))
+        } else if self.workbench.menu.is_some() {
+            Some(Action::WorkbenchMenu(None))
+        } else if self.chrome_proposal.is_some() {
             Some(Action::Interaction(interaction::Action::Cancel))
         } else if self.palette.is_open() {
             Some(Action::PaletteKey(InputCommand::Escape))
@@ -4167,6 +4244,22 @@ impl Desktop {
                         cx.stop_propagation();
                         return;
                     }
+                    if desktop.workbench.state.keyboard() {
+                        let key = match event.keystroke.key.as_str() {
+                            "left" => Some("ArrowLeft"),
+                            "right" => Some("ArrowRight"),
+                            "up" => Some("ArrowUp"),
+                            "down" => Some("ArrowDown"),
+                            "enter" => Some("Enter"),
+                            "escape" => Some("Escape"),
+                            _ => None,
+                        };
+                        if let Some(key) = key {
+                            let _ = escape_target.try_send(Action::WorkbenchKey(key.into()));
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
                     if event.keystroke.key == "enter"
                         && !modifiers.alt
                         && !modifiers.control
@@ -4204,7 +4297,6 @@ impl Desktop {
                     .child(div().flex().flex_col().flex_1().min_h_0().child(content))
                     .child(self.status_footer(palette, width)),
             )
-            .children(self.voice_panel(palette, width - bar_width + 16.))
             .children(switcher)
             .children(models)
             .children(commands)
@@ -4230,6 +4322,7 @@ impl Desktop {
     ) -> AnyElement {
         let state = self.state.clone();
         self.transcript_ui.observe(&state);
+        gpui_view::intelligent::observe_runtime(&self.transcript_ui, &state);
         if let Some(text) = self.transcript_ui.take_confirmed_edit() {
             self.restore_withdrawn(text, window, cx);
         }
@@ -4321,7 +4414,7 @@ impl Desktop {
                 if query.trim().is_empty() || history.page.before.is_none() {
                     None
                 } else if history.error.is_some() {
-                    Some("Search incomplete")
+                    Some("Search stopped: older history could not be read")
                 } else {
                     Some("Searching…")
                 }
@@ -5069,6 +5162,14 @@ impl Desktop {
             .flex()
             .items_center()
             .gap_2();
+        let attach = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .child(attach)
+            .children(self.voice_entry(palette));
+        let composer = composer.relative().children(self.voice_panel(palette));
         if stacked {
             return composer.child(editor.w_full()).child(
                 tools

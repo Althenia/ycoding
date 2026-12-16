@@ -680,7 +680,7 @@ impl Desktop {
             .flex_none()
             .p_3()
             .gap_2()
-            .border_color(rgb(palette.danger_graphic))
+            .border_color(rgb(palette.warning_graphic))
             .child(gpui_view::ChildQuestion {
                 row: question,
                 editing: true,
@@ -997,23 +997,13 @@ impl Desktop {
             let (kind, rest) = header_text
                 .split_once(" · ")
                 .unwrap_or((header_text.as_str(), ""));
-            let (ink, dot) = if matches!(
-                item.kind,
-                K::Permission { .. }
-                    | K::Guardrail
-                    | K::Review(R::Permission { .. } | R::Guardrail)
-            ) {
-                (palette.danger_ink, palette.danger_graphic)
-            } else {
-                (palette.warning_ink, palette.warning_graphic)
-            };
+            let (ink, dot) = (palette.warning_ink, palette.warning_graphic);
             div()
                 .flex()
                 .items_center()
                 .gap_2()
                 .min_w_0()
-                .font_family("Menlo")
-                .text_size(px(12.))
+                .text_size(px(crate::presentation::tokens::LABEL.size))
                 .child(shell::state_mark(kind.to_uppercase(), ink, dot))
                 .when(!rest.is_empty(), |line| {
                     line.child(div().text_color(rgb(palette.tertiary_ink)).child("·"))
@@ -1431,8 +1421,7 @@ fn choice_row(
                 row.child(
                     div()
                         .flex_none()
-                        .font_family("Menlo")
-                        .text_size(px(12.))
+                        .text_size(px(crate::presentation::tokens::LABEL.size))
                         .text_color(rgb(palette.current_ink))
                         .child("selected"),
                 )
@@ -1611,7 +1600,7 @@ fn collapsed_dock_card(
         .py_2()
         .bg(rgb(palette.sheet))
         .border_1()
-        .border_color(rgb(palette.danger_graphic))
+        .border_color(rgb(palette.warning_graphic))
         .rounded(px(8.))
         .shadow(shell::paper_shadow(palette))
         .child(shell::text_action(

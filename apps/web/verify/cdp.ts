@@ -118,13 +118,13 @@ export const cdpResponses = {
   },
 }
 
-export async function launchBrowser(executable: string, width: number, height: number, options: { readonly scrollbars?: boolean } = {}) {
+export async function launchBrowser(executable: string, width: number, height: number, options: { readonly scrollbars?: boolean; readonly profile?: string } = {}) {
   browserVersion(executable)
-  const profile = mkdtempSync(join(tmpdir(), "ycoding-web-verify-"))
+  const profile = options.profile ?? mkdtempSync(join(tmpdir(), "ycoding-web-verify-"))
   const child = spawn(executable, ["--headless", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--disable-gpu", "--enable-unsafe-swiftshader", ...(options.scrollbars ? [] : ["--hide-scrollbars"]), "about:blank"], { stdio: ["ignore", "pipe", "pipe"] })
   const endpoint = await devtoolsEndpoint(child).catch((error: unknown) => {
     child.kill("SIGKILL")
-    rmSync(profile, { recursive: true, force: true })
+    if (options.profile === undefined) rmSync(profile, { recursive: true, force: true })
     throw error
   })
   const socket = new WebSocket(endpoint)
@@ -152,8 +152,16 @@ export async function launchBrowser(executable: string, width: number, height: n
     if (message.error !== undefined) wait.reject(new Error(`${wait.method}: ${message.error}`))
     else wait.resolve(message.result)
   })
+  socket.addEventListener("close", () => {
+    for (const wait of pending.values()) wait.reject(new Error(`${wait.method}: Chrome DevTools connection closed`))
+    pending.clear()
+  })
   const send = (method: string, params: Record<string, unknown> = {}, sessionId?: string) =>
     new Promise<unknown>((resolve, reject) => {
+      if (socket.readyState !== WebSocket.OPEN) {
+        reject(new Error(`${method}: Chrome DevTools connection closed`))
+        return
+      }
       const id = ++next
       pending.set(id, { method, resolve, reject })
       socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }))
@@ -313,9 +321,14 @@ export async function launchBrowser(executable: string, width: number, height: n
       }
     },
     async close() {
+      if (options.profile !== undefined) {
+        const exited = new Promise((resolve) => child.once("exit", resolve))
+        void send("Browser.close").catch(() => undefined)
+        await Promise.race([exited, Bun.sleep(10_000)])
+      }
       socket.close()
       child.kill("SIGKILL")
-      rmSync(profile, { recursive: true, force: true })
+      if (options.profile === undefined) rmSync(profile, { recursive: true, force: true })
     },
   }
 }

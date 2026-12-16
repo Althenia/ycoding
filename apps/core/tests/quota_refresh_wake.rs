@@ -184,11 +184,17 @@ async fn in_flight_refresh_deduplicates_same_location_isolates_other_locations_a
         )
         .await
         .unwrap();
+    let started = std::time::Instant::now();
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    let elapsed = clock.clone();
     let service = Service::new(
         credentials,
         Endpoints(BTreeMap::from([("openrouter".into(), server.url.clone())])),
     )
-    .unwrap();
+    .unwrap()
+    .with_clock(Arc::new(move || {
+        started + Duration::from_secs(elapsed.load(Ordering::SeqCst))
+    }));
     let views = ycoding_core::usage_view::Service::new(
         ycoding_core::session::store::Service::new(store.client()),
         None,
@@ -258,6 +264,7 @@ async fn in_flight_refresh_deduplicates_same_location_isolates_other_locations_a
     let before_second_refresh = wakes.load(Ordering::SeqCst);
     service.request_refresh(&loc_a, 2).unwrap();
     assert_eq!(wakes.load(Ordering::SeqCst), before_second_refresh + 1);
+    clock.store(400, Ordering::SeqCst);
     let mut cancelled_publish = ycoding_core::exec::spawn({
         let service = service.clone();
         let views = views.clone();
@@ -290,7 +297,7 @@ async fn in_flight_refresh_deduplicates_same_location_isolates_other_locations_a
     assert_eq!(shared[0].updated_at.get(), 400_000);
 
     assert!(
-        service.needs_publish_at(&loc_a, 2, 400_001).unwrap(),
+        service.needs_publish(&loc_a, 2).unwrap(),
         "cancelled refresh must retain pending refresh demand"
     );
     let before_retry = wakes.load(Ordering::SeqCst);
@@ -301,6 +308,7 @@ async fn in_flight_refresh_deduplicates_same_location_isolates_other_locations_a
         "retained pending refresh after cancellation must still coalesce"
     );
 
+    clock.store(800, Ordering::SeqCst);
     let eviction_publish = {
         let service = service.clone();
         let views = views.clone();

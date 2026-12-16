@@ -1725,10 +1725,47 @@ pub(crate) fn compaction_summary(compaction: &crate::ui::Compaction) -> String {
 }
 
 fn bounded_transcript_text(text: &str) -> String {
-    safe_text(&text.chars().take(16_384).collect::<String>())
-        .chars()
-        .take(16_384)
-        .collect()
+    const PROSE_CHARS: usize = 16_384;
+    const YCODING_UI_BYTES: usize = 256 * 1024;
+    let mut result = String::new();
+    let mut prose = String::new();
+    let (mut prose_chars, mut fence_bytes) = (0, 0);
+    let flush = |prose: &mut String, result: &mut String, prose_chars: &mut usize| {
+        for c in safe_text(&std::mem::take(prose))
+            .chars()
+            .take(PROSE_CHARS - *prose_chars)
+        {
+            *prose_chars += 1;
+            result.push(c);
+        }
+    };
+    let mut fenced = false;
+    for line in text.split_inclusive('\n') {
+        let marker = line.trim_end_matches(['\r', '\n']);
+        if fenced || marker == "```ycoding-ui" {
+            flush(&mut prose, &mut result, &mut prose_chars);
+            for c in line.chars().filter(|c| {
+                (!c.is_control() || matches!(c, '\n' | '\t'))
+                    && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            }) {
+                if fence_bytes + c.len_utf8() > YCODING_UI_BYTES {
+                    fence_bytes = YCODING_UI_BYTES;
+                    break;
+                }
+                fence_bytes += c.len_utf8();
+                result.push(c);
+            }
+            fenced = marker != "```";
+        } else {
+            let room = PROSE_CHARS.saturating_sub(prose_chars + prose.chars().count());
+            prose.extend(line.chars().take(room));
+        }
+        if prose_chars == PROSE_CHARS && fence_bytes == YCODING_UI_BYTES {
+            break;
+        }
+    }
+    flush(&mut prose, &mut result, &mut prose_chars);
+    result
 }
 
 #[cfg(test)]
@@ -2282,7 +2319,11 @@ pub fn rail_footer(loaded: usize, more: bool, loading: bool) -> Option<(String, 
     more.then(|| {
         (
             format!("{loaded} loaded · more"),
-            if loading { "Loading…" } else { "Load more" },
+            if loading {
+                "Reading more sessions"
+            } else {
+                "Load more"
+            },
         )
     })
 }

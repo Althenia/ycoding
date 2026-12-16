@@ -3,6 +3,7 @@ import { CustomSelect } from "../../ui/custom-select"
 import { Icon } from "../../ui/icon"
 import type { PromptUnit } from "./prompt-units"
 import { historyKey, historyMatches, relativeStamp, type Swimlanes, type TimelineLane, type TimelineNode, type TimelineRange } from "./timeline-model"
+import { AnswerTrail } from "./intelligent/continuity"
 import "./timeline.css"
 
 const laneWord: Readonly<Record<TimelineNode["state"], string>> = { interrupted: "Interrupted", done: "Done", running: "Running", waiting: "Waiting on you", failed: "Failed" }
@@ -93,8 +94,8 @@ export function TimelineHistory(props: {
         }
         return <div class="timeline-history__sheet">
           <div class="timeline-history__range">
-            <div><span class="timeline-history__label">From event</span><CustomSelect label="From event" placeholder="Unavailable" surfaceClass="timeline-options" value={range().from} options={bounds()} onChange={from => props.history.update({ from })} /></div>
-            <div><span class="timeline-history__label">Through event</span><CustomSelect label="Through event" placeholder="Unavailable" surfaceClass="timeline-options" value={range().through} options={bounds()} onChange={through => props.history.update({ through })} /></div>
+            <div><span class="timeline-history__label">From event</span><CustomSelect label="From event" placeholder="No events in range" surfaceClass="timeline-options" value={range().from} options={bounds()} onChange={from => props.history.update({ from })} /></div>
+            <div><span class="timeline-history__label">Through event</span><CustomSelect label="Through event" placeholder="No events in range" surfaceClass="timeline-options" value={range().through} options={bounds()} onChange={through => props.history.update({ through })} /></div>
           </div>
           <div class="timeline-history__filters" role="group" aria-label="Filter history">
             <For each={filters}>{filter => <button class="button button--ghost button--small" type="button" aria-pressed={range().filter === filter.value} onClick={() => props.history.update({ filter: filter.value })}>{filter.label}</button>}</For>
@@ -213,6 +214,7 @@ export function SwimlaneGraph(props: { readonly selectedKey?: string; readonly l
           </button>
         }>{(key) => <div class="swimlanes__decision" tabIndex={-1} data-sheet-id={`event:${node.id}`}>{props.renderGate(key())}</div>}</Show>
         <Show when={node.attachments}>{(attachments) => <div class="swimlanes__attachments">{props.renderAttachments(attachments())}</div>}</Show>
+        <Show when={node.messageID ? node.answer : undefined}>{answer => <AnswerTrail messageID={node.messageID!} ordinal={answer().ordinal} text={answer().text} />}</Show>
       </li>}</For>
     </ol>
   </section>
