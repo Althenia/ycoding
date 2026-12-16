@@ -778,6 +778,70 @@ async fn set_respects_a_stop_during_authorization_pending_generation_and_child_o
 }
 
 #[compio::test]
+async fn set_replaces_a_finished_goal_but_never_an_active_goal_or_pending_request() {
+    let f = ToolFixture::new();
+    let tool = tool(&f);
+    let root = id("ses_tool");
+    f.authority
+        .store
+        .submit(|tx| {
+            let key =
+                ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(&"ses_tool".into())]);
+            let mut row = tx
+                .get::<ycoding_store::session::SessionTable>(&key)?
+                .unwrap();
+            row.autonomy = None;
+            ycoding_store::session::SessionTable::put(tx, &row)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let set = |text: &str| serde_json::json!({"action":"set","text":text});
+
+    call(&tool, "ses_tool", set("Release 0.3.3")).await.unwrap();
+    assert!(error(call(&tool, "ses_tool", set("Second objective")).await).contains("active goal"));
+
+    let mut finished = tool.autonomy.get(&root).unwrap().goal.unwrap();
+    finished.status = GoalStatus::Completed;
+    tool.autonomy.set_goal(&root, finished).await.unwrap();
+    call(&tool, "ses_tool", set("Implement live control"))
+        .await
+        .unwrap();
+    let goal = tool.autonomy.get(&root).unwrap().goal.unwrap();
+    assert!(goal.is_active());
+    assert_eq!(goal.text.as_str(), Some("Implement live control"));
+    assert_eq!(goal.iteration, 0);
+
+    tool.autonomy.stop(&root).await.unwrap();
+    call(&tool, "ses_tool", set("After a stop")).await.unwrap();
+    assert_eq!(
+        tool.autonomy
+            .get(&root)
+            .unwrap()
+            .goal
+            .unwrap()
+            .text
+            .as_str(),
+        Some("After a stop")
+    );
+
+    tool.autonomy.stop(&root).await.unwrap();
+    let revision = tool.autonomy.snapshot(&root).unwrap().sequence;
+    let pending = tool
+        .autonomy
+        .accept_goal(&root, revision, None, "User request".into(), 3)
+        .await
+        .unwrap();
+    assert!(pending.applied);
+    assert!(
+        error(call(&tool, "ses_tool", set("Racing objective")).await)
+            .contains("goal request is pending")
+    );
+    assert_eq!(tool.autonomy.get(&root).unwrap(), pending.state);
+    f.cleanup();
+}
+
+#[compio::test]
 async fn control_guardrails_and_permission_ceilings_override_auto_without_mutation() {
     use ycoding_core::tools::builtin::session_control::SessionControl;
     use ycoding_schema::{DomainDecode, guardrail::RuleDecision};

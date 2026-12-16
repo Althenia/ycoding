@@ -1867,10 +1867,11 @@ Explicit Defer off clears the marker and releases the family's keep-awake hold;
 root removal releases its hold. Startup restores holds only for nonarchived roots.
 Committed autonomy changes notify descendants. The runtime's owned notification
 task reconciles live requests once under their current category and request fences.
-The `goal` tool calls `create_goal_if_empty` only for an explicit initial
+The `goal` tool calls `create_goal_unless_busy` only for an explicit user
 objective. The write checks the pre-authorization revision, cancellation, root
-and archive state and retained Goal or request. It records no prompt or wake.
-Use `get` to verify the stored result. The tool never replaces or resumes it.
+and archive state, an active Goal and a pending request; a finished Goal is
+replaced. It records no prompt or wake.
+Use `get` to verify the stored result. The tool never replaces an active Goal or resumes one.
 
 Every transition runs inside one Store transaction and bumps the revision when
 it writes: `report` spends one no-progress attempt (`exhausted` at the budget),

@@ -538,7 +538,7 @@ impl Service {
         .await
     }
 
-    pub(crate) async fn create_goal_if_empty(
+    pub(crate) async fn create_goal_unless_busy(
         &self,
         id: &session::Id,
         revision: i64,
@@ -556,7 +556,13 @@ impl Service {
                     && row.time_archived.is_none())
             },
             move |state| {
-                if state.goal.is_some() || state.goal_request.is_some() || text.trim().is_empty() {
+                if state.goal.as_ref().is_some_and(Goal::is_active)
+                    || state
+                        .goal_request
+                        .as_ref()
+                        .is_some_and(|request| request.status.in_flight())
+                    || text.trim().is_empty()
+                {
                     return None;
                 }
                 Some(accepted(state.replace_goal(Goal::new(&text, None, budget))))

@@ -297,7 +297,7 @@ A Session whose stored model ID ends in `-daybreak-blue` or `-daybreak-red` fail
 
 The native `session.autonomy.set` shapes in [session.proto](../protocol/ycoding/v5/session.proto) separate goal changes from category, execution and defer changes. A client sends a nonblank objective to request synthesis, `true` to resume retained text and counters, or `null` to stop. Generation and revision fences protect pending requests from stale results. A failed calculation leaves the retained Goal intact and admits no input.
 
-Ordinary prompt admission never changes an objective. On the user’s explicit request the `goal` tool may create an initial Goal from the exact objective in the current unarchived root Session. The autonomy service compares the pre-authorization revision and requires no stored Goal or goal request. The write records acceptance without synthesis, input admission or a wake. `get` returns the stored Goal. Neither `set` nor `update` can replace or resume one. Family reviews, verification and rework gates apply to both completion actions.
+Ordinary prompt admission never changes an objective. On the user’s explicit request the `goal` tool may create an initial Goal from the exact objective in the current unarchived root Session. The autonomy service compares the pre-authorization revision and requires no active Goal and no pending goal request; a finished Goal is replaced. The write records acceptance without synthesis, input admission or a wake. `get` returns the stored Goal. Neither `set` nor `update` can replace an active Goal or resume one. Family reviews, verification and rework gates apply to both completion actions.
 
 ## One Step Owns One Logical LLM Call
 

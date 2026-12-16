@@ -138,9 +138,19 @@ impl Tool for Goal {
                 Some(read) => read,
                 None => authorize_control(&self.policy, &context, "goal", action, &value).await?,
             };
-            if action == "set" && (existing.is_some() || before.goal_request.is_some()) {
+            if action == "set" && existing.is_some_and(autonomy::Goal::is_active) {
                 return Err(Failure::message(
-                    "A goal or goal request is retained. Inspect it with get; only /goal or the UI can replace or resume it.",
+                    "An active goal is set. Inspect it with get; only /goal or the UI can replace it.",
+                ));
+            }
+            if action == "set"
+                && before
+                    .goal_request
+                    .as_ref()
+                    .is_some_and(|request| request.status.in_flight())
+            {
+                return Err(Failure::message(
+                    "A user goal request is pending. Do not set another goal.",
                 ));
             }
             let stop = async || {
@@ -160,7 +170,7 @@ impl Tool for Goal {
                     let (objective, budget) = request.expect("validated set request");
                     let applied = self
                         .autonomy
-                        .create_goal_if_empty(
+                        .create_goal_unless_busy(
                             &context.session_id,
                             revision,
                             objective,
@@ -186,10 +196,6 @@ impl Tool for Goal {
                             .is_some_and(|request| request.status.in_flight()) =>
                         {
                             "A user goal request is pending. Do not set another goal.".to_owned()
-                        }
-                        None if before.goal_request.is_some() => {
-                            "No active goal. A goal request is retained; use /goal or the UI."
-                                .to_owned()
                         }
                         None => "No active goal. Goal is off.".to_owned(),
                         Some(goal) if goal.is_active() => format!(
