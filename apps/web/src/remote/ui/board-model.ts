@@ -96,6 +96,18 @@ export function attachedUnitTasks(
   })
 }
 
+const insideDirectory = (path: string, directory: string | undefined) => {
+  if (path.startsWith("/") || path.startsWith("~")) return directory !== undefined && path.startsWith(directory.endsWith("/") ? directory : `${directory}/`)
+  return path !== ".." && !path.startsWith("../")
+}
+
+export function sessionChanges(changes: readonly BoardChanges[], directory: string | undefined): readonly BoardChanges[] {
+  return changes.flatMap((change) => {
+    const files = change.files.filter((file) => insideDirectory(file.path, directory))
+    return files.length === 0 ? [] : [{ ...change, files }]
+  })
+}
+
 function unitFiles(unit: PromptUnit, changes: readonly BoardChanges[]) {
   const ids = new Set(unit.messageIDs)
   return changes.filter((change) => ids.has(change.placementMessageID)).flatMap((change) => change.files)

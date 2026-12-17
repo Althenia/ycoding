@@ -90,7 +90,7 @@ html[data-animations="off"] .rl-context-messages__chev { transition:none; }
 .companion__activity-heading p { margin-block-start:var(--yc-space-1); font-family:var(--yc-font-mono); font-variant-numeric:tabular-nums; }
 .companion__action { display:inline-flex; align-items:center; justify-self:start; gap:var(--yc-space-1); min-block-size:var(--yc-control-h-dense); padding:0; border:0; border-radius:var(--yc-radius-detail); background:transparent; color:var(--yc-accent-ink); font:var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans); text-align:start; }
 .companion__action > svg { flex:none; }
-.companion :is(.companion__action, .companion__pill, .companion__close, [role="tab"], .rl-context-footer-row, .rl-context-compact):focus-visible { outline:1px solid transparent; box-shadow:var(--yc-focus-glow); }
+.companion :is(.companion__action, .companion__pill, [role="tab"], .rl-context-footer-row, .rl-context-compact):focus-visible { outline:1px solid transparent; box-shadow:var(--yc-focus-glow); }
 @media (hover: hover) {
   .companion :is(.companion__action, [role="tab"]):not(:disabled):hover { text-decoration:underline; text-underline-offset:var(--yc-space-1); }
 }
@@ -98,7 +98,7 @@ html[data-animations="off"] .rl-context-messages__chev { transition:none; }
   .companion :is(.companion__action, .rl-context-compact, .rl-pane-tab-close, .rl-pane-tab-add) { min-inline-size:var(--yc-hit-min); min-block-size:var(--yc-hit-min); }
 }
 @media (forced-colors: active) {
-  .companion :is(.companion__action, .companion__pill, .companion__close, [role="tab"], .rl-context-footer-row, .rl-context-compact):focus-visible { outline:2px solid Highlight; outline-offset:-2px; }
+  .companion :is(.companion__action, .companion__pill, [role="tab"], .rl-context-footer-row, .rl-context-compact):focus-visible { outline:2px solid Highlight; outline-offset:-2px; }
   .companion [role="tab"][aria-selected="true"] { border-block-end:1px solid Highlight; }
 }
 .rl-context-panel { display:grid; gap:var(--yc-space-3); min-inline-size:0; }

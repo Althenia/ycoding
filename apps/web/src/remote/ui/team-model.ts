@@ -199,12 +199,13 @@ export type UsageSlot = {
 }
 
 export const accountingUnsupportedText = "Update YCoding"
+const unreceived: Readonly<Record<UsageSlot["key"], string>> = { tokens: "Tokens", cost: "Cost", context: "Context", cache: "Cache" }
 
 export function usageSlots(task: TeamSubagent, economics: { readonly loading?: boolean; readonly accountingUnsupported?: boolean }): readonly UsageSlot[] {
   const slot = (key: UsageSlot["key"], label: string, value: string | undefined, meter?: number, accounted = false): UsageSlot =>
     value !== undefined ? { key, label, state: "value", value, ...(meter === undefined ? {} : { meter }) }
       : accounted && economics.accountingUnsupported === true ? { key, label, state: "unsupported", value: accountingUnsupportedText }
-        : { key, label, state: economics.loading === true ? "loading" : "unreported", value: "—" }
+        : { key, label, state: economics.loading === true ? "loading" : "unreported", value: `${unreceived[key]} not received` }
   const context = task.contextTotal === undefined ? undefined
     : `${task.contextTotal.toLocaleString("en-US")} / ${task.contextLimit === undefined ? "no limit received" : task.contextLimit.toLocaleString("en-US")}`
   const meter = task.contextTotal === undefined || task.contextLimit === undefined || task.contextLimit <= 0 ? undefined : Math.min(1, task.contextTotal / task.contextLimit)

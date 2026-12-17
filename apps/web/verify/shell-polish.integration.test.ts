@@ -138,7 +138,7 @@ for (const theme of ["light", "dark"] as const) {
             const box = (element) => element.getBoundingClientRect()
             const header = panel.querySelector('.companion__header')
             const pills = [...header.querySelectorAll('.companion__pill')]
-            const parts = [header.querySelector('.rl-pane-kicker'), ...pills, header.querySelector('[aria-label="Close Session companion"]')]
+            const parts = [panel.querySelector('.reader-panel__bar h2'), panel.querySelector('.reader-panel__bar [aria-label="Close Session companion"]')]
             const baseline = (element) => { const probe = document.createElement('span'); probe.style.cssText = 'display:inline-block;inline-size:0;block-size:0;vertical-align:baseline'; element.append(probe); const value = box(probe).top; probe.remove(); return value }
             const total = panel.querySelector('.companion__context-total'), unit = panel.querySelector('.companion__context-capacity'), eyebrow = panel.querySelector('.companion__context-eyebrow'), label = panel.querySelector('.rl-context-summary'), note = panel.querySelector('.rl-context-note')
             const lineHeight = parseFloat(getComputedStyle(label).lineHeight)
@@ -146,7 +146,7 @@ for (const theme of ["light", "dark"] as const) {
             return {
               column: box(panel).width,
               centers: parts.map((part) => box(part).top + box(part).height / 2),
-              titleLeft: box(parts[0]).left,
+              titleLeft: box(pills[0]).left,
               tabsLeft: box(panel.querySelector('.companion__tabs')).left,
               contentLeft: box(panel.querySelector('#companion-context')).left,
               pillGap: box(pills[1]).left - box(pills[0]).right, policyGap: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--yc-space-1')),

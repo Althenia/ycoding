@@ -171,7 +171,7 @@ test("the open Session reads its own usage total, rereads after usage changes on
   const store = createRemoteStore({ http: createRemoteHttp({ baseURL: relay.httpURL }), createTransport: (id, handlers, fence) => createRemoteTransport({ ...fence, url: relay.wsURL(id), handlers }), schedule: clock.schedule, monotonicNow: clock.now })
   const settle = async (expected: () => boolean) => { for (let attempt = 0; attempt < 200 && !expected(); attempt += 1) { await clock.advanceBy(100); await Bun.sleep(5) } }
   const reads = () => relay.requests.filter((request) => request.operation === "session.usageReport")
-  const text = () => store.state().sessionUsage?.sessionID === "ses_a" ? sessionCostText(store.state().sessionUsage?.total, store.state().sessionUsage?.unavailable) : undefined
+  const text = () => store.state().sessionUsage?.sessionID === "ses_a" ? sessionCostText(store.state().sessionUsage?.total) : undefined
   const usage = (id: string) => relay.pushEvent("ses_a", { id, created: 10, type: "session.usage.updated", data: { sessionID: "ses_a", cost: source.cost, tokens: fixtureTokens } })
   try {
     await store.load(); await waitFor(() => store.state().transport.kind === "open"); await store.selectSession("ses_a")
@@ -186,7 +186,7 @@ test("the open Session reads its own usage total, rereads after usage changes on
     source.failed = true
     usage("evt_usage_2")
     await settle(() => store.state().sessionUsage?.unavailable === true)
-    expect(text()).toBe("$0.20 recorded · last confirmed")
+    expect(text()).toBe("$0.20 recorded")
     source.failed = false; source.unpriced = 0
     usage("evt_usage_3")
     await settle(() => text() === "$0.20")
@@ -223,7 +223,7 @@ test("INDEX_NOTICE_USAGE_UPDATED refreshes the open Session cost only for matchi
   })
   const settle = async (expected: () => boolean) => { for (let attempt = 0; attempt < 200 && !expected(); attempt += 1) { await clock.advanceBy(100); await Bun.sleep(5) } }
   const reads = () => relay.requests.filter((request) => request.operation === "session.usageReport")
-  const text = () => store.state().sessionUsage?.sessionID === "ses_a" ? sessionCostText(store.state().sessionUsage?.total, store.state().sessionUsage?.unavailable) : undefined
+  const text = () => store.state().sessionUsage?.sessionID === "ses_a" ? sessionCostText(store.state().sessionUsage?.total) : undefined
   try {
     await store.load(); await waitFor(() => store.state().transport.kind === "open"); await store.selectSession("ses_a")
     await settle(() => text() === "No prices for these 2 requests")

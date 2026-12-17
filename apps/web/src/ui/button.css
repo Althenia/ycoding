@@ -22,13 +22,18 @@
     border-color var(--yc-motion-feedback-dur) var(--yc-motion-ease),
     color var(--yc-motion-feedback-dur) var(--yc-motion-ease),
     box-shadow var(--yc-motion-effect-dur) var(--yc-motion-ease),
-    translate var(--yc-motion-feedback-dur) var(--yc-motion-ease);
+    translate var(--yc-motion-feedback-dur) var(--yc-motion-ease),
+    scale var(--yc-motion-feedback-dur) var(--yc-ease-settle);
 }
 
 @media (hover: hover) { .button:hover { background: color-mix(in srgb, var(--button-bg) 92%, var(--yc-ink) 8%); } }
 
 .button:active {
   translate: 0 calc(1px * var(--yc-motion-travel));
+}
+
+.button:active:not(:disabled) {
+  scale: calc(1 - 0.03 * var(--yc-motion-travel));
 }
 
 .button[disabled] {

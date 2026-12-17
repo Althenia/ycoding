@@ -18,7 +18,7 @@
 .loading-placeholder--repository .loading-placeholder__shape { min-block-size:var(--yc-control-h); }
 .loading-placeholder--usage .loading-placeholder__shape { min-block-size:110px; }
 .loading-placeholder--chart .loading-placeholder__shape { min-block-size:280px; }
-.loading-placeholder--team .loading-placeholder__shape { min-block-size:218px; }
+.loading-placeholder--team .loading-placeholder__shape { min-block-size:208px; }
 .loading-placeholder--output .loading-placeholder__shape { min-block-size:88px; border-radius:0; background:var(--yc-terminal-bg); }
 .loading-placeholder--output .loading-placeholder__bar { background:linear-gradient(100deg,var(--yc-terminal-bg) 30%,var(--yc-terminal-dim) 50%,var(--yc-terminal-bg) 70%); background-size:200% 100%; }
 .team-view__output pre { min-block-size:88px; }

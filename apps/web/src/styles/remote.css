@@ -317,7 +317,10 @@ body:has(.app) {
 .session-search .input:focus-visible { border-color: var(--yc-line-field); outline: 2px solid var(--yc-focus); outline-offset: 1px; }
 @media (pointer: coarse) { .session-search .input { min-block-size: var(--yc-hit-min); block-size: var(--yc-hit-min); } }
 .session-search__icon { position: absolute; inset-inline-start: var(--yc-space-3); inset-block-start: 50%; translate: 0 -50%; color: var(--yc-ink-tertiary); pointer-events: none; }
-.session-list__group { display: flex; align-items: flex-end; min-inline-size: 0; padding: var(--yc-space-3) var(--yc-space-2) var(--yc-space-1); color: var(--yc-ink-tertiary); font: var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); overflow-wrap: anywhere; gap: var(--yc-space-2); letter-spacing: var(--yc-tracking-wide); text-transform: uppercase; }
+.session-list__group { display: flex; align-items: flex-end; min-inline-size: 0; padding: var(--yc-space-4) var(--yc-space-2) var(--yc-space-1); color: var(--yc-ink-tertiary); font: var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); gap: var(--yc-space-2); }
+.session-list__group-text { display: grid; flex: 1 1 auto; gap: 2px; min-inline-size: 0; }
+.session-list__group-label { overflow: hidden; color: var(--yc-ink); font: var(--yc-weight-semibold) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans); text-overflow: ellipsis; white-space: nowrap; }
+.session-list__group-detail { overflow: hidden; color: var(--yc-ink-tertiary); font: var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); text-align: end; text-overflow: ellipsis; white-space: nowrap; direction: rtl; }
 
 .workspace__main {
   position: relative;
@@ -2202,11 +2205,9 @@ form .request__actions .button--secondary {
 .companion__pill[data-execution="sandboxed"] { color: var(--yc-success-ink); }
 .companion__pill[data-execution="full_access"] { color: var(--yc-warning-ink); }
 .companion__pill:disabled { color: var(--yc-ink-tertiary); }
-.companion__close { display: grid; place-items: center; flex: none; inline-size: var(--yc-space-6); block-size: var(--yc-space-6); padding: 0; border: 0; border-radius: var(--yc-radius-detail); background: transparent; color: var(--yc-ink-secondary); }
-@media (hover: hover) { .companion :is(.companion__pill, .companion__close):not(:disabled):hover { color: var(--yc-ink); } .companion__pill:not(:disabled):hover { text-decoration: underline; text-underline-offset: var(--yc-space-1); } }
+@media (hover: hover) { .companion .companion__pill:not(:disabled):hover { color: var(--yc-ink); } .companion__pill:not(:disabled):hover { text-decoration: underline; text-underline-offset: var(--yc-space-1); } }
 @media (pointer: coarse) {
   .companion__pill { min-inline-size: var(--yc-hit-min); min-block-size: var(--yc-hit-min); }
-  .companion__close { inline-size: var(--yc-hit-min); block-size: var(--yc-hit-min); }
   .companion__header, .companion__header .rl-pane-policy { flex-wrap: wrap; }
   .companion__header .rl-pane-policy { flex: 0 1 auto; }
 }
@@ -2233,20 +2234,10 @@ form .request__actions .button--secondary {
 .file-change-card > .file-change-card__files { flex: 1 0 100%; inline-size: 100%; }
 
 .team-control__panel.team-control--exiting { pointer-events: none; }
-@media (min-width: 768px) {
-  .team-control__panel {
-    position: absolute;
-    grid-area: workspace;
-    inset-block: var(--yc-space-6) calc(var(--yc-control-h-dense) + var(--yc-space-6));
-    inset-inline-end: var(--yc-gutter);
-    z-index: var(--yc-z-nav);
-    inline-size: min(var(--yc-companion-w), 50vw);
-    border: var(--yc-border-width) solid var(--yc-line-divider);
-    border-radius: var(--yc-radius-sheet);
-    box-shadow: var(--yc-elevation-float);
-  }
-  .team-control__panel:has(#companion-activity:not([hidden])) { --yc-companion-w: 380px; }
-}
+.reader-panel.team-control__panel { overflow: hidden; padding: 0; border-radius: 0; background: var(--yc-plane-sheet); }
+.reader-panel.team-control__panel:has(#companion-activity:not([hidden])) { --yc-companion-w: 380px; }
+.reader-panel.team-control__panel .companion__header > .rl-pane-kicker { display: none; }
+.reader-panel.team-control__panel .companion__header .rl-pane-policy { margin-inline-start: 0; }
 :root[data-motion="on"] .team-control__panel:is(.team-control--entering, .team-control--exiting) { opacity: 0; translate: var(--yc-space-4) 0; }
 :root:not([data-motion="on"]) .team-control__panel.team-control--exiting { content-visibility: hidden; }
 

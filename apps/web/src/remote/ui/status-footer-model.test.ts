@@ -124,8 +124,9 @@ describe("Session cost (root DESIGN.md R6)", () => {
     expect(sessionCostText({ cost: 0.14, costCoverage: coverage(3, 1) })).toBe("$0.14 recorded")
     expect(sessionCostText({ costCoverage: coverage(0, 2) })).toBe("No prices for these 2 requests")
   })
-  test("a failed refresh keeps the last known amount but never claims it complete", () => {
-    expect(sessionCostText({ cost: 0.14, costCoverage: coverage(3, 0) }, true)).toBe("$0.14 · last confirmed")
+  test("a failed refresh keeps the last confirmed amount with no stale marker beside or under it (W37)", () => {
+    expect(sessionCostText({ cost: 0.14, costCoverage: coverage(3, 0) })).toBe("$0.14")
+    expect(sessionCostText({ cost: 0.14, costCoverage: coverage(3, 1) })).toBe("$0.14 recorded")
   })
   test("missing usage or coverage, no requests, or a contradictory total hide the item instead of showing a bare $0.00", () => {
     expect(sessionCostText(undefined)).toBeUndefined()

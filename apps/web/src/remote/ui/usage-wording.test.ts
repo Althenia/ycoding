@@ -30,9 +30,9 @@ describe("recorded cost wording", () => {
     expect(sessionCostText({ cost: 0, costCoverage: { pricedRequests: 2, unpricedRequests: 0 } })).toBe("$0.00")
   })
 
-  test("a partly priced or previously confirmed Session total names what it is", () => {
+  test("a partly priced Session total names what it is and a previously confirmed total stays unmarked", () => {
     expect(sessionCostText({ cost: 0.14, costCoverage: { pricedRequests: 3, unpricedRequests: 1 } })).toBe("$0.14 recorded")
-    expect(sessionCostText({ cost: 0.14, costCoverage: { pricedRequests: 3, unpricedRequests: 0 } }, true)).toBe("$0.14 · last confirmed")
+    expect(sessionCostText({ cost: 0.14, costCoverage: { pricedRequests: 3, unpricedRequests: 0 } })).toBe("$0.14")
   })
 
   test("prompt and task costs state bounds and coverage instead of a generic qualifier", () => {

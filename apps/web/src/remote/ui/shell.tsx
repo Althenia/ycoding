@@ -87,11 +87,11 @@ import { FileChangeCard } from "./file-change-card"
 import { ReviewBox, ReviewItemCard } from "./review-box"
 import { PresenceList } from "./presence-list"
 import { TranscriptNavigation, type TranscriptPosition } from "./transcript-nav"
-import { ATELIER_PANEL_ID, atelierTabID, createAtelierView, runAtelierShortcut, type AtelierView, type AtelierViewStore } from "./atelier-view"
+import { ATELIER_PANEL_ID, ATELIER_VIEWS, atelierTabID, createAtelierView, runAtelierShortcut, type AtelierView, type AtelierViewStore } from "./atelier-view"
 import { AtelierViewTabs } from "./board"
 import { SessionBoard } from "./session-board"
 import { EvidenceContext } from "./evidence-context"
-import { createReadingRoom, ReaderPanels, ReaderSwitch, type ReadingRoom } from "./reading-room"
+import { CompanionPanel, createReadingRoom, ReaderPanels, ReaderSwitch, type ReadingRoom } from "./reading-room"
 import { JumpControls, jumpBehavior } from "./transcript-rail"
 import { NotificationCenter, ToastLayer } from "./notifications"
 import { TodoPanel } from "./todo-panel"
@@ -684,7 +684,6 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
       <button type="button" class="companion__pill" aria-label={`Goal · ${goalLabel()}`} data-tooltip={`Goal · ${goalLabel()}`} onClick={() => { closeTeam(); prefillComposer("/goal ") }}>Goal<Show when={companionTab() !== "activity"}> · {goalLabel()}</Show></button>
       <button type="button" class="companion__pill" aria-label={companionSummary()?.autonomyLabel ?? "Approval: Unknown"} aria-description={companionSummary()?.autonomyLabel ? `Switch to ${approvalWord(nextApprovalMode(state().view?.autonomy?.effective ?? state().view?.autonomy))}` : undefined} disabled={!canCreateSession() || !state().view?.autonomy} onClick={() => { const view = state().view; if (view?.autonomy) void paletteApproval()?.(nextApprovalMode(view.autonomy.effective ?? view.autonomy), view.id) }}>{approvalModeWord(state().view?.autonomy?.effective ?? state().view?.autonomy)}</button>
       <Show when={companionSummary()?.executionLabel}>{(label) => <button type="button" class="companion__pill" data-execution={companionSummary()?.execution} aria-label={`Execution: ${label()}`} aria-description={`Switch to ${executionModeWord(nextExecutionMode(companionSummary()?.execution))}`} disabled={!canCreateSession()} onClick={() => { const view = state().view; if (view?.autonomy) void remote.store.setExecution(nextExecutionMode(view.autonomy.effective?.execution ?? view.autonomy.execution)) }}>{label()}</button>}</Show>
-      <Show when={!phoneLayout()}><button type="button" class="companion__close" aria-label="Close Session companion" onClick={closeTeam}><Icon name="close" size={16} /></button></Show>
     </>} beforeTabs={<SessionStatusDetails />}
     activitySubtitle={<>{state().view?.status ?? "Status not received"} · {activeDeviceName()} · {activeSession()?.directory ? sessionProjectLabel(activeSession() ?? {}) : "No workspace selected"}</>}
     onRefresh={() => void remote.store.loadTeamControls(true)}
@@ -696,10 +695,15 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     </>}
     contextContent={<SharedContextBreakdownPanel used={companionSummary()?.contextUsed} capacity={companionSummary()?.contextCapacity} label={companionSummary()?.contextLabel} staleReason={companionSummary()?.contextProvenance} fraction={companionSummary()?.contextFraction} remaining={contextWindow() ? Math.max(0, contextWindow()!.limit - contextWindow()!.used) : undefined} stepDiagnostics={contextWindow()?.stepDiagnostics} modelLabel={contextWindow() ? `${contextWindow()!.model.providerID} · ${contextWindow()!.model.id}` : undefined} nearLimit={contextWindow() ? contextWindow()!.used / contextWindow()!.limit >= 0.88 : false} breakdown={contextWindow()?.breakdown} contextMessagesLabel="Loaded transcript messages" contextMessages={state().view === undefined ? undefined : transcriptContextMessages(state().view!.messages)} onOpenUsage={() => { const deviceID = state().activeDeviceID; if (deviceID) openUsage(deviceID); else void navigate({ to: "/remote/usage" }) }} onCompact={() => void remote.store.compactSession()} compactDisabled={!canCreateSession() || managedChild()} />} />
 
-  const teamPanel = () => <Show when={teamVisible() && view() === "/remote/session" && state().team !== undefined && selected() && ownsSessionDevice() && ownsSessionRoute()}>
-    <aside id="session-companion-panel" ref={teamLayer} class={`team-control__panel${teamEntering() ? " team-control--entering" : ""}${!teamOpen() ? " team-control--exiting" : ""}`} aria-label="Session companion" aria-hidden={!teamOpen() ? "true" : undefined} inert={!teamOpen()}>
+  const teamShown = () => teamVisible() && view() === "/remote/session" && state().team !== undefined && selected() && ownsSessionDevice() && ownsSessionRoute()
+  const teamClass = () => `team-control__panel${teamEntering() ? " team-control--entering" : ""}${!teamOpen() ? " team-control--exiting" : ""}`
+  const teamPanel = () => <Show when={teamShown() && phoneLayout()}>
+    <aside id="session-companion-panel" ref={teamLayer} class={teamClass()} aria-label="Session companion" aria-hidden={!teamOpen() ? "true" : undefined} inert={!teamOpen()}>
       {teamContent()}
     </aside>
+  </Show>
+  const teamWorkbench = () => <Show when={teamShown() && !phoneLayout()}>
+    <CompanionPanel room={reader} open={teamOpen()} class={teamClass()} ref={(element) => { teamLayer = element }} onClose={closeTeam}>{teamContent()}</CompanionPanel>
   </Show>
 
   const destinations = (): readonly SharedDestination[] => remoteActivityDestinations({
@@ -715,7 +719,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const activity = () => sessionStatusShown() ? sessionActivity(state().view) : undefined
   const sessionCost = () => {
     const usage = state().sessionUsage
-    return sessionStatusShown() && usage !== undefined && usage.sessionID === state().view?.id ? sessionCostText(usage.total, usage.unavailable) : undefined
+    return sessionStatusShown() && usage !== undefined && usage.sessionID === state().view?.id ? sessionCostText(usage.total) : undefined
   }
   const footerSession = () => !newSessionOpen() && state().view !== undefined && state().activeSessionID !== undefined && ownsSessionDevice()
   const openUsagePage = () => { const deviceID = state().activeDeviceID; if (deviceID) openUsage(deviceID); else void navigate({ to: "/remote/usage" }) }
@@ -803,6 +807,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                 }}</For></div>
           <For each={[context().detail.id]}>{() => <ProjectPanel data={projects} project={context().detail} />}</For>
         </aside>}</Show>} companion={teamPanel()}>
+            {teamWorkbench()}
             <Show when={reader.enabled()}><ReaderPanels room={reader}
               sessions={() => <SessionPanel project={sessionProject} onSelectSession={openSession} onNavigate={() => { if (phoneLayout()) reader.close("sessions") }} />}
               newChat={() => <NewSessionButton disabled={!canCreateSession()} onClick={() => openNewSession()} />} /></Show>
@@ -1303,7 +1308,7 @@ function SessionRailList(props: {
         {(id) => {
           const row = rows.row(id)
           return (
-            <Show when={!id.startsWith("section:")} fallback={<div class="session-list__row session-list__group" role="presentation" data-count={headings().get(id)?.sessions.length} data-index={row.index()} style={{ "inset-block-start": `${row.top()}px` }} ref={row.measure}>{headings().get(id)?.label}</div>}>
+            <Show when={!id.startsWith("section:")} fallback={<div class="session-list__row session-list__group" role="presentation" data-count={headings().get(id)?.sessions.length} data-index={row.index()} style={{ "inset-block-start": `${row.top()}px` }} ref={row.measure}><Show when={headings().get(id)}>{(group) => <span class="session-list__group-text"><span class="session-list__group-label">{group().label}</span><span class="session-list__group-detail" data-tooltip={[group().detail, group().path].filter(Boolean).join(" · ")}><bdi>{[group().detail, group().path].filter(Boolean).join(" · ")}</bdi></span></span>}</Show></div>}>
               <div class="session-list__row" role="listitem" aria-posinset={keys().slice(0, row.index() + 1).filter((key) => !key.startsWith("section:")).length} aria-setsize={props.sessions.length} data-index={row.index()} style={{ "inset-block-start": `${row.top()}px` }} ref={row.measure}>
                 <SessionRow session={byID().get(id)!} busy={props.busy} readOnly={props.readOnly} onSelectSession={props.onSelectSession} onNavigate={props.onNavigate} />
               </div>
@@ -1586,6 +1591,10 @@ function ConversationView(props: {
   const [returned, setReturned] = createSignal<string>()
   createEffect(on(() => state().activeSessionID, () => setReturned(undefined), { defer: true }))
   createEffect(on(sessionView, (current) => { if (current !== "focus") remember({ origin: undefined }) }, { defer: true }))
+  const viewOrder = (entry: AtelierView) => ATELIER_VIEWS.findIndex((candidate) => candidate.id === entry)
+  const [viewShift, setViewShift] = createSignal(0)
+  createRenderEffect(on(sessionView, (current, previous) => setViewShift(previous === undefined ? 0 : Math.sign(viewOrder(current) - viewOrder(previous)))))
+  createRenderEffect(on(() => state().activeSessionID, () => setViewShift(0), { defer: true }))
   const openUnit = (unitID: string, sheetID: string, messageID?: string) => {
     const from = sessionView()
     props.reader.evidence.close()
@@ -1707,7 +1716,7 @@ function ConversationView(props: {
         </Show>
       }
     >
-      <div class="pane conversation-pane" id={ATELIER_PANEL_ID} role="tabpanel" aria-labelledby={atelierTabID(sessionView())} data-session-view={sessionView()}>
+      <div class="pane conversation-pane" id={ATELIER_PANEL_ID} role="tabpanel" aria-labelledby={atelierTabID(sessionView())} data-session-view={sessionView()} style={{ "--view-shift": String(viewShift()) }}>
         <Show when={messages().length > 0} fallback={<TranscriptState presentation={selectedTranscript(state())} />}>
           <Show when={sessionView() === "focus"} fallback={
             <SessionBoard reader={props.reader} mode={sessionView() === "timeline" ? "timeline" : "board"} sessionID={sessionID()} zoom={memory().zoom} onZoom={(zoom) => remember({ zoom })}

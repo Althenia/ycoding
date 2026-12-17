@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { CANVAS, allWithin, boardDetail, boardLayout, boardNeighbor, boardRelations, boardSheetKey, canvasWires, filterBoard, neighborSheet, revealDelta, type CanvasInput, type Rect } from "./board-model"
+import { CANVAS, allWithin, sessionChanges, boardDetail, boardLayout, boardNeighbor, boardRelations, boardSheetKey, canvasWires, filterBoard, neighborSheet, revealDelta, type CanvasInput, type Rect } from "./board-model"
 import type { PromptUnit } from "./prompt-units"
 
 const unit = (index: number, extra: Partial<PromptUnit> = {}): PromptUnit => ({
@@ -272,4 +272,30 @@ test("Board exploration matches visible model and command fallbacks without sear
   expect(filterBoard(board, "atlas").groups.map(group => group.id)).toEqual(["u1"])
   expect(filterBoard(board, "command not recorded").groups.map(group => group.id)).toEqual(["u2"])
   expect(filterBoard(board, "not-in-preview").groups).toHaveLength(0)
+})
+
+describe("Board captured changes (W174)", () => {
+  const changes = [
+    { placementMessageID: "a1", files: [
+      { path: "src/page.ts", additions: 1, deletions: 1 },
+      { path: "/repo/src/list.ts", additions: 2, deletions: 0 },
+      { path: "/Users/me/.ycoding/data/tasks/ses_1/ledger.md", additions: 9, deletions: 3 },
+      { path: "../scratch/notes.md", additions: 1, deletions: 0 },
+      { path: "/repository/elsewhere.ts", additions: 1, deletions: 0 },
+    ] },
+    { placementMessageID: "a2", files: [{ path: "/tmp/scratch.txt", additions: 4, deletions: 0 }] },
+  ]
+
+  test("lists only files inside the Session directory and draws no Diff sheet when none remain", () => {
+    const kept = sessionChanges(changes, "/repo")
+    expect(kept).toEqual([{ placementMessageID: "a1", files: [{ path: "src/page.ts", additions: 1, deletions: 1 }, { path: "/repo/src/list.ts", additions: 2, deletions: 0 }] }])
+    const board = boardLayout(input([unit(1), unit(2)], { changes: kept }))
+    const diffs = board.groups.flatMap(group => group.lanes.flatMap(lane => lane.sheets)).filter(sheet => sheet.kind === "diff")
+    expect(diffs.map(sheet => sheet.kind === "diff" ? [sheet.unitID, sheet.files.length, sheet.additions, sheet.deletions] : [])).toEqual([["u1", 2, 3, 1]])
+  })
+
+  test("a trailing slash on the directory and an unknown directory keep in-repository paths only", () => {
+    expect(sessionChanges(changes, "/repo/")[0]?.files.map(file => file.path)).toEqual(["src/page.ts", "/repo/src/list.ts"])
+    expect(sessionChanges(changes, undefined)[0]?.files.map(file => file.path)).toEqual(["src/page.ts"])
+  })
 })

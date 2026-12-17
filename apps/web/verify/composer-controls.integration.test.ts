@@ -64,9 +64,10 @@ test("opening the companion overlays the workspace without changing composer geo
       const panel = document.querySelector('#session-companion-panel').getBoundingClientRect()
       const header = document.querySelector('.app > .app__head').getBoundingClientRect()
       const footer = document.querySelector('.composer__controls').getBoundingClientRect()
-      const tokens = getComputedStyle(document.documentElement)
-      return Math.abs(panel.top - header.bottom - parseFloat(tokens.getPropertyValue('--yc-space-6'))) <= 1 &&
-        Math.abs(header.right - panel.right - parseFloat(tokens.getPropertyValue('--yc-gutter'))) <= 1 &&
+      const element = document.querySelector('#session-companion-panel')
+      return element.dataset.mode === 'docked' && element.dataset.edge === 'right' &&
+        Math.abs(panel.top - header.bottom) <= 1 &&
+        Math.abs(document.querySelector('.workspace__main').getBoundingClientRect().right - panel.right) <= 1 &&
         panel.bottom < footer.top && panel.right <= innerWidth + 1
     })()`, decodeBoolean)).toBe(true)
   } finally { await page.close() }

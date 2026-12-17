@@ -9,6 +9,28 @@ const handles: readonly ResizeHandle[] = ["n", "s", "e", "w", "ne", "nw", "se", 
 const handleCursor = (handle: ResizeHandle) => handle === "n" || handle === "s" ? "resize-y" : handle === "e" || handle === "w" ? "resize-x" : handle === "ne" || handle === "sw" ? "resize-nesw" : "resize-nwse"
 const step = 16
 
+export function createWorkarea() {
+  const [workarea, setWorkarea] = createSignal<Workarea>()
+  const area = (element: HTMLDivElement) => {
+    const measure = () => { if (element.parentElement) setWorkarea(measureWorkarea(element.parentElement)) }
+    const observer = new ResizeObserver(measure)
+    onMount(() => {
+      const host = element.parentElement
+      if (!host) return
+      observer.observe(host)
+      const composer = host.querySelector(".composer__body")
+      if (composer) observer.observe(composer)
+      window.addEventListener("resize", measure)
+      measure()
+    })
+    onCleanup(() => {
+      observer.disconnect()
+      window.removeEventListener("resize", measure)
+    })
+  }
+  return [workarea, area] as const
+}
+
 export function measureWorkarea(host: HTMLElement): Workarea {
   const box = host.getBoundingClientRect()
   const composer = host.querySelector(".composer__body")?.getBoundingClientRect()
@@ -33,9 +55,15 @@ export function WorkbenchPanelFrame(props: {
   readonly side: WorkbenchPanel
   readonly workarea: () => Workarea | undefined
   readonly actions?: JSX.Element
+  readonly id?: string
+  readonly class?: string
+  readonly ref?: (element: HTMLElement) => void
+  readonly inert?: boolean
+  readonly onClose?: () => void
   readonly children: JSX.Element
 }): JSX.Element {
   const room = props.room
+  const close = () => props.onClose ? props.onClose() : room.close(props.side)
   const label = () => room.label(props.side)
   const layout = () => room.panel(props.side)
   const [live, setLive] = createSignal<{ readonly rect?: Rect; readonly size?: number }>()
@@ -166,7 +194,7 @@ export function WorkbenchPanelFrame(props: {
     { label: "Float", run: () => commit(panel => placePanel(panel, "float", panel.floating ?? defaultFloating(bounds()), bounds())) },
     { label: layout().expanded ? "Restore size" : "Expand to work area", run: () => commit(panel => ({ ...panel, expanded: !panel.expanded, collapsed: false })) },
     { label: layout().collapsed ? "Expand panel" : "Collapse panel", run: () => commit(panel => ({ ...panel, collapsed: !panel.collapsed, expanded: false })) },
-    { label: "Close panel", run: () => room.close(props.side) },
+    { label: "Close panel", run: close },
     { label: "Reset workbench layout", run: room.reset },
   ]
   const closeMenu = (focus = true) => {
@@ -182,13 +210,13 @@ export function WorkbenchPanelFrame(props: {
     })
   })
   return <>
-    <aside ref={element} class="reader-panel" id={`reader-${props.side}`} aria-label={label()} data-panel={props.side} data-mode={layout().mode} data-edge={layout().edge}
+    <aside ref={(node) => { element = node; props.ref?.(node) }} class={props.class ? `reader-panel ${props.class}` : "reader-panel"} id={props.id ?? `reader-${props.side}`} aria-label={label()} aria-hidden={props.inert ? "true" : undefined} inert={props.inert} data-panel={props.side} data-mode={layout().mode} data-edge={layout().edge}
       data-collapsed={layout().collapsed ? "true" : "false"} data-expanded={layout().expanded ? "true" : "false"} style={style()} onKeyDown={event => {
         if (event.key !== "Escape" || event.defaultPrevented) return
         event.preventDefault()
         event.stopPropagation()
         if (menu()) return closeMenu()
-        room.close(props.side)
+        close()
       }}>
       <header class="reader-panel__bar" data-cursor={moving() ? "panning" : "pan"} onPointerDown={startMove}>
         <button type="button" class="reader-panel__grip" data-cursor={moving() ? "panning" : "pan"} aria-label={`Move ${label()} panel`} aria-description="Arrow keys move a floating panel or resize a docked panel. Shift with arrow keys resizes a floating panel." data-tooltip={`Move ${label()} panel`} onKeyDown={keyMove}><Icon name="hand" size={14} /></button>
@@ -209,7 +237,7 @@ export function WorkbenchPanelFrame(props: {
             <For each={commands()}>{command => <button type="button" role="menuitem" tabindex="-1" onClick={() => { closeMenu(command.label !== "Close panel" && command.label !== "Reset workbench layout"); command.run() }}>{command.label}</button>}</For>
           </div></Show>
         </div>
-        <button class="reader-panel__collapse" type="button" aria-label={`Close ${label()}`} data-tooltip={`Close ${label()}`} onClick={() => room.close(props.side)}><Icon name="close" size={14} /></button>
+        <button class="reader-panel__collapse" type="button" aria-label={`Close ${label()}`} data-tooltip={`Close ${label()}`} onClick={close}><Icon name="close" size={14} /></button>
       </header>
       <div class="reader-panel__body" hidden={layout().collapsed}>{props.children}</div>
       <Show when={!layout().collapsed && !layout().expanded}>

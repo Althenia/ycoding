@@ -178,18 +178,21 @@ export function sessionFilterCounts(sessions: readonly SessionInfoView[], view: 
   return { all: sessions.length, waiting, running, idle: sessions.length - waiting - running }
 }
 
-export function groupRailSessions(sessions: readonly SessionInfoView[], view?: SessionView, projectOf?: (id: string) => { readonly id: string; readonly name: string } | undefined, deviceID?: string): readonly { readonly key: string; readonly label: string; readonly sessions: readonly SessionInfoView[] }[] {
-  const groups = new Map<string, { label: string; sessions: SessionInfoView[] }>()
+export type RailSessionGroup = { readonly key: string; readonly label: string; readonly detail: string; readonly path?: string; readonly sessions: readonly SessionInfoView[] }
+
+const folderName = (directory: string | undefined) => directory?.split("/").filter(Boolean).at(-1)
+
+export function groupRailSessions(sessions: readonly SessionInfoView[], view?: SessionView, projectOf?: (id: string) => { readonly id: string; readonly name: string } | undefined, deviceID?: string): readonly RailSessionGroup[] {
+  const groups = new Map<string, { label: string; detail: string; path?: string; sessions: SessionInfoView[] }>()
   for (const session of sessions) {
     const project = projectOf?.(session.id)
     const signal = sessionRowSignal(session, view).kind
     const status = session.archived ? "Archived" : signal === "idle" && session.running === undefined && view?.id !== session.id ? "Status not received" : signal[0]!.toUpperCase() + signal.slice(1)
     const environment = session.scope === "standalone" ? "Standalone" : session.scope === "bound" ? "Bound" : "Environment not received"
     const key = JSON.stringify([deviceID ?? null, project?.id ?? null, status, session.scope ?? null, session.workspaceID ?? null, session.directory ?? null])
-    const label = `${project ? `${project.name} (${project.id})` : "Project not recorded"} · ${status} · ${environment}${session.directory ? ` · ${session.directory}` : ""}`
     const group = groups.get(key)
     if (group) group.sessions.push(session)
-    else groups.set(key, { label, sessions: [session] })
+    else groups.set(key, { label: project?.name ?? folderName(session.directory) ?? "No project", detail: `${status} · ${environment}`, ...(session.directory ? { path: session.directory } : {}), sessions: [session] })
   }
   return [...groups].map(([key, group]) => ({ key, ...group }))
 }

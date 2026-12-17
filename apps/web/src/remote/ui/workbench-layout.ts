@@ -1,4 +1,4 @@
-export type WorkbenchPanel = "sessions" | "changes"
+export type WorkbenchPanel = "sessions" | "changes" | "companion"
 export type DockEdge = "left" | "right" | "bottom"
 export type DropTarget = DockEdge | "float"
 export type ResizeHandle = "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw"
@@ -22,7 +22,6 @@ export type WorkbenchLayout = {
   readonly compact: Readonly<Record<WorkbenchPanel, SheetLayout>>
 }
 
-export const workbenchPanels = ["sessions", "changes"] as const
 export const minimumPanel = { width: 240, height: 160 }
 export const dropMargin = 48
 export const sheetHeights = { minimum: 0.3, initial: 0.6, maximum: 1 }
@@ -31,10 +30,11 @@ const composerReserve = 120
 const panelDefaults: Readonly<Record<WorkbenchPanel, PanelLayout>> = {
   sessions: { open: {}, collapsed: false, expanded: false, mode: "docked", edge: "left", sizes: {} },
   changes: { open: {}, collapsed: false, expanded: false, mode: "docked", edge: "right", sizes: {} },
+  companion: { open: {}, collapsed: false, expanded: false, mode: "docked", edge: "right", sizes: {} },
 }
 const sheetDefault: SheetLayout = { open: {}, height: sheetHeights.initial, expanded: false }
 
-export const defaultWorkbench = (): WorkbenchLayout => ({ version: 1, wide: panelDefaults, compact: { sessions: sheetDefault, changes: sheetDefault } })
+export const defaultWorkbench = (): WorkbenchLayout => ({ version: 1, wide: panelDefaults, compact: { sessions: sheetDefault, changes: sheetDefault, companion: sheetDefault } })
 
 export const workbenchKey = (profile: string | undefined, workbench: string) => `ycoding.workbench:${profile ?? "local"}:${workbench}`
 
@@ -75,8 +75,8 @@ export function readWorkbench(raw: string | undefined): WorkbenchLayout | undefi
   if (!record(value) || value.version !== 1 || !record(value.wide) || !record(value.compact)) return defaultWorkbench()
   const wide = value.wide, compact = value.compact
   return { version: 1,
-    wide: { sessions: readPanel(wide.sessions, panelDefaults.sessions), changes: readPanel(wide.changes, panelDefaults.changes) },
-    compact: { sessions: readSheet(compact.sessions), changes: readSheet(compact.changes) } }
+    wide: { sessions: readPanel(wide.sessions, panelDefaults.sessions), changes: readPanel(wide.changes, panelDefaults.changes), companion: readPanel(wide.companion, panelDefaults.companion) },
+    compact: { sessions: readSheet(compact.sessions), changes: readSheet(compact.changes), companion: readSheet(compact.companion) } }
 }
 
 export function migrateReadingPanels(legacy: string | undefined, workbench: string): WorkbenchLayout {
@@ -88,7 +88,7 @@ export function migrateReadingPanels(legacy: string | undefined, workbench: stri
   if (!Array.isArray(scope) || scope[0] !== workbench || typeof scope[2] !== "string" || scope[3] === true) return layout
   const view = scope[2]
   const opened = (panel: WorkbenchPanel) => ({ ...layout.wide[panel], open: { [view]: intent === "both" || intent === (panel === "sessions" ? "left" : "right") } })
-  return { ...layout, wide: { sessions: opened("sessions"), changes: opened("changes") } }
+  return { ...layout, wide: { ...layout.wide, sessions: opened("sessions"), changes: opened("changes") } }
 }
 
 export const clamp = (value: number, low: number, high: number) => Math.min(Math.max(value, low), Math.max(low, high))

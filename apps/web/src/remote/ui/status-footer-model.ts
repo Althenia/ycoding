@@ -78,12 +78,11 @@ export function footerStatus(view: SessionView | undefined, team: TeamPanelData 
 
 /**
  * The Session's own cost for the top row (root DESIGN.md R6). A partly priced total reads `recorded`, an unpriced one names its
- * request count, and a total kept after a failed lookup reads `last confirmed`; missing coverage hides the item.
+ * request count, and a total kept after a failed lookup stays unmarked (W37); missing coverage hides the item.
  */
-export function sessionCostText(total: SessionUsageTotal | undefined, unavailable = false) {
+export function sessionCostText(total: SessionUsageTotal | undefined) {
   const coverage = total?.costCoverage
   if (coverage === undefined || coverage.pricedRequests + coverage.unpricedRequests === 0) return undefined
   if ((total?.cost === undefined) !== (coverage.pricedRequests === 0)) return undefined
-  const text = pricedCostText({ ...coverage, known: total?.cost, ...(coverage.unpricedRequests === 0 ? { total: total?.cost } : {}) })
-  return unavailable ? `${text} · last confirmed` : text
+  return pricedCostText({ ...coverage, known: total?.cost, ...(coverage.unpricedRequests === 0 ? { total: total?.cost } : {}) })
 }

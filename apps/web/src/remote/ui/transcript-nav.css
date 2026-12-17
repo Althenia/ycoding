@@ -1,6 +1,7 @@
 .transcript-navigation { position:relative; min-inline-size:0; }
 .transcript-navigation--empty { display:none; }
-.transcript-navigation .transcript { position:relative; animation:yc-motion-fade var(--yc-motion-effect-dur) var(--yc-ease-entrance) backwards; }
+.transcript-navigation .transcript { position:relative; animation:yc-motion-fade var(--yc-motion-effect-dur) var(--yc-ease-entrance) backwards, view-arrive var(--yc-motion-spatial-dur) var(--yc-ease-quint-out) backwards; }
+@keyframes view-arrive { from { translate:calc(12px * var(--view-shift, 0) * var(--yc-motion-travel)) 0; } }
 .transcript-navigation__item { position:absolute; inset-inline:0; display:grid; min-inline-size:0; list-style:none; }
 .transcript-navigation__item { padding-block-start:var(--yc-space-6); }
 .transcript-navigation__item[data-index="0"] { padding-block-start:0; }

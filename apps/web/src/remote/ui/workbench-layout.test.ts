@@ -50,3 +50,11 @@ test("placing a panel docks it or floats it within bounds and leaves expansion",
   expect(placePanel(panel, "bottom", { x: 0, y: 0, width: 1, height: 1 }, bounds)).toMatchObject({ mode: "docked", edge: "bottom", expanded: false })
   expect(placePanel(panel, "float", { x: 1100, y: 700, width: 300, height: 300 }, bounds)).toMatchObject({ mode: "floating", floating: { x: 900, y: 500, width: 300, height: 300 } })
 })
+
+test("the Session companion is a workbench panel docked right by default and a saved layout without it still loads (W173)", () => {
+  expect(defaultWorkbench().wide.companion).toEqual({ open: {}, collapsed: false, expanded: false, mode: "docked", edge: "right", sizes: {} })
+  const legacy = { version: 1, wide: { sessions: defaultWorkbench().wide.sessions, changes: defaultWorkbench().wide.changes }, compact: defaultWorkbench().compact }
+  expect(readWorkbench(JSON.stringify(legacy))?.wide.companion).toEqual(defaultWorkbench().wide.companion)
+  const floating = { ...defaultWorkbench(), wide: { ...defaultWorkbench().wide, companion: placePanel(defaultWorkbench().wide.companion, "float", { x: 40, y: 30, width: 380, height: 500 }, bounds) } }
+  expect(readWorkbench(JSON.stringify(floating))?.wide.companion).toMatchObject({ mode: "floating", floating: { x: 40, y: 30, width: 380, height: 500 } })
+})

@@ -2,7 +2,7 @@ import { Show, createEffect, createMemo, createSignal, onCleanup, type JSX } fro
 import { useRemote } from "../context"
 import type { DockedDecision } from "../decision-dock"
 import { CanvasView, TimelineView, type SheetHandlers } from "./board"
-import { boardLayout } from "./board-model"
+import { boardLayout, sessionChanges } from "./board-model"
 import { boardGate, boardGates } from "./board-gates"
 import { historyKey } from "./timeline-model"
 import { promptUnits } from "./prompt-units"
@@ -46,7 +46,7 @@ export function SessionBoard(props: {
     ...(task.startedAt === undefined ? {} : { startedAt: task.startedAt }),
     updatedAt: task.updatedAt,
   })))
-  const changes = createMemo(() => (state().view?.capturedChanges ?? []).map((change) => ({ placementMessageID: change.placementMessageID, files: change.files.length > 0 ? change.files : [change] })))
+  const changes = createMemo(() => sessionChanges((state().view?.capturedChanges ?? []).map((change) => ({ placementMessageID: change.placementMessageID, files: change.files.length > 0 ? change.files : [change] })), state().selectedSessionInfo?.directory))
   const olderHistory = () => state().history?.before !== undefined
   const board = () => boardLayout({ units: units(), tasks: tasks(), changes: changes(), gates: boardGates(props.decisions, state().view?.id), rootSessionID: props.sessionID, olderHistory: olderHistory() })
   const handlers: SheetHandlers = {

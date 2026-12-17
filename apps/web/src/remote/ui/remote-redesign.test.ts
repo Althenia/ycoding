@@ -696,7 +696,8 @@ describe("Ledger rail, conversation header and companion wiring", () => {
     expect(companion).toContain("transcriptContextMessages(state().view!.messages)")
     expect(companion).toContain("stepDiagnostics={contextWindow()?.stepDiagnostics}")
     expect(companion).not.toContain("contextActions=")
-    expect(companion).toContain('class="companion__close" aria-label="Close Session companion"')
+    expect(companion).not.toContain('class="companion__close"')
+    expect(source).toContain('<CompanionPanel room={reader} open={teamOpen()} class={teamClass()} ref={(element) => { teamLayer = element }} onClose={closeTeam}>{teamContent()}</CompanionPanel>')
     const css = await readStylesheet("remote.css")
     expect(declared(css, ".team-control__panel")["border-inline-start"]).toBe("1px solid var(--yc-line-subtle)")
   })
@@ -773,7 +774,6 @@ describe("Ledger accents and floating request cards", () => {
   test("keeps companion header status as neutral plain text and filters in the sans face", async () => {
     const css = await readStylesheet("remote.css")
     expect(declared(css, ".companion__pill")).toMatchObject({ background: "transparent", color: "var(--yc-ink-secondary)", "min-block-size": "var(--yc-space-6)", padding: "0", border: "0" })
-    expect(declared(css, ".companion__close")).toMatchObject({ "inline-size": "var(--yc-space-6)", "block-size": "var(--yc-space-6)", background: "transparent" })
     expect(declared(css, ".session-filters__option")["font-family"]).toBe("var(--yc-font-sans)")
     for (const selector of [".settings__head > svg", ".telemetry-consent > svg"]) expect(declared(css, selector).color).toBe("var(--yc-ink-secondary)")
   })

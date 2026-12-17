@@ -225,7 +225,7 @@ for (const query of ["account=signedout", "invite"]) test(`auth composition cent
   } finally { await page.close() }
 }, 15000)
 
-test("Team floats over the workspace inset below the full header and preserves the same companion across tabs", async () => {
+test("Team docks right in the workbench below the full header and preserves the same companion across tabs (W173)", async () => {
   const page = await fixture("ledger=1&view=chat&presentation=conversation&team=five&childQuestion=1")
   try {
     await page.evaluate(`document.querySelector('.fixture__banner')?.remove();document.querySelector('.fixture__controls')?.remove()`)
@@ -238,7 +238,8 @@ test("Team floats over the workspace inset below the full header and preserves t
     const initial = await bounds()
     expect(initial).toMatchObject({ actionsFit: true, titleFits: true, overflow: false })
     expect(initial.width).toBeGreaterThanOrEqual(320)
-    expect(initial.top).toBeCloseTo(initial.headerBottom + parseFloat(await page.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--yc-space-6')`, decodeString)), 0)
+    expect(initial.top).toBeCloseTo(initial.headerBottom, 0)
+    expect(await page.evaluate(`[document.querySelector('#session-companion-panel').dataset.mode, document.querySelector('#session-companion-panel').dataset.edge, Math.round(document.querySelector('.workspace__main').getBoundingClientRect().right - document.querySelector('#session-companion-panel').getBoundingClientRect().right)].join()`)).toBe("docked,right,0")
     expect(initial.headerRight).toBeCloseTo(1440, 0)
     expect(await geometry()).toEqual(before)
     expect(await page.evaluate(`document.querySelectorAll('.team-view__task').length`)).toBe(6)
@@ -284,8 +285,8 @@ test("Activity keeps its companion header reachable while scrolling real task co
     await page.setReducedMotion(true)
     await page.evaluate(`document.querySelector('.fixture__banner')?.remove();document.querySelector('.fixture__controls')?.remove();document.querySelector('[aria-label="Open Team"]').click()`)
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelectorAll('.team-view__task').length===6`); attempt++) await Bun.sleep(25)
-    await page.evaluate(`const panel=document.querySelector('#session-companion-panel');panel.scrollTop=panel.scrollHeight;new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`)
-    const position = await page.evaluate(`(()=>{const panel=document.querySelector('#session-companion-panel'),header=panel.querySelector('.companion__header'),close=header.querySelector('[aria-label="Close Session companion"]'),box=close.getBoundingClientRect();return{scrolled:panel.scrollTop>0,top:panel.getBoundingClientRect().top+panel.clientTop,headerTop:header.getBoundingClientRect().top,closeVisible:document.elementsFromPoint(box.x+box.width/2,box.y+box.height/2).includes(close)}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, scrolled: (decodeBoolean)(record["scrolled"]), top: (decodeNumber)(record["top"]), headerTop: (decodeNumber)(record["headerTop"]), closeVisible: (decodeBoolean)(record["closeVisible"]) } })
+    await page.evaluate(`const panel=document.querySelector('#session-companion-panel .reader-panel__body');panel.scrollTop=panel.scrollHeight;new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`)
+    const position = await page.evaluate(`(()=>{const panel=document.querySelector('#session-companion-panel .reader-panel__body'),header=panel.querySelector('.companion__header'),close=document.querySelector('#session-companion-panel .reader-panel__bar [aria-label="Close Session companion"]'),box=close.getBoundingClientRect();return{scrolled:panel.scrollTop>0,top:panel.getBoundingClientRect().top+panel.clientTop,headerTop:header.getBoundingClientRect().top,closeVisible:document.elementsFromPoint(box.x+box.width/2,box.y+box.height/2).includes(close)}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, scrolled: (decodeBoolean)(record["scrolled"]), top: (decodeNumber)(record["top"]), headerTop: (decodeNumber)(record["headerTop"]), closeVisible: (decodeBoolean)(record["closeVisible"]) } })
     expect(position.scrolled).toBe(true)
     expect(position.headerTop).toBeCloseTo(position.top, 0)
     expect(position.closeVisible).toBe(true)

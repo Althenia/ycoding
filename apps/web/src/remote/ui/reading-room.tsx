@@ -7,6 +7,7 @@ import { useRemote } from "../context"
 import { actionableDecisions } from "../decision-dock"
 import type { AtelierViewStore } from "./atelier-view"
 import { createBoardExplore } from "./board"
+import { sessionChanges } from "./board-model"
 import { boardGates } from "./board-gates"
 import { createEvidenceContext } from "./evidence-context"
 import { EvidenceDesk } from "./evidence-desk"
@@ -15,11 +16,11 @@ import { FocusInspector } from "./focus-inspector"
 import { promptUnits } from "./prompt-units"
 import { createTimelineHistory } from "./timeline"
 import { historyKey, relativeStamp, swimlanes, type TimelineNode } from "./timeline-model"
-import { defaultWorkbench, migrateReadingPanels, panelOpen, readWorkbench, withOpen, workbenchKey, type PanelLayout, type SheetLayout, type WorkbenchLayout } from "./workbench-layout"
-import { measureWorkarea, WorkbenchPanelFrame, WorkbenchSheetHeader, type Workarea } from "./workbench-panel"
+import { defaultWorkbench, migrateReadingPanels, panelOpen, readWorkbench, withOpen, workbenchKey, type PanelLayout, type SheetLayout, type WorkbenchLayout, type WorkbenchPanel } from "./workbench-layout"
+import { createWorkarea, WorkbenchPanelFrame, WorkbenchSheetHeader } from "./workbench-panel"
 import "./reading-room.css"
 
-type Side = "sessions" | "changes"
+type Side = WorkbenchPanel
 
 export function createReadingRoom(atelier: AtelierViewStore, active: () => boolean, phone: () => boolean) {
   const remote = useRemote()
@@ -30,7 +31,7 @@ export function createReadingRoom(atelier: AtelierViewStore, active: () => boole
   const timeline = () => atelier.view() === "timeline"
   const enabled = () => active() && atelier.view() !== "board"
   const view = () => atelier.view()
-  const label = (side: Side) => side === "sessions" ? "Sessions" : timeline() ? "Inspector" : "Changes"
+  const label = (side: Side) => side === "sessions" ? "Sessions" : side === "companion" ? "Session companion" : timeline() ? "Inspector" : "Changes"
   const storage = browserStorage("localStorage")
   const key = createMemo(() => state().activeDeviceID === undefined ? undefined : workbenchKey(state().owner?.id, state().activeDeviceID!))
   createRenderEffect(on(key, (current) => {
@@ -96,7 +97,7 @@ export function createReadingRoom(atelier: AtelierViewStore, active: () => boole
     const view = state().view
     const messages = view?.messages ?? []
     return swimlanes({ units: promptUnits(messages, view?.status), messages, tasks: state().team?.tasks ?? [],
-      changes: (view?.capturedChanges ?? []).map(change => ({ placementMessageID: change.placementMessageID, files: change.files.length ? change.files : [change] })),
+      changes: sessionChanges((view?.capturedChanges ?? []).map(change => ({ placementMessageID: change.placementMessageID, files: change.files.length ? change.files : [change] })), state().selectedSessionInfo?.directory),
       gates: boardGates(decisions(), view?.id) })
   }
   const graph = createMemo(() => enabled() && (timeline() || changes()) ? readGraph() : undefined)
@@ -191,27 +192,10 @@ function ReaderEvidence(props: { readonly room: ReadingRoom }): JSX.Element {
 
 export function ReaderPanels(props: { readonly room: ReadingRoom; readonly sessions: () => JSX.Element; readonly newChat: () => JSX.Element }): JSX.Element {
   const room = props.room
-  const [workarea, setWorkarea] = createSignal<Workarea>()
+  const [workarea, area] = createWorkarea()
   const [sheetHeight, setSheetHeight] = createSignal<number>()
   const content = (side: Side) => side === "sessions" ? props.sessions() :
     <Show when={room.timeline()} fallback={<FocusInspector room={room} />}><ReaderEvidence room={room} /></Show>
-  const area = (element: HTMLDivElement) => {
-    const measure = () => { if (element.parentElement) setWorkarea(measureWorkarea(element.parentElement)) }
-    const observer = new ResizeObserver(measure)
-    onMount(() => {
-      const host = element.parentElement
-      if (!host) return
-      observer.observe(host)
-      const composer = host.querySelector(".composer__body")
-      if (composer) observer.observe(composer)
-      window.addEventListener("resize", measure)
-      measure()
-    })
-    onCleanup(() => {
-      observer.disconnect()
-      window.removeEventListener("resize", measure)
-    })
-  }
   const sheetStyle = (side: Side) => {
     const height = sheetHeight() ?? (room.sheet(side).expanded ? 1 : room.sheet(side).height)
     return { "block-size": `calc((var(--overlay-viewport-height, 100dvh) - env(safe-area-inset-top)) * ${height})` }
@@ -228,4 +212,12 @@ export function ReaderPanels(props: { readonly room: ReadingRoom; readonly sessi
       <WorkbenchPanelFrame room={room} side={side} workarea={workarea} actions={side === "sessions" ? props.newChat() : undefined}>{content(side)}</WorkbenchPanelFrame>
     </Show>
   </Show>}</For></>
+}
+
+export function CompanionPanel(props: { readonly room: ReadingRoom; readonly open: boolean; readonly class: string; readonly ref: (element: HTMLElement) => void; readonly onClose: () => void; readonly children: JSX.Element }): JSX.Element {
+  const [workarea, area] = createWorkarea()
+  return <>
+    <div ref={area} class="reader-workarea" aria-hidden="true" style={workarea() ? { "block-size": `${workarea()!.height}px` } : undefined} />
+    <WorkbenchPanelFrame room={props.room} side="companion" workarea={workarea} id="session-companion-panel" class={props.class} ref={props.ref} inert={!props.open} onClose={props.onClose}>{props.children}</WorkbenchPanelFrame>
+  </>
 }

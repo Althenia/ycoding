@@ -132,7 +132,7 @@ export function FocusContext(): JSX.Element {
       <Show when={usage()?.unavailable}><p role="alert">The latest Session usage read failed.{usage()?.total ? " Showing the last confirmed values." : " Refresh context to try again."}</p></Show>
       <Show when={usage()?.total} fallback={<p class="focus-meta">{state().connection.kind === "connected" ? "Reading Session usage" : "Connect this machine to read Session usage."}</p>}>{total => <dl>
         <Show when={reportedTokens()}>{tokens => <div><dt>Reported tokens</dt><dd title={tokens().detail}>{tokens().text}</dd></div>}</Show>
-        <Show when={sessionCostText(total(), usage()?.unavailable)}>{cost => <div><dt>Recorded cost</dt><dd>{cost()}</dd></div>}</Show>
+        <Show when={sessionCostText(total())}>{cost => <div><dt>Recorded cost</dt><dd>{cost()}</dd></div>}</Show>
         <Show when={total().costCoverage}>{coverage => <div><dt>Pricing</dt><dd>{costCoverage(coverage())}</dd></div>}</Show>
       </dl>}</Show>
     </section>

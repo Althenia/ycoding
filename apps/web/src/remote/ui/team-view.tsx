@@ -32,7 +32,8 @@ const usageKeys = ["tokens", "cost", "context", "cache"] as const
 
 function TaskUsage(props: { readonly task: () => TeamSubagent; readonly loading: () => boolean; readonly accountingUnsupported: () => boolean }): JSX.Element {
   const slots = createMemo(() => usageSlots(props.task(), { loading: props.loading(), accountingUnsupported: props.accountingUnsupported() }))
-  return <dl class="team-view__usage" aria-busy={props.loading()}>
+  const empty = () => slots().every((slot) => slot.state === "unreported")
+  return <div class="team-view__usage-well" data-empty={empty() ? "true" : undefined}><dl class="team-view__usage" aria-busy={props.loading()}>
     <For each={usageKeys}>{(key) => {
       const slot = () => slots().find((entry) => entry.key === key)!
       return <div class="team-view__usage-cell" data-slot={key} data-state={slot().state}>
@@ -41,7 +42,7 @@ function TaskUsage(props: { readonly task: () => TeamSubagent; readonly loading:
           <Show when={slot().meter !== undefined}><span class="team-view__meter" role="img" aria-label={`${Math.round((slot().meter ?? 0) * 100)}% of context used`}><span style={{ "inline-size": `${Math.round((slot().meter ?? 0) * 100)}%` }} /></span></Show></dd>
       </div>
     }}</For>
-  </dl>
+  </dl><Show when={empty()}><p class="team-view__usage-none">Usage not received yet</p></Show></div>
 }
 
 export function TeamHeading(props: { readonly data: () => TeamPanelData }): JSX.Element {
@@ -269,8 +270,7 @@ export function TeamView(props: {
                   <Show when={!controlsUnsupported() && canAnswerSubagent(task(id))}><button type="button" class="team-view__answer" data-action="answer" aria-expanded={answerID() === id} disabled={!canControl()} onClick={() => setAnswerID(answerID() === id ? undefined : id)}><Icon name="chat" size={16} /><span>Answer</span></button></Show>
                 </div>
               </div>
-              <p class="team-view__meta">{[task(id).modelLabel, id === props.currentSessionID ? "attached" : undefined,
-                formatElapsed(task(id).startedAt, isActiveSubagent(task(id).state) ? props.now() : task(id).updatedAt)].filter((item) => item !== undefined).join(" · ")}</p>
+              <Show when={[task(id).modelLabel, id === props.currentSessionID ? "attached" : undefined, task(id).startedAt === undefined ? undefined : formatElapsed(task(id).startedAt, isActiveSubagent(task(id).state) ? props.now() : task(id).updatedAt)].filter((item) => item !== undefined).join(" · ")}>{(meta) => <p class="team-view__meta">{meta()}</p>}</Show>
               <TaskUsage task={() => task(id)} loading={() => props.data().economicsLoading === true} accountingUnsupported={() => props.data().accountingUnsupported === true} />
               <Show when={!controlsUnsupported() && isDeferredQuestion(task(id))}><p class="team-view__note" role="status" data-deferred-question={task(id).question?.id}>This question is waiting in Review.</p></Show>
               <Show when={!controlsUnsupported() && answerID() === id ? task(id).question?.id : undefined} keyed><TeamAnswerForm question={task(id).question!} blocked={props.answerBlocked} onAnswer={(questionID, text) => props.onAnswer(id, questionID, text)} /></Show>

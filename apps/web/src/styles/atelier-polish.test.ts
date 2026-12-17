@@ -53,12 +53,12 @@ describe("Atelier sheets, tabs and focus", () => {
     expect(base(timeline, ".swimlanes__card:focus-visible")).toMatchObject({ outline: "none", "box-shadow": "var(--yc-focus-glow)" })
   })
 
-  test("the tab indicator slides with the effect duration and is hidden until it has measured the selected tab", async () => {
+  test("the tab indicator glides on the spatial duration and is hidden until it has measured the selected tab", async () => {
     const topBar = (await ui("top-bar.css")).rules
     expect(base(topBar, ".atelier-tabs__indicator").opacity).toBe("0")
     const ready = base(topBar, ".atelier-tabs__indicator--ready")
     expect(ready.opacity).toBe("1")
-    expect(ready.transition).toContain("transform var(--yc-motion-effect-dur)")
+    expect(ready.transition).toContain("translate var(--yc-motion-spatial-dur)")
   })
 
   test("numbers use tabular numerals on sheets and the top bar", async () => {
@@ -130,7 +130,7 @@ describe("Atelier motion runs only where something is active (R14)", () => {
     expect(base((await ui("timeline.css")).rules, ".timeline-view[data-entering] .swimlanes__row").animation).toBe(entry.animation)
     expect(entry.animation).toBe("sheet-rise var(--yc-motion-effect-dur) var(--yc-ease-entrance) backwards")
     const rise = board.find((rule) => rule.header === "from" && rule.conditions.includes("@keyframes sheet-rise"))
-    expect(rise?.declarations.transform).toContain("var(--yc-motion-travel)")
+    expect(rise?.declarations.translate).toContain("var(--yc-motion-travel)")
     expect(board.filter((rule) => rule.declarations.animation?.startsWith("sheet-rise") && !rule.header.includes("[data-entering]"))).toEqual([])
   })
 
@@ -142,7 +142,7 @@ describe("Atelier motion runs only where something is active (R14)", () => {
     expect(base(timeline, ".timeline-view[data-entering] .swimlanes__graph").animation).toBe(rise)
     expect([...board, ...timeline].filter((rule) => rule.header.includes("[data-entering]") && rule.declarations["animation-delay"])).toEqual([])
     const fade = "yc-motion-fade var(--yc-motion-effect-dur) var(--yc-ease-entrance) backwards"
-    expect(base((await ui("transcript-nav.css")).rules, ".transcript-navigation .transcript").animation).toBe(fade)
+    expect(base((await ui("transcript-nav.css")).rules, ".transcript-navigation .transcript").animation).toBe(`${fade}, view-arrive var(--yc-motion-spatial-dur) var(--yc-ease-quint-out) backwards`)
     const loading = (await ui("loading.css")).rules
     expect(base(loading, ".loading-placeholder[data-visible]").animation).toBe(fade)
     expect(base(loading, ':root[data-animations="off"] .loading-placeholder__bar').animation).toBe("none")

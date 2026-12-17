@@ -105,3 +105,13 @@ test("Atelier gap: Expanded Team uses open rows with a separate selected-child m
   expect(css).toMatch(/\.team-overview__child \+ \.team-overview__child \{[^}]*var\(--yc-line-divider\)/)
   expect(css).toMatch(/\.team-overview__child\[data-selected="true"\] \{[^}]*inset[^}]*var\(--yc-accent-graphic\)/)
 })
+
+test("a task with no reported usage shows one line instead of label and dash pairs and its meta drops an unknown time (W57)", () => {
+  const html = team()
+  expect(html).toContain("Usage not received yet")
+  expect(html.match(/class="team-view__usage-cell"/g)?.length).toBe(4 * (html.match(/class="team-view__usage-well"/g)?.length ?? 0))
+  expect(html).toContain('<div class="team-view__usage-well" data-empty="true">')
+  expect(html).toContain('<p class="team-view__meta">Fixture model</p>')
+  expect(html).not.toContain("<dd>—")
+  expect(html).not.toContain(">—<")
+})

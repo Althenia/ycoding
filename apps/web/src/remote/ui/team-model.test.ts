@@ -128,7 +128,7 @@ test("usage always yields the same four slots and leaves absent accounting unrep
   const base = task("ses_a", "running", 3_000)
   const keys = (slots: ReturnType<typeof usageSlots>) => slots.map((slot) => slot.key)
   expect(keys(usageSlots(base, {}))).toEqual(["tokens", "cost", "context", "cache"])
-  expect(usageSlots(base, {}).map((slot) => [slot.state, slot.value])).toEqual([["unreported", "—"], ["unreported", "—"], ["unreported", "—"], ["unreported", "—"]])
+  expect(usageSlots(base, {}).map((slot) => [slot.state, slot.value])).toEqual([["unreported", "Tokens not received"], ["unreported", "Cost not received"], ["unreported", "Context not received"], ["unreported", "Cache not received"]])
   expect(usageSlots(base, { loading: true }).map((slot) => slot.state)).toEqual(["loading", "loading", "loading", "loading"])
   const reported = { ...base, accounting: accountedTask(base.sessionID), contextTotal: 800, contextLimit: 2_000, cacheHitRatio: 0.75 }
   expect(usageSlots(reported, { loading: true }).map((slot) => [slot.state, slot.value])).toEqual([["value", "20"], ["value", "$0.25"], ["value", "800 / 2,000"], ["value", "75% hit"]])
@@ -143,7 +143,7 @@ test("usage always yields the same four slots and leaves absent accounting unrep
   const unpriced = { ...partial, total: { ...partial.total, cost: { pricedRequests: 0, unpricedRequests: 1 } } }
   expect(usageSlots({ ...reported, accounting: unpriced }, {})[1]).toMatchObject({ state: "value", value: "No price for this request" })
   expect(usageSlots({ ...reported, accounting: { ...unpriced, status: "so-far" } }, {})[1]?.value).toBe("No price for this request · so far")
-  expect(usageSlots({ ...reported, accounting: undefined }, {})[1]).toMatchObject({ state: "unreported", value: "—" })
+  expect(usageSlots({ ...reported, accounting: undefined }, {})[1]).toMatchObject({ state: "unreported", value: "Cost not received" })
 })
 
 test("shell owners are labelled from family evidence, including a completed child missing from the loaded task page", () => {
@@ -186,7 +186,7 @@ test("a connector without task costs states the update in Tokens and Cost, never
   const base: TeamSubagent = { sessionID: "ses_child", parentID: "ses_root", description: "Task", state: "running", revision: 1, updatedAt: 1, cacheHitRatio: 0.5 }
   const slots = usageSlots(base, { accountingUnsupported: true })
   expect(slots.map((slot) => [slot.label, slot.state, slot.value])).toEqual([
-    ["Tokens (inclusive)", "unsupported", "Update YCoding"], ["Cost (inclusive)", "unsupported", "Update YCoding"], ["Context", "unreported", "—"], ["Step cache", "value", "50% hit"],
+    ["Tokens (inclusive)", "unsupported", "Update YCoding"], ["Cost (inclusive)", "unsupported", "Update YCoding"], ["Context", "unreported", "Context not received"], ["Step cache", "value", "50% hit"],
   ])
   expect(usageSlots(base, { accountingUnsupported: true, loading: true }).map((slot) => slot.state)).toEqual(["unsupported", "unsupported", "loading", "value"])
   expect(usageSlots(base, { loading: true }).slice(0, 2).map((slot) => slot.state)).toEqual(["loading", "loading"])

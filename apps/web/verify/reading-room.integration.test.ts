@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
-import { decodeNumber, decodeRecord, launchBrowser, type Page } from "./cdp"
+import { decodeNumber, decodeRecord, decodeString, launchBrowser, type Page } from "./cdp"
 
 const port = 4828
 const chrome = process.env.YCODING_WEB_CHROME
@@ -680,6 +680,44 @@ for (const route of ["focus", "context", "office", "settings"]) for (const width
         await page.pressEscape()
         await until(page, `document.activeElement === document.querySelector('${host} [data-key="commands"]')`, "Commands focus return")
       }
+    } finally { await page.close() }
+  }, 60_000)
+}
+
+for (const reduce of [false, true]) {
+  test(`Daedalus continuity: switching views slides the incoming view in tab order without moving layout boxes${reduce ? " (reduced motion)" : ""} (W171)`, async () => {
+    const page = await browser.openPage()
+    try {
+      await page.setViewport(1440, 1000)
+      await page.setReducedMotion(reduce)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=reading-room-1440&sessionView=focus&details=folded&theme=dark`)
+      await until(page, `!!document.querySelector('.conversation-pane[data-session-view="focus"] .transcript-message')`, "focus")
+      await settle(page)
+      const pane = `(() => ['.conversation-pane', '.top-bar', '.atelier-tabs', '.composer--footer .composer__body'].map(selector => { const b = document.querySelector(selector).getBoundingClientRect(); return [b.x, b.y, b.width, b.height].map(Math.round).join() }).join(' / '))()`
+      const chrome = `(() => ['.top-bar', '.atelier-tabs'].map(selector => { const b = document.querySelector(selector).getBoundingClientRect(); return [b.x, b.y, b.width, b.height].map(Math.round).join() }).join(' / '))()`
+      const before = await page.evaluate(pane, decodeString)
+      const arrival = (selector: string, name: string) => `(() => {
+        const node = document.querySelector('${selector}')
+        const animation = node?.getAnimations().find(item => item.animationName === '${name}')
+        if (!animation) return 'none'
+        animation.pause(); animation.currentTime = 0
+        const start = getComputedStyle(node).translate
+        animation.finish()
+        return start + '|' + getComputedStyle(node).translate
+      })()`
+      await page.evaluate(`document.querySelector('#atelier-tab-timeline').click()`)
+      await until(page, `!!document.querySelector('.conversation-pane[data-session-view="timeline"] .swimlanes__row')`, "timeline rows")
+      const forward = await page.evaluate(arrival(".timeline-view .swimlanes__row", "sheet-rise"))
+      await settle(page)
+      const timeline = await page.evaluate(chrome, decodeString)
+      await page.evaluate(`document.querySelector('#atelier-tab-focus').click()`)
+      await until(page, `!!document.querySelector('.conversation-pane[data-session-view="focus"] .transcript')`, "focus again")
+      const backward = await page.evaluate(arrival(".transcript-navigation .transcript", "view-arrive"))
+      await settle(page)
+      expect(forward).toBe(reduce ? "none" : "12px 4px|none")
+      expect(backward).toBe(reduce ? "none" : "-12px|none")
+      expect(await page.evaluate(pane, decodeString)).toBe(before)
+      expect(before.split(' / ').slice(1, 3).join(' / ')).toBe(timeline)
     } finally { await page.close() }
   }, 60_000)
 }

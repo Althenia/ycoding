@@ -407,12 +407,12 @@ describe("Projects", () => {
     try {
       await openProject(page)
       await openSheet(page)
-      await until(page, `document.querySelector('.overlay--sessions-sheet .session-list__group')?.textContent.includes('Release train (cgrp_release)') && document.querySelector('.overlay--sessions-sheet [data-session-id="ses_lead"][aria-pressed="true"]')`)
+      await until(page, `document.querySelector('.overlay--sessions-sheet .session-list__group')?.textContent.includes('Release train') && document.querySelector('.overlay--sessions-sheet [data-session-id="ses_lead"][aria-pressed="true"]')`)
       await closeSheet(page)
       await page.evaluate(`document.querySelector('.project-heading__refresh').click()`)
       await until(page, `document.querySelector('.project-context')?.textContent.includes('Master of Release train')`)
       await openSheet(page)
-      expect(await page.evaluate(`!!document.querySelector('.overlay--sessions-sheet [data-session-id="ses_lead"][aria-pressed="true"]') && [...document.querySelectorAll('.overlay--sessions-sheet .session-list__group')].some(group => group.textContent.includes('Release train (cgrp_release)'))`, decodeBoolean)).toBe(true)
+      expect(await page.evaluate(`!!document.querySelector('.overlay--sessions-sheet [data-session-id="ses_lead"][aria-pressed="true"]') && [...document.querySelectorAll('.overlay--sessions-sheet .session-list__group')].some(group => group.textContent.includes('Release train'))`, decodeBoolean)).toBe(true)
     } finally { await page.close() }
   })
 

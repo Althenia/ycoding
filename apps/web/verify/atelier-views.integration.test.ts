@@ -60,7 +60,7 @@ test("Focus prompt text fills its track on phones and wide screens with or witho
         expect(Math.max(...gaps), `${width}px, Context open: ${expanded}`).toBeLessThanOrEqual(1)
         expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
         if (expanded) {
-          await page.evaluate(`document.querySelector('.companion__close, .companion__back').click()`)
+          await page.evaluate(`document.querySelector('[aria-label="Close Session companion"], .companion__back').click()`)
           await until(page, `!document.querySelector('#companion-context:not([hidden])')`, "closed Context panel")
         }
       }

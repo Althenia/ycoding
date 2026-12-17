@@ -33,7 +33,7 @@ describe("quiet workspace", () => {
     try {
       const groups = (panel: string) => `(() => { let group=''; return [...document.querySelectorAll('${panel} .session-list__row')].map(row => { if (row.classList.contains('session-list__group')) { group=row.textContent.trim(); return group } const session=row.querySelector('[data-session-id]'); return session ? group + ':' + session.dataset.sessionId : '' }).filter(Boolean) })()`
       const dir = "Bound · /workspace/ycoding"
-      const expected = [`Project not recorded · Waiting · ${dir}`, `Project not recorded · Waiting · ${dir}:ses_fixture`, `Project not recorded · Running · ${dir}`, `Project not recorded · Running · ${dir}:ses_running`, `Project not recorded · Idle · ${dir}`, `Project not recorded · Idle · ${dir}:ses_idle_pinned`, "Project not recorded · Archived · Bound", "Project not recorded · Archived · Bound:ses_archived"]
+      const expected = [`ycodingWaiting · ${dir}`, `ycodingWaiting · ${dir}:ses_fixture`, `ycodingRunning · ${dir}`, `ycodingRunning · ${dir}:ses_running`, `ycodingIdle · ${dir}`, `ycodingIdle · ${dir}:ses_idle_pinned`, "No projectArchived · Bound", "No projectArchived · Bound:ses_archived"]
       for (const [width, height] of [[1440, 900], [390, 844]] as const) {
         await page.setViewport(width, height)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&team=two&acceptedPreview=1&priorityPins=1`)
@@ -523,7 +523,7 @@ describe("quiet workspace", () => {
       }
     } finally { await page.close() }
   }, 30_000)
-  test("desktop companion floats over the transcript inset below the header and from the right edge without reflow", async () => {
+  test("desktop companion docks right in the workbench below the header without reflow (W173)", async () => {
     for (const width of [768, 1279, 1280, 1440]) {
       const page = await requireBrowser().openPage()
       try {
@@ -533,7 +533,7 @@ describe("quiet workspace", () => {
         await until(page, `document.querySelector('.composer__input') !== null`)
         await page.evaluate(`window.companionGeometry = () => ['.app__head', '.workspace__scroll', '.composer'].map(selector => document.querySelector(selector).getBoundingClientRect().toJSON()); window.beforeCompanion = window.companionGeometry(); document.querySelector('[aria-label="Open Team"]').click()`)
         await until(page, `document.querySelector('.team-control__panel:not(.team-control--entering)') !== null && document.querySelector('.team-control__panel').getAnimations().length === 0`)
-        const geometry = `(() => { const panel = document.querySelector('.team-control__panel'), box = panel.getBoundingClientRect(), [header, scroll] = window.companionGeometry(); const root = getComputedStyle(document.documentElement), inset = parseFloat(root.getPropertyValue('--yc-space-6')), gutter = parseFloat(root.getPropertyValue('--yc-gutter')); return { stable: JSON.stringify(window.companionGeometry()) === JSON.stringify(window.beforeCompanion), top: Math.abs(box.top - header.bottom - inset) <= 0.5, right: Math.abs(box.right - (scroll.right - gutter)) <= 0.5, overlap: box.left < scroll.right && box.top < scroll.bottom && panel.contains(document.elementFromPoint(box.left + 8, box.top + 8)), width: box.width, noOverflow: document.documentElement.scrollWidth <= innerWidth }; })()`
+        const geometry = `(() => { const panel = document.querySelector('.team-control__panel'), box = panel.getBoundingClientRect(), [header, scroll] = window.companionGeometry(); return { stable: JSON.stringify(window.companionGeometry()) === JSON.stringify(window.beforeCompanion), top: Math.abs(box.top - header.bottom) <= 0.5, right: panel.dataset.mode === 'docked' && panel.dataset.edge === 'right' && Math.abs(box.right - document.querySelector('.workspace__main').getBoundingClientRect().right) <= 0.5, overlap: box.left < scroll.right && box.top < scroll.bottom && panel.contains(document.elementFromPoint(box.left + 8, box.top + 8)), width: box.width, noOverflow: document.documentElement.scrollWidth <= innerWidth }; })()`
         expect(await page.evaluate(geometry)).toEqual({ stable: true, top: true, right: true, overlap: true, width: 380, noOverflow: true })
         await page.evaluate(`document.querySelector('.companion__tabs [aria-controls="companion-context"]').click()`)
         expect(await page.evaluate(geometry)).toEqual({ stable: true, top: true, right: true, overlap: true, width: Math.min(width / 2, 448), noOverflow: true })
