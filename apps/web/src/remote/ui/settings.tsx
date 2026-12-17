@@ -13,6 +13,7 @@ import { useTheme } from "../../theme/theme-store"
 import { normalizeSchemePreference, type ThemePreference } from "../../theme/theme"
 import { SCHEMES, SCHEME_IDS } from "../../theme/schemes"
 import { useRemote } from "../context"
+import { chooseVoiceProvider, voiceProvider, voiceProviders } from "../voice-preference"
 import { filterSummary, pushFilterWire, readFilter } from "../coordination"
 import { createRemoteQuery } from "../query"
 import { keepAwakeBatteryCaution, keepAwakeView } from "../keep-awake"
@@ -433,6 +434,7 @@ const sectionIcons = {
   Appearance: "sparkles",
   Office: "office",
   Notifications: "bell",
+  Voice: "microphone",
 } as const satisfies Record<string, IconName>
 
 function Section(props: {
@@ -859,6 +861,25 @@ export function OfficeSettings(props: { readonly office: OfficeSettingsStore }):
       </div>
       <Show when={reset()}>
         <p class="settings__hint" role="status">Office appearance reset.</p>
+      </Show>
+    </Section>
+  )
+}
+
+export function VoiceSettings(): JSX.Element {
+  const [saveFailed, setSaveFailed] = createSignal(false)
+  return (
+    <Section
+      id="voice-settings"
+      category="Voice"
+      title="Voice"
+      hint="The composer microphone starts voice chat with this provider and ends it on the next click. The choice is stored in this browser. Your speech provider may charge separately."
+    >
+      <div class="list">
+        <ChoiceRow id="voice-provider" label="Voice provider" detail="Applies the next time you start voice chat." options={voiceProviders} value={voiceProvider()} onChange={(provider) => setSaveFailed(!chooseVoiceProvider(provider))} />
+      </div>
+      <Show when={saveFailed()}>
+        <p class="settings__hint" role="status">This browser blocked saving; the provider applies until this tab closes.</p>
       </Show>
     </Section>
   )

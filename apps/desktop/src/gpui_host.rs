@@ -606,7 +606,7 @@ impl Desktop {
                             if committing {
                                 root.refresh(window, cx);
                             }
-                            root.sync_voice_scope(window, cx);
+                            root.sync_voice_scope();
                             root.sync_workbench();
                             root.page_find();
                             root.update_inputs();
@@ -667,6 +667,11 @@ impl Desktop {
             match preferences::Attention::load(&layout_path.with_file_name("attention.json")) {
                 Ok(value) => (value, None),
                 Err(error) => (preferences::Attention::default(), Some(error.to_owned())),
+            };
+        let (voice_provider, voice_notice) =
+            match preferences::load_voice_provider(&layout_path.with_file_name("voice.json")) {
+                Ok(provider) => (provider, None),
+                Err(error) => (crate::voice::Provider::GeminiLive, Some(error.to_owned())),
             };
         let settings_path = layout_path.with_file_name("settings.json");
         let (appearance, presentation_notice) = settings::load_presentation(&settings_path);
@@ -807,11 +812,11 @@ impl Desktop {
             companion,
             companion_window: None,
             workbench,
-            voice: voice::Voice::new(cx),
+            voice: voice::Voice::new(voice_provider, cx),
             attention_output: AttentionOutput::new(attention, wake),
             attention: Default::default(),
             attention_scope: (0, None),
-            notice: attention_notice,
+            notice: attention_notice.or(voice_notice),
             announced: String::new(),
             dialog: false,
             tools: None,
@@ -1143,7 +1148,7 @@ impl Desktop {
             self.media_player = None;
         }
         self.state = snapshot;
-        self.sync_voice_scope(window, cx);
+        self.sync_voice_scope();
         if outbox_grew {
             self.scroll.scroll_to_bottom();
         }
@@ -5170,7 +5175,7 @@ impl Desktop {
             .gap_2()
             .child(attach)
             .children(self.voice_entry(palette));
-        let composer = composer.relative().children(self.voice_panel(palette));
+        let composer = composer.relative().children(self.voice_strip(palette));
         if stacked {
             return composer.child(editor.w_full()).child(
                 tools

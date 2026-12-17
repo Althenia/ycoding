@@ -227,43 +227,26 @@ impl Journey {
                 )?;
             }
         }
-        if let Some(panel) = geometry.get("voice-panel") {
+        if let Some(strip) = geometry.get("voice-strip") {
             let entry = geometry
                 .get("voice-entry")
-                .ok_or("No anchor for voice panel")?;
-            let attach = geometry
-                .get("composer-attach")
-                .ok_or("No Attach control beside the microphone")?;
-            check(
-                (attach[1] - entry[1]).abs() < 0.5 && entry[0] >= attach[0] + attach[2],
-                || format!("Microphone is not beside Attach: {attach:?}, {entry:?}"),
-            )?;
-            check(
-                panel[1] + panel[3] <= entry[1]
-                    && panel[0] <= entry[0]
-                    && entry[0] <= panel[0] + panel[2],
-                || format!("Voice panel is not anchored above the composer: {entry:?}, {panel:?}"),
-            )?;
-            for part in [
-                "voice-gemini",
-                "voice-openai",
-                "voice-mute",
-                "voice-unmute",
-                "voice-interrupt",
-                "voice-close",
-            ] {
-                let element = geometry
-                    .get(part)
-                    .ok_or_else(|| format!("Missing {part}"))?;
+                .ok_or("No microphone for the voice strip")?;
+            check(strip[1] + strip[3] <= entry[1], || {
+                format!("Voice strip is not above the composer: {entry:?}, {strip:?}")
+            })?;
+            for part in ["voice-mute", "voice-interrupt"] {
+                let Some(element) = geometry.get(part) else {
+                    continue;
+                };
                 let [x, y, width, height] = *element;
                 check(
                     width >= 24.
                         && height >= 24.
-                        && x >= panel[0]
-                        && y >= panel[1]
-                        && x + width <= panel[0] + panel[2]
-                        && y + height <= panel[1] + panel[3],
-                    || format!("{part} outside voice panel: {element:?}, {panel:?}"),
+                        && x >= strip[0]
+                        && y >= strip[1]
+                        && x + width <= strip[0] + strip[2]
+                        && y + height <= strip[1] + strip[3],
+                    || format!("{part} outside the voice strip: {element:?}, {strip:?}"),
                 )?;
             }
         }
@@ -276,58 +259,74 @@ impl Journey {
         Ok(geometry)
     }
 
-    async fn open(&self, cx: &mut gpui::AsyncApp) -> Result<(), String> {
+    async fn toggle(&self, cx: &mut gpui::AsyncApp, calls: usize) -> Result<(), String> {
         self.click(cx, "voice-entry")?;
-        self.until(cx, "voice setup and provider focus", |desktop, window| {
-            desktop.voice.open() && desktop.voice.provider_focus.is_focused(window)
+        self.until(cx, "microphone toggle", |_, _| {
+            self.fixture.calls.borrow().len() == calls
         })
         .await
     }
 
-    async fn choose(
-        &self,
-        cx: &mut gpui::AsyncApp,
-        choice: Provider,
-        id: &str,
-    ) -> Result<(), String> {
-        self.click(cx, id)?;
-        self.until(cx, "provider selection", |desktop, _| {
-            desktop.voice.choice == Some(choice)
-        })
-        .await
+    fn choose(&self, cx: &mut gpui::AsyncApp, choice: Provider, saved: &str) -> Result<(), String> {
+        self.update(cx, |desktop, window, cx| {
+            desktop.handle(Action::Voice(voice::Action::Choose(choice)), window, cx)
+        })?;
+        let file = fs::read_to_string(self.output.join("voice.json"))
+            .map_err(|error| error.to_string())?;
+        check(
+            self.update(cx, |desktop, _, _| desktop.voice.choice == choice)?
+                && file.contains(saved),
+            || format!("Voice provider was not saved as {saved}: {file}"),
+        )
+    }
+
+    fn strip_shown(&self, cx: &mut gpui::AsyncApp) -> Result<bool, String> {
+        draw_scene(self.window.into(), cx)?;
+        Ok(probe("voice-strip").is_some())
     }
 
     async fn run(&self, cx: &mut gpui::AsyncApp) -> Result<(), String> {
         let base = self.capture(cx, "01-entry", None)?;
-        self.open(cx).await?;
-        let setup = self.capture(cx, "02-setup", Some(&base))?;
-        self.click(cx, "voice-start")?;
-        self.choose(cx, Provider::OpenAIRealtime, "voice-openai")
-            .await?;
+        for part in [
+            "voice-strip",
+            "voice-panel",
+            "voice-gemini",
+            "voice-openai",
+            "voice-start",
+            "voice-close",
+        ] {
+            check(probe(part).is_none(), || {
+                format!("{part} shown before voice starts")
+            })?;
+        }
+        self.choose(cx, Provider::OpenAIRealtime, "openaiRealtime")?;
         self.fixture.check_calls(&[])?;
-        self.click(cx, "voice-start")?;
+        let open_ai = || Call::Start(SESSION_ID.into(), "OpenAI Realtime");
+        self.toggle(cx, 1).await?;
+        self.fixture.check_calls(&[open_ai()])?;
         self.status(cx, "Connecting…").await?;
-        self.capture(cx, "03-connecting", Some(&base))?;
+        self.capture(cx, "02-connecting", Some(&base))?;
         self.fixture.emit(VoiceState::Listening)?;
         self.status(cx, "Listening").await?;
+        check(probe("voice-interrupt").is_none(), || {
+            "Interrupt playback shown while nothing plays".into()
+        })?;
         self.click(cx, "voice-mute")?;
-        let open_ai = || Call::Start(SESSION_ID.into(), "OpenAI Realtime");
         self.until(cx, "mute command", |_, _| {
             self.fixture.calls.borrow().len() == 2
         })
         .await?;
-        self.fixture.check_calls(&[open_ai(), Call::Mute(true)])?;
         self.fixture.emit(VoiceState::Muted)?;
         self.status(cx, "Microphone muted").await?;
-        self.capture(cx, "04-muted", Some(&base))?;
-        self.click(cx, "voice-unmute")?;
+        self.capture(cx, "03-muted", Some(&base))?;
+        self.click(cx, "voice-mute")?;
         self.until(cx, "unmute command", |_, _| {
             self.fixture.calls.borrow().len() == 3
         })
         .await?;
         self.fixture.emit(VoiceState::Speaking)?;
         self.status(cx, "Speaking").await?;
-        self.capture(cx, "05-speaking", Some(&base))?;
+        self.capture(cx, "04-speaking", Some(&base))?;
         self.click(cx, "voice-interrupt")?;
         self.until(cx, "playback interrupt", |_, _| {
             self.fixture.calls.borrow().len() == 4
@@ -341,16 +340,21 @@ impl Journey {
         ])?;
         self.fixture.emit(VoiceState::Listening)?;
         self.status(cx, "Listening").await?;
-        self.click(cx, "voice-end")?;
+        self.toggle(cx, 5).await?;
         self.status(cx, "Ending voice chat…").await?;
-        draw_scene(self.window.into(), cx)?;
-        check(probe("voice-start").is_none(), || {
-            "Start was available before Stop settled".into()
+        self.click(cx, "voice-entry")?;
+        check(self.fixture.calls.borrow().len() == 5, || {
+            "The microphone restarted voice before Stop settled".into()
         })?;
         self.fixture.emit(VoiceState::Ended)?;
-        self.status(cx, "Voice chat ended. The microphone is off.")
-            .await?;
-        self.click(cx, "voice-start")?;
+        self.until(cx, "voice strip removed after ending", |desktop, _| {
+            !desktop.voice.open()
+        })
+        .await?;
+        check(!self.strip_shown(cx)?, || {
+            "Voice strip stayed after ending".into()
+        })?;
+        self.toggle(cx, 6).await?;
         self.status(cx, "Connecting…").await?;
         self.fixture.emit(VoiceState::Failed(
             "Microphone access was denied. Check permission and retry.".into(),
@@ -360,12 +364,10 @@ impl Journey {
             "Microphone access was denied. Check permission and retry.",
         )
         .await?;
-        let failed = self.capture(cx, "06-failed", Some(&base))?;
-        check(
-            setup.get("voice-panel") == failed.get("voice-panel")
-                && setup.get("voice-status") == failed.get("voice-status"),
-            || "Failure moved the voice panel or its status slot".into(),
-        )?;
+        check(self.strip_shown(cx)?, || {
+            "Failure is not shown beside the composer".into()
+        })?;
+        self.capture(cx, "05-failed", Some(&base))?;
         check(self.fixture.calls.borrow().len() == 7, || {
             "Failure automatically restarted voice".into()
         })?;
@@ -373,7 +375,7 @@ impl Journey {
             self.update(cx, |desktop, _, _| desktop.draft.text() == DRAFT)?,
             || "Voice changed the text draft".into(),
         )?;
-        self.click(cx, "voice-start")?;
+        self.toggle(cx, 8).await?;
         self.status(cx, "Connecting…").await?;
         self.update(cx, |desktop, window, cx| {
             self.fixture.emit(VoiceState::Speaking)?;
@@ -392,25 +394,24 @@ impl Journey {
             !desktop.voice.open() && desktop.state.chat.selected_session.as_deref() == Some(OTHER)
         })
         .await?;
-        self.capture(cx, "07-session-switch", None)?;
-        self.open(cx).await?;
+        self.capture(cx, "06-session-switch", None)?;
+        self.choose(cx, Provider::GeminiLive, "geminiLive")?;
+        self.update(cx, |desktop, window, cx| {
+            window.focus(&desktop.voice.entry_focus, cx)
+        })?;
         self.press(cx, "enter")?;
-        self.until(cx, "keyboard provider choice", |desktop, _| {
-            desktop.voice.choice == Some(Provider::GeminiLive)
+        self.until(cx, "keyboard toggle", |_, _| {
+            self.fixture.calls.borrow().len() == 10
         })
         .await?;
-        self.click(cx, "voice-start")?;
         self.status(cx, "Connecting…").await?;
         self.press(cx, "escape")?;
         self.until(cx, "escape and entry focus return", |desktop, window| {
             !desktop.voice.open() && desktop.voice.entry_focus.is_focused(window)
         })
         .await?;
-        self.capture(cx, "08-keyboard-dismissal", None)?;
-        self.open(cx).await?;
-        self.choose(cx, Provider::GeminiLive, "voice-gemini")
-            .await?;
-        self.click(cx, "voice-start")?;
+        self.capture(cx, "07-keyboard-dismissal", None)?;
+        self.toggle(cx, 12).await?;
         self.status(cx, "Connecting…").await?;
         self.update(cx, |_, window, _| window.remove_window())?;
         let end = std::time::Instant::now() + Duration::from_secs(2);

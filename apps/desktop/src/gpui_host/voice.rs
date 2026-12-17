@@ -1,19 +1,23 @@
 use super::{Action as HostAction, *};
 use crate::voice::{Conversation, Provider, Scope, State as VoiceState};
 
-pub(super) const ENTRY_LABEL: &str = "Voice chat";
-const MUTE: (&str, &str) = ("voice-mute", "Mute microphone");
-const UNMUTE: (&str, &str) = ("voice-unmute", "Unmute microphone");
-
-fn primary_control(active: bool) -> (&'static str, &'static str) {
+fn entry_label(active: bool) -> &'static str {
     if active {
-        ("voice-end", "End voice chat")
+        "End voice chat"
     } else {
-        ("voice-start", "Start voice chat")
+        "Start voice chat"
     }
 }
 
-fn provider_label(provider: Provider) -> &'static str {
+fn mute_label(muted: bool) -> &'static str {
+    if muted {
+        "Unmute microphone"
+    } else {
+        "Mute microphone"
+    }
+}
+
+pub(super) fn provider_label(provider: Provider) -> &'static str {
     match provider {
         Provider::GeminiLive => "Gemini Live",
         Provider::OpenAIRealtime => "OpenAI Realtime",
@@ -25,10 +29,8 @@ pub(super) enum Action {
     Toggle(Scope),
     Close,
     Choose(Provider),
-    Start(u64),
     Mute(u64, bool),
     Interrupt(u64),
-    Stop(u64),
 }
 
 struct Active {
@@ -38,32 +40,26 @@ struct Active {
 
 pub(super) struct Voice {
     scope: Option<Scope>,
-    pub(super) choice: Option<Provider>,
+    pub(super) choice: Provider,
     state: Option<VoiceState>,
     generation: u64,
     active: Option<Active>,
     stopping: bool,
     mute_pending: Option<bool>,
     pub(super) entry_focus: FocusHandle,
-    panel_focus: FocusHandle,
-    pub(super) provider_focus: FocusHandle,
-    primary_focus: FocusHandle,
 }
 
 impl Voice {
-    pub(super) fn new(cx: &App) -> Self {
+    pub(super) fn new(choice: Provider, cx: &App) -> Self {
         Self {
             scope: None,
-            choice: None,
+            choice,
             state: None,
             generation: 0,
             active: None,
             stopping: false,
             mute_pending: None,
             entry_focus: cx.focus_handle().tab_stop(true),
-            panel_focus: cx.focus_handle(),
-            provider_focus: cx.focus_handle().tab_stop(true),
-            primary_focus: cx.focus_handle().tab_stop(true),
         }
     }
 
@@ -76,7 +72,6 @@ impl Voice {
         if self.scope.take().is_some() {
             self.generation = self.generation.wrapping_add(1);
         }
-        self.choice = None;
         self.state = None;
     }
 
@@ -113,9 +108,7 @@ impl Voice {
             return "Ending voice chat…";
         }
         match &self.state {
-            None => {
-                "Choose a provider, then Start voice chat. The microphone stays off until then. Your speech provider may charge separately."
-            }
+            None => "Voice chat is off.",
             Some(VoiceState::Connecting) => "Connecting…",
             Some(VoiceState::Listening) => "Listening",
             Some(VoiceState::Speaking) => "Speaking",
@@ -166,13 +159,9 @@ impl Desktop {
         Scope::current(&self.state)
     }
 
-    pub(super) fn sync_voice_scope(&mut self, window: &mut Window, cx: &mut App) {
+    pub(super) fn sync_voice_scope(&mut self) {
         if self.voice.open() && self.voice.scope != self.voice_scope() {
-            let had_focus = self.voice.panel_focus.contains_focused(window, cx);
             self.voice.close();
-            if had_focus && composer_on_page(&self.state) {
-                window.focus(&self.composer.focus_handle(cx), cx);
-            }
         }
     }
 
@@ -182,26 +171,39 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Root>,
     ) {
-        self.sync_voice_scope(window, cx);
+        self.sync_voice_scope();
         match action {
             Action::Toggle(scope) if self.voice_scope().as_ref() == Some(&scope) => {
-                if self.voice.open() {
-                    self.voice.close();
-                    window.focus(&self.voice.entry_focus, cx);
-                } else {
-                    self.voice.scope = Some(scope);
-                    window.focus(&self.voice.provider_focus, cx);
+                match self.voice.active.as_ref() {
+                    Some(_) if self.voice.stopping => {}
+                    Some(active) => {
+                        active.conversation.stop();
+                        self.voice.stopping = true;
+                        self.announce_voice(cx);
+                    }
+                    None => {
+                        self.voice.scope = Some(scope);
+                        self.start_voice(window, cx);
+                    }
                 }
             }
             Action::Close if self.voice.open() => {
                 self.voice.close();
                 window.focus(&self.voice.entry_focus, cx);
             }
-            Action::Choose(choice) if self.voice.open() && self.voice.active.is_none() => {
-                self.voice.choice = Some(choice);
-            }
-            Action::Start(generation) if generation == self.voice.generation => {
-                self.start_voice(window, cx);
+            Action::Choose(choice) => {
+                self.voice.choice = choice;
+                if preferences::save_voice_provider(
+                    &self.layout_path.with_file_name("voice.json"),
+                    choice,
+                )
+                .is_err()
+                {
+                    self.notice = Some(
+                        "The voice provider could not be saved. It applies only to this window."
+                            .into(),
+                    );
+                }
             }
             Action::Mute(generation, muted)
                 if self.voice.accepts(generation)
@@ -225,13 +227,6 @@ impl Desktop {
                     self.set_voice_state(VoiceState::Failed(error), cx);
                 }
             }
-            Action::Stop(generation) if self.voice.accepts(generation) && !self.voice.stopping => {
-                if let Some(active) = self.voice.active.as_ref() {
-                    active.conversation.stop();
-                    self.voice.stopping = true;
-                    self.announce_voice(cx);
-                }
-            }
             _ => {}
         }
     }
@@ -242,9 +237,7 @@ impl Desktop {
         }) else {
             return;
         };
-        let Some(choice) = self.voice.choice else {
-            return;
-        };
+        let choice = self.voice.choice;
         self.voice.generation = self.voice.generation.wrapping_add(1);
         let generation = self.voice.generation;
         let conversation = match self.application.start_voice(&scope, choice) {
@@ -297,6 +290,12 @@ impl Desktop {
         if terminal {
             self.voice.stop();
         }
+        if matches!(state, VoiceState::Ended) {
+            self.voice.state = Some(state);
+            self.announce_voice(cx);
+            self.voice.close();
+            return;
+        }
         if (matches!(state, VoiceState::Muted) && self.voice.mute_pending == Some(true))
             || (matches!(state, VoiceState::Listening | VoiceState::Speaking)
                 && self.voice.mute_pending == Some(false))
@@ -327,153 +326,87 @@ impl Desktop {
         palette: presentation::ShellPalette,
     ) -> Option<gpui::Stateful<Div>> {
         let scope = self.voice_scope()?;
-        let open = self.voice.open();
+        let active = self.voice.active.is_some();
+        let label = entry_label(active);
+        let ink = if self.voice.failed() {
+            palette.danger_graphic
+        } else if !active {
+            palette.secondary_ink
+        } else if self.voice.stopping || matches!(self.voice.state, Some(VoiceState::Connecting)) {
+            palette.accent_graphic
+        } else {
+            palette.success_graphic
+        };
+        let sender = self.sender.clone();
         Some(
-            self.icon_chip(
-                "voice-entry",
-                ENTRY_LABEL,
-                super::icons::Icon::Microphone,
-                palette,
-                HostAction::Voice(Action::Toggle(scope)),
+            gpui_view::action_button_with_body(
+                "voice-entry".into(),
+                super::icons::icon(super::icons::Icon::Microphone, 16., ink),
+                label.into(),
+                Some(active),
+                Rc::new(move || {
+                    let _ = sender.try_send(HostAction::Voice(Action::Toggle(scope.clone())));
+                }),
             )
-            .aria_expanded(open)
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(26.))
+            .p_0()
+            .rounded(px(6.))
+            .bg(rgb(if active {
+                palette.current
+            } else {
+                palette.sheet
+            }))
+            .hover(move |style| style.bg(rgb(palette.hover)))
+            .focus_visible(move |style| style.shadow(shell::glow(palette)))
             .track_focus(&self.voice.entry_focus)
-            .tooltip(super::icons::hint(ENTRY_LABEL, palette))
-            .when(open, |entry| entry.bg(rgb(palette.current))),
+            .tooltip(super::icons::hint(label, palette)),
         )
     }
 
-    pub(super) fn voice_panel(&self, palette: presentation::ShellPalette) -> Option<Div> {
-        if !self.voice.open() {
+    pub(super) fn voice_strip(&self, palette: presentation::ShellPalette) -> Option<Div> {
+        if !self.voice.open() || self.voice.state.is_none() {
             return None;
         }
-        let active = self.voice.active.is_some();
         let generation = self.voice.generation;
-        let action = |id: &str, label: &str, pressed: Option<bool>, enabled: bool, action| {
-            if enabled {
-                let primary = id == "voice-start";
-                self.button(id, label, pressed, HostAction::Voice(action))
-                    .hover(move |style| {
-                        if primary {
-                            style.shadow(shell::glow(palette))
-                        } else {
-                            style.bg(rgb(palette.hover))
-                        }
-                    })
-            } else {
-                gpui_view::disabled_button(id.into(), label, label.into())
-            }
-            .h(px(28.))
-            .py_0()
-            .flex()
-            .flex_none()
-            .items_center()
-        };
-        let (primary_id, primary_label) = primary_control(active);
-        let primary = if active {
-            action(
-                primary_id,
-                primary_label,
-                None,
-                !self.voice.stopping,
-                Action::Stop(generation),
-            )
-            .text_color(rgb(palette.danger_ink))
-        } else {
-            action(
-                primary_id,
-                primary_label,
-                None,
-                self.voice.choice.is_some(),
-                Action::Start(generation),
-            )
-            .when(self.voice.choice.is_some(), |button| {
-                button
-                    .bg(rgb(palette.accent_solid))
-                    .text_color(rgb(palette.on_accent))
-            })
-        }
-        .track_focus(&self.voice.primary_focus);
-        let providers = div().flex().gap_2().children(
-            [
-                ("voice-gemini", Provider::GeminiLive),
-                ("voice-openai", Provider::OpenAIRealtime),
-            ]
-            .map(|(id, choice)| {
-                let selected = self.voice.choice == Some(choice);
-                action(
-                    id,
-                    provider_label(choice),
-                    Some(selected),
-                    !active,
-                    Action::Choose(choice),
-                )
-                .when(choice == Provider::GeminiLive && !active, |button| {
-                    button.track_focus(&self.voice.provider_focus)
-                })
-                .border_1()
-                .border_color(rgb(if selected {
-                    palette.accent_graphic
-                } else {
-                    palette.subtle
-                }))
-                .when(selected, |button| {
-                    button
-                        .bg(rgb(palette.current))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.current_ink))
-                })
-            }),
-        );
         let muted = self.voice.muted();
+        let control = |id: &str, label: &str, pressed: Option<bool>, action| {
+            self.button(id, label, pressed, HostAction::Voice(action))
+                .hover(move |style| style.bg(rgb(palette.hover)))
+                .h(px(28.))
+                .py_0()
+                .flex()
+                .flex_none()
+                .items_center()
+        };
         Some(
-            column()
-                .scene_probe("voice-panel")
+            div()
+                .scene_probe("voice-strip")
                 .absolute()
                 .left_0()
                 .bottom(gpui::relative(1.))
                 .mb_2()
-                .w(px(372.))
                 .max_w_full()
-                .p_3()
+                .flex()
+                .items_center()
                 .gap_2()
+                .px_3()
+                .py_1()
                 .rounded(px(8.))
                 .bg(rgb(palette.sheet))
                 .border_1()
                 .border_color(rgb(palette.subtle))
                 .occlude()
-                .shadow(shell::lifted(palette))
-                .track_focus(&self.voice.panel_focus)
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            div()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_size(px(16.))
-                                .child(ENTRY_LABEL),
-                        )
-                        .child(
-                            action("voice-close", "Close", None, true, Action::Close)
-                                .aria_label("Close voice chat"),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_color(rgb(palette.secondary_ink))
-                        .font_family("Menlo")
-                        .text_size(px(11.))
-                        .child("PROVIDER"),
-                )
-                .child(providers)
                 .child(
                     div()
                         .scene_probe("voice-status")
-                        .h(px(54.))
+                        .min_w_0()
                         .overflow_hidden()
-                        .line_height(px(17.))
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_size(px(13.))
                         .text_color(rgb(if self.voice.failed() {
                             palette.danger_ink
                         } else {
@@ -481,37 +414,24 @@ impl Desktop {
                         }))
                         .child(self.voice.status().to_owned()),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(action(
-                            MUTE.0,
-                            MUTE.1,
-                            None,
-                            self.voice.can_mute() && !muted,
-                            Action::Mute(generation, true),
-                        ))
-                        .child(action(
-                            UNMUTE.0,
-                            UNMUTE.1,
-                            None,
-                            self.voice.can_mute() && muted,
-                            Action::Mute(generation, false),
-                        ))
-                        .child(action(
+                .when(self.voice.can_mute(), |strip| {
+                    strip.child(control(
+                        "voice-mute",
+                        mute_label(muted),
+                        Some(muted),
+                        Action::Mute(generation, !muted),
+                    ))
+                })
+                .when(
+                    matches!(self.voice.state, Some(VoiceState::Speaking)) && !self.voice.stopping,
+                    |strip| {
+                        strip.child(control(
                             "voice-interrupt",
                             "Interrupt playback",
                             None,
-                            active
-                                && !self.voice.stopping
-                                && !matches!(self.voice.state, Some(VoiceState::Connecting)),
                             Action::Interrupt(generation),
                         ))
-                        .child(div().flex_1())
-                        .child(primary)
-                        .flex_wrap(),
+                    },
                 ),
         )
     }
@@ -522,12 +442,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn voice_chat_controls_name_each_separate_action() {
-        assert_eq!(ENTRY_LABEL, "Voice chat");
-        assert_eq!(primary_control(false), ("voice-start", "Start voice chat"));
-        assert_eq!(primary_control(true), ("voice-end", "End voice chat"));
-        assert_eq!(MUTE, ("voice-mute", "Mute microphone"));
-        assert_eq!(UNMUTE, ("voice-unmute", "Unmute microphone"));
+    fn the_microphone_names_its_toggle_and_mute_names_its_next_effect() {
+        assert_eq!(entry_label(false), "Start voice chat");
+        assert_eq!(entry_label(true), "End voice chat");
+        assert_eq!(mute_label(false), "Mute microphone");
+        assert_eq!(mute_label(true), "Unmute microphone");
     }
 
     #[test]

@@ -1289,7 +1289,7 @@ YCoding reads the `ycoding` configuration namespace only. Copy required MCP defi
 
 ## Conversational voice providers
 
-Select a voice provider and start from the selected Session. The runtime opens the provider connection. The selection does not change the Session model or its fallback chain. Configure the corresponding built-in integration with an API key or supply the listed variable in the runtime environment when there is no saved credential. Do not put keys in client settings, URLs, or prompts.
+Select a voice provider and start from the selected Session. In Remote and Desktop, choose the provider under **Settings → Voice** (Gemini Live by default; Remote stores it in the browser, Desktop in `voice.json` beside its window layout); the composer microphone then only starts and ends voice. The runtime opens the provider connection. The selection does not change the Session model or its fallback chain. Configure the corresponding built-in integration with an API key or supply the listed variable in the runtime environment when there is no saved credential. Do not put keys in client settings, URLs, or prompts.
 
 | Selection | Runtime integration | API key environment variable | Speech model and voice |
 | --- | --- | --- | --- |

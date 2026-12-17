@@ -2,6 +2,7 @@ import type { JSX } from "solid-js"
 
 export type IconName =
   | "microphone"
+  | "microphone-off"
   | "terminal"
   | "package"
   | "target"
@@ -79,6 +80,7 @@ export type IconName =
 
 const paths: Record<IconName, readonly string[]> = {
   microphone: ["M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0V5z", "M5 10v1a7 7 0 0 0 14 0v-1M12 18v4m-3 0h6"],
+  "microphone-off": ["M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0V5z", "M5 10v1a7 7 0 0 0 14 0v-1M12 18v4m-3 0h6", "M4 4l16 16"],
   terminal: ["M4 7l4 5-4 5", "M12 17h8"],
   package: ["M12 3l8 4.5v9L12 21l-8-4.5v-9z", "M12 12l8-4.5", "M12 12v9", "M12 12L4 7.5"],
   target: ["M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16z", "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"],

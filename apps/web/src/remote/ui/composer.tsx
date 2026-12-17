@@ -19,7 +19,7 @@ import { attachmentCapacitySummary, attachmentIsImage, attachmentLimit, encodeAt
 import { ModelControl } from "./model-control"
 import { ComposerStatus } from "./status-bar"
 import { ComposerToolbar } from "./composer-toolbar"
-import { VoiceControl } from "./voice-control"
+import { VoiceControl, type VoiceStatus } from "./voice-control"
 import { composerDockCollapsed, composerReserve, type ComposerDockEvent } from "./composer-dock"
 import { SharedComposerSurface } from "./shared-workspace"
 import { PendingTray } from "./pending-tray"
@@ -92,6 +92,7 @@ export function MiniComposer(props: {
     }
   }
   const [delivery, setDelivery] = createSignal<"steer" | "queue">("steer")
+  const [voiceStatus, setVoiceStatus] = createSignal<VoiceStatus>()
   const attachments = () => draft()?.attachments ?? emptyAttachments
   const setAttachments = (value: readonly ComposerAttachment[] | ((current: readonly ComposerAttachment[]) => readonly ComposerAttachment[])) => updateDraft((current) => ({ ...current, attachments: typeof value === "function" ? value(current.attachments) : value }))
   const [attachmentError, setAttachmentError] = createSignal<string>()
@@ -789,12 +790,13 @@ export function MiniComposer(props: {
       </>} landing={props.allowEmpty} actions={
         <div class="composer__actions"><button type="button" class="composer__attach" aria-label="Attach files" aria-description="Attaches files chosen in this browser (up to 20 MiB per file, 40 MiB total). Host filesystem paths are not read by the browser." disabled={props.disabled || reading() > 0} onClick={() => fileInput?.click()} data-tooltip="Attach files"><Icon name="paperclip" size={16} /></button>
           <button ref={pathPickerTrigger} type="button" class="composer__browse-path" aria-label="Browse machine files or folders" disabled={props.disabled || remote.state().transport.kind !== "open" || remote.state().connection.kind !== "connected"} onClick={() => setPathPickerOpen(true)} data-tooltip="Browse files & folders"><Icon name="folder" size={16} /></button>
-          <Show when={props.voiceScope && sessionIDForTarget()}><VoiceControl sessionID={sessionIDForTarget()} owner={voiceOwner()} suspended={collapsed() || props.disabled} start={remote.store.startVoice} /></Show>
+          <Show when={props.voiceScope && sessionIDForTarget()}><VoiceControl sessionID={sessionIDForTarget()} owner={voiceOwner()} suspended={collapsed() || props.disabled} start={remote.store.startVoice} onStatus={setVoiceStatus} /></Show>
           <Show when={!props.allowEmpty}><button type="button" class="composer__delivery-toggle" aria-label={delivery() === "steer" ? "Steer mode; switch to Queue" : "Queue mode; switch to Steer"} aria-pressed={delivery() === "queue"} onClick={() => setDelivery(delivery() === "steer" ? "queue" : "steer")}>{delivery()}</button></Show>
           <button type="button" class={interruptAction() ? "mini-composer__interrupt" : "mini-composer__send"} aria-label={interruptAction() ? "Interrupt the running step" : props.allowEmpty ? "New chat" : "Send prompt"} aria-busy={interruptAction() ? props.interruptPending : undefined} aria-description={!interruptAction() && props.sendDisabled ? props.sendDescription : undefined} disabled={props.disabled || (interruptAction() ? props.interruptPending : sendUnavailable())} onClick={() => { if (interruptAction()) props.onInterrupt?.(); else void send() }}><Show when={interruptAction()} fallback={<>{props.allowEmpty && !props.text.trim() && attachments().length === 0 ? "New chat" : "Send"}<Icon name="arrow-up" size={14} /></>}><Icon name="stop" size={14} />Stop</Show></button>
         </div>
       } feedback={<>
       <p class="composer__attachment-disclosure visually-hidden">Device files only · browser cannot read host paths</p>
+      <Show when={voiceStatus()}>{status => <p class="field__hint composer__voice-status" data-state={status().error ? "error" : undefined} role="status">{status().text}</p>}</Show>
       <Show when={pendingSend()}>{item => <p class="field__hint" role="status">{item().requestedModel && item().phase === "preparing" ? `Preparing ${footerModelName(item().requestedModel, undefined)}${item().requestedModel?.variant ? ` · ${item().requestedModel?.variant}` : ""} · ` : ""}Sending {item().label}…</p>}</Show>
       <Show when={!pendingSend() && modelPending()}><p class="field__hint" role="status">Next send: {modelText()}</p></Show>
       <Show when={unresolved() === props.text}><p class="field__hint" role="status">{targetCatalog()?.status === "ready" || targetCatalog()?.commandStatus === "ready" && targetCatalog()?.commands.some(item => props.text.trim().split(/\s/, 1)[0] === `/${item.name}`) ? "Catalog updated. Send again to continue." : catalog()?.status === "loading" && catalog()?.commandStatus !== "error" ? "Checking slash commands… Draft not sent." : "Command not verified. Draft not sent."}</p></Show>

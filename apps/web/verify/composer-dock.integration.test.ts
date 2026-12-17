@@ -236,7 +236,7 @@ function keyboardGeometry() {
     const toggle=composer.querySelector('.composer__dock-toggle').getBoundingClientRect();
     const visible=node=>{const rect=node.getBoundingClientRect(); return rect.width>0&&rect.height>0&&node.checkVisibility({opacityProperty:true,visibilityProperty:true})};
     const controls=[...composer.querySelectorAll('button,input[type=range],textarea'),...document.querySelectorAll('.conversation-jump-slot .transcript-navigation__controls--visible button')].filter(visible);
-    const voice=composer.querySelector('.composer__voice[aria-label="Voice chat"]');
+    const voice=composer.querySelector('.composer__voice[aria-label="Start voice chat"]');
     const label=node=>node.getAttribute('aria-label')||node.textContent.trim()||node.className;
     const intersects=(a,b)=>Math.min(a.right,b.right)-Math.max(a.left,b.left)>0.5&&Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top)>0.5;
     const overlaps=[];

@@ -77,6 +77,7 @@ import {
   ExternalNotificationSettings,
   MachineSettings,
   NotificationSettings,
+  VoiceSettings,
   PermissionSettings,
   OfficeSettings,
   moveRadio,
@@ -2103,6 +2104,7 @@ function SettingsPage(props: { readonly office: OfficeSettingsStore; readonly ph
           <MachineSettings phoneLayout={props.phoneLayout} />
           <AppearanceSettings />
           <NotificationSettings />
+          <VoiceSettings />
           <PermissionSettings />
           <AppSettings />
           <LatencySettings />

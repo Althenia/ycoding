@@ -71,7 +71,7 @@ fn voice_entry_is_available_without_opening_or_starting_voice() {
     let scene = capture("atelier-focus", (1000, 600));
     assert!(scene.has("composer-dock"), "ordinary composer is available");
     assert!(
-        !scene.has("voice-panel"),
+        !scene.has("voice-strip"),
         "voice is not open on Session entry"
     );
     let entry = scene.rect("voice-entry");
@@ -893,6 +893,10 @@ fn only_the_active_view_page_and_open_overlays_are_built() {
     assert!(!settings.has("latency-samples"));
     assert!(settings.has("toggle-monitoring"));
     assert!(!settings.has("monitoring-log"));
+    assert!(
+        settings.has("voice-provider-gemini") && settings.has("voice-provider-openai"),
+        "Settings offers the voice provider choice"
+    );
     for absent in [
         "landing",
         "atelier-desk",
@@ -2391,7 +2395,7 @@ fn meeting_window_separates_private_focus_from_live_speech_and_preserves_geometr
     }
     for scene in [live, capture("meeting-live-daylight", (1360, 860))] {
         assert_status_footer(&scene);
-        assert!(!scene.has("voice-entry") && !scene.has("voice-panel"));
+        assert!(!scene.has("voice-entry") && !scene.has("voice-strip"));
         let private = scene.rect("meeting-private");
         let room = scene.rect("meeting-room");
         assert!(right(private) <= left(room) + 1.);

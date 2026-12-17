@@ -26,12 +26,14 @@ async function waitFor(page: Page, expression: string) {
   throw new Error(`Did not reach ${expression}`)
 }
 
-const command = (page: Page, name: string) => page.evaluate(`Array.from(document.querySelectorAll('.voice-panel button')).find(button => button.textContent === ${JSON.stringify(name)}).click()`)
-const select = (page: Page, provider: string) => page.evaluate(`document.querySelector('.voice-panel [data-provider="${provider}"]').click()`)
+const mic = `document.querySelector('.composer__voice')`
+const status = `(document.querySelector('.composer__voice-status')?.textContent ?? '')`
+const press = (page: Page, label: string) => page.evaluate(`Array.from(document.querySelectorAll('.composer__actions button')).find(button => button.getAttribute('aria-label') === ${JSON.stringify(label)}).click()`)
 const activateFocusedButton = (page: Page) => page.pressKey("Enter", "Enter", 13, "\r")
+const providerLabels = { geminiLive: "Gemini Live", openaiRealtime: "OpenAI Realtime" } as const
 
-for (const scene of [{ width: 1440, theme: "dark", provider: "geminiLive" }, { width: 390, theme: "light", provider: "openaiRealtime" }]) {
-  test(`voice uses synthetic audio, recovers from permission denial, and preserves the draft at ${scene.width}px`, async () => {
+for (const scene of [{ width: 1440, theme: "dark", provider: "geminiLive" }, { width: 390, theme: "light", provider: "openaiRealtime" }] as const) {
+  test(`the microphone toggles voice with the provider saved in Settings and recovers from permission denial at ${scene.width}px`, async () => {
     const page = await browser.openPage()
     try {
       if (scene.width < 768) await page.setMobileViewport(scene.width, 844)
@@ -53,65 +55,64 @@ for (const scene of [{ width: 1440, theme: "dark", provider: "geminiLive" }, { w
           return destination.stream;
         }});
       })()`)
-      await page.navigate(new URL(`/verify/remote.html?scenario=reading-room-${scene.width}&theme=${scene.theme}&voiceFixture`, origin).href)
-      await waitFor(page, `!!document.querySelector('.composer__voice') && !!document.querySelector('.composer__input:not(:disabled)')`)
+      const fixture = new URL(`/verify/remote.html?scenario=reading-room-${scene.width}&theme=${scene.theme}&voiceFixture`, origin).href
+      await page.navigate(fixture)
+      await waitFor(page, `!!${mic} && !!document.querySelector('.composer__input:not(:disabled)')`)
+      await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__switcher').click()`)
+      await waitFor(page, `!!document.querySelector('.overlay--sessions-sheet[open] .destinations a[data-destination="settings"]')`)
+      await page.evaluate(`document.querySelector('.overlay--sessions-sheet[open] .destinations a[data-destination="settings"]').click()`)
+      const radio = `[...document.querySelectorAll('[aria-labelledby="voice-provider-label"] [role="radio"]')].find((button) => button.textContent.trim() === ${JSON.stringify(providerLabels[scene.provider])})`
+      await waitFor(page, `!!${radio}`)
+      await page.evaluate(`${radio}.click()`)
+      await waitFor(page, `${radio}.getAttribute('aria-checked') === 'true' && localStorage.getItem('ycoding.voice.provider') === ${JSON.stringify(scene.provider)}`)
+
+      await page.navigate(fixture)
+      await waitFor(page, `!!${mic} && !!document.querySelector('.composer__input:not(:disabled)')`)
       if (scene.width < 768) await page.evaluate(`document.documentElement.style.fontSize = '112.5%'`)
-      expect(await page.evaluate(`syntheticMic.requests`)).toBe(0)
+      expect(await page.evaluate(`[${mic}.getAttribute('aria-label'), ${mic}.getAttribute('aria-pressed'), ${mic}.hasAttribute('popovertarget'), document.querySelector('[popover]') === null, syntheticMic.requests]`)).toEqual(["Start voice chat", "false", false, true, 0])
       await page.evaluate(`(() => { const input = document.querySelector('.composer__input'); input.value = 'Unsent draft'; input.dispatchEvent(new InputEvent('input', { bubbles: true })) })()`)
-      await page.evaluate(`document.querySelector('.composer__voice').focus()`)
-      const draft = () => page.evaluate(`(() => { const input = document.querySelector('.composer__input'); const b = input.getBoundingClientRect(); return [input.value, b.x, b.y, b.width, b.height] })()`)
+      const draft = () => page.evaluate(`(() => { const input = document.querySelector('.composer__input'); const b = input.getBoundingClientRect(); return [input.value, b.x, b.width] })()`)
       const before = await draft()
+
+      await page.evaluate(`${mic}.focus()`)
       await activateFocusedButton(page)
-      await waitFor(page, `document.querySelector('.voice-panel').matches(':popover-open')`)
-      expect(await page.evaluate(`syntheticMic.requests`)).toBe(0)
-      expect(await page.evaluate(`document.querySelector('.voice-panel [data-provider][aria-pressed="true"]') === null`)).toBe(true)
-      expect(await draft()).toEqual(before)
-      await select(page, scene.provider)
-      expect(await page.evaluate(`syntheticMic.requests`)).toBe(0)
-      await command(page, "Start voice chat")
-      await waitFor(page, `document.querySelector('.voice-panel__status').textContent.includes('permission was denied')`)
-      expect(await page.evaluate(`syntheticMic.requests`)).toBe(1)
-      expect(await page.evaluate(`voiceFixture.report().starts.length`)).toBe(0)
+      await waitFor(page, `${mic}.dataset.voice === 'error' && ${status}.includes('permission was denied')`)
+      expect(await page.evaluate(`[syntheticMic.requests, voiceFixture.report().starts.length, ${mic}.getAttribute('aria-label')]`)).toEqual([1, 0, "Start voice chat"])
+
       await page.evaluate(`syntheticMic.deny = false`)
-      await page.evaluate(`Array.from(document.querySelectorAll('.voice-panel button')).find(button => button.textContent === 'Start voice chat').focus()`)
+      await page.evaluate(`${mic}.focus()`)
       await activateFocusedButton(page)
-      await waitFor(page, `voiceFixture.report().nonzero && document.querySelector('.voice-panel__status').textContent === 'Listening'`)
-      expect(await page.evaluate(`syntheticMic.requests`)).toBe(2)
+      await waitFor(page, `voiceFixture.report().nonzero && ${status} === 'Listening'`)
+      expect(await page.evaluate(`[${mic}.getAttribute('aria-label'), ${mic}.getAttribute('aria-pressed'), syntheticMic.requests]`)).toEqual(["End voice chat", "true", 2])
       expect(await page.evaluate(`voiceFixture.report().starts.map(start => [start.sessionID, start.provider])`)).toEqual([["ses_fixture", scene.provider]])
-      await command(page, "Mute microphone")
-      expect(await page.evaluate(`document.querySelector('.voice-panel__status').textContent`)).toBe("Microphone muted")
+      expect(await page.evaluate(`document.querySelector('.composer__actions [aria-label="Interrupt playback"]') === null`)).toBe(true)
+
+      await press(page, "Mute microphone")
+      await waitFor(page, `${status} === 'Microphone muted' && !!document.querySelector('.composer__actions [aria-label="Unmute microphone"][aria-pressed="true"]')`)
       await page.evaluate(`voiceFixture.play()`)
-      await waitFor(page, `document.querySelector('.voice-panel__status').textContent.includes('Playing reply')`)
-      await command(page, "Interrupt playback")
+      await waitFor(page, `${status}.includes('Playing reply') && !!document.querySelector('.composer__actions [aria-label="Interrupt playback"]')`)
+      await press(page, "Interrupt playback")
       const report = await page.evaluate(`voiceFixture.report()`, decodeRecord)
       expect(report.actions).toMatchObject([["mute", true], ["interrupt", "fixture_reply", expect.any(Number)]])
-      await command(page, "Unmute microphone")
-      expect(await page.evaluate(`document.querySelector('.voice-panel__status').textContent`)).not.toBe("Microphone muted")
-      await command(page, "End voice chat")
-      await waitFor(page, `document.querySelector('.composer__voice').dataset.voice === 'idle'`)
-      expect(await page.evaluate(`syntheticMic.track.readyState`)).toBe("ended")
-      expect(await page.evaluate(`voiceFixture.report().actions.filter(([action]) => action === 'stop').length`)).toBe(1)
-      await command(page, "Start voice chat")
-      await waitFor(page, `voiceFixture.report().starts.length === 2 && document.querySelector('.voice-panel__status').textContent === 'Listening'`)
-      expect(await page.evaluate(`(() => { const b=document.querySelector('.voice-panel').getBoundingClientRect(); return b.left>=0 && b.top>=0 && b.right<=innerWidth && b.bottom<=innerHeight && document.documentElement.scrollWidth<=innerWidth })()`)).toBe(true)
+      await press(page, "Unmute microphone")
+      await waitFor(page, `${status} !== 'Microphone muted' && !!document.querySelector('.composer__actions [aria-label="Mute microphone"][aria-pressed="false"]')`)
+
+      await page.evaluate(`${mic}.click()`)
+      await waitFor(page, `${mic}.dataset.voice === 'idle'`)
+      expect(await page.evaluate(`[syntheticMic.track.readyState, voiceFixture.report().actions.filter(([action]) => action === 'stop').length, ${mic}.getAttribute('aria-label'), document.querySelector('.composer__voice-mute') === null, ${status}]`)).toEqual(["ended", 1, "Start voice chat", true, ""])
+      expect(await draft()).toEqual(before)
+
+      await page.evaluate(`${mic}.click()`)
+      await waitFor(page, `voiceFixture.report().starts.length === 2 && ${status} === 'Listening'`)
+      expect(await page.evaluate(`voiceFixture.report().starts.at(-1).provider`)).toBe(scene.provider)
+      expect(await page.evaluate(`(() => { const start = (node) => node.getBoundingClientRect().left + parseFloat(getComputedStyle(node).paddingInlineStart); return Math.round(start(document.querySelector('.composer__voice-status')) - start(document.querySelector('.composer__input'))) })()`)).toBe(0)
+      expect(await page.evaluate(`(() => { const actions = document.querySelector('.composer__actions').getBoundingClientRect(); const input = document.querySelector('.composer__input').getBoundingClientRect(); return actions.right <= innerWidth && input.width > 0 && document.documentElement.scrollWidth <= innerWidth })()`)).toBe(true)
       const captureDir = process.env.YCODING_VOICE_CAPTURE_DIR
       if (captureDir) await Bun.write(`${captureDir}/voice-${scene.width}-${scene.theme}.png`, Buffer.from(await page.screenshot(), "base64"))
-      const audit = process.env.YCODING_DAEDELUS_RENDER_AUDIT
-      if (audit) {
-        const evidence = await page.evaluate(await Bun.file(audit).text())
-        if (captureDir) await Bun.write(`${captureDir}/voice-${scene.width}-${scene.theme}-audit.json`, JSON.stringify(evidence, null, 2))
-      }
-      await page.pressEscape()
-      await waitFor(page, `!document.querySelector('.voice-panel').matches(':popover-open')`)
-      expect(await page.evaluate(`document.activeElement === document.querySelector('.composer__voice')`)).toBe(true)
-      expect(await draft()).toEqual(before)
       expect(await page.evaluate(`document.querySelector('.composer__input').value`)).toBe("Unsent draft")
-      await page.evaluate(`(() => { const input=document.querySelector('.composer__input'); input.focus(); input.value='Draft stays editable'; input.dispatchEvent(new InputEvent('input', {bubbles:true})); })()`)
-      expect(await page.evaluate(`document.activeElement.value`)).toBe("Draft stays editable")
       await page.evaluate(`syntheticMic.track.dispatchEvent(new Event('ended'))`)
-      await waitFor(page, `document.querySelector('.composer__voice').dataset.voice === 'error'`)
-      expect(await page.evaluate(`syntheticMic.track.readyState`)).toBe("ended")
-      expect(await page.evaluate(`voiceFixture.report().actions.filter(([action]) => action === 'stop').length`)).toBe(2)
+      await waitFor(page, `${mic}.dataset.voice === 'error'`)
+      expect(await page.evaluate(`[syntheticMic.track.readyState, voiceFixture.report().actions.filter(([action]) => action === 'stop').length]`)).toEqual(["ended", 2])
       await page.evaluate(`syntheticMic.context.close()`)
     } finally { await page.close() }
   }, 30_000)

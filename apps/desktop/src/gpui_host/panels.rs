@@ -488,6 +488,49 @@ impl Desktop {
             settings_section("settings-attention", "Attention", palette, attention_panel),
         ));
 
+        let mut providers = div()
+            .id("voice-provider")
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .role(Role::Group)
+            .aria_label("Voice provider");
+        for (id, provider) in [
+            ("voice-provider-gemini", crate::voice::Provider::GeminiLive),
+            (
+                "voice-provider-openai",
+                crate::voice::Provider::OpenAIRealtime,
+            ),
+        ] {
+            let selected = self.voice.choice == provider;
+            providers = providers.child(choice(
+                self.button(
+                    id,
+                    voice::provider_label(provider),
+                    Some(selected),
+                    Action::Voice(voice::Action::Choose(provider)),
+                ),
+                selected,
+                palette,
+            ));
+        }
+        page = page.child(link(
+            "settings-voice",
+            "Voice",
+            settings_section(
+                "settings-voice",
+                "Voice",
+                palette,
+                column()
+                    .gap(px(4.))
+                    .child(providers)
+                    .child(hint(
+                        "The composer microphone starts voice chat with this provider and ends it on the next click. Your speech provider may charge separately.",
+                        palette,
+                    )),
+            ),
+        ));
+
         let mut shortcuts = column().gap(px(12.));
         let mut list = column().gap(px(2.));
         for row in self.shortcuts.rows(true) {
