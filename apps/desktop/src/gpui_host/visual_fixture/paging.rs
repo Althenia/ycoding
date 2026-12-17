@@ -17,6 +17,7 @@ fn message(id: String) -> ui::Message {
         from_user: true,
         delivery: ui::DeliveryStatus::Sent,
         parts: vec![ui::MessagePart::Text(text)],
+        rating: None,
     }
 }
 

@@ -60,6 +60,7 @@ export function CodeBlock(props: {
           type="button"
           class="button button--ghost button--small code-block__copy"
           aria-label={copied() ? "Copied" : `Copy ${name()} block`}
+          data-feedback={copied() ? "success" : undefined}
           onClick={() => {
             void navigator.clipboard?.writeText(props.code)
             setCopied(true)

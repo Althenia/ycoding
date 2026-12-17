@@ -5276,7 +5276,7 @@ impl Desktop {
                     )
                 })
                 .when(!selected, |row| {
-                    row.hover(move |style| style.bg(rgb(palette.hover)))
+                    row.hover(move |style| crate::gpui_host::shell::raise(style, palette))
                 })
                 .when_some(suggestion.description.as_deref(), |row, description| {
                     row.child(
@@ -5403,7 +5403,7 @@ impl Desktop {
         .p_0()
         .rounded(px(6.))
         .bg(rgb(palette.sheet))
-        .hover(move |style| style.bg(rgb(palette.hover)))
+        .hover(move |style| crate::gpui_host::shell::raise(style, palette))
         .focus_visible(move |style| style.shadow(shell::glow(palette)))
     }
 }

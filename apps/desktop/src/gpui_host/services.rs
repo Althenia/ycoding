@@ -878,7 +878,7 @@ impl Desktop {
                 } else {
                     palette.secondary_ink
                 }))
-                .hover(move |style| style.bg(rgb(palette.hover)))
+                .hover(move |style| crate::gpui_host::shell::raise(style, palette))
         };
         let servers = rows(system.sections.get("MCP servers"));
         let mut list = shell::paper(column(), palette)
@@ -1226,7 +1226,7 @@ fn registry_row(
                 .border_color(rgb(palette.accent_graphic))
         })
         .when(!selected, |row| {
-            row.hover(move |style| style.bg(rgb(palette.hover)))
+            row.hover(move |style| crate::gpui_host::shell::raise(style, palette))
         })
 }
 

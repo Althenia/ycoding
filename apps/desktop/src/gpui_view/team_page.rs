@@ -799,5 +799,5 @@ fn button(
     .text_size(px(13.))
     .font_weight(FontWeight::SEMIBOLD)
     .text_color(rgb(palette.current_ink))
-    .hover(move |style| style.bg(rgb(palette.hover)))
+    .hover(move |style| crate::gpui_host::shell::raise(style, palette))
 }

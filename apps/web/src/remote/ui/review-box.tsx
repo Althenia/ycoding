@@ -52,9 +52,9 @@ export function ReviewBox(props: { readonly review: () => SessionView["review"];
     <section class="requests review-box" aria-labelledby="review-box-title">
       <h2 id="review-box-title" class="review-box__title">Review<Show when={items().length > 0}> · {items().length} waiting</Show></h2>
       <Show when={failed()}><p class="request__note" role="alert">Review items could not be loaded. <button type="button" class="button button--secondary button--small" onClick={() => void remote.store.reloadReview()}>Retry</button></p></Show>
-      <Show when={props.review() === undefined}><p role="status">Loading review items…</p></Show>
+      <Show when={props.review() === undefined}><p role="status">Gathering what needs you…</p></Show>
       <Show when={props.review()?.status === "unsupported"}><p role="status">Review is unavailable on this machine.</p></Show>
-      <Show when={!failed() && props.review()?.status === "ready" && items().length === 0}><p>No items waiting for review.</p></Show>
+      <Show when={!failed() && props.review()?.status === "ready" && items().length === 0}><p>Nothing waiting on you.</p></Show>
       <div class="review-box__layout" classList={{ "review-box__layout--detail": detail() }}>
         <ul class="review-box__list"><For each={items().map((item) => item.itemID)}>{(id) => {
           const item = () => items().find((entry) => entry.itemID === id)!

@@ -132,7 +132,7 @@ export function WorkspacesPage(props: {
         when={connected() || (remote.state().activeDeviceID !== undefined && workspaces().length > 0)}
         fallback={<p role="status">Connect to a machine to see its workspaces.</p>}
       >
-        <Show when={!query().isFetching || workspaces().length > 0} fallback={<p role="status">Loading workspaces…</p>}>
+        <Show when={!query().isFetching || workspaces().length > 0} fallback={<p role="status">Finding your workspaces…</p>}>
           <Show
             when={!query().isError}
             fallback={
@@ -175,7 +175,7 @@ export function WorkspacesPage(props: {
                   </div>
                   <Show
                     when={filtered().length > 0}
-                    fallback={<p class="path-picker__status" role="status">No workspaces match that filter.</p>}
+                    fallback={<p class="path-picker__status" role="status">No workspace matches that filter.</p>}
                   >
                     <ul class="workspace-nav__list">
                       <For each={filtered()}>

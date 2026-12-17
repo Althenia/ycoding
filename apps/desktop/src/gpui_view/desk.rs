@@ -177,9 +177,14 @@ pub(super) fn pill_with_context(
                     .px(px(tokens::GROUP))
                     .bg(rgb(palette.accent_solid))
                     .border_color(rgb(palette.accent_solid))
-                    .hover(move |style| style.bg(rgb(palette.accent_solid_hover)))
+                    .shadow(shell::accent_glow(palette, 0.22))
+                    .hover(move |style| {
+                        style
+                            .bg(rgb(palette.accent_solid_hover))
+                            .shadow(shell::accent_glow(palette, 0.4))
+                    })
             } else {
-                button.hover(move |style| style.bg(rgb(palette.hover)))
+                button.hover(move |style| crate::gpui_host::shell::raise(style, palette))
             }
         })
 }

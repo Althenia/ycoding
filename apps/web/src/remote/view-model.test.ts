@@ -753,24 +753,24 @@ describe("deviceAvailabilityView", () => {
 describe("sessionAvailabilityView", () => {
   test("keeps failed empty inventory retryable and filtered no-match distinct from an empty backend", () => {
     const connection = { kind: "connected", deviceName: "Studio Mac" } as const
-    expect(sessionAvailabilityView(connection, 0, "ready", { inventoryFailed: true })).toMatchObject({ title: "Session list unavailable", loading: false, retryable: true })
+    expect(sessionAvailabilityView(connection, 0, "ready", { inventoryFailed: true })).toMatchObject({ title: "Couldn't reach your Sessions", loading: false, retryable: true })
     expect(sessionAvailabilityView(connection, 0, "ready", { filtered: true })).toBeUndefined()
-    expect(sessionAvailabilityView(connection, 0, "loading", { filtered: true })?.title).toBe("Loading sessions")
+    expect(sessionAvailabilityView(connection, 0, "loading", { filtered: true })?.title).toBe("Gathering your Sessions")
     expect(sessionAvailabilityView(connection, 1, "ready", { inventoryFailed: true, filtered: true })).toBeUndefined()
   })
   test("keeps a connected empty-looking inventory pending until its first page settles", () => {
-    expect(sessionAvailabilityView({ kind: "connected", deviceName: "Studio Mac" }, 0, "loading")?.title).toBe("Loading sessions")
-    expect(sessionAvailabilityView({ kind: "error", message: "Session list failed" }, 0, "error")?.title).toBe("Session list unavailable")
+    expect(sessionAvailabilityView({ kind: "connected", deviceName: "Studio Mac" }, 0, "loading")?.title).toBe("Gathering your Sessions")
+    expect(sessionAvailabilityView({ kind: "error", message: "Session list failed" }, 0, "error")?.title).toBe("Couldn't reach your Sessions")
   })
   test("keeps connection progress distinct from an empty connected backend", () => {
     expect(sessionAvailabilityView({ kind: "connecting" }, 0)).toEqual({
-      title: "Loading sessions",
-      body: "Connecting to the selected machine and loading its sessions.",
+      title: "Gathering your Sessions",
+      body: "Reaching your machine and reading its Sessions.",
       loading: true,
     })
     expect(sessionAvailabilityView({ kind: "connected", deviceName: "Studio Mac" }, 0)).toEqual({
-      title: "No sessions",
-      body: "Start YCoding in your project folder on this machine.",
+      title: "No Sessions yet",
+      body: "Start YCoding in a project folder on this machine and it shows up here.",
       note: "Every existing and future session on this machine appears here while it is connected.",
       loading: false,
     })

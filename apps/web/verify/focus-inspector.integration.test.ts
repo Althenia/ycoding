@@ -411,7 +411,7 @@ for (const width of [320, 440]) {
     inspectorCase(width, `detail reads: ${scenario}`, scenario, true, async (page, capture) => {
       const text = {
         loading: ["Reading activity", "Reading reviews", "Reading running work"],
-        empty: ["No finished subagents", "No pending reviews", "No running shells"],
+        empty: ["No finished subagents", "Nothing waiting on you", "No running shells"],
         error: ["Failed to read subagents", "Review items could not be loaded", "Failed to read subagents"],
       }[scenario]
       for (const [index, name] of (["Activity", "Review", "Running"] as const).entries()) {

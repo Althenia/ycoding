@@ -603,7 +603,7 @@ impl Desktop {
                             .scene_probe("reading-panel-indicator"),
                     )
                 })
-                .hover(move |style| style.bg(rgb(palette.hover)))
+                .hover(move |style| crate::gpui_host::shell::raise(style, palette))
                 .focus_visible(move |style| {
                     style.bg(rgb(palette.chrome)).shadow(shell::glow(palette))
                 }),
@@ -776,7 +776,7 @@ impl Desktop {
                                 .bg(rgb(palette.selected))
                                 .border_color(rgb(palette.accent_graphic))
                         })
-                        .hover(move |style| style.bg(rgb(palette.hover))),
+                        .hover(move |style| crate::gpui_host::shell::raise(style, palette)),
                     );
                 }
             }

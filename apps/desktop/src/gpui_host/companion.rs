@@ -1207,7 +1207,7 @@ impl Desktop {
                             .aria_expanded(expanded)
                             .min_h(px(28.))
                             .px_0()
-                            .hover(move |style| style.bg(rgb(palette.hover)));
+                            .hover(move |style| crate::gpui_host::shell::raise(style, palette));
                             let mut row = column()
                                 .gap_1()
                                 .border_t_1()
@@ -1313,7 +1313,7 @@ impl Desktop {
                         .min_h(px(32.))
                         .border_t_1()
                         .border_color(rgb(palette.divider))
-                        .hover(move |style| style.bg(rgb(palette.hover))),
+                        .hover(move |style| crate::gpui_host::shell::raise(style, palette)),
                     );
                 }
                 if activity.unattributed_shell_count > 0 {
@@ -1608,7 +1608,7 @@ impl Desktop {
                 .border_1()
                 .border_color(rgb(palette.field_edge))
         })
-        .hover(move |style| style.bg(rgb(palette.hover)))
+        .hover(move |style| crate::gpui_host::shell::raise(style, palette))
     }
 
     fn companion_changes(
@@ -1772,7 +1772,7 @@ impl Desktop {
         let empty = if selected_turn {
             "No captured changes for this turn."
         } else {
-            "No captured file changes."
+            "No file changes yet."
         };
         let mut choices = column().child(title("Changed files")).child(filters);
         let mut patch_groups = Vec::new();
@@ -1921,7 +1921,7 @@ impl Desktop {
                 return body.child(if selected_turn {
                     "No captured changes for this turn."
                 } else {
-                    "No captured file changes."
+                    "No file changes yet."
                 });
             }
             for file in files {
@@ -1952,7 +1952,7 @@ impl Desktop {
             body = body.child(status("Partial capture", false));
         }
         if origins.groups.is_empty() {
-            return body.child("No captured file changes.");
+            return body.child("No file changes yet.");
         }
         for group in &origins.groups {
             if group.files.is_empty() {
@@ -2035,7 +2035,7 @@ impl Desktop {
         .px_0()
         .py_2()
         .rounded_none()
-        .hover(move |style| style.bg(rgb(palette.hover)));
+        .hover(move |style| crate::gpui_host::shell::raise(style, palette));
         column()
             .gap_0()
             .border_t_1()

@@ -168,6 +168,7 @@ function MarkdownTable(props: { readonly table: () => Tokens.Table | undefined }
           data-action="copy-table"
           aria-live="polite"
           aria-busy={copying()}
+          data-feedback={label() === "Copied" ? "success" : label() === "Copy failed" ? "failure" : undefined}
           aria-label={label()}
           onClick={(event) => { event.stopPropagation(); void copyTable() }}
         >
@@ -290,7 +291,7 @@ function FencedCode(props: { readonly text: string; readonly language?: string }
       <span class="transcript-md__code-lang"><Icon name="code" size={16} /><span>{codeLanguageLabel(props.language)}</span></span>
       <span class="transcript-md__code-actions">
         <button type="button" class="transcript-md__code-button" data-action="wrap" aria-label="Wrap lines" data-tooltip="Wrap lines" aria-pressed={wrapped()} onClick={(event) => { event.stopPropagation(); setWrapped(!wrapped()) }}><Icon name="wrap" size={16} /></button>
-        <button type="button" class="transcript-md__code-button" data-action="copy" aria-live="polite" aria-busy={copying()} aria-label={label()} data-tooltip={label()} onClick={(event) => { event.stopPropagation(); void copy() }}><Icon name={label() === "Copied" ? "check" : label() === "Copy failed" ? "alert" : "copy"} size={16} /></button>
+        <button type="button" class="transcript-md__code-button" data-action="copy" aria-live="polite" aria-busy={copying()} aria-label={label()} data-tooltip={label()} data-feedback={label() === "Copied" ? "success" : label() === "Copy failed" ? "failure" : undefined} onClick={(event) => { event.stopPropagation(); void copy() }}><Icon name={label() === "Copied" ? "check" : label() === "Copy failed" ? "alert" : "copy"} size={16} /></button>
       </span>
     </div>
     <pre tabindex="0" data-wrap={wrapped() ? "true" : undefined}><code><For each={tokens()}>{(token) => token.kind ? <span class={`code-token code-token--${token.kind}`}>{token.text}</span> : <>{token.text}</>}</For></code></pre>

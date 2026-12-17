@@ -630,7 +630,7 @@ impl Desktop {
                         .bg(rgb(palette.sheet))
                         .border_1()
                         .border_color(rgb(palette.divider))
-                        .hover(move |style| style.bg(rgb(palette.hover))),
+                        .hover(move |style| crate::gpui_host::shell::raise(style, palette)),
                     ),
             );
             let mut decision = self.decision_dock(palette, window, cx);
@@ -799,7 +799,7 @@ impl Desktop {
             if enabled {
                 self.button(id, text, None, Action::AtelierZoom(value))
                     .aria_label(label)
-                    .hover(|style| style.bg(rgb(palette.hover)))
+                    .hover(move |style| crate::gpui_host::shell::raise(style, palette))
             } else {
                 gpui_view::disabled_button(id.into(), text, label.into())
             }
@@ -1012,7 +1012,7 @@ impl Desktop {
             .bg(rgb(palette.warning_tonal))
             .border_color(rgb(palette.warning_graphic))
             .rounded(px(tokens::RADIUS_CONTROL))
-            .hover(move |style| style.bg(rgb(palette.hover)))
+            .hover(move |style| crate::gpui_host::shell::raise(style, palette))
             .into_any_element(),
         )
     }
@@ -1131,7 +1131,8 @@ impl Desktop {
                             div().min_w_0().truncate().text_color(rgb(tint)).child(text)
                         })),
                 );
-                for placed in entries {
+                for (depth, placed) in entries.iter().enumerate() {
+                    let wave = lane_order(lane) + depth;
                     let focus = &self.atelier_sheets[&placed.id];
                     let is_working = working.contains(placed.id.as_str());
                     let selected = active == Some(placed.id.as_str());
@@ -1230,16 +1231,16 @@ impl Desktop {
                                 } else {
                                     palette.divider
                                 }))
-                                .bg(rgb(if is_working {
-                                    palette.current
+                                .bg(if is_working {
+                                    rgb(palette.current).into()
                                 } else if matches!(placed.sheet, Sheet::Subagent(_)) {
-                                    palette.chrome
+                                    rgb(palette.chrome).into()
                                 } else {
-                                    palette.sheet
-                                }))
+                                    super::shell::sheen(palette)
+                                })
                                 .shadow(shadows(super::shell::paper_shadow(palette)))
                                 .hover(move |style| {
-                                    style.shadow(shadows(super::shell::lifted(palette)))
+                                    style.shadow(shadows(super::shell::hovered(palette)))
                                 })
                         })
                         .when(gate_sheet, |paper| {
@@ -1402,7 +1403,7 @@ impl Desktop {
                             Sheet::Shells { .. } => 8.,
                             _ => 16. * scale,
                         }))
-                        .hover(|style| style.bg(rgb(palette.hover)));
+                        .hover(move |style| crate::gpui_host::shell::raise(style, palette));
                         let targets = neighbors
                             .iter()
                             .filter_map(|(key, id)| {
@@ -1536,7 +1537,16 @@ impl Desktop {
                             .inset_0(),
                         );
                     }
-                    let sheet = motion::enter(paper, format!("atelier-rise-{}", placed.id));
+                    let sheet = match &placed.sheet {
+                        Sheet::Gate(raised) => motion::feedback(
+                            paper,
+                            format!("atelier-gate-nudge-{}", raised.key),
+                            motion::Settle::Attention,
+                            palette,
+                            8.,
+                        ),
+                        _ => motion::enter_nth(paper, format!("atelier-rise-{}", placed.id), wave),
+                    };
                     track = track.child(sheet);
                 }
                 row = row.child(track);
@@ -1544,6 +1554,15 @@ impl Desktop {
             rows = rows.child(row);
         }
         rows
+    }
+}
+
+fn lane_order(lane: Lane) -> usize {
+    match lane {
+        Lane::Prompt => 0,
+        Lane::Agents => 1,
+        Lane::Artifacts => 2,
+        Lane::Gate => 3,
     }
 }
 

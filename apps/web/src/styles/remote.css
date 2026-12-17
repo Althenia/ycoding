@@ -627,7 +627,8 @@ body:has(.app) {
   text-align: start;
 }
 
-@media (hover: hover) { .session-row:hover:not(:disabled) { background: var(--yc-plane-hover); } }
+@media (hover: hover) { .session-row:hover:not(:disabled) { background: var(--yc-plane-hover); box-shadow: inset 2px 0 0 var(--yc-accent-line); } }
+.session-row:active:not(:disabled) { background: var(--yc-plane-selected); }
 .session-row, .sessions-table__row, .session-panel .session-filters__option {
   transition: background-color var(--yc-motion-feedback-dur) var(--yc-motion-ease), box-shadow var(--yc-motion-effect-dur) var(--yc-motion-ease);
 }
@@ -1488,7 +1489,7 @@ form .request__actions .button--secondary {
   background: var(--yc-plane-hover);
   box-shadow: inset 2px 0 0 var(--yc-accent-graphic);
 }
-@media (hover: hover) { .sessions-table__row:hover { background: var(--yc-plane-hover); } }
+@media (hover: hover) { .sessions-table__row:hover { background: var(--yc-plane-hover); background-image: linear-gradient(90deg, color-mix(in srgb, var(--yc-accent-graphic) 8%, transparent), transparent 40%); box-shadow: inset 2px 0 0 var(--yc-accent-line); } }
 
 .sessions-table__title {
   font-weight: var(--yc-weight-semibold);

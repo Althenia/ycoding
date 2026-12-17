@@ -388,14 +388,16 @@
 .composer .composer__actions > button { display:inline-flex; align-items:center; justify-content:center; gap:var(--yc-space-1); inline-size:auto; block-size:auto; min-inline-size:var(--yc-space-6); min-block-size:var(--yc-space-6); padding:0; border:0; border-radius:0; background:transparent; color:var(--yc-ink-tertiary); font:var(--yc-weight-regular) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); letter-spacing:0.04em; white-space:nowrap; transition:color var(--yc-motion-feedback-dur) var(--yc-motion-ease); }
 .composer .composer__actions > button[aria-pressed="true"] { color:var(--yc-accent-ink); }
 .composer .composer__actions > button:where(.mini-composer__interrupt, .mini-composer__send) { justify-content:center; padding-inline:var(--yc-space-3); min-block-size:var(--yc-control-h-dense); border-radius:var(--yc-radius-detail); transition:background-color var(--yc-motion-feedback-dur) var(--yc-motion-ease), color var(--yc-motion-feedback-dur) var(--yc-motion-ease); }
-.composer .composer__actions > .mini-composer__send { background:var(--yc-accent-solid); color:var(--yc-on-accent); }
+.composer .composer__actions > .mini-composer__send { background:var(--yc-accent-solid); background-image:linear-gradient(180deg,color-mix(in srgb,var(--yc-on-accent) 16%,transparent),transparent 62%); color:var(--yc-on-accent); }
+.composer .composer__actions > :is(.mini-composer__send, .mini-composer__interrupt) { transition:background-color var(--yc-motion-feedback-dur) var(--yc-motion-ease), color var(--yc-motion-feedback-dur) var(--yc-motion-ease), box-shadow var(--yc-motion-effect-dur) var(--yc-motion-ease), scale var(--yc-motion-feedback-dur) var(--yc-ease-settle); }
+.composer .composer__actions > :is(.mini-composer__send, .mini-composer__interrupt):not(:disabled):active { scale:calc(1 - 0.03 * var(--yc-motion-travel)); transition-duration:var(--yc-motion-feedback-dur); }
 .composer .composer__actions > .mini-composer__interrupt { background:var(--yc-danger-solid); color:var(--yc-on-danger); }
 .composer .composer__actions > button:disabled { opacity:.62; }
 .composer .composer__actions > button:focus-visible { outline:none; border-radius:var(--yc-radius-detail); box-shadow:var(--yc-focus-glow); }
 @media (hover: hover) {
   .composer .composer__actions > :is(.composer__attach, .composer__browse-path, .composer__delivery-toggle):not(:disabled):hover { color:var(--yc-ink); }
-  .composer .composer__actions > .mini-composer__send:not(:disabled):hover { background:var(--yc-accent-solid-hover); }
-  .composer .composer__actions > .mini-composer__interrupt:not(:disabled):hover { background:var(--yc-danger-solid-hover); }
+  .composer .composer__actions > .mini-composer__send:not(:disabled):hover { background-color:var(--yc-accent-solid-hover); box-shadow:var(--yc-elevation-glow-accent); }
+  .composer .composer__actions > .mini-composer__interrupt:not(:disabled):hover { background:var(--yc-danger-solid-hover); box-shadow:var(--yc-elevation-glow-danger); }
 }
 @media (pointer: coarse), (max-width: 767px) { .composer .composer__actions > button { justify-content:center; min-inline-size:var(--yc-hit-min); min-block-size:var(--yc-hit-min); } }
 

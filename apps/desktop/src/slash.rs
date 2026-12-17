@@ -912,9 +912,9 @@ pub fn completion_status(
     }
     if trigger.kind == TriggerKind::Command {
         return Some(match catalog {
-            CatalogRead::Loading => "Loading commands…",
-            CatalogRead::Ready(c) if c.commands_loading => "Loading commands…",
-            CatalogRead::Ready(c) if c.command_error.is_none() => "No matches",
+            CatalogRead::Loading => "Gathering commands…",
+            CatalogRead::Ready(c) if c.commands_loading => "Gathering commands…",
+            CatalogRead::Ready(c) if c.command_error.is_none() => "Nothing matches",
             _ => "Commands unavailable — retry before sending.",
         });
     }
@@ -926,7 +926,7 @@ pub fn completion_status(
             if (trigger.kind == TriggerKind::Skill && c.skills_loading)
                 || (trigger.kind == TriggerKind::Mention && c.agents_loading) =>
         {
-            Some("Loading suggestions…")
+            Some("Finding suggestions…")
         }
         CatalogRead::Ready(catalog)
             if trigger.kind == TriggerKind::Skill && catalog.skill_error.is_some() =>
@@ -938,9 +938,9 @@ pub fn completion_status(
         }
         CatalogRead::Loading if mention_failed => Some(unavailable),
         CatalogRead::Loading if trigger.kind != TriggerKind::Command => {
-            Some("Loading suggestions…")
+            Some("Finding suggestions…")
         }
-        _ => Some("No matches"),
+        _ => Some("Nothing matches"),
     }
 }
 

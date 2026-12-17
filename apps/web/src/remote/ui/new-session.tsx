@@ -191,7 +191,7 @@ export function NewSessionComposer(props: { readonly meeting: MeetingWorkspace; 
     </Show>
     <section class="landing-prompts" aria-labelledby={`${helperId}-starters`}>
       <header><h3 id={`${helperId}-starters`}>Starter prompts</h3><span>Fill draft</span></header>
-      <ul class="landing-starters" aria-label="Suggestions" onKeyDown={moveBetween}>
+      <ul class="landing-starters" data-stagger aria-label="Suggestions" onKeyDown={moveBetween}>
       <For each={LANDING_SUGGESTIONS}>{(suggestion) => <li><button type="button" class="landing-starter" data-tone={suggestion.tone} disabled={!!creation()} onClick={() => suggest(suggestion.title)}>
         <span class="landing-starter__kind" aria-hidden="true"><Icon name={starterIcons[suggestion.kind]} size={16} /><span>{suggestion.kind}</span></span>
         <span class="landing-starter__title">{suggestion.title}</span>

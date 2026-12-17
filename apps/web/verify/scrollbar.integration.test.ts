@@ -145,7 +145,7 @@ test("cursor paging still shows loading feedback in the Sessions sheet and Sessi
         for (let attempt = 0; attempt < 100 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet .sessions-drawer__list') !== null`); attempt++) await Bun.sleep(25)
       }
       const scope = view === "chat" ? sessionsScroller : "document.querySelector('.workspace__scroll')"
-      expect(await page.evaluate(`[...(${scope}).querySelectorAll('[role=status]')].some(item => item.textContent.includes('Loading sessions'))`)).toBe(true)
+      expect(await page.evaluate(`[...(${scope}).querySelectorAll('[role=status]')].some(item => item.textContent.includes('Gathering your Sessions'))`)).toBe(true)
       await page.evaluate(`window.remoteReleaseSessionList()`)
       for (let attempt = 0; attempt < 100 && !await page.evaluate(`window.providerAuthState().selectedSessionInfo?.id === 'ses_fixture' && window.providerAuthState().sessionHasNext && !window.providerAuthState().sessionPageLoading`); attempt++) await Bun.sleep(25)
       await frames(page)
@@ -155,11 +155,11 @@ test("cursor paging still shows loading feedback in the Sessions sheet and Sessi
       for (let attempt = 0; attempt < 100 && !await page.evaluate(`window.remotePendingSessionLists() > 0`); attempt++) await Bun.sleep(25)
       expect(await page.evaluate(`window.providerAuthState().sessionPaginationLoading`)).toBe(true)
       expect(await page.evaluate(`window.providerAuthState().sessions.length`)).toBe(resident)
-      expect(await page.evaluate(`[...(${scope}).querySelectorAll('[role=status]')].some(item => item.textContent.includes('Loading more sessions'))`)).toBe(true)
+      expect(await page.evaluate(`[...(${scope}).querySelectorAll('[role=status]')].some(item => item.textContent.includes('Gathering more Sessions'))`)).toBe(true)
       await page.evaluate(`window.remoteReleaseSessionList()`)
       for (let attempt = 0; attempt < 100 && await page.evaluate(`window.providerAuthState().sessionPageLoading`, decodeBoolean); attempt++) await Bun.sleep(25)
       expect(await page.evaluate(`window.providerAuthState().sessions.length`)).toBe(31)
-      expect(await page.evaluate(`[...(${scope}).querySelectorAll('[role=status]')].some(item => item.textContent.includes('Loading more sessions'))`)).toBe(false)
+      expect(await page.evaluate(`[...(${scope}).querySelectorAll('[role=status]')].some(item => item.textContent.includes('Gathering more Sessions'))`)).toBe(false)
     } finally { await page.close() }
   }
 }, 20_000)

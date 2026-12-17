@@ -51,9 +51,26 @@
   border: 0 none transparent;
   border-radius: var(--yc-radius-card);
   background: var(--yc-plane-sheet);
+  background-image: linear-gradient(180deg, color-mix(in srgb, var(--yc-plane-hover) 60%, transparent), transparent 55%);
   color: var(--yc-ink);
   text-align: start;
+  transition: background-color var(--yc-motion-feedback-dur) var(--yc-motion-ease), box-shadow var(--yc-motion-effect-dur) var(--yc-motion-ease), translate var(--yc-motion-effect-dur) var(--yc-ease-spring), scale var(--yc-motion-feedback-dur) var(--yc-ease-settle);
 }
+
+.running-sessions__item::before {
+  content: "";
+  position: absolute;
+  inset-block: var(--yc-space-3);
+  inset-inline-start: 0;
+  inline-size: 3px;
+  border-radius: var(--yc-radius-pill);
+  background: var(--yc-accent-graphic);
+  scale: 1 0;
+  transition: scale var(--yc-motion-spatial-dur) var(--yc-ease-spring);
+  pointer-events: none;
+}
+
+.running-sessions__item:active { scale: calc(1 - 0.03 * var(--yc-motion-travel)); transition-duration: var(--yc-motion-feedback-dur); }
 
 .running-sessions__item[data-running]::after {
   content: "";
@@ -83,13 +100,21 @@
 }
 
 @media (hover: hover) {
-  .running-sessions__item:hover { background: var(--yc-plane-hover); }
+  .running-sessions__item:hover { background-color: var(--yc-plane-hover); translate: 0 calc(-1px * var(--yc-motion-travel)); box-shadow: var(--yc-elevation-lifted); }
+  .running-sessions__item:hover::before { scale: 1 1; }
 }
 
 /* Keyboard location only: a pointer click must not leave a ring on the card it opened. */
 .running-sessions__item:focus-visible {
   outline: 2px solid var(--yc-focus);
   outline-offset: 2px;
+  box-shadow: var(--yc-focus-glow);
+}
+
+.running-sessions__item:focus-visible::before { scale: 1 1; }
+
+@media (forced-colors: active) {
+  .running-sessions__item::before { background: Highlight; }
 }
 
 /* While a mouse drags the rail, snapping and text selection stay off; base.css owns the

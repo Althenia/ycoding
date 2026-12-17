@@ -801,7 +801,7 @@ impl Desktop {
             .items_center()
             .rounded(px(6.))
             .font_weight(FontWeight::NORMAL)
-            .hover(move |style| style.bg(rgb(palette.hover)))
+            .hover(move |style| crate::gpui_host::shell::raise(style, palette))
             .focus_visible(|style| style.shadow(shell::glow(palette)))
             .into_any_element()
         } else {
@@ -1742,7 +1742,7 @@ impl Desktop {
                             .border_color(rgb(palette.accent_graphic))
                     })
                     .when(!cursor, |row| {
-                        row.hover(move |style| style.bg(rgb(palette.hover)))
+                        row.hover(move |style| crate::gpui_host::shell::raise(style, palette))
                     }),
                 );
             }
@@ -2020,7 +2020,7 @@ impl Desktop {
                         .border_color(rgb(palette.accent_graphic))
                         .text_color(rgb(palette.current_ink))
                 })
-                .hover(move |style| style.bg(rgb(palette.hover)))
+                .hover(move |style| crate::gpui_host::shell::raise(style, palette))
             },
         ))
     }
@@ -3432,7 +3432,8 @@ fn settings_section(
         .gap(px(12.))
         .p(px(20.))
         .rounded(px(8.))
-        .bg(rgb(palette.sheet))
+        .bg(shell::sheen(palette))
+        .shadow(shell::paper_shadow(palette))
         .border_1()
         .border_color(rgb(palette.divider))
         .child(

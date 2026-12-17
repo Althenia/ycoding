@@ -29,6 +29,28 @@ pub(crate) fn appearance_swipe_dismisses(dx: f32, dy: f32) -> bool {
 }
 
 #[cfg(any(target_os = "macos", test))]
+pub(crate) fn spring(time: f32) -> f32 {
+    if time <= 0. || time >= 1. {
+        return time.clamp(0., 1.);
+    }
+    let [x1, y1, x2, y2] = tokens::SPRING_CURVE;
+    let bezier = |t: f32, a: f32, b: f32| {
+        let u = 1. - t;
+        3. * u * u * t * a + 3. * u * t * t * b + t * t * t
+    };
+    let (mut low, mut high) = (0., 1.);
+    for _ in 0..24 {
+        let t = (low + high) * 0.5;
+        if bezier(t, x1, x2) < time {
+            low = t;
+        } else {
+            high = t;
+        }
+    }
+    bezier((low + high) * 0.5, y1, y2)
+}
+
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn appearance_easing(time: f32, exiting: bool) -> f32 {
     if time <= 0. || time >= 1. {
         return time.clamp(0., 1.);
@@ -415,6 +437,23 @@ pub mod tokens {
         contact: shadow(2., 3., 0., 0.14),
         ambient: shadow(10., 26., -5., 0.12),
     };
+    pub const HOVER_DARK: Elevation = Elevation {
+        highlight: 0.10,
+        contact: shadow(2., 4., 0., 0.42),
+        ambient: shadow(8., 24., -4., 0.38),
+    };
+    pub const HOVER_LIGHT: Elevation = Elevation {
+        highlight: 0.80,
+        contact: shadow(2., 4., 0., 0.14),
+        ambient: shadow(8., 24., -4., 0.12),
+    };
+
+    pub const SPRING_MS: u64 = 320;
+    pub const STAGGER_MS: u64 = 30;
+    pub const STAGGER_LIMIT: usize = 8;
+    pub const SETTLE_MS: u64 = 420;
+    pub const SHIMMER_MS: u64 = 1400;
+    pub const SPRING_CURVE: [f32; 4] = [0.34, 1.56, 0.64, 1.];
 }
 
 impl ShellPalette {
@@ -436,6 +475,14 @@ impl ShellPalette {
             tokens::OVERLAY_LIGHT
         } else {
             tokens::OVERLAY_DARK
+        }
+    }
+
+    pub fn hovered(&self) -> tokens::Elevation {
+        if self.daylight() {
+            tokens::HOVER_LIGHT
+        } else {
+            tokens::HOVER_DARK
         }
     }
 
@@ -576,6 +623,48 @@ mod tests {
             assert!((appearance_easing(time, false) - entrance).abs() < 0.000_01);
             assert!((appearance_easing(time, true) - exit).abs() < 0.000_01);
         }
+    }
+
+    #[test]
+    fn expressive_motion_tokens_match_the_desktop_design_front_matter() {
+        let design = include_str!("../DESIGN.md");
+        let motion = front_matter(design).split_once("\nmotion:").unwrap().1;
+        let token = |group: &str, key: &str| {
+            motion
+                .split_once(&format!("\n  {group}:\n"))
+                .unwrap_or_else(|| panic!("motion.{group}"))
+                .1
+                .lines()
+                .take_while(|line| line.starts_with("    "))
+                .find_map(|line| line.trim().strip_prefix(&format!("{key}: ")))
+                .unwrap_or_else(|| panic!("motion.{group}.{key}"))
+                .trim_matches('"')
+                .to_owned()
+        };
+        for (key, value) in [
+            ("spring", tokens::SPRING_MS),
+            ("stagger", tokens::STAGGER_MS),
+            ("settle", tokens::SETTLE_MS),
+            ("shimmer", tokens::SHIMMER_MS),
+        ] {
+            assert_eq!(token("duration", key), format!("{value}ms"), "{key}");
+        }
+        let [x1, y1, x2, y2] = tokens::SPRING_CURVE;
+        assert_eq!(
+            token("easing", "spring"),
+            format!("cubic-bezier({x1}, {y1}, {x2}, {y2})")
+        );
+    }
+
+    #[test]
+    fn the_spring_overshoots_once_and_comes_to_rest() {
+        assert_eq!(spring(0.), 0.);
+        assert_eq!(spring(1.), 1.);
+        let samples: Vec<f32> = (1..100).map(|step| spring(step as f32 / 100.)).collect();
+        let peak = samples.iter().copied().fold(0., f32::max);
+        assert!(peak > 1.05 && peak < 1.15, "peak {peak}");
+        assert!(spring(0.2) > 0.5, "springs start fast");
+        assert!((spring(0.99) - 1.).abs() < 0.01, "settles at rest");
     }
 
     #[test]
@@ -823,6 +912,7 @@ mod tests {
         };
         assert_eq!(css("raised"), elevation_css(tokens::RAISED_DARK));
         assert_eq!(css("overlay"), elevation_css(tokens::OVERLAY_DARK));
+        assert_eq!(css("hover"), elevation_css(tokens::HOVER_DARK));
         let light = front_matter(design)
             .split_once("\n  light:\n")
             .unwrap()
@@ -833,6 +923,7 @@ mod tests {
         for (key, value) in [
             ("raised", tokens::RAISED_LIGHT),
             ("overlay", tokens::OVERLAY_LIGHT),
+            ("hover", tokens::HOVER_LIGHT),
         ] {
             let expected = format!("{key}: \"{}\"", elevation_css(value));
             assert!(

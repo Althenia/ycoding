@@ -2238,15 +2238,15 @@ pub fn rail(rows: &[crate::ui::SessionRow], searched: bool, filter: RailFilter) 
         .collect();
     let empty = if loaded == 0 && grouped.archived == 0 {
         Some(if searched {
-            "No Sessions match your search."
+            "Nothing matches that search."
         } else {
-            "No Sessions in this backend."
+            "No Sessions yet. Your first prompt starts one."
         })
     } else if sections.is_empty() {
         Some(if filter == RailFilter::All {
-            "No Sessions to show."
+            "Nothing to show here yet."
         } else {
-            "No Sessions match this filter."
+            "Nothing here under this filter."
         })
     } else {
         None
@@ -2389,8 +2389,8 @@ pub fn rail_status(
     revision: Option<u64>,
 ) -> Result<&crate::ui::SessionPage, &'static str> {
     match read {
-        Read::Failed(_) => Err("Sessions could not be read. Check the connection and refresh."),
-        _ => visible(read, revision).ok_or("Loading Sessions…"),
+        Read::Failed(_) => Err("Couldn't read your Sessions. Check the connection, then refresh."),
+        _ => visible(read, revision).ok_or("Gathering your Sessions…"),
     }
 }
 
@@ -2432,10 +2432,10 @@ pub fn connection_banner(
 ) -> Option<Banner> {
     let failed = matches!(connection.phase, ConnectionPhase::Failed(_));
     let title = match (failed, connection.mode) {
-        (false, _) => "Backend preferences unavailable",
-        (true, Some(Mode::Own)) => "Own backend unavailable",
-        (true, Some(Mode::Shared)) => "Shared backend unavailable",
-        (true, None) => "Backend unavailable",
+        (false, _) => "Couldn't read your backend settings",
+        (true, Some(Mode::Own)) => "Couldn't reach your machine",
+        (true, Some(Mode::Shared)) => "Couldn't reach the shared backend",
+        (true, None) => "Couldn't reach the backend",
     };
     let endpoint = shared_endpoint
         .filter(|_| failed && connection.mode == Some(Mode::Shared))
@@ -2448,12 +2448,12 @@ pub fn connection_banner(
     let (message, own_backend) = match &connection.phase {
         ConnectionPhase::Failed(error) => (
             if error.is_empty() {
-                "The backend could not connect.".to_owned()
+                "Couldn't connect to the backend.".to_owned()
             } else {
                 safe_text(error)
             },
             (connection.mode == Some(Mode::Own)).then_some(
-                "The private backend is not running. Start it again to continue; unsent drafts are kept.",
+                "Your private backend stopped. Start it again to pick up where you left off; unsent drafts are kept.",
             ),
         ),
         _ => (safe_text(preferences_error?), None),

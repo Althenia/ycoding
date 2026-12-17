@@ -188,14 +188,14 @@ export function NotificationCenter(props: { readonly onOpenSession: (sessionID: 
           <div class="yc-notification-panel__scroll">
             <Show when={notifications().length > 0} fallback={<div class="yc-notification-panel__empty">
               <Icon name={sync().status === "ready" && sync().total === 0 ? "check" : "bell"} size={24} />
-              <strong>{failed() ? "Notification sync unavailable" : sync().status === "loading" ? "Loading notifications" : sync().total > 0 ? "Notices hidden by settings" : "You're all caught up"}</strong>
-              <span>{sync().total > 0 ? "Load older notices or change In app settings." : failed() ? "Retry to check stored notices." : "New activity will appear here."}</span>
+              <strong>{failed() ? "Notification sync unavailable" : sync().status === "loading" ? "Checking for news…" : sync().total > 0 ? "Notices hidden by settings" : "You're all caught up"}</strong>
+              <span>{sync().total > 0 ? "Load older notices or change In app settings." : failed() ? "Retry to check stored notices." : "New activity lands here."}</span>
             </div>}>
               <For each={groups().map((group) => group.label)}>{(label) => {
                 const entries = () => groups().find((group) => group.label === label)?.items ?? []
                 return <section class="yc-notification-group" aria-label={label}>
                   <h3>{label}</h3>
-                  <ul><For each={entries().map((entry) => entry.id)}>{(id) => {
+                  <ul data-stagger><For each={entries().map((entry) => entry.id)}>{(id) => {
                     const entry = () => entries().find((item) => item.id === id)
                     return <Show when={entry()}>{(item) => (
                       <li class={`yc-notification yc-notification--${item().category}`}>
@@ -222,7 +222,7 @@ export function NotificationCenter(props: { readonly onOpenSession: (sessionID: 
               }}</For>
             </Show>
             <Show when={hasMore()}>
-              <button type="button" class="yc-notification-panel__more" disabled={sync().loadingMore} onClick={() => void remote.store.loadMoreNotifications()}>{sync().loadingMore ? "Loading" : `Load more (${view().remaining})`}</button>
+              <button type="button" class="yc-notification-panel__more" disabled={sync().loadingMore} onClick={() => void remote.store.loadMoreNotifications()}>{sync().loadingMore ? "Fetching more…" : `Load more (${view().remaining})`}</button>
             </Show>
             <Show when={capped()}><p class="yc-notification-panel__foot">Showing the newest {sync().loaded} of {sync().total}. Read notifications to see older ones.</p></Show>
           </div>
@@ -248,7 +248,7 @@ function OutcomeToast(props: { readonly toast: MutationToast }): JSX.Element {
   const remote = useRemote()
   return (
     <Toast class={`mutation-toast mutation-toast--${props.toast.state}`} role="alert" onDismiss={() => remote.store.dismissMutationToast(props.toast.id)}>{(dismiss) => <>
-      <span class="yc-toast__icon" aria-hidden="true"><Icon name="alert" size={20} /></span>
+      <span class="yc-toast__icon" aria-hidden="true" data-feedback="failure"><Icon name="alert" size={20} /></span>
       <div class="yc-toast__body"><strong>{props.toast.label} · {props.toast.state === "unknown" ? "Outcome unknown" : "Failed"}</strong><Show when={props.toast.detail}><span>{props.toast.detail}</span></Show></div>
       <Show when={remote.state().mutations.some((mutation) => mutation.id === props.toast.id)}><button type="button" class="yc-toast__open" aria-label={`Retry ${props.toast.label}`} onClick={() => { if (dismiss()) void remote.store.retryMutation(props.toast.id) }}>Retry</button></Show>
       <button type="button" class="yc-toast__close" aria-label={`Dismiss ${props.toast.label} outcome`} onClick={dismiss}><Icon name="close" size={16} /></button>

@@ -137,7 +137,7 @@ export function ComposerPicker(props: {
               <span>{option.label}</span><Show when={option.detail}><small>{option.detail}</small></Show>
             </button>
           </>}</For>
-          <Show when={!filtered().length}><p class="mini-picker__empty">No matches</p></Show>
+          <Show when={!filtered().length}><p class="mini-picker__empty">Nothing matches that.</p></Show>
         </div>
       </div>
       return compact() ? <Modal class="overlay--sheet overlay--composer-picker" label={props.label} returnFocus={trigger!} requestClose={(close) => { dismissSheet = close }} onClose={() => { dismissSheet = undefined; setOpen(false); settle() }}>{content}</Modal> : content

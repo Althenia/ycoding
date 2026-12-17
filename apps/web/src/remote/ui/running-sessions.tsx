@@ -89,7 +89,7 @@ export function RunningSessions(props: {
   return <Show when={props.loading || props.sessions.length > 0}>
     <section class={`running-sessions${props.loading ? " running-sessions--loading" : " running-sessions--ready"}`} data-visible={visible() ? "" : undefined} aria-labelledby="running-sessions-title" aria-busy={props.loading === true}>
       <h2 id="running-sessions-title">Running and recent</h2>
-      <ul class="running-sessions__list" data-cursor="pan" ref={track} onScroll={pacedMeasure.maybeExecute} onWheel={() => { target = undefined }} onTouchStart={() => { target = undefined }}
+      <ul class="running-sessions__list" data-stagger data-cursor="pan" ref={track} onScroll={pacedMeasure.maybeExecute} onWheel={() => { target = undefined }} onTouchStart={() => { target = undefined }}
         onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={endDrag} onPointerCancel={endDrag} on:click={{ capture: true, handleEvent: onClickCapture }}>
         <Show when={props.loading && props.sessions.length === 0}><For each={[0, 1, 2]}>{(index) => <li><LoadingPlaceholder kind="session" label="Loading running and recent sessions…" announce={index === 0} /></li>}</For></Show>
         <For each={props.sessions}>

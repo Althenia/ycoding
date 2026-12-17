@@ -838,7 +838,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                     </Show>
                   </RoutePanel>
                   <Show when={view() === "/remote" && state().activeDeviceID === undefined}><DeviceNotice /></Show>
-                  <RoutePanel active={view() === "/remote" && firstInventoryLoading()}><LoadingPlaceholder kind="screen" label="Loading sessions…" /></RoutePanel>
+                  <RoutePanel active={view() === "/remote" && firstInventoryLoading()}><LoadingPlaceholder kind="screen" label="Gathering your Sessions…" /></RoutePanel>
                   <RoutePanel active={view() === "/remote" && showNewSession()} preserve={newSessionVisited()} onInteract={() => setNewSessionVisited(true)}><For each={showNewSession() || newSessionVisited() ? [state().activeDeviceID] : []}>{() => <NewSessionComposer meeting={meeting} onMeeting={id => { atelier.focusCreated(id); openSession(id) }} registerPaletteModel={registerPaletteModel} onOpenSession={openSession} workspaceID={originWorkspaceID()} repositoryRequired={remote.store.repositoryRequired} onCreated={openCreatedSession} onWorkspaceChange={setNewSessionWorkspaceID} />}</For></RoutePanel>
                   <RoutePanel active={view() === "/remote/session" && routeError() !== undefined}><p class="notice-strip" role="alert">{routeError()}</p></RoutePanel>
                   <RoutePanel active={view() === "/remote/session" && officeShown() && selected()}><OfficePresentation office={office} onSelectSession={openSession} /></RoutePanel>
@@ -1252,9 +1252,9 @@ function SessionPanel(props: {
           <Show when={state().sessions.length > 0} fallback={
             <Show when={state().sessionListStatus === "loading"} fallback={<NoSessionsState />}>
               <div class="session-list" aria-busy="true">
-                <LoadingPlaceholder kind="session" label="Loading sessions…" />
-                <LoadingPlaceholder kind="session" label="Loading sessions…" announce={false} />
-                <LoadingPlaceholder kind="session" label="Loading sessions…" announce={false} />
+                <LoadingPlaceholder kind="session" label="Gathering your Sessions…" />
+                <LoadingPlaceholder kind="session" label="Gathering your Sessions…" announce={false} />
+                <LoadingPlaceholder kind="session" label="Gathering your Sessions…" announce={false} />
               </div>
             </Show>
           }>
@@ -1268,7 +1268,7 @@ function SessionPanel(props: {
               onNavigate={props.onNavigate}
             />
           </Show>
-          <Show when={state().sessionPaginationLoading}><LoadingPlaceholder kind="session" label="Loading more sessions…" /></Show>
+          <Show when={state().sessionPaginationLoading}><LoadingPlaceholder kind="session" label="Gathering more Sessions…" /></Show>
         </Show>
       </Show>
     </div>
@@ -1534,8 +1534,8 @@ function NoSessionsState(): JSX.Element {
   })
   return (
     <div class="empty" role="status">
-      <p class="empty__title">{availability()?.title ?? (state().sessionQuery || state().sessionFilter !== "all" ? "No matching sessions" : "No sessions")}</p>
-      <p>{availability()?.body ?? (state().sessionQuery || state().sessionFilter !== "all" ? "No matching sessions in this workspace." : "Start YCoding in your project folder on this machine.")}</p>
+      <p class="empty__title">{availability()?.title ?? (state().sessionQuery || state().sessionFilter !== "all" ? "Nothing matches that filter." : "No Sessions yet")}</p>
+      <p>{availability()?.body ?? (state().sessionQuery || state().sessionFilter !== "all" ? "Try fewer words or another status." : "Start YCoding in a project folder on this machine and it shows up here.")}</p>
       <Show when={availability()?.note}>{(note) => <p class="panel__note">{note()}</p>}</Show>
       <Show when={availability()?.retryable}><button type="button" class="button button--secondary" disabled={state().transport.kind !== "open"} onClick={() => remote.store.refreshSessions()}>Refresh sessions</button></Show>
     </div>
@@ -1712,7 +1712,7 @@ function ConversationView(props: {
             </div>
           }
         >
-          <LoadingPlaceholder kind="screen" label="Loading sessions…" />
+          <LoadingPlaceholder kind="screen" label="Gathering your Sessions…" />
         </Show>
       }
     >
@@ -1932,9 +1932,9 @@ function SessionsPage(props: {
               <Show when={remote.state().sessionListStatus === "loading"} fallback={<NoSessionsState />}>
                 <div class="sessions-results" aria-busy="true">
                   <div class="sessions-table">
-                    <LoadingPlaceholder kind="session" label="Loading sessions…" />
-                    <LoadingPlaceholder kind="session" label="Loading sessions…" announce={false} />
-                    <LoadingPlaceholder kind="session" label="Loading sessions…" announce={false} />
+                    <LoadingPlaceholder kind="session" label="Gathering your Sessions…" />
+                    <LoadingPlaceholder kind="session" label="Gathering your Sessions…" announce={false} />
+                    <LoadingPlaceholder kind="session" label="Gathering your Sessions…" announce={false} />
                   </div>
                 </div>
               </Show>
@@ -1957,7 +1957,7 @@ function SessionsPage(props: {
                 </div>
               </div>
             </Show>
-            <Show when={remote.state().sessionPaginationLoading}><LoadingPlaceholder kind="session" label="Loading more sessions…" /></Show>
+            <Show when={remote.state().sessionPaginationLoading}><LoadingPlaceholder kind="session" label="Gathering more Sessions…" /></Show>
           </section>
         </div>
       </Show>

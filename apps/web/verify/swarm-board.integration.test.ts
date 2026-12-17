@@ -34,7 +34,7 @@ test("board renders hierarchy, explicit owners, dependencies, handoffs and resul
 
 test("board distinguishes empty collections and unknown dependencies", () => {
   const empty = renderToString(() => createComponent(SwarmBoard, { view: () => ({ participants: [], tasks: [], handoffs: [], reviews: [] }), onOpenSession: () => {} }))
-  for (const text of ["No participants reported.", "No tasks reported.", "No handoffs reported.", "No pending reviews."]) expect(empty).toContain(text)
+  for (const text of ["No participants reported.", "No tasks reported.", "No handoffs reported.", "Nothing waiting on you."]) expect(empty).toContain(text)
   const unknown = renderToString(() => createComponent(SwarmBoard, { view: () => ({ ...view, tasks: [{ ...view.tasks[0]!, dependencies: ["msg_missing"] }] }), onOpenSession: () => {} }))
   expect(unknown).toContain("Dependencies: msg_missing")
 })

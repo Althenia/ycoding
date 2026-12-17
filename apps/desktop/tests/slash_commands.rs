@@ -504,11 +504,11 @@ fn completion_status_explains_missing_suggestions() {
     );
     assert_eq!(
         completion_status(&command, 0, CatalogRead::Loading, false),
-        Some("Loading commands…")
+        Some("Gathering commands…")
     );
     assert_eq!(
         completion_status(&skill, 0, CatalogRead::Loading, false),
-        Some("Loading suggestions…")
+        Some("Finding suggestions…")
     );
     assert_eq!(
         completion_status(&skill, 0, CatalogRead::Ready(&ready), false),
@@ -516,7 +516,7 @@ fn completion_status_explains_missing_suggestions() {
     );
     assert_eq!(
         completion_status(&command, 0, CatalogRead::Ready(&ready), false),
-        Some("No matches")
+        Some("Nothing matches")
     );
 }
 
@@ -546,7 +546,7 @@ fn mention_status_reports_failed_file_search_only_without_agents() {
     );
     assert_eq!(
         completion_status(&mention, 0, CatalogRead::Loading, false),
-        Some("Loading suggestions…")
+        Some("Finding suggestions…")
     );
     assert_eq!(
         completion_status(&mention, 0, CatalogRead::Loading, true),
@@ -558,11 +558,11 @@ fn mention_status_reports_failed_file_search_only_without_agents() {
     );
     assert_eq!(
         completion_status(&mention, 0, CatalogRead::Ready(&agents), true),
-        Some("No matches")
+        Some("Nothing matches")
     );
     assert_eq!(
         completion_status(&mention, 0, CatalogRead::Ready(&empty), false),
-        Some("No matches")
+        Some("Nothing matches")
     );
 }
 

@@ -153,10 +153,10 @@ test("Focus Review separates read failure from an empty queue and does not selec
   const render = (status: "ready" | "error") => withRemote(() => <FocusReview onOpenSession={() => {}} />, {
     view: { ...createSessionView("ses_a"), review: { status, items: [] } },
   })
-  expect(render("ready")).toContain("No pending reviews")
+  expect(render("ready")).toContain("Nothing waiting on you")
   const failed = render("error")
   expect(failed).toContain("Retry")
-  expect(failed).not.toContain("No pending reviews")
+  expect(failed).not.toContain("Nothing waiting on you")
   expect(failed).not.toContain("data-decision-key")
 })
 

@@ -857,7 +857,7 @@ impl RenderOnce for InkChip {
             .rounded(px(6.))
             .when(expandable, |chip| {
                 chip.cursor_pointer()
-                    .hover(move |style| style.bg(rgb(palette.hover)))
+                    .hover(move |style| crate::gpui_host::shell::raise(style, palette))
             })
             .focus_visible(move |style| style.shadow(shell::glow(palette)))
             .child(mono_caps(self.tool.family.clone(), palette.tertiary_ink).flex_none())
@@ -1368,7 +1368,7 @@ pub fn focus_sheet(
                     .items_start()
                     .scene_probe(&format!("user-bubble-{}", message.id))
                     .rounded(px(crate::presentation::tokens::RADIUS_COMPOSER))
-                    .bg(rgb(palette.current))
+                    .bg(crate::gpui_host::shell::tonal_sheen(palette))
                     .px_5()
                     .py_4()
                     .child(

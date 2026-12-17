@@ -252,6 +252,10 @@
   --yc-elevation-gate-glow: 0 0 0 1px color-mix(in srgb, var(--yc-warning-graphic) 85%, transparent), 0 0 12px 1px color-mix(in srgb, var(--yc-warning-graphic) 58%, transparent), 0 0 28px 4px color-mix(in srgb, var(--yc-warning-graphic) 36%, transparent);
   --yc-elevation-gate-glow-peak: 0 0 0 1px color-mix(in srgb, var(--yc-warning-graphic) 100%, transparent), 0 0 12px 1px color-mix(in srgb, var(--yc-warning-graphic) 74%, transparent), 0 0 28px 4px color-mix(in srgb, var(--yc-warning-graphic) 50%, transparent);
   --yc-elevation-gate-glow-low: 0 0 0 1px color-mix(in srgb, var(--yc-warning-graphic) 60%, transparent), 0 0 12px 1px color-mix(in srgb, var(--yc-warning-graphic) 40%, transparent), 0 0 28px 4px color-mix(in srgb, var(--yc-warning-graphic) 22%, transparent);
+  --yc-elevation-glow-accent: 0 0 0 1px color-mix(in srgb, var(--yc-accent-graphic) 50%, transparent), 0 8px 22px -8px color-mix(in srgb, var(--yc-accent-graphic) 60%, transparent);
+  --yc-elevation-glow-success: 0 0 0 1px color-mix(in srgb, var(--yc-success-graphic) 70%, transparent), 0 0 18px 2px color-mix(in srgb, var(--yc-success-graphic) 38%, transparent);
+  --yc-elevation-glow-danger: 0 0 0 1px color-mix(in srgb, var(--yc-danger-graphic) 70%, transparent), 0 0 18px 2px color-mix(in srgb, var(--yc-danger-graphic) 34%, transparent);
+  --yc-elevation-glow-attention: 0 0 0 1px color-mix(in srgb, var(--yc-warning-graphic) 80%, transparent), 0 0 20px 4px color-mix(in srgb, var(--yc-warning-graphic) 40%, transparent);
 
   /* control geometry — invariant across viewports; dense only for a fine pointer */
   --yc-control-h: 44px;
@@ -293,6 +297,9 @@
   --yc-dur-flow: 1600ms;
   --yc-dur-spatial-slow: 420ms;
   --yc-dur-stagger: 30ms;
+  --yc-dur-celebrate: 420ms;
+  --yc-dur-nudge: 640ms;
+  --yc-dur-shimmer: 1600ms;
   --yc-dur-toast: 6000ms;
   --yc-dur-cycle: 12000ms;
   --yc-dur-drift: 26000ms;
@@ -304,6 +311,7 @@
   --yc-ease-expo-out: cubic-bezier(0.16, 1, 0.3, 1);
   --yc-ease-quint-out: cubic-bezier(0.22, 1, 0.36, 1);
   --yc-ease-settle: cubic-bezier(0.34, 1.18, 0.64, 1);
+  --yc-ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
   --yc-motion-spatial-dur: var(--yc-dur-base);
   --yc-motion-effect-dur: var(--yc-dur-quick);
   --yc-motion-exit-dur: var(--yc-dur-quick);

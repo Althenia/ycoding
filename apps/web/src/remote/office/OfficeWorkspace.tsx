@@ -94,7 +94,7 @@ function OfficeRoster(props: {
         <button type="button" class="office-roster__toggle" aria-label={collapsed() ? "Show agent list" : "Hide agent list"} aria-expanded={!collapsed()} aria-controls="office-roster-list" onClick={() => setCollapsed(!collapsed())}>{collapsed() ? "Show agents" : "Hide agents"}</button>
       </div>
       <Show when={props.snapshot.activityStatus === "unsupported"}><p class="office-roster__note" role="status">Update YCoding on this machine to show agent activity.</p></Show>
-      <Show when={actors().length > 0} fallback={<Show when={props.snapshot.team.status !== "loading"}><p class="office-roster__empty">No agents in this Session yet.</p></Show>}>
+      <Show when={actors().length > 0} fallback={<Show when={props.snapshot.team.status !== "loading"}><p class="office-roster__empty">No agents on this one yet.</p></Show>}>
         <ul id="office-roster-list" class="office-roster__list">
           <For each={actorIDs()}>
             {(id) => {

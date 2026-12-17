@@ -327,18 +327,18 @@ fn the_rail_labels_rows_counts_filters_and_reports_hidden_archives() {
 fn the_rail_explains_each_empty_state() {
     assert_eq!(
         rail(&[], false, RailFilter::All).empty,
-        Some("No Sessions in this backend.")
+        Some("No Sessions yet. Your first prompt starts one.")
     );
     assert_eq!(
         rail(&[], true, RailFilter::Waiting).empty,
-        Some("No Sessions match your search.")
+        Some("Nothing matches that search.")
     );
     let archived = [SessionRow {
         archived: true,
         ..row("gone")
     }];
     let hidden = rail(&archived, false, RailFilter::All);
-    assert_eq!(hidden.empty, Some("No Sessions to show."));
+    assert_eq!(hidden.empty, Some("Nothing to show here yet."));
     assert_eq!(
         hidden.archived.as_deref(),
         Some("1 archived Session is hidden.")
@@ -346,7 +346,7 @@ fn the_rail_explains_each_empty_state() {
     let quiet = [row("quiet")];
     assert_eq!(
         rail(&quiet, false, RailFilter::Running).empty,
-        Some("No Sessions match this filter.")
+        Some("Nothing here under this filter.")
     );
     assert!(rail(&quiet, false, RailFilter::Running).sections.is_empty());
     assert_eq!(rail(&quiet, true, RailFilter::Idle).empty, None);
@@ -441,18 +441,18 @@ fn the_rail_footer_and_read_states_match_the_reference_text() {
     };
     assert_eq!(
         view::rail_status(&ui::Read::Loading, Some(2)),
-        Err("Loading Sessions…")
+        Err("Gathering your Sessions…")
     );
     assert_eq!(
         view::rail_status(
             &ui::Read::<ui::AtRevision<ui::SessionPage>>::Failed("x".into()),
             Some(2)
         ),
-        Err("Sessions could not be read. Check the connection and refresh.")
+        Err("Couldn't read your Sessions. Check the connection, then refresh.")
     );
     assert_eq!(
         view::rail_status(&ui::Read::Ready(page.clone()), Some(3)),
-        Err("Loading Sessions…")
+        Err("Gathering your Sessions…")
     );
     assert_eq!(
         view::rail_status(&ui::Read::Ready(page.clone()), Some(2)),
@@ -463,7 +463,7 @@ fn the_rail_footer_and_read_states_match_the_reference_text() {
             &ui::Read::<ui::AtRevision<ui::SessionPage>>::Unavailable,
             None
         ),
-        Err("Loading Sessions…")
+        Err("Gathering your Sessions…")
     );
 }
 

@@ -685,11 +685,11 @@ fn the_connection_banner_offers_retry_and_settings_only_after_a_failure() {
     connection.mode = Some(Mode::Own);
     connection.phase = ConnectionPhase::Failed(String::new());
     let own = view::connection_banner(&connection, None, None).unwrap();
-    assert_eq!(own.message, "The backend could not connect.");
+    assert_eq!(own.message, "Couldn't connect to the backend.");
     assert_eq!(
         own.own_backend,
         Some(
-            "The private backend is not running. Start it again to continue; unsent drafts are kept."
+            "Your private backend stopped. Start it again to pick up where you left off; unsent drafts are kept."
         )
     );
     connection.phase = ConnectionPhase::Failed("bad\u{202e}text".into());
@@ -722,7 +722,7 @@ fn a_refused_explicit_shared_endpoint_is_named_in_the_banner_and_never_replaced(
     };
     let banner =
         view::connection_banner(&connection, None, Some("http://127.0.0.1:42189/")).unwrap();
-    assert_eq!(banner.title, "Shared backend unavailable");
+    assert_eq!(banner.title, "Couldn't reach the shared backend");
     assert_eq!(
         banner.message,
         "Could not reach the backend: health connection refused. Check that it is running."
@@ -744,7 +744,7 @@ fn a_refused_explicit_shared_endpoint_is_named_in_the_banner_and_never_replaced(
         ..connection.clone()
     };
     let own = view::connection_banner(&own, None, Some("http://127.0.0.1:42189/")).unwrap();
-    assert_eq!(own.title, "Own backend unavailable");
+    assert_eq!(own.title, "Couldn't reach your machine");
     assert_eq!(own.endpoint, None);
 }
 
@@ -1289,7 +1289,7 @@ fn file_search_is_requested_once_per_query_and_mentions_use_the_matching_result(
     let catalog = view::visible(&state.composer, Some(5)).unwrap();
     assert_eq!(
         completion_status(&trigger, none.len(), CatalogRead::Ready(catalog), failed),
-        Some("No matches")
+        Some("Nothing matches")
     );
 }
 

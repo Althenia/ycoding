@@ -30,7 +30,7 @@ export function FocusReview(props: { readonly onOpenSession: (sessionID: string)
     <Show when={!review()}><p class="focus-row" role="status">Reading reviews…</p></Show>
     <Show when={review()?.status === "error"}><p class="focus-row" role="alert">Review items could not be loaded. <button type="button" onClick={() => void remote.store.reloadReview()}>Retry</button></p></Show>
     <Show when={review()?.status === "unsupported"}><p class="focus-row">Review is unavailable on this machine.</p></Show>
-    <Show when={review()?.status === "ready" && !items().length}><p class="focus-row">No pending reviews.</p></Show>
+    <Show when={review()?.status === "ready" && !items().length}><p class="focus-row">Nothing waiting on you.</p></Show>
     <For each={[scope()]}>{() => <For each={items().map(item => item.itemID)}>{id => {
       const item = () => items().find(entry => entry.itemID === id)!
       const open = () => selected() === id

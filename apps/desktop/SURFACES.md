@@ -356,4 +356,7 @@ Before and After name `visual_scene` scenes. Capture each in both themes (append
 | `component:pulse` | component | `src/gpui_host/motion.rs` | running, settled, reduced motion | tokens | `atelier-processing` | `atelier-processing` | `motion::tests` |
 | `component:cycle` | component | `src/gpui_host/motion.rs` | running, settled, reduced motion | tokens | `atelier-processing` | `atelier-processing` | `motion::tests` |
 | `component:pulse_sheet` | component | `src/gpui_host/motion.rs` | running, settled, reduced motion | tokens | `atelier-processing` | `atelier-processing` | `motion::tests` |
+| `component:enter_nth` | component | `src/gpui_host/motion.rs` | entering, settled, reduced motion | tokens | `atelier-default`, `atelier-offline` | `atelier-default`, `atelier-offline` | `motion::tests`, `tests/gpui_atelier.rs` |
+| `component:feedback` | component | `src/gpui_host/motion.rs` | success, failure, attention, settled, reduced motion | tokens | `atelier-default`, `atelier-offline` | `atelier-default`, `atelier-offline` | `motion::tests`, `tests/gpui_atelier.rs` |
+| `component:shimmer` | component | `src/gpui_host/motion.rs` | loading, reduced motion | tokens | `atelier-default`, `atelier-offline` | `atelier-default`, `atelier-offline` | `motion::tests`, `tests/gpui_atelier.rs` |
 <!-- inventory:end -->

@@ -14575,7 +14575,7 @@ mod workspace_page_tests {
         });
         refresh().await;
         assert!(matches!(&lock(&snapshot).usage, ui::Read::Ready(report)
-            if report.value.incident_details[1].lines == ["No recent incidents."]
+            if report.value.incident_details[1].lines == ["All quiet: no recent incidents."]
             && report.value.guidance_clear.is_none()));
 
         update(&snapshot, |state| {

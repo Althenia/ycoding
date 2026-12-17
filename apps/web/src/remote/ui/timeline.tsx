@@ -94,8 +94,8 @@ export function TimelineHistory(props: {
         }
         return <div class="timeline-history__sheet">
           <div class="timeline-history__range">
-            <div><span class="timeline-history__label">From event</span><CustomSelect label="From event" placeholder="No events in range" surfaceClass="timeline-options" value={range().from} options={bounds()} onChange={from => props.history.update({ from })} /></div>
-            <div><span class="timeline-history__label">Through event</span><CustomSelect label="Through event" placeholder="No events in range" surfaceClass="timeline-options" value={range().through} options={bounds()} onChange={through => props.history.update({ through })} /></div>
+            <div><span class="timeline-history__label">From event</span><CustomSelect label="From event" placeholder="Quiet in this range" surfaceClass="timeline-options" value={range().from} options={bounds()} onChange={from => props.history.update({ from })} /></div>
+            <div><span class="timeline-history__label">Through event</span><CustomSelect label="Through event" placeholder="Quiet in this range" surfaceClass="timeline-options" value={range().through} options={bounds()} onChange={through => props.history.update({ through })} /></div>
           </div>
           <div class="timeline-history__filters" role="group" aria-label="Filter history">
             <For each={filters}>{filter => <button class="button button--ghost button--small" type="button" aria-pressed={range().filter === filter.value} onClick={() => props.history.update({ filter: filter.value })}>{filter.label}</button>}</For>

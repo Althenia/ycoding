@@ -326,7 +326,7 @@ describe("remote responsive state behavior", () => {
 
   test("does not apply the centered conversation-empty composition to Sessions or Settings", async () => {
     for (const [view, expected] of [
-      ["sessions", "No sessions"],
+      ["sessions", "No Sessions yet"],
       ["settings", "Account"],
     ] as const) {
       const page = await fixture(`view=${view}&sessions=empty`, 768, expected)

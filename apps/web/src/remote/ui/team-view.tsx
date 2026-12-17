@@ -38,7 +38,7 @@ function TaskUsage(props: { readonly task: () => TeamSubagent; readonly loading:
       const slot = () => slots().find((entry) => entry.key === key)!
       return <div class="team-view__usage-cell" data-slot={key} data-state={slot().state}>
         <dt data-tooltip={slot().label}>{slot().label}</dt>
-        <dd><Show when={slot().state === "loading"} fallback={slot().value}><span class="team-view__skeleton" aria-hidden="true" /><span class="visually-hidden">Loading</span></Show>
+        <dd><Show when={slot().state === "loading"} fallback={slot().value}><span class="team-view__skeleton" aria-hidden="true" /><span class="visually-hidden">Fetching…</span></Show>
           <Show when={slot().meter !== undefined}><span class="team-view__meter" role="img" aria-label={`${Math.round((slot().meter ?? 0) * 100)}% of context used`}><span style={{ "inline-size": `${Math.round((slot().meter ?? 0) * 100)}%` }} /></span></Show></dd>
       </div>
     }}</For>
@@ -58,13 +58,13 @@ export function RunningExecution(props: { readonly data: () => TeamPanelData; re
   return <div class="team-view">
     <section aria-label="Running subagents"><h3>Running subagents</h3>
       <Show when={running().taskNotice}>{(notice) => <p role="status">{notice()}</p>}</Show>
-      <Show when={running().tasks.length > 0} fallback={<Show when={!running().taskNotice}><p>No running subagents.</p></Show>}>
+      <Show when={running().tasks.length > 0} fallback={<Show when={!running().taskNotice}><p>No subagents at work right now.</p></Show>}>
         <ul class="team-view__list"><For each={taskIDs()}>{(id) => <li class="team-view__task" data-session-id={id}><div class="team-view__row"><strong class="team-view__title">{task(id).agent ?? "Agent not recorded"} · {task(id).description}</strong><button type="button" class="team-view__button" aria-label={`Open ${task(id).description}`} onClick={() => props.onOpen(id)}>Open</button></div><p class="team-view__meta">{task(id).modelLabel}</p></li>}</For></ul>
       </Show>
     </section>
     <section aria-label="Running shells"><h3>Running shells</h3>
       <Show when={running().shellNotice}>{(notice) => <p role="status">{notice()}</p>}</Show>
-      <Show when={running().shells.length > 0} fallback={<Show when={!running().shellNotice}><p>No running shells.</p></Show>}>
+      <Show when={running().shells.length > 0} fallback={<Show when={!running().shellNotice}><p>No shells running right now.</p></Show>}>
         <ul class="team-view__list"><For each={shellIDs()}>{(id) => <li class="team-view__shell" data-shell-id={id}><code class="team-view__title team-view__title--code">{shell(id).command}</code><p class="team-view__meta">{shellOwnerLabel(shell(id), props.data())}</p></li>}</For></ul>
       </Show>
     </section>
@@ -277,7 +277,7 @@ export function TeamView(props: {
             </li>}</For></ul>
           </Show>
           <Show when={props.data().next}><button type="button" class="team-view__more" disabled={props.data().pageLoading} onClick={() => runRead(props.onLoadOlder)}>
-            {props.data().pageLoading ? "Loading older…" : remaining() > 0 ? `+${remaining()} more · Load older` : "Load older"}
+            {props.data().pageLoading ? "Reaching further back…" : remaining() > 0 ? `+${remaining()} more · Load older` : "Load older"}
           </button></Show>
         </Show>
     </section>
@@ -315,7 +315,7 @@ export function TeamView(props: {
             <div class="team-view__row"><strong class="team-view__title">{sideChat(id).title}</strong><span class="team-view__time">{new Date(sideChat(id).updatedAt).toLocaleString()}</span>
             <div class="team-view__actions"><button type="button" class="team-view__icon" data-action="open" aria-label={`Open ${sideChat(id).title}`} data-tooltip="Open" onClick={() => props.onOpenSideChat(id)}><Icon name="external" size={16} /></button></div></div>
           </li>}</For></ul>
-          <Show when={props.data().sideChatNext}><button type="button" class="team-view__more" data-action="older-side-chats" disabled={props.data().sideChatLoading} onClick={() => runRead(props.onLoadOlderSideChats)}>{props.data().sideChatLoading ? "Loading older…" : "Load older side chats"}</button></Show>
+          <Show when={props.data().sideChatNext}><button type="button" class="team-view__more" data-action="older-side-chats" disabled={props.data().sideChatLoading} onClick={() => runRead(props.onLoadOlderSideChats)}>{props.data().sideChatLoading ? "Reaching further back…" : "Load older side chats"}</button></Show>
           <Show when={props.data().sideChatLoading}><LoadingPlaceholder kind="team" label="Loading older side chats…" /></Show>
         </Show>
     </section>
@@ -361,7 +361,7 @@ export function TeamView(props: {
             <button type="button" data-action="inspect-child" aria-pressed={selectedChild() === id} onClick={(event) => { childTrigger = event.currentTarget; childScroll = event.currentTarget.closest<HTMLElement>(".overlay__body"); childTop = childScroll?.scrollTop ?? 0; setSelectedChild(id); if (window.matchMedia("(max-width: 767px), (max-height: 599px) and (pointer: coarse)").matches) queueMicrotask(() => { if (childScroll) { childScroll.scrollTop = 0; childScroll.querySelector<HTMLButtonElement>('.team-overview__back')?.focus({ preventScroll: true }) } }) }}><span class="team-view__state"><StateMark state={task(id).state} />{taskStateLabel(task(id))}</span><strong>{task(id).agent ?? "Agent not recorded"}</strong><span>{task(id).description}</span><small>{task(id).modelLabel}</small></button>
             <TaskUsage task={() => task(id)} loading={() => props.data().economicsLoading === true} accountingUnsupported={() => props.data().accountingUnsupported === true} />
           </li>}</For></ul>
-          <Show when={props.data().next}><button type="button" class="team-view__button" disabled={props.data().pageLoading} onClick={() => runRead(props.onLoadOlder)}>{props.data().pageLoading ? "Loading older…" : "Load older children"}</button></Show>
+          <Show when={props.data().next}><button type="button" class="team-view__button" disabled={props.data().pageLoading} onClick={() => runRead(props.onLoadOlder)}>{props.data().pageLoading ? "Reaching further back…" : "Load older children"}</button></Show>
         </section>
         <section class="team-overview__blockers" aria-label="Blockers and escalations"><h3>Blockers and escalations</h3>
           <Show when={props.data().tasks.some((task) => task.state === "waiting" || task.state === "failed" || task.state === "lost" || task.stoppedRecovery !== undefined)} fallback={<p class="team-view__note">No reported blockers.</p>}>

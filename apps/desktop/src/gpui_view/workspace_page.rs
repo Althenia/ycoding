@@ -61,7 +61,7 @@ impl RenderOnce for Catalog {
         } = self;
         let body = match &state.workspace {
             Read::Unavailable => message("Workspace unavailable.", palette),
-            Read::Loading => message("Loading workspace…", palette),
+            Read::Loading => message("Opening your workspace…", palette),
             Read::Failed(error) => message(&crate::view::safe_text(error), palette),
             Read::Ready(_) => {
                 match crate::view::displayable_at(&state.workspace, &state.connection) {
@@ -180,7 +180,7 @@ fn catalog(
         .rounded_none()
         .border_t_1()
         .border_color(rgb(palette.divider))
-        .hover(move |style| style.bg(rgb(palette.hover)))
+        .hover(move |style| crate::gpui_host::shell::raise(style, palette))
         .when(selected, |row| {
             row.bg(rgb(palette.selected))
                 .pl(px(21.))
@@ -410,7 +410,7 @@ pub(super) fn page(
 ) -> AnyElement {
     let body = match &state.workspace {
         Read::Unavailable => message("Workspace unavailable.", palette),
-        Read::Loading => message("Loading workspace…", palette),
+        Read::Loading => message("Opening your workspace…", palette),
         Read::Failed(error) => message(&crate::view::safe_text(error), palette),
         Read::Ready(_) => match crate::view::displayable_at(&state.workspace, &state.connection) {
             None => message("Workspace unavailable.", palette),
@@ -539,7 +539,7 @@ fn entry(
         )
         .p_0()
         .rounded_none()
-        .hover(move |style| style.bg(rgb(palette.hover)))
+        .hover(move |style| crate::gpui_host::shell::raise(style, palette))
         .into_any_element(),
         Some(None) => super::disabled_button(id, "", format!("Open Session: {title}"))
             .p_0()

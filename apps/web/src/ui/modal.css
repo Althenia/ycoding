@@ -81,6 +81,7 @@
 @media (forced-colors: none) {
   .overlay__close[data-pointer-focus]:focus-visible {
     outline: none;
+    box-shadow: none;
   }
 }
 
@@ -238,6 +239,7 @@
   @media (prefers-reduced-motion: no-preference) {
     .overlay[open]:not(.overlay--sheet):not(.overlay--slideover) .overlay__surface {
       animation-name: yc-dialog-in;
+      animation-timing-function: var(--yc-ease-spring);
     }
 
     .overlay[data-closing]:not(.overlay--sheet):not(.overlay--slideover) .overlay__surface {
@@ -249,7 +251,7 @@
 @keyframes yc-dialog-in {
   from {
     opacity: 0;
-    transform: translateY(calc(var(--yc-space-1) * var(--yc-motion-travel))) scale(0.985);
+    transform: translateY(calc(var(--yc-space-1) * var(--yc-motion-travel))) scale(0.96);
   }
 
   to {

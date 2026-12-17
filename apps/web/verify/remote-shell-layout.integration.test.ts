@@ -502,7 +502,7 @@ describe("remote shell layout", () => {
         rows: (Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1),
         placeholders: document.querySelectorAll('.sessions-page__content .loading-placeholder--session[role="status"]').length,
         label: document.querySelector('.sessions-page__content .loading-placeholder--session')?.textContent?.trim() ?? '',
-      }))()`)).toEqual({ rows: existing, placeholders: 1, label: "Loading more sessions…" })
+      }))()`)).toEqual({ rows: existing, placeholders: 1, label: "Gathering more Sessions…" })
       await Bun.write(new URL(`../../../.cache/tmp/shell-loading-next-page-1440x900.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
       expect(await page.evaluate(`window.remotePendingSessionLists()`)).toBe(1)
       await page.evaluate(`window.remoteReleaseSessionList()`)

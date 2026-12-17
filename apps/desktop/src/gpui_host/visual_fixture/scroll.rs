@@ -62,6 +62,7 @@ impl Stream {
                     delivery: ui::DeliveryStatus::Sent,
                     parts: vec![ui::MessagePart::Text(text.clone())],
                     text,
+                    rating: None,
                 });
             }
         }

@@ -100,7 +100,7 @@ impl Desktop {
                 .border_color(rgb(palette.accent_graphic))
         })
         .when(!active, |row| {
-            row.hover(move |style| style.bg(rgb(palette.hover)))
+            row.hover(move |style| crate::gpui_host::shell::raise(style, palette))
         })
         .focus_visible(move |style| style.shadow(glow(palette)))
     }
@@ -271,7 +271,12 @@ impl Desktop {
                     .child(group.label().to_uppercase()),
             );
             for action in rows {
-                list = list.child(self.palette_row(action, index == active, palette));
+                let row = self.palette_row(action, index == active, palette);
+                list = list.child(if query.trim().is_empty() {
+                    motion::enter_nth(row, format!("palette-row-in-{index}"), index)
+                } else {
+                    row.into_any_element()
+                });
                 index += 1;
             }
         }
@@ -290,13 +295,13 @@ impl Desktop {
                         div()
                             .text_size(px(13.5))
                             .text_color(rgb(palette.ink))
-                            .child("No matching commands"),
+                            .child("Nothing by that name"),
                     )
                     .child(
                         div()
                             .text_size(px(crate::presentation::tokens::LABEL.size))
                             .text_color(rgb(palette.tertiary_ink))
-                            .child(format!("nothing matches “{}”", query.trim())),
+                            .child(format!("Try another word for “{}”", query.trim())),
                     ),
             );
         }

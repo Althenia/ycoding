@@ -813,6 +813,7 @@ impl Scene {
                             bytes: 4,
                         },
                     ],
+                    rating: None,
                 },
                 ui::Message {
                     id: "msg_response".into(),
@@ -828,6 +829,7 @@ impl Scene {
                         tool("part_grep", "grep", r#"{"pattern":"synthetic"}"#),
                         ui::MessagePart::Text(REPLY.into()),
                     ],
+                    rating: None,
                 },
             ],
         });
@@ -1003,6 +1005,7 @@ fn atelier_state() -> State {
         from_user: true,
         delivery: ui::DeliveryStatus::Read,
         parts: [vec![ui::MessagePart::Text(text.into())], parts].concat(),
+        rating: None,
     };
     let reply =
         |id: &str, created: u64, streaming: bool, text: &str, parts: Vec<ui::MessagePart>| {
@@ -1015,6 +1018,7 @@ fn atelier_state() -> State {
                 from_user: false,
                 delivery: ui::DeliveryStatus::Sent,
                 parts: [parts, vec![ui::MessagePart::Text(text.into())]].concat(),
+                rating: None,
             }
         };
     let delegated = |id: &str, child: &str| ui::MessagePart::Tool {

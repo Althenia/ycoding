@@ -316,7 +316,7 @@ function createPendingReach(locate: () => readonly HTMLElement[], track: () => u
 /** The jump to a pending decision that is not fully reachable; the decision itself stays where it is rendered once. */
 function NeedsYou(props: { readonly gate: BoardGate; readonly count: number; readonly onJump: () => void }): JSX.Element {
   return <button type="button" class="needs-you" data-needs-you aria-label={props.count > 1 ? `${props.count} decisions pending, first: ${props.gate.title}. Jump to it` : `Decision pending: ${props.gate.title}. Jump to it`} onClick={props.onJump}>
-    <Icon name="alert" size={16} /><span class="needs-you__label">Needs you</span>
+    <span class="needs-you__seal" data-attention><Icon name="alert" size={16} /></span><span class="needs-you__label">Needs you</span>
     <Show when={props.count > 1}><span class="needs-you__count">{props.count}</span></Show>
     <span class="needs-you__kind">{props.gate.title}</span>
   </button>
@@ -665,7 +665,7 @@ export function CanvasView(props: {
           onPointerOver={event => { if (event.pointerType === "mouse") setHover(sheetAt(event.target)) }} onPointerLeave={() => setHover(undefined)}
           onFocusIn={event => setFocus(sheetAt(event.target))} onFocusOut={event => setFocus(sheetAt(event.relatedTarget))}>
           <Show when={board.value.olderHistory}>
-            <p class="canvas__older"><button type="button" class="button button--ghost button--small" disabled={props.olderLoading} onClick={props.onLoadOlder}>{props.olderLoading ? "Loading older…" : "Load older history"}</button></p>
+            <p class="canvas__older"><button type="button" class="button button--ghost button--small" disabled={props.olderLoading} onClick={props.onLoadOlder}>{props.olderLoading ? "Reaching further back…" : "Load older history"}</button></p>
           </Show>
           <svg ref={connectors} class="canvas__wires" width={size().width} height={size().height} aria-hidden="true">
             <defs><marker id="canvas-arrowhead" class="canvas__arrowhead" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" /></marker></defs>
@@ -833,10 +833,10 @@ export function TimelineView(props: {
       <Show when={!following()}><button type="button" class="button button--ghost button--small canvas__newest" onClick={newest}><Icon name="arrow-down" size={16} />Newest prompt</button></Show>
       <Show when={!reach.clear() && props.pending}>{(gate) => <NeedsYou gate={gate()} count={props.pendingCount} onJump={revealPendingDecision} />}</Show>
     </div>
-    <Show when={props.olderHistory}><p class="canvas__older"><button type="button" class="button button--ghost button--small" disabled={props.olderLoading} onClick={props.onLoadOlder}>{props.olderLoading ? "Loading older…" : "Load older history"}</button></p></Show>
+    <Show when={props.olderHistory}><p class="canvas__older"><button type="button" class="button button--ghost button--small" disabled={props.olderLoading} onClick={props.onLoadOlder}>{props.olderLoading ? "Reaching further back…" : "Load older history"}</button></p></Show>
     <Show when={props.title}><header class="timeline-view__head"><h2>{props.title}</h2><button type="button" class="button button--ghost" onClick={newest}><Icon name="arrow-down" size={14} />Follow latest</button></header></Show>
     <Show when={props.history}>{history => <TimelineHistory lanes={graph} inspection={props.inspection} selectedKey={props.selectedKey} history={history()} onSelect={node => props.onHistory?.(node)} onLive={newest} />}</Show>
-    <Show when={graph.nodes.length > 0} fallback={<p class="timeline-view__empty">No units in this Session yet.</p>}>
+    <Show when={graph.nodes.length > 0} fallback={<p class="timeline-view__empty">Nothing here yet. Send a prompt to begin.</p>}>
       <SwimlaneGraph selectedKey={props.selectedKey} lanes={graph} onOpen={openEvent} renderGate={props.handlers.renderGate} renderAttachments={attachments => <PromptAttachments attachments={attachments} />} />
     </Show>
   </div>

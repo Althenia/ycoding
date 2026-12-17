@@ -117,9 +117,9 @@ describe("New project form", () => {
       const page = await newProject(1440, 900, theme)
       try {
         await page.evaluate(`(() => { const field = document.querySelector('.project-picker input[type=search]'); field.value = 'zzzz-no-match'; field.dispatchEvent(new InputEvent('input', { bubbles: true })) })()`)
-        await until(page, `document.body.innerText.includes('No Sessions match.')`)
+        await until(page, `document.body.innerText.includes('Nothing matches that filter.')`)
         const note = await page.evaluate(`(() => {
-          const note = [...document.querySelectorAll('.project-picker [role=status]')].find(node => node.textContent.trim() === 'No Sessions match.'), style = getComputedStyle(note);
+          const note = [...document.querySelectorAll('.project-picker [role=status]')].find(node => node.textContent.trim() === 'Nothing matches that filter.'), style = getComputedStyle(note);
           const probe = document.createElement('span'); probe.style.color = 'var(--yc-ink-secondary)'; document.body.append(probe); const secondary = getComputedStyle(probe).color; probe.remove();
           return { owned: note.classList.contains('project-empty-note'), size: style.fontSize, color: style.color, secondary };
         })()`, decodeRecord)

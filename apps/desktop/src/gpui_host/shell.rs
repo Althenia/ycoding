@@ -127,6 +127,66 @@ pub(crate) fn lifted(palette: ShellPalette) -> Vec<BoxShadow> {
     elevation(palette, palette.overlay(), true)
 }
 
+pub(crate) fn hovered(palette: ShellPalette) -> Vec<BoxShadow> {
+    elevation(palette, palette.hovered(), true)
+}
+
+pub(crate) fn nudged(palette: ShellPalette) -> Vec<BoxShadow> {
+    let mut level = palette.hovered();
+    level.ambient.alpha = 0.;
+    elevation(palette, level, true)
+}
+
+pub(crate) fn raise(style: gpui::StyleRefinement, palette: ShellPalette) -> gpui::StyleRefinement {
+    style.bg(rgb(palette.hover)).shadow(nudged(palette))
+}
+
+pub(crate) fn selected_glow(palette: ShellPalette) -> Vec<BoxShadow> {
+    let mut layers = edge(palette.accent_line);
+    layers.extend(accent_glow(palette, 0.28));
+    layers
+}
+
+pub(crate) fn accent_glow(palette: ShellPalette, strength: f32) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: alpha(palette.accent_graphic, strength),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(12.),
+        spread_radius: px(0.),
+        inset: false,
+    }]
+}
+
+pub(crate) fn mix(from: u32, to: u32, amount: f32) -> u32 {
+    let channel = |shift: u32| {
+        let start = ((from >> shift) & 0xff) as f32;
+        let end = ((to >> shift) & 0xff) as f32;
+        ((start + (end - start) * amount).round() as u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
+pub(crate) fn sheen(palette: ShellPalette) -> gpui::Background {
+    let top = if palette.daylight() {
+        mix(palette.sheet, palette.accent_graphic, 0.05)
+    } else {
+        mix(palette.sheet, palette.ink, 0.07)
+    };
+    gpui::linear_gradient(
+        180.,
+        gpui::linear_color_stop(rgb(top), 0.),
+        gpui::linear_color_stop(rgb(palette.sheet), 0.6),
+    )
+}
+
+pub(crate) fn tonal_sheen(palette: ShellPalette) -> gpui::Background {
+    gpui::linear_gradient(
+        135.,
+        gpui::linear_color_stop(rgb(mix(palette.current, palette.accent_graphic, 0.12)), 0.),
+        gpui::linear_color_stop(rgb(palette.current), 0.7),
+    )
+}
+
 pub(crate) const GATE_REST_BREATH: f32 = 0.5;
 
 const GATE_LAYERS: [(f32, f32, f32); 3] = [(6., 0., 0.22), (14., 1., 0.13), (26., 2., 0.07)];
@@ -196,7 +256,7 @@ pub(crate) fn paper<E: Styled>(surface: E, palette: ShellPalette) -> E {
         .rounded(px(tokens::RADIUS_CARD))
         .border_1()
         .border_color(rgb(palette.divider))
-        .bg(rgb(palette.sheet))
+        .bg(sheen(palette))
         .shadow(paper_shadow(palette))
 }
 
@@ -217,7 +277,8 @@ pub(crate) fn text_action(button: Stateful<Div>, palette: ShellPalette) -> State
         .text_color(rgb(palette.current_ink))
         .border_1()
         .border_color(gpui::transparent_black())
-        .hover(move |style| style.bg(rgb(palette.hover)))
+        .hover(move |style| raise(style, palette))
+        .active(move |style| style.bg(rgb(palette.selected)).shadow(Vec::new()))
         .focus_visible(move |style| style.border_color(rgb(palette.focus)).shadow(glow(palette)))
 }
 
@@ -475,7 +536,7 @@ impl Desktop {
         .size(px(36.))
         .p_0()
         .rounded(px(6.))
-        .hover(move |style| style.bg(rgb(palette.hover)))
+        .hover(move |style| crate::gpui_host::shell::raise(style, palette))
         .focus_visible(move |style| style.shadow(glow(palette)))
     }
 
@@ -700,7 +761,7 @@ impl Desktop {
         .py_0()
         .rounded(px(6.))
         .aria_expanded(self.atelier_switcher)
-        .hover(move |style| style.bg(rgb(palette.hover)))
+        .hover(move |style| crate::gpui_host::shell::raise(style, palette))
         .focus_visible(move |style| style.shadow(glow(palette)));
         let bell_action = if session.is_some_and(|row| row.waiting) {
             Action::Pane(Pane::Requests)
@@ -793,7 +854,7 @@ impl Desktop {
         .when_some(connection_well, |bell, (well, edge)| {
             bell.bg(rgb(well)).border_color(rgb(edge))
         })
-        .hover(move |style| style.bg(rgb(palette.hover)))
+        .hover(move |style| crate::gpui_host::shell::raise(style, palette))
         .focus_visible(move |style| style.shadow(glow(palette)));
         let execution = self
             .current_companion_policy()
@@ -828,7 +889,7 @@ impl Desktop {
                 .px_2()
                 .py_0()
                 .rounded(px(6.))
-                .hover(move |style| style.bg(rgb(palette.hover)))
+                .hover(move |style| crate::gpui_host::shell::raise(style, palette))
                 .focus_visible(move |style| style.shadow(glow(palette)))
             });
         // Root R6: an unreported cost is left out rather than shown as zero.
@@ -906,7 +967,23 @@ impl Desktop {
                     .when(narrow, |side| side.flex_none())
                     .justify_end()
                     .gap(px(if compact { 4. } else { 8. }))
-                    .child(bell)
+                    .child(match (failed, attention && connected) {
+                        (true, _) => super::motion::feedback(
+                            bell,
+                            format!("atelier-bell-failed-{activity}"),
+                            super::motion::Settle::Failure,
+                            palette,
+                            tokens::RADIUS_CONTROL,
+                        ),
+                        (false, true) => super::motion::feedback(
+                            bell,
+                            "atelier-bell-needs-you",
+                            super::motion::Settle::Attention,
+                            palette,
+                            tokens::RADIUS_CONTROL,
+                        ),
+                        _ => bell.into_any_element(),
+                    })
                     .children(cost.filter(|_| !narrow))
                     .children(execution.filter(|_| !narrow))
                     .when(session.is_some() && self.atelier_workspace(), |side| {
@@ -1216,19 +1293,35 @@ impl Desktop {
             None => {
                 let message = match &state.sessions {
                     Read::Failed(_) => {
-                        "Sessions could not be read. Check the connection and refresh."
+                        "Couldn't read your Sessions. Check the connection, then refresh."
                     }
                     Read::Loading | Read::Unavailable if connected || reconnecting => {
-                        "Loading Sessions…"
+                        "Gathering your Sessions…"
                     }
                     _ => "Sessions unavailable.",
                 };
+                let loading = matches!(state.sessions, Read::Loading | Read::Unavailable)
+                    && (connected || reconnecting);
                 list = list.child(
                     div()
                         .p_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
                         .text_size(px(13.))
                         .text_color(rgb(palette.secondary_ink))
-                        .child(message),
+                        .child(message)
+                        .when(loading, |list| {
+                            list.children([(0, 180.), (1, 132.)].map(|(index, width)| {
+                                super::motion::shimmer(
+                                    gpui::ElementId::Name(
+                                        format!("sessions-skeleton-{index}").into(),
+                                    ),
+                                    px(width),
+                                    palette,
+                                )
+                            }))
+                        }),
                 );
             }
         }
@@ -1441,7 +1534,7 @@ impl Desktop {
                 .text_color(rgb(ink))
                 .when(current, |row| row.bg(rgb(palette.current)))
                 .when(!current, |row| {
-                    row.hover(move |style| style.bg(rgb(palette.hover)))
+                    row.hover(move |style| crate::gpui_host::shell::raise(style, palette))
                 })
                 .focus_visible(move |style| style.shadow(glow(palette))),
             );
@@ -1660,7 +1753,7 @@ impl Desktop {
                 )
             })
             .when(!selected, |line| {
-                line.hover(move |style| style.bg(rgb(palette.hover)))
+                line.hover(move |style| crate::gpui_host::shell::raise(style, palette))
             })
             .child(open)
             .when(!compact, |row| row.child(pin))
@@ -1733,7 +1826,7 @@ impl Desktop {
             .items_center()
             .rounded(px(6.))
             .text_size(px(13.))
-            .hover(move |style| style.bg(rgb(palette.hover)))
+            .hover(move |style| crate::gpui_host::shell::raise(style, palette))
             .focus_visible(move |style| style.shadow(glow(palette)))
         };
         let mut options = div()
@@ -1788,7 +1881,7 @@ impl Desktop {
                 .rounded(px(6.))
                 .text_size(px(13.))
                 .when(current, |row| row.bg(rgb(palette.current)))
-                .hover(move |style| style.bg(rgb(palette.hover))),
+                .hover(move |style| crate::gpui_host::shell::raise(style, palette)),
             );
         }
         let tx = self.sender.clone();
@@ -1815,7 +1908,7 @@ impl Desktop {
                 .flex()
                 .items_center()
                 .text_size(px(13.))
-                .hover(move |style| style.bg(rgb(palette.hover))),
+                .hover(move |style| crate::gpui_host::shell::raise(style, palette)),
             )
             .child({
                 let tx = self.sender.clone();
@@ -1835,7 +1928,7 @@ impl Desktop {
                 .flex()
                 .items_center()
                 .text_size(px(13.))
-                .hover(move |style| style.bg(rgb(palette.hover)))
+                .hover(move |style| crate::gpui_host::shell::raise(style, palette))
             });
         let refresh = self
             .icon_button(
@@ -1914,12 +2007,14 @@ impl Desktop {
                 .rounded(px(8.))
                 .border_1()
                 .border_color(rgb(palette.divider))
-                .bg(rgb(palette.sheet))
+                .bg(sheen(palette))
                 .shadow(paper_shadow(palette))
                 .hover(move |style| {
+                    let mut layers = hovered(palette);
+                    layers.extend(accent_glow(palette, 0.22));
                     style
                         .border_color(rgb(palette.accent_graphic))
-                        .shadow(lifted(palette))
+                        .shadow(layers)
                         .bg(rgb(palette.hover))
                 })
                 .focus_visible(move |style| style.shadow(glow(palette)))
@@ -1932,7 +2027,9 @@ impl Desktop {
             .flex_wrap()
             .gap(px(10.))
             .on_key_down(roving)
-            .children(cards_row);
+            .children(cards_row.enumerate().map(|(index, card)| {
+                super::motion::enter_nth(card, format!("landing-starter-in-{index}"), index)
+            }));
         let recent = view::displayable_at(&state.sessions, &state.connection)
             .map(|(page, revision)| {
                 let mut rows = page
@@ -2003,7 +2100,7 @@ impl Desktop {
                         .tab_stop(true)
                         .cursor_pointer()
                         .rounded(px(4.))
-                        .hover(move |style| style.bg(rgb(palette.hover)))
+                        .hover(move |style| crate::gpui_host::shell::raise(style, palette))
                         .focus_visible(move |style| style.shadow(glow(palette)))
                         .on_key_down(move |event, _, cx| {
                             if event.keystroke.key == "enter" || event.keystroke.key == "space" {

@@ -335,7 +335,7 @@ fn register(
         .rounded_none()
         .border_b_1()
         .border_color(rgb(palette.divider))
-        .hover(move |style| style.bg(rgb(palette.hover)))
+        .hover(move |style| crate::gpui_host::shell::raise(style, palette))
         .when(selected, |row| {
             row.bg(rgb(palette.selected))
                 .pl(px(9.))
@@ -687,7 +687,7 @@ fn disclosure(
         palette.tertiary_ink
     }))
     .when(available, |control| {
-        control.hover(move |style| style.bg(rgb(palette.hover)))
+        control.hover(move |style| crate::gpui_host::shell::raise(style, palette))
     })
 }
 
@@ -1090,7 +1090,7 @@ fn project_sessions(
                         .size(px(32.))
                         .p_0()
                         .tooltip(crate::gpui_host::icons::hint(&label, palette))
-                        .hover(move |style| style.bg(rgb(palette.hover))),
+                        .hover(move |style| crate::gpui_host::shell::raise(style, palette)),
                     )
                 })
         });
@@ -1178,7 +1178,7 @@ fn board_rows(
             }),
         )
         .aria_expanded(open)
-        .hover(move |style| style.bg(rgb(palette.hover)));
+        .hover(move |style| crate::gpui_host::shell::raise(style, palette));
         let mut section = div()
             .flex()
             .flex_col()

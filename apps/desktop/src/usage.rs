@@ -1297,7 +1297,7 @@ async fn incident_recent(workspace: &Workspace, lease: &Lease, target: &Incident
         None => vec!["Recent incidents could not be loaded. Refresh to retry.".into()],
     };
     if lines.is_empty() {
-        lines.push("No recent incidents.".into());
+        lines.push("All quiet: no recent incidents.".into());
     }
     row("Recent incidents", lines)
 }
@@ -2203,7 +2203,7 @@ pub(crate) fn appkit_incident_fixture(query: &Query, fixture: &Value, cleared: b
                 .map(incident_summary)
                 .collect();
             let lines = if lines.is_empty() {
-                vec!["No recent incidents.".into()]
+                vec!["All quiet: no recent incidents.".into()]
             } else {
                 lines
             };

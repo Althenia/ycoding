@@ -9,6 +9,7 @@
 
 @import "../ui/button.css";
 @import "../ui/modal.css";
+@import "./expressive.css";
 
 *,
 *::before,
@@ -614,6 +615,7 @@ kbd {
   scale: 0;
   background: var(--yc-accent-solid);
   border-radius: 2px;
+  transition: scale var(--yc-motion-spatial-dur) var(--yc-ease-spring);
 }
 
 .check input[type="radio"]::after {
@@ -624,6 +626,7 @@ kbd {
 
 .check input:checked {
   border-color: var(--yc-accent-solid);
+  box-shadow: var(--yc-elevation-glow-accent);
 }
 
 .check input:checked::after {
@@ -669,7 +672,11 @@ kbd {
   block-size: 20px;
   border-radius: 50%;
   background: var(--yc-plane-recess);
-  transition: translate var(--yc-motion-spatial-dur) var(--yc-ease-quint-out);
+  transition: translate var(--yc-motion-spatial-dur) var(--yc-ease-spring), scale var(--yc-motion-feedback-dur) var(--yc-motion-ease);
+}
+
+.switch input:active::after {
+  scale: calc(1 + 0.15 * var(--yc-motion-travel)) calc(1 - 0.03 * var(--yc-motion-travel));
 }
 
 .switch input:checked {

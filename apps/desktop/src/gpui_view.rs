@@ -131,11 +131,11 @@ fn action_button_with_context(
             button
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .bg(rgb(palette.current))
-                .shadow(crate::gpui_host::shell::edge(palette.accent_line))
+                .shadow(crate::gpui_host::shell::selected_glow(palette))
                 .text_color(rgb(palette.current_ink))
         })
         .cursor_pointer()
-        .active(move |style| style.bg(rgb(palette.selected)))
+        .active(move |style| style.bg(rgb(palette.selected)).shadow(Vec::new()))
         .focus_visible(move |style| style.shadow(crate::gpui_host::shell::glow(palette)))
         .child(body)
         .on_key_down(move |event, _, cx| {
@@ -156,7 +156,7 @@ pub fn connection_banner(
     state: &ui::State,
     palette: crate::presentation::ShellPalette,
     submit: Rc<dyn Fn(Intent)>,
-) -> impl IntoElement {
+) -> AnyElement {
     let panel = div()
         .id("connection-banner")
         .scene_probe("connection-banner")
@@ -168,8 +168,9 @@ pub fn connection_banner(
         state.preferences_error.as_deref(),
         state.settings.shared_endpoint.as_deref(),
     ) else {
-        return panel;
+        return panel.into_any_element();
     };
+    let shake = format!("connection-shake-{}-{}", banner.title, banner.message);
     let mono = || div().font_family("Menlo");
     let detail = |id: &'static str, text: String| {
         mono()
@@ -247,10 +248,10 @@ pub fn connection_banner(
             .text_size(px(13.))
             .text_color(rgb(palette.current_ink))
             .when(primary, |button| button.font_weight(gpui::FontWeight::BOLD))
-            .hover(move |style| style.bg(rgb(palette.hover)))
+            .hover(move |style| crate::gpui_host::shell::raise(style, palette))
             .focus_visible(move |style| style.shadow(crate::gpui_host::shell::glow(palette)))
         });
-    panel
+    let panel = panel
         .mt_3()
         .flex()
         .items_start()
@@ -258,7 +259,7 @@ pub fn connection_banner(
         .px_4()
         .py_3()
         .rounded(px(10.))
-        .bg(rgb(palette.sheet))
+        .bg(crate::gpui_host::shell::sheen(palette))
         .border_1()
         .border_color(rgb(palette.danger_graphic))
         .shadow(desk::raised(palette))
@@ -273,7 +274,14 @@ pub fn connection_banner(
                 .items_center()
                 .gap_2()
                 .children(actions),
-        )
+        );
+    crate::gpui_host::motion::feedback(
+        panel,
+        shake,
+        crate::gpui_host::motion::Settle::Failure,
+        palette,
+        10.,
+    )
 }
 
 pub(crate) const SHELL_INLINE_INSET: f32 = 16.;
@@ -330,20 +338,35 @@ pub(crate) fn delivery_status_view(
     animate: bool,
 ) -> AnyElement {
     let probe = format!("delivery-status-{id}");
+    let (state, label) = match status {
+        ui::DeliveryStatus::Sending => ("sending", "Sending"),
+        ui::DeliveryStatus::Sent => ("sent", "Sent"),
+        ui::DeliveryStatus::Read => ("read", "Read by YCoding"),
+    };
+    let selector = format!("delivery-{state}-{id}");
+    let frame = div()
+        .id(probe.clone())
+        .scene_probe(&probe)
+        .debug_selector(move || selector.clone())
+        .role(Role::Status)
+        .aria_label(label)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(DELIVERY_STATUS_SIZE));
+    let mark = || {
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(16.))
+            .rounded_full()
+            .text_size(px(12.))
+    };
     match status {
         ui::DeliveryStatus::Sending => {
-            let selector = format!("delivery-sending-{id}");
-            let mut dots = div()
-                .id(probe.clone())
-                .scene_probe(&probe)
-                .debug_selector(move || selector.clone())
-                .role(Role::Status)
-                .aria_label("Sending")
-                .flex()
-                .items_end()
-                .justify_end()
-                .h(px(16.))
-                .gap(px(3.));
+            let mut dots = div().flex().items_end().h(px(16.)).gap(px(3.));
             for index in 0..3u8 {
                 let dot = div()
                     .w(px(4.))
@@ -370,36 +393,24 @@ pub(crate) fn delivery_status_view(
                     dots = dots.child(dot.opacity(0.65));
                 }
             }
-            dots.into_any_element()
+            frame.child(dots).into_any_element()
         }
-        ui::DeliveryStatus::Sent => {
-            let selector = format!("delivery-sent-{id}");
-            div()
-                .id(probe.clone())
-                .scene_probe(&probe)
-                .debug_selector(move || selector.clone())
-                .role(Role::Status)
-                .aria_label("Sent")
-                .text_size(px(12.))
-                .text_color(rgb(palette.secondary_ink))
-                .child("✓")
-                .into_any_element()
-        }
-        ui::DeliveryStatus::Read => {
-            let selector = format!("delivery-read-{id}");
-            div()
-                .id(probe.clone())
-                .scene_probe(&probe)
-                .debug_selector(move || selector.clone())
-                .role(Role::Status)
-                .aria_label("Read by YCoding")
-                .text_size(px(12.))
-                .text_color(rgb(palette.current_ink))
-                .child("✓✓")
-                .into_any_element()
-        }
+        ui::DeliveryStatus::Sent => frame
+            .child(crate::gpui_host::motion::feedback(
+                mark().text_color(rgb(palette.secondary_ink)).child("✓"),
+                format!("delivery-landed-{id}"),
+                crate::gpui_host::motion::Settle::Success,
+                palette,
+                8.,
+            ))
+            .into_any_element(),
+        ui::DeliveryStatus::Read => frame
+            .child(mark().text_color(rgb(palette.current_ink)).child("✓✓"))
+            .into_any_element(),
     }
 }
+
+const DELIVERY_STATUS_SIZE: f32 = 24.;
 
 fn user_bubble_shell(id: &str, palette: crate::presentation::ShellPalette) -> Div {
     let probe = format!("user-bubble-{id}");
@@ -1197,17 +1208,30 @@ pub(crate) fn transcript_loading(
         .debug_selector(|| "transcript-loading".into())
         .role(Role::Status)
         .flex()
-        .items_center()
-        .gap_2()
+        .flex_col()
+        .gap_3()
         .py_3()
-        .text_size(px(14.))
-        .text_color(rgb(palette.secondary_ink))
-        .child(if animate {
-            crate::gpui_host::motion::breathe(dot, "transcript-progress".into(), None)
-        } else {
-            dot.into_any_element()
-        })
-        .child("Loading conversation…")
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(px(14.))
+                .text_color(rgb(palette.secondary_ink))
+                .child(if animate {
+                    crate::gpui_host::motion::breathe(dot, "transcript-progress".into(), None)
+                } else {
+                    dot.into_any_element()
+                })
+                .child("Opening the conversation…"),
+        )
+        .children([(0, 420.), (1, 560.), (2, 300.)].map(|(index, width)| {
+            crate::gpui_host::motion::shimmer(
+                ElementId::Name(format!("transcript-skeleton-{index}").into()),
+                px(width),
+                palette,
+            )
+        }))
 }
 
 pub(crate) fn transcript_failure(

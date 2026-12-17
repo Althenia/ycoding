@@ -856,21 +856,21 @@ export function sessionAvailabilityView(
   const status = context.inventoryFailed ? "error" : listStatus
   if (connection.kind === "loading" || connection.kind === "connecting" || status === "idle" || status === "loading") {
     return {
-      title: "Loading sessions",
-      body: "Connecting to the selected machine and loading its sessions.",
+      title: "Gathering your Sessions",
+      body: "Reaching your machine and reading its Sessions.",
       loading: true,
     }
   }
   if (status === "error") return {
-    title: "Session list unavailable",
-    body: connection.kind === "error" ? connection.message : "The selected machine could not answer the Session list.",
+    title: "Couldn't reach your Sessions",
+    body: connection.kind === "error" ? connection.message : "Your machine didn't answer the Session list. Try again in a moment.",
     loading: false,
     retryable: true,
   }
   if (connection.kind === "connected" && status === "ready" && !context.filtered) {
     return {
-      title: "No sessions",
-      body: "Start YCoding in your project folder on this machine.",
+      title: "No Sessions yet",
+      body: "Start YCoding in a project folder on this machine and it shows up here.",
       note: "Every existing and future session on this machine appears here while it is connected.",
       loading: false,
     }

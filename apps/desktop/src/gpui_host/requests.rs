@@ -1039,7 +1039,7 @@ impl Desktop {
                 .px_1()
                 .py_0()
                 .rounded(px(4.))
-                .hover(move |style| style.bg(rgb(palette.hover)))
+                .hover(move |style| crate::gpui_host::shell::raise(style, palette))
             } else {
                 shell::text_action(
                     self.button(
@@ -1452,7 +1452,7 @@ fn choice_row(
             .bg(rgb(palette.hover))
     })
     .when(!pressed, |row| {
-        row.hover(move |style| style.bg(rgb(palette.hover)))
+        row.hover(move |style| crate::gpui_host::shell::raise(style, palette))
     })
 }
 

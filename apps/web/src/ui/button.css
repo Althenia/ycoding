@@ -26,10 +26,20 @@
     scale var(--yc-motion-feedback-dur) var(--yc-ease-settle);
 }
 
-@media (hover: hover) { .button:hover { background: color-mix(in srgb, var(--button-bg) 92%, var(--yc-ink) 8%); } }
+@media (hover: hover) {
+  .button:hover:not([disabled]) {
+    background: color-mix(in srgb, var(--button-bg) 92%, var(--yc-ink) 8%);
+    translate: 0 calc(-1px * var(--yc-motion-travel));
+    box-shadow: var(--yc-elevation-sheet);
+  }
+}
 
 .button:active {
   translate: 0 calc(1px * var(--yc-motion-travel));
+}
+
+.button:focus-visible {
+  box-shadow: var(--yc-focus-glow);
 }
 
 .button:active:not(:disabled) {
@@ -39,6 +49,8 @@
 .button[disabled] {
   opacity: 0.55;
   translate: none;
+  scale: none;
+  box-shadow: none;
 }
 
 .button--primary {
@@ -49,10 +61,15 @@
      contrast checks read the resolved pair from this rule. */
   background: var(--yc-accent-solid);
   color: var(--yc-on-accent);
+  background-image: linear-gradient(180deg, color-mix(in srgb, var(--yc-on-accent) 14%, transparent), transparent 62%);
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--yc-on-accent) 16%, transparent), 0 3px 10px -4px color-mix(in srgb, var(--yc-accent-solid) 56%, transparent);
 }
 
-@media (hover: hover) { .button--primary:hover:not(:disabled) { background: var(--yc-accent-solid-hover); color: var(--yc-on-accent); } }
+@media (hover: hover) { .button--primary:hover:not(:disabled) { background: var(--yc-accent-solid-hover); background-image: linear-gradient(180deg, color-mix(in srgb, var(--yc-on-accent) 20%, transparent), transparent 62%); color: var(--yc-on-accent); box-shadow: inset 0 1px 0 color-mix(in srgb, var(--yc-on-accent) 22%, transparent), var(--yc-elevation-glow-accent); } }
+
+.button--primary:focus-visible {
+  box-shadow: var(--yc-focus-glow), var(--yc-elevation-glow-accent);
+}
 
 .button--secondary {
   --button-bg: var(--yc-plane-recess);

@@ -34,7 +34,7 @@
 .landing-starter__title { font:var(--yc-weight-medium) var(--yc-size-md)/var(--yc-leading-md) var(--yc-font-serif); }
 .landing-starter__hint { color:var(--yc-ink-secondary); font:var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans); }
 @media (hover: hover) { .landing-starter:not(:disabled):hover { border-color:var(--yc-line-field); box-shadow:var(--yc-elevation-lifted); transform:translateY(calc(-1px * var(--yc-motion-travel))); } }
-.landing-starter:not(:disabled):active { transform:none; box-shadow:none; }
+.landing-starter:not(:disabled):active { transform:none; box-shadow:none; scale:calc(1 - 0.03 * var(--yc-motion-travel)); }
 .landing-starter:focus-visible { outline:none; box-shadow:var(--yc-focus-glow); }
 .landing-starter:disabled { opacity:.5; }
 

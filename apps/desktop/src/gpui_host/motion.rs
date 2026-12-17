@@ -7,8 +7,13 @@ use std::{
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Bounds, Div, Element, ElementId,
     GlobalElementId, InspectorElementId, IntoElement, LayoutId, ParentElement as _, Pixels,
-    Styled as _, Window, ease_out_quint, pulsating_between, px,
+    Styled as _, Window, ease_out_quint, linear_color_stop, linear_gradient, point,
+    pulsating_between, px,
 };
+
+use gpui::prelude::FluentBuilder as _;
+
+use crate::presentation::{ShellPalette, spring, tokens};
 
 pub(crate) const QUICK: Duration = Duration::from_millis(140);
 pub(crate) const TRAVEL: f32 = 4.;
@@ -99,6 +104,12 @@ pub(crate) fn row_in(
         )
         .into_any_element()
 }
+
+const SPRING: Duration = Duration::from_millis(tokens::SPRING_MS);
+const SETTLE: Duration = Duration::from_millis(tokens::SETTLE_MS);
+const SHIMMER: Duration = Duration::from_millis(tokens::SHIMMER_MS);
+const RISE: f32 = 6.;
+const SHAKE: f32 = 4.;
 
 thread_local! {
     #[cfg(feature = "visual-fixture")]
@@ -311,25 +322,177 @@ pub(crate) fn enter(
     }
 }
 
+pub(crate) fn enter_nth(
+    element: impl IntoElement + gpui::Styled + 'static,
+    id: impl Into<ElementId>,
+    index: usize,
+) -> AnyElement {
+    if crate::gpui_view::frame_motion() {
+        rise_after(element, id.into(), stagger(index))
+    } else {
+        element.into_any_element()
+    }
+}
+
+pub(crate) fn stagger(index: usize) -> Duration {
+    Duration::from_millis(tokens::STAGGER_MS) * index.min(tokens::STAGGER_LIMIT) as u32
+}
+
 pub(super) fn rise(
     element: impl IntoElement + gpui::Styled + 'static,
     id: ElementId,
 ) -> AnyElement {
+    rise_after(element, id, Duration::ZERO)
+}
+
+fn rise_after(
+    element: impl IntoElement + gpui::Styled + 'static,
+    id: ElementId,
+    delay: Duration,
+) -> AnyElement {
+    let total = SPRING + delay;
+    let lead = delay.as_secs_f32() / total.as_secs_f32();
     element
-        .with_animation(
-            id,
-            Animation::new(QUICK).with_easing(ease_out_quint()),
-            move |element, delta| {
-                if delta < 1. {
-                    count();
-                }
-                element
-                    .relative()
-                    .top(gpui::px(TRAVEL * (1. - delta)))
-                    .opacity(delta)
+        .with_animation(id, Animation::new(total), move |element, delta| {
+            if delta < 1. {
+                count();
+            }
+            let local = ((delta - lead) / (1. - lead)).clamp(0., 1.);
+            element
+                .relative()
+                .top(px(RISE * (1. - spring(local))))
+                .opacity((local * 2.5).min(1.))
+        })
+        .into_any_element()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Settle {
+    Success,
+    Failure,
+    Attention,
+}
+
+impl Settle {
+    fn tone(self, palette: ShellPalette) -> u32 {
+        match self {
+            Self::Success => palette.success_graphic,
+            Self::Failure => palette.danger_graphic,
+            Self::Attention => palette.warning_graphic,
+        }
+    }
+}
+
+pub(crate) fn feedback<E: IntoElement + gpui::Styled + gpui::ParentElement + 'static>(
+    element: E,
+    key: impl Into<ElementId>,
+    outcome: Settle,
+    palette: ShellPalette,
+    radius: f32,
+) -> AnyElement {
+    let tone = outcome.tone(palette);
+    let ring = move |reach: f32, width: f32, opacity: f32| {
+        gpui::canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                window.paint_quad(gpui::quad(
+                    bounds.dilate(px(reach)),
+                    px(radius + reach),
+                    gpui::transparent_black(),
+                    px(width),
+                    super::shell::alpha(tone, opacity),
+                    gpui::BorderStyle::Solid,
+                ));
             },
         )
+        .absolute()
+        .inset_0()
+    };
+    if !crate::gpui_view::frame_motion() {
+        return element
+            .relative()
+            .when(outcome != Settle::Success, |element| {
+                element.child(ring(0., 1., 1.))
+            })
+            .into_any_element();
+    }
+    element
+        .relative()
+        .with_animation(key, Animation::new(SETTLE), move |element, delta| {
+            if delta >= 1. {
+                return element;
+            }
+            count();
+            let fade = 1. - delta;
+            match outcome {
+                Settle::Success => element.child(ring(1. + 7. * spring(delta), 1.5, fade)),
+                Settle::Attention => element
+                    .child(ring(2. + 8. * delta, 2., 0.7 * fade))
+                    .child(ring(1. + 3. * delta, 1., fade)),
+                Settle::Failure => {
+                    let swing = (delta * 2. * std::f32::consts::TAU).sin() * SHAKE * fade;
+                    element.left(px(swing)).child(ring(0., 1., fade))
+                }
+            }
+        })
         .into_any_element()
+}
+
+pub(crate) fn shimmer(
+    id: impl Into<ElementId>,
+    width: Pixels,
+    palette: ShellPalette,
+) -> AnyElement {
+    let bar = gpui::div()
+        .flex_none()
+        .w(width)
+        .h(px(8.))
+        .rounded_full()
+        .bg(gpui::rgb(palette.hover));
+    if !crate::gpui_view::frame_motion() {
+        return bar.into_any_element();
+    }
+    let shine = super::shell::alpha(palette.ink, 0.16);
+    let clear = super::shell::alpha(palette.ink, 0.);
+    cycle(id.into(), SHIMMER, move |delta| {
+        bar.child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    let band = bounds.size.width * 0.45;
+                    let left = bounds.origin.x - band + (bounds.size.width + band) * delta;
+                    let sweep = Bounds::new(
+                        point(left, bounds.origin.y),
+                        gpui::size(band, bounds.size.height),
+                    );
+                    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                        for (half, from, to) in [(0., clear, shine), (0.5, shine, clear)] {
+                            let piece = Bounds::new(
+                                point(sweep.origin.x + band * half, sweep.origin.y),
+                                gpui::size(band * 0.5, sweep.size.height),
+                            );
+                            window.paint_quad(gpui::quad(
+                                piece,
+                                px(0.),
+                                linear_gradient(
+                                    90.,
+                                    linear_color_stop(from, 0.),
+                                    linear_color_stop(to, 1.),
+                                ),
+                                px(0.),
+                                gpui::transparent_black(),
+                                gpui::BorderStyle::Solid,
+                            ));
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .relative()
+        .overflow_hidden()
+    })
 }
 
 pub(super) fn draw_in(
@@ -561,6 +724,93 @@ mod tests {
         );
         assert_eq!(step(cx, 500), 0, "reduced motion requests no frames");
         assert_eq!(frames.get(), first);
+    }
+
+    struct Feedback {
+        key: &'static str,
+        motion: bool,
+        animating: Rc<Cell<usize>>,
+    }
+
+    impl Render for Feedback {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let palette = crate::presentation::shell_palette("dark", true);
+            crate::gpui_view::begin_frame(palette, self.motion);
+            super::begin_frame();
+            let animating = self.animating.clone();
+            div()
+                .size(px(200.))
+                .child(super::feedback(
+                    div().size(px(40.)),
+                    self.key,
+                    super::Settle::Failure,
+                    palette,
+                    4.,
+                ))
+                .child(super::enter_nth(div().size(px(20.)), "entry", 3))
+                .child(gpui::canvas(
+                    |_, _, _| (),
+                    move |_, (), _, _| animating.set(super::running()),
+                ))
+        }
+    }
+
+    fn redraw(
+        window: &gpui::WindowHandle<Feedback>,
+        cx: &mut gpui::TestAppContext,
+        change: impl FnOnce(&mut Feedback),
+    ) {
+        window
+            .update(cx, |view, _, cx| {
+                change(view);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn expressive_feedback_plays_once_per_change_and_then_rests(cx: &mut gpui::TestAppContext) {
+        let animating = Rc::new(Cell::new(0));
+        let window = cx.open_window(size(px(240.), px(240.)), |_, _| Feedback {
+            key: "failed-first",
+            motion: true,
+            animating: animating.clone(),
+        });
+        cx.run_until_parked();
+        assert!(
+            animating.get() > 0,
+            "a new failure shakes and the entry rises"
+        );
+        cx.executor().advance_clock(Duration::from_millis(1000));
+        redraw(&window, cx, |_| {});
+        assert_eq!(animating.get(), 0, "the same failure never replays");
+        redraw(&window, cx, |view| view.key = "failed-again");
+        assert!(animating.get() > 0, "a changed failure shakes again");
+    }
+
+    #[gpui::test]
+    fn expressive_feedback_holds_still_without_motion(cx: &mut gpui::TestAppContext) {
+        let animating = Rc::new(Cell::new(usize::MAX));
+        cx.open_window(size(px(240.), px(240.)), |_, _| Feedback {
+            key: "failed",
+            motion: false,
+            animating: animating.clone(),
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            animating.get(),
+            0,
+            "no failure, entry or shimmer asks for motion"
+        );
+    }
+
+    #[test]
+    fn board_entries_stagger_thirty_milliseconds_for_eight_steps_then_together() {
+        assert_eq!(super::stagger(0), Duration::ZERO);
+        assert_eq!(super::stagger(3), Duration::from_millis(90));
+        assert_eq!(super::stagger(8), Duration::from_millis(240));
+        assert_eq!(super::stagger(20), super::stagger(8));
     }
 
     #[gpui::test]

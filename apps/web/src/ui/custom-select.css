@@ -65,7 +65,8 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .custom-select__surface {
-    animation: yc-picker-in var(--yc-motion-effect-dur) var(--yc-ease-entrance) both;
+    transform-origin: top center;
+    animation: yc-picker-in var(--yc-motion-spatial-dur) var(--yc-ease-spring) both;
   }
 
   .custom-select__surface[data-closing] {
@@ -74,8 +75,8 @@
 }
 
 @keyframes yc-picker-in {
-  from { opacity: 0; transform: translateY(calc(var(--yc-space-1) * var(--yc-motion-travel))); }
-  to { opacity: 1; transform: translateY(0); }
+  from { opacity: 0; transform: translateY(calc(-1 * var(--yc-space-1) * var(--yc-motion-travel))) scale(0.96); }
+  to { opacity: 1; transform: none; }
 }
 
 @keyframes yc-picker-out {
@@ -98,6 +99,14 @@
   background: transparent;
   color: var(--yc-ink);
   text-align: start;
+  transition: background-color var(--yc-motion-feedback-dur) var(--yc-motion-ease), box-shadow var(--yc-motion-effect-dur) var(--yc-ease-spring);
+}
+
+@media (hover: hover) {
+  .custom-select__option:not(.custom-select__option--active):hover {
+    background: var(--yc-plane-hover);
+    box-shadow: inset 2px 0 var(--yc-accent-line);
+  }
 }
 
 .custom-select__option--active {

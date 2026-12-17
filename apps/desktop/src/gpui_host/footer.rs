@@ -548,7 +548,7 @@ impl Desktop {
                     && self.companion.state.tab == crate::companion::Tab::Activity,
             )
         })
-        .hover(move |style| style.bg(rgb(palette.hover)))
+        .hover(move |style| crate::gpui_host::shell::raise(style, palette))
         .focus_visible(move |style| style.shadow(shell::glow(palette)));
         if item.id == "companion-context" {
             return button
