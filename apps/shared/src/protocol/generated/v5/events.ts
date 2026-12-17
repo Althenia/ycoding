@@ -576,6 +576,12 @@ export const publicEvents = [
     type: "ycoding.v5.SessionLogItemValue51",
   },
   {
+    name: "session.message.rated",
+    durable: true,
+    tag: 156,
+    type: "ycoding.v5.SessionLogItemValue87",
+  },
+  {
     name: "coordination.group.created",
     durable: true,
     tag: 120,

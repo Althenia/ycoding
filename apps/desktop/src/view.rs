@@ -2298,6 +2298,61 @@ pub fn pin_intent(revision: u64, row: &crate::ui::SessionRow) -> Intent {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Regenerate {
+    Hidden,
+    Busy,
+    Ready,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplyFooter {
+    pub rating: Option<crate::ui::Rating>,
+    pub regenerate: Regenerate,
+    pub note: Option<String>,
+}
+
+pub fn reply_footer(
+    state: &crate::ui::State,
+    messages: &[crate::ui::Message],
+    message: &crate::ui::Message,
+) -> Option<ReplyFooter> {
+    let settled = !message.from_user
+        && !message.streaming
+        && message.parts.iter().any(|part| {
+            matches!(
+                part,
+                crate::ui::MessagePart::Reply {
+                    completed: Some(_),
+                    ..
+                }
+            )
+        });
+    if !settled {
+        return None;
+    }
+    let latest = messages
+        .iter()
+        .rev()
+        .find(|row| !row.from_user && row.compaction().is_none())
+        .is_some_and(|row| row.id == message.id);
+    let busy = state.chat.session.as_ref().is_some_and(|row| row.running)
+        || messages.iter().any(|row| row.streaming);
+    Some(ReplyFooter {
+        rating: message.rating,
+        regenerate: match (latest, busy) {
+            (false, _) => Regenerate::Hidden,
+            (true, true) => Regenerate::Busy,
+            (true, false) => Regenerate::Ready,
+        },
+        note: state
+            .reaction_note
+            .as_ref()
+            .filter(|note| note.message_id == message.id)
+            .map(|note| safe_text(&note.text)),
+    })
+}
+
 pub fn pin_outcome(title: &str, pinned: bool, outcome: Result<(), String>) -> crate::ui::Note {
     match outcome {
         Ok(()) => crate::ui::Note {
@@ -2539,6 +2594,7 @@ mod transcript_projection_tests {
                 MessagePart::Reasoning("Hidden thought".into()),
                 tool("fourth", "completed", "fourth output"),
             ],
+            rating: None,
         };
         let auto = transcript_blocks(&message, Presentation::default());
         assert!(matches!(&auto[..], [

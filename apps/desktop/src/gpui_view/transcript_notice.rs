@@ -336,6 +336,7 @@ mod tests {
             from_user: true,
             delivery: ui::DeliveryStatus::Sent,
             parts: vec![],
+            rating: None,
         };
         let messages = [
             message(1, 10),
@@ -396,6 +397,7 @@ mod tests {
                 trigger: Some("auto".into()),
                 metrics: None,
             })],
+            rating: None,
         };
         let step = ui::Message {
             id: "msg_step".into(),
@@ -406,6 +408,7 @@ mod tests {
             from_user: false,
             delivery: ui::DeliveryStatus::Sent,
             parts: vec![],
+            rating: None,
         };
         let rows = [
             TranscriptNotice::Recall(json!({"id": "pre", "created": 100})),
@@ -500,6 +503,7 @@ mod tests {
             from_user: true,
             delivery: ui::DeliveryStatus::Sent,
             parts: vec![],
+            rating: None,
         };
         let lifecycle = |id, created, step, decision, basis| json!({"type":"session.lifecycle.recorded","id":id,"created":created,"data":{"sessionID":"ses_fixture","step":step,"decision":decision,"basis":basis,"recovery":true,"recalled":false}});
         let records = vec![

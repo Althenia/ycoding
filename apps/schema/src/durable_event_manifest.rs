@@ -83,6 +83,7 @@ pub const DURABLE: &[&str] = &[
     "session.revert.staged.1",
     "session.revert.cleared.1",
     "session.revert.committed.1",
+    "session.message.rated.1",
     "session.compaction.admitted.1",
     "session.compaction.started.1",
     "session.compaction.ended.1",

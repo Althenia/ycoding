@@ -336,6 +336,7 @@ export type RemoteMessageView =
       readonly completed?: number
       readonly error?: string
       readonly retry?: { readonly attempt: number; readonly at: number; readonly code: string }
+      readonly rating?: ReplyRating
     }
   | { readonly kind: "system"; readonly id: string; readonly text: string; readonly source?: string; readonly metadata?: Readonly<Record<string, unknown>>; readonly created: number; readonly guardrail?: DecisionProvenanceView }
   | {
@@ -1454,6 +1455,11 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
     case "session.harness.rolled-back":
     case "session.harness.reflected":
       return applyLifecycleEvent(view, payload)
+    case "session.message.rated": {
+      const reply = view.messages.find((message) => message.id === data.messageID)
+      if (reply?.kind !== "assistant") return view
+      return replaceMessage(view, { ...reply, rating: readRating(data.rating) })
+    }
     case "session.revert.staged":
       return pushNotice(view, "revert", "Revert staged", now)
     case "session.revert.cleared":
@@ -2220,6 +2226,7 @@ export function readProjectedMessage(value: unknown): RemoteMessageView | undefi
     const error = readError(value.error)
     const assistantModel = readModelRef(value.model)
     const retry = readAssistantRetry(value.retry)
+    const rating = readRating(value.rating)
     return {
       kind: "assistant",
       id,
@@ -2230,6 +2237,7 @@ export function readProjectedMessage(value: unknown): RemoteMessageView | undefi
       ...(completed === undefined ? {} : { completed }),
       ...(error === undefined ? {} : { error: error.message }),
       ...(retry === undefined ? {} : { retry }),
+      ...(rating === undefined ? {} : { rating }),
     }
   }
   return undefined
@@ -2321,6 +2329,10 @@ function stringList(value: unknown): readonly string[] {
 /* -------------------------------------------------------------------------- */
 /* Snapshot and list reads                                                    */
 /* -------------------------------------------------------------------------- */
+
+export type ReplyRating = "up" | "down"
+
+const readRating = (value: unknown): ReplyRating | undefined => (value === "up" || value === "down" ? value : undefined)
 
 export type SessionSnapshot = {
   readonly sessionID?: string

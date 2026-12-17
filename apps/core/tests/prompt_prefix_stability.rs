@@ -1146,6 +1146,77 @@ async fn responses_queued_input_and_session_state_extend_prefix() {
 }
 
 #[compio::test]
+async fn responses_reply_rating_stays_out_of_the_next_model_request() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (endpoint, requests, server) = server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
+        &store,
+        &endpoint,
+        registry(),
+    )));
+    let id = session::Id::new("ses_one").unwrap();
+    coordinator.run(&id).await.unwrap();
+    let first = requests.recv().await.unwrap();
+    let prefix = ycoding_store::tuple_key(&[
+        ycoding_store::KeyPart::String(&"ses_one".into()),
+        ycoding_store::KeyPart::String(&"assistant".into()),
+    ]);
+    let reply = store
+        .client()
+        .snapshot()
+        .unwrap()
+        .index_range::<ycoding_store::session::MessageTable>(
+            "session_message_session_type_seq_idx",
+            ycoding_store::IndexQuery {
+                lower: std::ops::Bound::Unbounded,
+                upper: std::ops::Bound::Unbounded,
+                prefix: Some(&prefix),
+                order: ycoding_store::IndexOrder::Descending,
+                after: None,
+                limit: 1,
+            },
+        )
+        .unwrap()
+        .remove(0)
+        .record
+        .id;
+    let reply = session_message::Id::new(reply).unwrap();
+    ycoding_core::session::reply::rate(
+        &service,
+        &id,
+        &reply,
+        Some(session_message::Rating::Down),
+        2,
+    )
+    .await
+    .unwrap();
+    let Some((_, session_message::Info::Assistant(rated))) = service.message(&reply).unwrap()
+    else {
+        panic!("the rated message is the assistant reply");
+    };
+    assert_eq!(rated.rating, Some(session_message::Rating::Down));
+    admit_input(
+        &service,
+        "after_rating",
+        "Try again with more detail",
+        "steer",
+    )
+    .await;
+    coordinator.run(&id).await.unwrap();
+    let second = requests.recv().await.unwrap();
+    assert_prefix(&first, &second, "reply rating");
+    let wire = ycoding_schema::stringify_json(&second);
+    assert!(wire.contains("Try again with more detail"));
+    assert!(!wire.contains("rating"));
+    assert!(!wire.contains("\"down\""));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
 async fn responses_team_view_change_appends_after_prior_input() {
     let store = support::store();
     initial_context(&store);

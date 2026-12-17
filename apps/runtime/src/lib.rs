@@ -70,6 +70,7 @@ mod session_list;
 mod session_outstanding;
 mod session_placement;
 mod session_read_models;
+mod session_reply;
 mod session_revert;
 mod session_review;
 mod session_services;

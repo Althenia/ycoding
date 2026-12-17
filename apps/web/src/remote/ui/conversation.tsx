@@ -71,6 +71,7 @@ import { DotTrail } from "./dot-trail"
 import { SharedCompactionDivider, SharedDeliveryStatus, SharedMessageTurn, SharedTurnHead } from "./shared-workspace"
 import { FileChangeCard } from "./file-change-card"
 import { MessageDelete } from "./message-delete"
+import { ReplyReactions } from "./reply-reactions"
 import { LifecycleEntryView, RecallEntryView } from "./recall-entry"
 import { ImagePreview, UserImage } from "./image"
 import { AttachmentDownload } from "./attachment-download"
@@ -777,6 +778,15 @@ export function MessageRow(props: { readonly preview?: (target: PreviewTarget) =
     return time === undefined ? receipt()?.detail : `${receipt()?.detail} · ${time}`
   }
   const copyText = () => messageCopyText(props.message())
+  const settledReply = () => {
+    const message = assistantOf(props.message())
+    return message !== undefined && message.completed !== undefined && message.retry === undefined && (copyText() !== undefined || message.error !== undefined) ? message : undefined
+  }
+  const regenerateState = (id: string) => {
+    const view = remote.state().view
+    if (view === undefined || view.messages.findLast((message) => message.kind === "assistant")?.id !== id) return "hidden"
+    return view.status === "running" ? "busy" : "ready"
+  }
   const turnDetail = () => {
     const message = assistantOf(props.message())
     if (!message) return ""
@@ -821,7 +831,7 @@ export function MessageRow(props: { readonly preview?: (target: PreviewTarget) =
     <Show when={kind() !== "notice"} fallback={<p class="notice">{noticeText(props.message())}</p>}>
       <Show when={!hiddenEmptySteer()}>
       <MarkdownLinkContext.Provider value={{ baseDirectory: sessionDirectory, onOpenFile: handleOpenFile }}>
-      <SharedMessageTurn kind={kind()} bubble={steer() !== undefined} origin={dotOrigin() ? "chatgpt" : undefined} steer={steer() !== undefined || dotsDelivery() === "steer"} copyText={copyText()} onPointerDown={onPointerDown} onClick={onMessageClick} actions={<Show when={ownMessage()}><MessageDelete eligible={userState(props.message()) === "promoted"} onDelete={() => remote.store.deleteMessage(props.message().id)} /></Show>} articleLabel={steer() !== undefined ? "Dot steer prompt" : undefined} deliveryState={steerDeliveryState()} markdownText={steer()?.text ?? (display().text || undefined)} bubbleAttachments={display().references || display().images.length > 0 || display().files.length > 0 ? <>
+      <SharedMessageTurn kind={kind()} bubble={steer() !== undefined} origin={dotOrigin() ? "chatgpt" : undefined} steer={steer() !== undefined || dotsDelivery() === "steer"} reactions={<Show when={settledReply()}>{(reply) => <ReplyReactions rating={reply().rating} regenerate={regenerateState(reply().id)} onRate={(rating) => remote.store.rateReply(reply().id, rating)} onRegenerate={() => remote.store.regenerateReply(reply().id)} />}</Show>} copyText={copyText()} onPointerDown={onPointerDown} onClick={onMessageClick} actions={<Show when={ownMessage()}><MessageDelete eligible={userState(props.message()) === "promoted"} onDelete={() => remote.store.deleteMessage(props.message().id)} /></Show>} articleLabel={steer() !== undefined ? "Dot steer prompt" : undefined} deliveryState={steerDeliveryState()} markdownText={steer()?.text ?? (display().text || undefined)} bubbleAttachments={display().references || display().images.length > 0 || display().files.length > 0 ? <>
             <SentContext references={display().references} />
             <Show when={display().images.length > 0}><span class="transcript-message__images" aria-label={`${display().images.length} attached image${display().images.length === 1 ? "" : "s"}`} role="group">
               <For each={imageKeys()}>{(key) => {

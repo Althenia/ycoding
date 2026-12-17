@@ -742,6 +742,7 @@ fn assistant(json: J) -> R<v5::SessionMessageAssistant> {
                     .map(|items| v5::SessionMessageAssistantReroutes { items })
             })
             .transpose()?,
+        rating: opt_literal(json, "rating", &[("up", 1), ("down", 2)])?,
     })
 }
 

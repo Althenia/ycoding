@@ -537,6 +537,7 @@ mod tests {
             from_user,
             delivery: crate::ui::DeliveryStatus::Read,
             parts,
+            rating: None,
         }
     }
 

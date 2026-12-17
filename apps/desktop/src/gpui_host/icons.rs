@@ -21,6 +21,8 @@ pub(crate) enum Icon {
     Microphone,
     Hand,
     Pin,
+    ThumbUp,
+    ThumbDown,
 }
 
 fn circle(path: &mut gpui::PathBuilder, origin: gpui::Point<Pixels>, x: f32, y: f32, radius: f32) {
@@ -166,6 +168,29 @@ pub(crate) fn icon(icon: Icon, dimension: f32, color: u32) -> impl IntoElement {
                     path.close();
                     path.move_to(p(8., 9.));
                     path.line_to(p(8., 14.5));
+                }
+                Icon::ThumbUp | Icon::ThumbDown => {
+                    let y = |value: f32| {
+                        if icon == Icon::ThumbUp {
+                            value
+                        } else {
+                            16. - value
+                        }
+                    };
+                    path.move_to(p(2., y(7.)));
+                    path.line_to(p(4.5, y(7.)));
+                    path.line_to(p(4.5, y(14.)));
+                    path.line_to(p(2., y(14.)));
+                    path.close();
+                    path.move_to(p(4.5, y(7.)));
+                    path.line_to(p(7., y(2.)));
+                    path.line_to(p(8.5, y(2.6)));
+                    path.line_to(p(8.5, y(6.)));
+                    path.line_to(p(12.6, y(6.)));
+                    path.line_to(p(13.8, y(7.3)));
+                    path.line_to(p(12.8, y(13.)));
+                    path.line_to(p(11.5, y(14.)));
+                    path.line_to(p(4.5, y(14.)));
                 }
                 Icon::Clip => {
                     path.move_to(p(11.5, 6.));

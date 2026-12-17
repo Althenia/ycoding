@@ -297,6 +297,7 @@ mod tests {
                     error: None,
                 },
             ],
+            rating: None,
         };
         let (mut state, notice) = load_presentation(&file);
         assert!(notice.is_none());

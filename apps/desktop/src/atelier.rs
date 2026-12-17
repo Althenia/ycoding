@@ -1348,6 +1348,7 @@ mod tests {
             from_user,
             delivery: DeliveryStatus::Sent,
             parts: Vec::new(),
+            rating: None,
         }
     }
 

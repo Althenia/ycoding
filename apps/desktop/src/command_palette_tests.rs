@@ -20,6 +20,7 @@ fn untrusted_transcript_actions_are_plain_text_and_unsupported_commands_are_refu
         from_user: false,
         delivery: ui::DeliveryStatus::Sent,
         parts: vec![ui::MessagePart::Text(injected.into())],
+        rating: None,
     };
     assert_eq!(view::transcript_body(&message, false), injected);
     assert_eq!(

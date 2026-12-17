@@ -38,6 +38,8 @@ export const remoteOperations = [
   "session.pending.remove",
   "session.pending.steer",
   "session.message.delete",
+  "session.message.rate",
+  "session.regenerate",
   "session.attachment.read",
   "session.artifact.read",
   "session.artifact.resolve",
@@ -149,6 +151,8 @@ export const remoteSessionOperations = [
   "session.pending.remove",
   "session.pending.steer",
   "session.message.delete",
+  "session.message.rate",
+  "session.regenerate",
   "session.attachment.read",
   "session.artifact.read",
   "session.artifact.resolve",
@@ -341,6 +345,8 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "session.pending.remove": "mutation",
   "session.pending.steer": "mutation",
   "session.message.delete": "mutation",
+  "session.message.rate": "mutation",
+  "session.regenerate": "mutation",
   "session.attachment.read": "read",
   "session.artifact.read": "read",
   "session.artifact.resolve": "read",
@@ -1137,6 +1143,12 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
   if (operation === "session.attachment.read") return isRecord(input) && typeof input.digest === "string" &&
     /^[0-9a-f]{64}$/.test(input.digest) && Object.keys(input).length === 1
   if (operation === "session.pending.remove" || operation === "session.pending.steer" || operation === "session.message.delete") return isRecord(input) && typeof input.messageID === "string" &&
+    /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) && input.messageID.length <= 128 && Object.keys(input).length === 1
+  if (operation === "session.message.rate") return isRecord(input) && typeof input.messageID === "string" &&
+    /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) && input.messageID.length <= 128 &&
+    (input.rating === undefined || input.rating === "up" || input.rating === "down") &&
+    Object.keys(input).every((key) => key === "messageID" || key === "rating")
+  if (operation === "session.regenerate") return isRecord(input) && typeof input.messageID === "string" &&
     /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) && input.messageID.length <= 128 && Object.keys(input).length === 1
   if (operation === "session.message.stream") return isRecord(input) && typeof input.messageID === "string" &&
     /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) && input.messageID.length <= 128 && Object.keys(input).length === 1

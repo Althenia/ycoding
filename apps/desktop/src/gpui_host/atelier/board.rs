@@ -438,6 +438,7 @@ mod tests {
             from_user: true,
             delivery: ui::DeliveryStatus::Read,
             parts: vec![],
+            rating: None,
         };
         let reply = ui::Message {
             from_user: false,

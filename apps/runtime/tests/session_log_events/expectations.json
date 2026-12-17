@@ -772,6 +772,15 @@
         "session.autonomy.updated/request-superseded",
         "session.autonomy.updated/sandboxed"
       ]
+    },
+    {
+      "variant": 87,
+      "type": "session.message.rated",
+      "tests": [
+        "session.message.rated/cleared",
+        "session.message.rated/up",
+        "session.message.rated/down"
+      ]
     }
   ],
   "cases": [
@@ -10333,6 +10342,84 @@
       },
       "hex": "b205720a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e74731000180142230a110a0f7365735f776972655f6576656e7473120a0801480450035803680118012000",
       "streamHex": "b205760a150a136576745f776972655f73747265616d5f32373411000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473109202180142230a110a0f7365735f776972655f6576656e7473120a0801480450035803680118012000"
+    },
+    {
+      "name": "session.message.rated/cleared",
+      "variant": 87,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.message.rated",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 0,
+          "version": 1
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "messageID": "msg_wire_events"
+        }
+      },
+      "hex": "ba05750a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e74731000180142260a110a0f7365735f776972655f6576656e747312110a0f6d73675f776972655f6576656e7473",
+      "streamHex": "ba05790a150a136576745f776972655f73747265616d5f32373511000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473109302180142260a110a0f7365735f776972655f6576656e747312110a0f6d73675f776972655f6576656e7473"
+    },
+    {
+      "name": "session.message.rated/up",
+      "variant": 87,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.message.rated",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 9007199254740991,
+          "version": 1
+        },
+        "metadata": {
+          "": null,
+          "\ud800": {
+            "text": "\ud800😀\udfff",
+            "empty": [],
+            "zero": 0,
+            "no": false
+          }
+        },
+        "location": {
+          "directory": "/project",
+          "workspaceID": "wrk_fixture"
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "messageID": "msg_wire_events",
+          "rating": "up"
+        }
+      },
+      "hex": "ba05fb010a120a106576745f776972655f666978747572651100000000000045401a5e0a080a020a0012020a000a520a04120200d8124a3a480a160a060a0474657874120c220a120800d83dd800deffdf0a0d0a070a05656d707479120232000a130a060a047a65726f12091900000000000000000a0a0a040a026e6f1202100022130a11736f757263652d65706f63682d746573742801321e0a110a0f7365735f776972655f6576656e747310ffffffffffffff0f18013a1b0a0a0a082f70726f6a656374120d0a0b77726b5f6669787475726542280a110a0f7365735f776972655f6576656e747312110a0f6d73675f776972655f6576656e74731801",
+      "streamHex": "ba057b0a150a136576745f776972655f73747265616d5f32373611000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473109402180142280a110a0f7365735f776972655f6576656e747312110a0f6d73675f776972655f6576656e74731801"
+    },
+    {
+      "name": "session.message.rated/down",
+      "variant": 87,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.message.rated",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 0,
+          "version": 1
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "messageID": "msg_wire_events",
+          "rating": "down"
+        }
+      },
+      "hex": "ba05770a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e74731000180142280a110a0f7365735f776972655f6576656e747312110a0f6d73675f776972655f6576656e74731802",
+      "streamHex": "ba057b0a150a136576745f776972655f73747265616d5f32373711000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473109502180142280a110a0f7365735f776972655f6576656e747312110a0f6d73675f776972655f6576656e74731802"
     }
   ],
   "synced": [

@@ -672,6 +672,7 @@ mod tests {
                 from_user: false,
                 delivery: crate::ui::DeliveryStatus::Sent,
                 parts: vec![],
+                rating: None,
             }],
             false,
         );

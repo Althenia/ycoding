@@ -589,6 +589,7 @@ fn transcript_find_filters_resident_turns_case_insensitively() {
         from_user: false,
         delivery: ui::DeliveryStatus::Sent,
         parts: Vec::new(),
+        rating: None,
     };
     let resident = vec![
         row("a", "Review Résumé"),
@@ -828,6 +829,7 @@ fn prior_success_matches_the_confirmed_check_before_command_redaction() {
             created: m.created,
             parts: m.parts,
             delivery: ui::DeliveryStatus::Read,
+            rating: None,
         })
         .collect();
     let current = crate::atelier::Attempt::all(&messages).next_back().unwrap();
@@ -904,6 +906,7 @@ fn recorded_context_requires_the_same_session_attempt_and_confirmed_source() {
         from_user: false,
         delivery: ui::DeliveryStatus::Read,
         parts: vec![part("before", 0), part("after", 1)],
+        rating: None,
     };
     let messages = vec![message.clone()];
     state.chat.transcript = Read::Ready(AtRevision {
@@ -1768,4 +1771,29 @@ fn cold_command_keeps_compact_paste_and_unblocks_on_command_rows_alone() {
         draft.edit(local.into());
         assert_eq!(draft.slash_wait(&state, &source, "/work"), None);
     }
+}
+
+#[test]
+fn a_snapshot_reply_carries_its_stored_rating_into_the_transcript() {
+    let reply = |id: &str, rating: Option<&str>| {
+        let mut value = serde_json::json!({"id":id,"type":"assistant","agent":"build","time":{"created":1,"completed":2},"content":[{"type":"text","text":"Amber"}]});
+        if let Some(rating) = rating {
+            value["rating"] = rating.into();
+        }
+        value
+    };
+    let raw = serde_json::json!({"sourceEpoch":"epoch","session":{"id":"ses_rated"},"watermark":{"aggregateID":"ses_rated","seq":3},"messages":[
+        reply("msg_up", Some("up")), reply("msg_down", Some("down")), reply("msg_unrated", None)
+    ]});
+    let page = crate::workspace::transcript_paging::Page::parse(&raw, "ses_rated").unwrap();
+    let ratings: Vec<_> = crate::workspace::Workspace::project_transcript(page)
+        .unwrap()
+        .messages
+        .into_iter()
+        .map(|message| crate::application::ui_transcript_message(message).rating)
+        .collect();
+    assert_eq!(
+        ratings,
+        [Some(ui::Rating::Up), Some(ui::Rating::Down), None]
+    );
 }

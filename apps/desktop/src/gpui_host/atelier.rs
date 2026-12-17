@@ -2576,6 +2576,7 @@ mod tests {
                 from_user: true,
                 delivery: ui::DeliveryStatus::Read,
                 parts: Vec::new(),
+                rating: None,
             }],
             true,
         )

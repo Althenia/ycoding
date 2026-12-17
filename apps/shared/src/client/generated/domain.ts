@@ -1694,6 +1694,13 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
   "ycoding.v5.NativeTurnStartStatus": {
     "1": "inProgress",
   },
+  "ycoding.v5.SessionLogItemValue87_type": {
+    "1": "session.message.rated",
+  },
+  "ycoding.v5.Session_Message_Rating": {
+    "1": "up",
+    "2": "down",
+  },
   "ycoding.v5.SessionLogItemValue86_type": {
     "1": "session.autonomy.updated",
   },

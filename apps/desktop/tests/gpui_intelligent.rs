@@ -58,6 +58,7 @@ fn message(id: &str, from_user: bool, text: &str) -> ui::Message {
         from_user,
         delivery: ui::DeliveryStatus::Sent,
         parts: vec![],
+        rating: None,
     }
 }
 

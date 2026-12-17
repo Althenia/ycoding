@@ -157,6 +157,7 @@ pub struct State {
     pub composer_files: Option<FileSearch>,
     pub session_action: SessionAction,
     pub pin_note: Option<Note>,
+    pub reaction_note: Option<ReactionNote>,
     pub preferences_error: Option<String>,
     pub team: Read<AtRevision<Team>>,
     pub project_panel: bool,
@@ -1561,6 +1562,42 @@ pub struct Message {
     pub from_user: bool,
     pub delivery: DeliveryStatus,
     pub parts: Vec<MessagePart>,
+    pub rating: Option<Rating>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Rating {
+    Up,
+    Down,
+}
+
+impl Rating {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "up" => Some(Self::Up),
+            "down" => Some(Self::Down),
+            _ => None,
+        }
+    }
+
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Down => "down",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reaction {
+    Rate(Option<Rating>),
+    Regenerate,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReactionNote {
+    pub message_id: String,
+    pub text: String,
 }
 
 impl Message {
@@ -2082,6 +2119,12 @@ pub enum Intent {
         revision: u64,
         session_id: String,
         pinned: bool,
+    },
+    React {
+        revision: u64,
+        session_id: String,
+        message_id: String,
+        reaction: Reaction,
     },
     Answer(Answer),
     RecoverGuardrail {

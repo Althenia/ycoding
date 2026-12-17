@@ -802,6 +802,15 @@ pub fn record(
                 to: text(data, "to")?
             }
         ),
+        Some("session.message.rated") => item!(
+            Value87,
+            SessionLogItemValue87,
+            v5::SessionLogItemValue87Data {
+                session_id: text(data, "sessionID")?,
+                message_id: text(data, "messageID")?,
+                rating: opt_literal(data, "rating", payload::RATING)?
+            }
+        ),
         Some("session.guardrail.dismissed") => item!(
             Value53,
             SessionLogItemValue53,

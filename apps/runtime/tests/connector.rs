@@ -2049,6 +2049,31 @@ async fn managed_child_admission_rejects_input_but_preserves_btw_and_owning_scop
     assert_eq!(blocked.type_name, v5::InvalidRequestError::full_name());
     let error: v5::InvalidRequestError = decode_strict(&blocked.payload).unwrap();
     assert_eq!(units(&error.kind.unwrap()), "subagent_read_only");
+    let regenerated = failure(
+        dispatcher
+            .invoke_remote(
+                environment.clone(),
+                "remote-test".into(),
+                &peer,
+                request(
+                    "session.regenerate",
+                    session_scope("ses_connector_managed"),
+                    v5::SessionRegenerateRequest {
+                        params: v5::SessionRegenerateRequestParams {
+                            session_id: text("ses_connector_managed"),
+                        },
+                        payload: v5::SessionRegenerateRequestPayload {
+                            message_id: text("msg_connector_not_found"),
+                        },
+                    }
+                    .encode_to_vec(),
+                ),
+            )
+            .await,
+    );
+    assert_eq!(regenerated.type_name, v5::InvalidRequestError::full_name());
+    let error: v5::InvalidRequestError = decode_strict(&regenerated.payload).unwrap();
+    assert_eq!(units(&error.kind.unwrap()), "subagent_read_only");
     let staged = failure(
         dispatcher
             .invoke_remote(

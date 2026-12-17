@@ -87,6 +87,7 @@ pub(crate) fn fold(
                     error: None,
                     retry: None,
                     reroutes: None,
+                    rating: None,
                 })),
             )
         }

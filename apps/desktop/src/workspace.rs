@@ -161,6 +161,7 @@ pub struct Message {
     pub text: String,
     pub from_user: bool,
     pub parts: Vec<MessagePart>,
+    pub rating: Option<crate::ui::Rating>,
 }
 
 pub(crate) struct Transcript {
@@ -1502,6 +1503,10 @@ impl Workspace {
                 text,
                 from_user,
                 parts,
+                rating: message
+                    .get("rating")
+                    .and_then(Value::as_str)
+                    .and_then(crate::ui::Rating::parse),
             });
         }
         let latest_compaction = messages
@@ -1707,6 +1712,37 @@ impl Workspace {
             },
             session_scope(id),
             session_params(id),
+        )
+        .await
+        .map(drop)
+    }
+
+    pub async fn react(
+        &self,
+        revision: Revision,
+        id: &str,
+        message_id: &str,
+        reaction: crate::ui::Reaction,
+    ) -> Result<(), WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(Some(revision), true)?;
+        let (operation, payload) = match reaction {
+            crate::ui::Reaction::Rate(rating) => (
+                "session.message.rate",
+                match rating {
+                    Some(rating) => json!({"messageID": message_id, "rating": rating.wire()}),
+                    None => json!({"messageID": message_id}),
+                },
+            ),
+            crate::ui::Reaction::Regenerate => {
+                ("session.regenerate", json!({"messageID": message_id}))
+            }
+        };
+        self.mutate(
+            &lease,
+            operation,
+            session_scope(id),
+            json!({"params":{"sessionID":id},"payload":payload}),
         )
         .await
         .map(drop)

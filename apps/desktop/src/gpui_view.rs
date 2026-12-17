@@ -1513,6 +1513,20 @@ fn transcript_rows(
                 presentation.theme,
                 &scoper,
             ));
+            if let (Some(revision), Some(session)) = (actionable_revision, &state.chat.session)
+                && let Some(footer) = crate::view::reply_footer(state, &messages.value, message)
+            {
+                row = row.child(reply_reactions(
+                    footer,
+                    ReplyTarget {
+                        revision,
+                        session_id: &session.id,
+                        message_id: &message.id,
+                    },
+                    palette,
+                    &submit,
+                ));
+            }
             panel = panel.child(
                 row.id(format!("message-{}", message.id))
                     .when(!message.from_user, |row| {
@@ -1657,6 +1671,112 @@ fn attachment_chip(
         .text_size(px(tokens::LABEL.size))
         .text_color(rgb(palette.secondary_ink))
         .hover(move |style| style.text_color(rgb(palette.current_ink)))
+}
+
+struct ReplyTarget<'a> {
+    revision: u64,
+    session_id: &'a str,
+    message_id: &'a str,
+}
+
+fn reply_reactions(
+    footer: crate::view::ReplyFooter,
+    target: ReplyTarget,
+    palette: crate::presentation::ShellPalette,
+    submit: &Rc<dyn Fn(Intent)>,
+) -> Stateful<Div> {
+    use crate::gpui_host::icons::{self, Icon};
+    use crate::view::Regenerate;
+    let button = |name: &str,
+                  glyph: Icon,
+                  label: &str,
+                  pressed: Option<bool>,
+                  reaction: Option<ui::Reaction>| {
+        let id = format!("reply-{name}-{}", target.message_id);
+        let ink = match (reaction, pressed) {
+            (None, _) => palette.tertiary_ink,
+            (Some(_), Some(true)) => palette.accent_graphic,
+            (Some(_), _) => palette.secondary_ink,
+        };
+        let body = icons::icon(glyph, tokens::ICON_ROW, ink);
+        let element = match reaction {
+            Some(reaction) => {
+                let submit = submit.clone();
+                let intent = Intent::React {
+                    revision: target.revision,
+                    session_id: target.session_id.to_owned(),
+                    message_id: target.message_id.to_owned(),
+                    reaction,
+                };
+                action_button_with_body(
+                    id,
+                    body,
+                    label.to_owned(),
+                    pressed,
+                    Rc::new(move || submit(intent.clone())),
+                )
+            }
+            None => div()
+                .scene_probe(&id)
+                .debug_selector(|| id.clone())
+                .id(id)
+                .role(Role::Button)
+                .aria_label(format!("{label}, unavailable"))
+                .child(body),
+        };
+        element
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(tokens::CONTROL_DENSE))
+            .p_0()
+            .rounded(px(tokens::RADIUS_CONTROL))
+            .tooltip(icons::hint(label, palette))
+    };
+    let rate = |rating: ui::Rating| {
+        Some(ui::Reaction::Rate(
+            (footer.rating != Some(rating)).then_some(rating),
+        ))
+    };
+    div()
+        .id(format!("reply-reactions-{}", target.message_id))
+        .role(Role::Group)
+        .aria_label("Reply reactions")
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_1()
+        .child(button(
+            "up",
+            Icon::ThumbUp,
+            "Good reply",
+            Some(footer.rating == Some(ui::Rating::Up)),
+            rate(ui::Rating::Up),
+        ))
+        .child(button(
+            "down",
+            Icon::ThumbDown,
+            "Bad reply",
+            Some(footer.rating == Some(ui::Rating::Down)),
+            rate(ui::Rating::Down),
+        ))
+        .when(footer.regenerate != Regenerate::Hidden, |row| {
+            row.child(button(
+                "regenerate",
+                Icon::Refresh,
+                "Regenerate reply",
+                None,
+                (footer.regenerate == Regenerate::Ready).then_some(ui::Reaction::Regenerate),
+            ))
+        })
+        .when_some(footer.note, |row, note| {
+            row.child(
+                div()
+                    .text_size(px(tokens::METADATA.size))
+                    .text_color(rgb(palette.danger_ink))
+                    .child(note),
+            )
+        })
 }
 
 fn agent_header(author: &str, palette: crate::presentation::ShellPalette) -> Div {
@@ -2480,6 +2600,7 @@ mod conversation_layout_tests {
                     from_user: true,
                     delivery: ui::DeliveryStatus::Sent,
                     parts: vec![],
+                    rating: None,
                 })
                 .collect(),
         });

@@ -109,6 +109,7 @@ fn public_event(item: v5::SessionLogItem) -> Result<v5::PublicEvent, Unrepresent
         Kind::Value49(event) => v5::public_event::Kind::SessionRevertStaged(event),
         Kind::Value50(event) => v5::public_event::Kind::SessionRevertCleared(event),
         Kind::Value51(event) => v5::public_event::Kind::SessionRevertCommitted(event),
+        Kind::Value87(event) => v5::public_event::Kind::SessionMessageRated(event),
         Kind::Value52(_) => return Err(Unrepresentable("log synced")),
         Kind::Value53(event) => v5::public_event::Kind::SessionGuardrailDismissed(event),
         Kind::Value54(event) => v5::public_event::Kind::SessionGuardrailEscalated(event),

@@ -346,6 +346,7 @@ impl TranscriptOverlay {
                     from_user: false,
                     delivery: ui::DeliveryStatus::Sent,
                     parts: Vec::new(),
+                    rating: None,
                 });
                 messages.len() - 1
             };
@@ -880,6 +881,7 @@ mod tests {
                 ui::MessagePart::Text("first".into()),
                 ui::MessagePart::Text(String::new()),
             ],
+            rating: None,
         }];
         overlay.apply_to_messages("ses_1", &mut messages);
         assert_eq!(messages[0].text, "first\nstill streaming");

@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "c9a09ce817a7c0fe29caffe44d5d39230693c6e8d2197fd98a11b3e803c6e9f4"
+export const CONTRACT_DIGEST = "7d8a5594a61cb7148ce729836c5ab8869a89de79403e7b1818cbe9be472f47c5"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -11654,6 +11654,14 @@ export const messages = {
         repeated: false,
         target: "ycoding.v5.Session_Message_Assistant_reroutes",
       },
+      {
+        tag: 17,
+        name: "rating",
+        type: 14,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.Session_Message_Rating",
+      },
     ],
   },
   "ycoding.v5.Session_Message_Assistant_metadata": {
@@ -18646,6 +18654,80 @@ export const messages = {
       },
     ],
   },
+  "ycoding.v5.session_message_rate_Request_params": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "sessionID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          domainObligations: ["packages/protocol/src/groups/session.ts#makeSessionGroup"],
+        },
+      },
+    ],
+  },
+  "ycoding.v5.session_message_rate_Request_payload": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "messageID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          domainObligations: ["packages/protocol/src/groups/session.ts#makeSessionGroup"],
+        },
+      },
+      {
+        tag: 2,
+        name: "rating",
+        type: 14,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.Session_Message_Rating",
+      },
+    ],
+  },
+  "ycoding.v5.session_message_rate_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "params",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.session_message_rate_Request_params",
+      },
+      {
+        tag: 2,
+        name: "payload",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.session_message_rate_Request_payload",
+      },
+    ],
+  },
+  "ycoding.v5.session_message_rate_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.Empty",
+      },
+    ],
+  },
   "ycoding.v5.session_message_Request_params": {
     oneofs: 0,
     fields: [
@@ -20951,6 +21033,72 @@ export const messages = {
         required: true,
         repeated: false,
         target: "ycoding.v5.Empty",
+      },
+    ],
+  },
+  "ycoding.v5.session_regenerate_Request_params": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "sessionID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          domainObligations: ["packages/protocol/src/groups/session.ts#makeSessionGroup"],
+        },
+      },
+    ],
+  },
+  "ycoding.v5.session_regenerate_Request_payload": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "messageID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          domainObligations: ["packages/protocol/src/groups/session.ts#makeSessionGroup"],
+        },
+      },
+    ],
+  },
+  "ycoding.v5.session_regenerate_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "params",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.session_regenerate_Request_params",
+      },
+      {
+        tag: 2,
+        name: "payload",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.session_regenerate_Request_payload",
+      },
+    ],
+  },
+  "ycoding.v5.session_regenerate_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.SessionAdmissionReceipt",
       },
     ],
   },
@@ -26404,6 +26552,15 @@ export const messages = {
         required: false,
         repeated: false,
         target: "ycoding.v5.SessionLogItemValue52",
+        group: 0,
+      },
+      {
+        tag: 87,
+        name: "value_87",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.SessionLogItemValue87",
         group: 0,
       },
     ],
@@ -47500,6 +47657,193 @@ export const messages = {
       },
     ],
   },
+  "ycoding.v5.SessionLogItemValue87": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "id",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          domainObligations: ["packages/protocol/src/groups/session.ts#makeSessionGroup"],
+        },
+      },
+      {
+        tag: 2,
+        name: "created",
+        type: 1,
+        required: true,
+        repeated: false,
+        target: "",
+        constraints: {
+          domainObligations: ["packages/schema/src/schema.ts#DateTimeUtcFromMillis"],
+        },
+      },
+      {
+        tag: 3,
+        name: "metadata",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.SessionLogItemValue87_metadata",
+      },
+      {
+        tag: 4,
+        name: "sourceEpoch",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          domainObligations: ["packages/protocol/src/groups/session.ts#makeSessionGroup"],
+        },
+      },
+      {
+        tag: 5,
+        name: "type",
+        type: 14,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.SessionLogItemValue87_type",
+      },
+      {
+        tag: 6,
+        name: "durable",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.SessionLogItemValue87_durable",
+      },
+      {
+        tag: 7,
+        name: "location",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.Location_Ref",
+      },
+      {
+        tag: 8,
+        name: "data",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.SessionLogItemValue87_data",
+      },
+    ],
+  },
+  "ycoding.v5.SessionLogItemValue87_metadata": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "entries",
+        type: 11,
+        required: false,
+        repeated: true,
+        target: "ycoding.v5.SessionLogItemValue87_metadataEntry",
+      },
+    ],
+  },
+  "ycoding.v5.SessionLogItemValue87_metadataEntry": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "key",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 2,
+        name: "value",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.Value",
+      },
+    ],
+  },
+  "ycoding.v5.SessionLogItemValue87_durable": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "aggregateID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 2,
+        name: "seq",
+        type: 4,
+        required: true,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "0",
+          integerMax: "9007199254740991",
+          domainObligations: ["packages/protocol/src/groups/session.ts#makeSessionGroup"],
+        },
+      },
+      {
+        tag: 3,
+        name: "version",
+        type: 3,
+        required: true,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "1",
+          integerMax: "9007199254740991",
+          domainObligations: ["packages/protocol/src/groups/session.ts#makeSessionGroup"],
+        },
+      },
+    ],
+  },
+  "ycoding.v5.SessionLogItemValue87_data": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "sessionID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          domainObligations: ["packages/protocol/src/groups/session.ts#makeSessionGroup"],
+        },
+      },
+      {
+        tag: 2,
+        name: "messageID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          domainObligations: ["packages/protocol/src/groups/session.ts#makeSessionGroup"],
+        },
+      },
+      {
+        tag: 3,
+        name: "rating",
+        type: 14,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.Session_Message_Rating",
+      },
+    ],
+  },
   "ycoding.v5.SessionLogItemValue86": {
     oneofs: 0,
     fields: [
@@ -65712,6 +66056,15 @@ export const messages = {
         required: false,
         repeated: false,
         target: "ycoding.v5.SessionLogItemValue51",
+        group: 0,
+      },
+      {
+        tag: 156,
+        name: "session_message_rated",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.SessionLogItemValue87",
         group: 0,
       },
       {
@@ -90396,6 +90749,8 @@ export const enums = {
   "ycoding.v5.SessionAdmissionReceipt_type": [1, 2],
   "ycoding.v5.SessionAdmissionReceipt_delivery": [1, 2],
   "ycoding.v5.NativeTurnStartStatus": [1],
+  "ycoding.v5.SessionLogItemValue87_type": [1],
+  "ycoding.v5.Session_Message_Rating": [1, 2],
   "ycoding.v5.SessionLogItemValue86_type": [1],
   "ycoding.v5.GoalRequestStatus": [1, 2, 3, 4],
   "ycoding.v5.GoalRequestFailure": [1, 2, 3, 4],

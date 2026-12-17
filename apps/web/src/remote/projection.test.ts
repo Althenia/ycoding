@@ -2079,3 +2079,16 @@ test("a tool's elapsed time needs both a reported start and end, preferring when
   expect(toolElapsed({ ...tool, started: 1_000 })).toBeUndefined()
   expect(toolElapsed({ ...tool, started: 5_000, completed: 4_000 })).toBeUndefined()
 })
+
+test("a reply's thumbs rating arrives with the snapshot and follows rating events from any client", () => {
+  const reply = (rating?: string) => ({ id: "msg_reply", type: "assistant", time: { created: 1, completed: 2 }, content: [{ type: "text", text: "Soft rain" }], ...(rating ? { rating } : {}) })
+  const snapshot = readSnapshot({ messages: [reply("up")] })
+  expect(snapshot?.messages[0]).toMatchObject({ kind: "assistant", id: "msg_reply", rating: "up" })
+  let view: SessionView = { ...createSessionView("ses_a"), messages: readSnapshot({ messages: [reply()] })!.messages }
+  expect(view.messages[0]).not.toHaveProperty("rating")
+  view = apply(view, "session.message.rated", { messageID: "msg_reply", rating: "down" })
+  expect(view.messages[0]).toMatchObject({ kind: "assistant", rating: "down" })
+  view = apply(view, "session.message.rated", { messageID: "msg_reply" })
+  expect(view.messages[0]?.kind === "assistant" ? view.messages[0].rating : "missing").toBeUndefined()
+  expect(apply(view, "session.message.rated", { messageID: "msg_missing", rating: "up" }).messages).toEqual(view.messages)
+})

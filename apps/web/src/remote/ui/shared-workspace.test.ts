@@ -830,6 +830,13 @@ test("assistant turns carry one copy control that is absent when there is nothin
   expect(renderToString(() => createComponent(SharedMessageTurn, { kind: "assistant", body: "x" }))).not.toContain("Copy message")
 })
 
+test("an assistant turn places its reactions footer after the reply body and file changes", () => {
+  const html = renderToString(() => createComponent(SharedMessageTurn, { kind: "assistant", body: "Body", fileChanges: "Changes", reactions: "Reactions" }))
+  expect(html.indexOf("Body")).toBeLessThan(html.indexOf("Changes"))
+  expect(html.indexOf("Changes")).toBeLessThan(html.indexOf("Reactions"))
+  expect(renderToString(() => createComponent(SharedMessageTurn, { kind: "user", markdownText: "Prompt", reactions: "Reactions" }))).not.toContain("Reactions")
+})
+
 test("the list column exposes a keyboard and pointer resize separator bounded by its width tokens", () => {
   const html = renderToString(() => createComponent(SharedListColumn, {
     id: "session-list",

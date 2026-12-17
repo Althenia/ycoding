@@ -17,6 +17,7 @@ crate::schema::record_type!(DotsInput {
     delivery: crate::session_delivery::Delivery => "delivery",
 } {});
 crate::schema::literal_enum_type!(DotsInputOrigin, { DotsNative => "dots-native" });
+crate::schema::literal_enum_type!(Rating, { Up => "up", Down => "down" });
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BaseTime {
@@ -212,6 +213,7 @@ pub struct Assistant {
     pub error: Option<session_error::Error>,
     pub retry: Option<AssistantRetry>,
     pub reroutes: Option<Vec<AssistantReroute>>,
+    pub rating: Option<Rating>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompactionBase {
@@ -903,6 +905,7 @@ impl DomainDecode for Assistant {
             error: o.optional("error")?,
             retry: o.optional("retry")?,
             reroutes: o.optional("reroutes")?,
+            rating: o.optional("rating")?,
         })
     }
 }
@@ -921,6 +924,7 @@ impl DomainEncode for Assistant {
             .optional("error", &self.error)
             .optional("retry", &self.retry)
             .optional("reroutes", &self.reroutes)
+            .optional("rating", &self.rating)
             .finish()
     }
 }

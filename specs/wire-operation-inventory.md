@@ -107,7 +107,7 @@ The local TUI resolves the user's `/sandbox members full_access` or `/sandbox me
 
 | `coordination.proto` | 4 | `coordination.attach`; `coordination.detach`; `coordination.board`; `coordination.continuity` |
 | `guardrail.ts` | 2 | `session.guardrail.request.cancel`; `session.guardrail.request.retry` |
-| `session.ts` | 3 | `session.pending.remove`; `session.pending.steer`; `session.deleteMessage` |
+| `session.ts` | 5 | `session.pending.remove`; `session.pending.steer`; `session.deleteMessage`; `session.message.rate`; `session.regenerate` |
 | `interaction.ts` | 5 | `session.interaction.status`; `session.interaction.request`; `session.interaction.preview`; `session.interaction.stop`; `session.interaction.resume` |
 | `meeting.proto` | 9 | `meeting.capabilities`; `meeting.start`; `meeting.join`; `meeting.snapshot`; `meeting.control`; `meeting.prompt`; `meeting.speak`; `meeting.leave`; `meeting.intelligence` |
 
@@ -135,7 +135,7 @@ The local TUI resolves the user's `/sandbox members full_access` or `/sandbox me
 
 The backend-owned configuration and enrollment operations retain IDs 2060, 2061, 2062 and 3053. Remote MCP control IDs 3054–3055, relay raw MCP ID 5044 and Session Dots control IDs 4090–4101 remain retired. Machine Dots controls use 2068–2069; the usage dashboard uses 2070. Typed ordinary MCP providers remain available.
 
-`session.log.read` (ID 4126) reads selected durable log views of one Session through cursor paging. The Session operation range is 4000–4126; IDs 4116–4125 belong to the native MCP and index groups.
+`session.log.read` (ID 4126) reads selected durable log views of one Session through cursor paging. The Session operation range is 4000–4130; IDs 4116–4125 belong to the native MCP and index groups, and 4127–4128 are reserved for the live-control group. `session.message.rate` (ID 4129) records or clears the thumbs rating of one assistant reply. `session.regenerate` (ID 4130) reruns the latest settled assistant reply from its prompt through the revert and admission path ([reply reactions](./session.md#reply-reactions)).
 
 `session.file.read` resolves the Session on the selected runtime and returns at most 4 MiB of file bytes. Inside that Session's directory it rejects symlink components and non-regular files. An absolute path outside the directory resolves through symlinks and passes the Session's own `external_directory` permission check on both the requested and the symlink-resolved parent directory: the Session's permission mode settles an ask (Auto approves, Manual waits for the decision) and a configured deny refuses it. The request does not accept a caller-selected Location. The read is unavailable on non-Unix hosts.
 
@@ -274,6 +274,8 @@ Each mutation has a `request_id`. `meeting.start` creates a fresh private engine
 | `session.pending.remove` | 1 | RPC: canonical `session.pending.remove`. |
 | `session.pending.steer` | 1 | RPC: canonical `session.pending.steer`. |
 | `session.message.delete` | 1 | RPC: canonical `session.deleteMessage`. |
+| `session.message.rate` | 1 | RPC: canonical `session.message.rate`. |
+| `session.regenerate` | 1 | RPC: canonical `session.regenerate`. |
 | `session.guardrail.cancel` | 1 | RPC: canonical `session.guardrail.request.cancel`. |
 | `session.guardrail.retry` | 1 | RPC: canonical `session.guardrail.request.retry`. |
 | `session.interaction.status` | 1 | RPC: canonical `session.interaction.status`. |
@@ -413,6 +415,8 @@ Each mutation has a `request_id`. `meeting.start` creates a fresh private engine
 | session.pending.remove | session.pending.remove | 4105 | A | S | MUTATION |
 | session.pending.steer | session.pending.steer | 4106 | A | S | MUTATION |
 | session.message.delete | session.deleteMessage | 4112 | A | S | MUTATION |
+| session.message.rate | session.message.rate | 4129 | A | S | MUTATION |
+| session.regenerate | session.regenerate | 4130 | A | S | MUTATION |
 | session.guardrail.cancel | session.guardrail.request.cancel | 4103 | B-reuse | S | MUTATION |
 | session.guardrail.retry | session.guardrail.request.retry | 4104 | B-reuse | S | MUTATION |
 | session.interaction.status | session.interaction.status | 4107 | A | S | READ |
@@ -444,3 +448,7 @@ Each mutation has a `request_id`. `meeting.start` creates a fresh private engine
 `session.autonomy.set` (4012) accepts text with optional positive `generation` and `maxNoProgress`. The first generation is 1. The receipt includes `goalRequest` and `revision`. A matching generation and normalized input can be replayed. Other non-successor generations or conflicting inputs return `ConflictError`. Blank text returns `InvalidRequestError`. Generation applies only to a text request. Stop and resume take null and true respectively. Optional `expectedRevision` on these controls rejects a stale observed revision with `ConflictError`.
 
 The durable `session.autonomy.updated.1` event (PublicEvent tag 154, SessionLogItem tag 86) carries the existing session envelope, the complete local autonomy state, its revision and optional `effectiveChanged` invalidation. Request states are accepted, generating, active and failed. A failed request includes model_unavailable, calculation_failed, interrupted or superseded. The current view and the existing Session log support reconnect and retained history. Concurrent client writes use the same generation fence irrespective of transport.
+
+### Reply ratings
+
+The durable `session.message.rated.1` event (PublicEvent tag 156, SessionLogItem tag 87) carries the session envelope, the assistant `messageID` and an optional `rating` of `up` or `down`; an absent rating clears it. The projector stores the rating on the assistant message, so `session.snapshot`, `session.message` and `session.messages` return it after reconnect or restart. Model input never includes it.

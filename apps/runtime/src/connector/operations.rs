@@ -191,6 +191,7 @@ pub(crate) async fn authorize(
             | "session.command"
             | "session.compact"
             | "session.deleteMessage"
+            | "session.regenerate"
             | "session.skill"
             | "session.attachment.upload"
             | "session.switchModel"

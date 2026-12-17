@@ -85,6 +85,7 @@ fn assistant_markdown_renders_table_and_code(cx: &mut TestAppContext) {
             from_user: false,
             delivery: ui::DeliveryStatus::Sent,
             parts: vec![],
+            rating: None,
         }],
     });
     let (_, cx) = cx.add_window_view(move |_, _| Transcript {
@@ -119,6 +120,7 @@ fn transcript_text_can_be_selected_and_copied(cx: &mut TestAppContext) {
             from_user: false,
             delivery: ui::DeliveryStatus::Sent,
             parts: vec![],
+            rating: None,
         }],
     });
     {
@@ -178,6 +180,7 @@ fn saving_a_transcript_attachment_preserves_its_owner_and_digest(cx: &mut TestAp
                 digest: "digest".into(),
                 bytes: 12,
             }],
+            rating: None,
         }],
     });
     let saved = Rc::new(RefCell::new(Vec::new()));
@@ -235,6 +238,7 @@ fn transcript_tool_disclosures_follow_grouping_and_expand_from_keyboard(cx: &mut
                         error: None,
                     })
                     .collect(),
+                rating: None,
             }],
         });
         let (_, cx) = cx.add_window_view(move |_, _| Transcript {
@@ -315,6 +319,7 @@ fn user_messages_and_outbox_render_right_aligned_bubbles_with_delivery_indicator
                     from_user: true,
                     delivery: ui::DeliveryStatus::Read,
                     parts: vec![ui::MessagePart::Text("Read prompt".into())],
+                    rating: None,
                 },
                 ui::Message {
                     id: "msg_sent".into(),
@@ -325,6 +330,7 @@ fn user_messages_and_outbox_render_right_aligned_bubbles_with_delivery_indicator
                     from_user: true,
                     delivery: ui::DeliveryStatus::Sent,
                     parts: vec![ui::MessagePart::Text("Sent prompt".into())],
+                    rating: None,
                 },
             ],
         });
@@ -406,6 +412,7 @@ fn transcript_retains_content_and_expanded_disclosure_across_reconnect_and_reval
                     digest: "dig1".into(),
                     bytes: 4,
                 }],
+                rating: None,
             },
             ui::Message {
                 id: "msg_tools".into(),
@@ -427,6 +434,7 @@ fn transcript_retains_content_and_expanded_disclosure_across_reconnect_and_reval
                     result: None,
                     error: None,
                 }],
+                rating: None,
             },
         ],
     });
@@ -533,6 +541,7 @@ fn message(id: &str, from_user: bool, text: &str) -> ui::Message {
         from_user,
         delivery: ui::DeliveryStatus::Sent,
         parts: vec![],
+        rating: None,
     }
 }
 
@@ -1198,6 +1207,7 @@ fn desktop_atelier_focus_shows_resident_steps_and_notices_without_details(cx: &m
                 message: "Search path escapes the active Location".into(),
             }),
         }],
+        rating: None,
     };
     let shell_step = ui::Message {
         id: "msg_shell".into(),
@@ -1214,6 +1224,7 @@ fn desktop_atelier_focus_shows_resident_steps_and_notices_without_details(cx: &m
             focus_tool("call_shell", "shell", "completed"),
             ui::MessagePart::Text("The checks passed".into()),
         ],
+        rating: None,
     };
     failed_glob.streaming = false;
     let compaction = ui::Message {
@@ -1235,6 +1246,7 @@ fn desktop_atelier_focus_shows_resident_steps_and_notices_without_details(cx: &m
                 retained_tokens: 85_000,
             }),
         })],
+        rating: None,
     };
     let session = vec![compaction, failed_glob, shell_step];
     let mut state = interactive_state(session.clone());
@@ -1382,4 +1394,89 @@ fn desktop_atelier_board_uses_the_reported_shell_command() {
     assert_eq!(shells.len(), 2);
     assert_eq!(shells[0].command_preview.as_deref(), Some("git diff"));
     assert_eq!(shells[1].command_preview.as_deref(), Some("git status"));
+}
+
+fn reply(id: &str, text: &str, rating: Option<ui::Rating>) -> ui::Message {
+    ui::Message {
+        parts: vec![ui::MessagePart::Reply {
+            text: text.into(),
+            completed: Some(2),
+            failed: false,
+        }],
+        rating,
+        ..message(id, false, text)
+    }
+}
+
+fn reaction_state(running: bool) -> ui::State {
+    let mut state = interactive_state(vec![
+        message("msg_prompt", true, "Name a colour"),
+        reply("msg_earlier", "Teal", Some(ui::Rating::Down)),
+        message("msg_retry", true, "Another"),
+        reply("msg_latest", "Amber", Some(ui::Rating::Up)),
+    ]);
+    state.chat.session = Some(ui::SessionRow {
+        id: "ses_example".into(),
+        title: "Session".into(),
+        directory: None,
+        parent_id: None,
+        origin: None,
+        activity: 0,
+        archived: false,
+        pinned: false,
+        ordinary: true,
+        status_known: true,
+        running,
+        waiting: false,
+    });
+    state
+}
+
+fn react(message_id: &str, reaction: ui::Reaction) -> Intent {
+    Intent::React {
+        revision: 4,
+        session_id: "ses_example".into(),
+        message_id: message_id.into(),
+        reaction,
+    }
+}
+
+#[gpui::test]
+fn settled_replies_offer_thumbs_and_the_latest_offers_regenerate(cx: &mut TestAppContext) {
+    let (actions, mut cx) = mount(cx, reaction_state(false));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("reply-regenerate-msg_earlier").is_none());
+    for id in [
+        "reply-up-msg_latest",
+        "reply-down-msg_latest",
+        "reply-regenerate-msg_latest",
+        "reply-up-msg_earlier",
+    ] {
+        let bounds = cx.debug_bounds(id).unwrap();
+        cx.simulate_click(bounds.center(), Default::default());
+    }
+    assert_eq!(
+        actions.borrow().as_slice(),
+        &[
+            react("msg_latest", ui::Reaction::Rate(None)),
+            react("msg_latest", ui::Reaction::Rate(Some(ui::Rating::Down))),
+            react("msg_latest", ui::Reaction::Regenerate),
+            react("msg_earlier", ui::Reaction::Rate(Some(ui::Rating::Up))),
+        ]
+    );
+}
+
+#[gpui::test]
+fn a_running_session_keeps_thumbs_but_cannot_regenerate(cx: &mut TestAppContext) {
+    let (actions, mut cx) = mount(cx, reaction_state(true));
+    cx.run_until_parked();
+    let regenerate = cx.debug_bounds("reply-regenerate-msg_latest").unwrap();
+    cx.simulate_click(regenerate.center(), Default::default());
+    assert!(actions.borrow().is_empty());
+    let up = cx.debug_bounds("reply-up-msg_latest").unwrap();
+    cx.simulate_click(up.center(), Default::default());
+    assert_eq!(
+        actions.borrow().as_slice(),
+        &[react("msg_latest", ui::Reaction::Rate(None))]
+    );
 }

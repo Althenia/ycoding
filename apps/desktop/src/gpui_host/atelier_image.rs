@@ -475,6 +475,7 @@ mod tests {
                         bytes: a.bytes,
                     })
                     .collect(),
+                rating: None,
             }],
             false,
         )
@@ -628,6 +629,7 @@ mod tests {
                     bytes: ui::IMAGE_PREVIEW_MAX_BYTES,
                 })
                 .into(),
+            rating: None,
         });
         let read = |digest: &str| {
             Some(Intent::PreviewImage {

@@ -22,14 +22,14 @@ fn vector(name: &str) -> Vec<u8> {
 
 #[test]
 fn public_event_membership_and_durability_are_closed() {
-    assert_eq!(PUBLIC_EVENTS.len(), 153);
-    assert_eq!(PUBLIC_EVENTS.iter().filter(|event| event.1).count(), 88);
+    assert_eq!(PUBLIC_EVENTS.len(), 154);
+    assert_eq!(PUBLIC_EVENTS.iter().filter(|event| event.1).count(), 89);
     assert_eq!(
         PUBLIC_EVENTS
             .iter()
             .filter(|event| event.0.starts_with("session."))
             .count(),
-        94
+        95
     );
     for (name, payload) in [
         (
@@ -52,6 +52,7 @@ fn public_event_membership_and_durability_are_closed() {
             "session.autonomy.updated",
             "ycoding.v5.SessionLogItemValue86",
         ),
+        ("session.message.rated", "ycoding.v5.SessionLogItemValue87"),
     ] {
         let event = PUBLIC_EVENTS
             .iter()

@@ -387,6 +387,7 @@ pub(super) fn metrics(json: J) -> R<v5::SessionCompactionMetrics> {
 }
 
 pub(super) const PHASE: &[(&str, i32)] = &[("commentary", 1), ("final_answer", 2)];
+pub(super) const RATING: &[(&str, i32)] = &[("up", 1), ("down", 2)];
 pub(super) const FINISH: &[(&str, i32)] = &[
     ("stop", 1),
     ("length", 2),

@@ -247,6 +247,8 @@ The relay transports requests and events. It stores authentication and device re
 
 When an agent reconnects, the relay resumes parked requests within the new leg's request budget while continuing to process results that release that budget. A failed downstream send retires the failed socket, not the source leg. A live track that reports a new source epoch before the relay has verified it triggers resynchronization for that Session only.
 
+Remote reply reactions use the same operations as local clients. `session.message.rate` records or clears a thumbs rating on an assistant reply. `session.regenerate` reruns only the latest settled assistant reply of a Session the device owner already controls, is refused while that Session is busy, and is refused for managed subagent Sessions. It stages a revert with `files: true` and re-admits the original prompt, so a remote regenerate restores the Session's files to the snapshot before that prompt, a file effect that the local-only `session.revert.stage` does not otherwise offer remotely ([reply reactions](../specs/session.md#reply-reactions)).
+
 `remote.enroll` is a runtime operation with the `LOCAL_CLIENT` role only; `ycoding remote enroll` calls it, and it is not in the `ycoding api` operation list. `ycoding remote connect`, `disconnect` and `status`, the TUI command palette's **Remote connection** toggle, and `ycoding api remote.get` or `remote.set` read and change the connection ([Remote access](./configuration.md#remote-access)).
 
 ### Conversational voice transport

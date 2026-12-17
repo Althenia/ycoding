@@ -702,6 +702,65 @@ async fn pin_late_result_is_unconfirmed_and_is_not_sent_again() {
 }
 
 #[compio::test]
+async fn reply_reactions_send_rate_clear_and_regenerate_for_the_reply() {
+    use ycoding_desktop::ui::{Rating, Reaction};
+    let client = Script::new(|request| {
+        let data = match operation(&request).diagnostic_name.as_str() {
+            "session.regenerate" => {
+                json!({"data":{"admittedSeq":4,"id":"msg_22345678-1234-4abc-8def-123456789abc","sessionID":"ses_example","timeCreated":1,"type":"user","delivery":"steer"}})
+            }
+            _ => json!({"data":{}}),
+        };
+        Box::pin(async move { Ok(success(request, data)) })
+    });
+    let workspace = Workspace::default();
+    workspace.connect(1, client.clone()).unwrap();
+    for reaction in [
+        Reaction::Rate(Some(Rating::Down)),
+        Reaction::Rate(None),
+        Reaction::Regenerate,
+    ] {
+        workspace
+            .react(1, "ses_example", "msg_reply", reaction)
+            .await
+            .unwrap();
+    }
+    let calls = client.calls();
+    let sent: Vec<_> = calls
+        .iter()
+        .map(|call| operation(call).diagnostic_name.as_str())
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            "session.message.rate",
+            "session.message.rate",
+            "session.regenerate"
+        ]
+    );
+    workspace_support::assert_request_data(
+        &calls[0],
+        json!({"params":{"sessionID":"ses_example"},"payload":{"messageID":"msg_reply","rating":"down"}}),
+    );
+    workspace_support::assert_request_data(
+        &calls[1],
+        json!({"params":{"sessionID":"ses_example"},"payload":{"messageID":"msg_reply"}}),
+    );
+    workspace_support::assert_request_data(
+        &calls[2],
+        json!({"params":{"sessionID":"ses_example"},"payload":{"messageID":"msg_reply"}}),
+    );
+    workspace.connect(2, client.clone()).unwrap();
+    assert!(matches!(
+        workspace
+            .react(1, "ses_example", "msg_reply", Reaction::Regenerate)
+            .await,
+        Err(WorkspaceError::NotSent(_))
+    ));
+    assert_eq!(client.calls().len(), 3);
+}
+
+#[compio::test]
 async fn explicit_draft_retry_keeps_both_ids_and_rechecks_inventory() {
     const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
     const MESSAGE: &str = "msg_22345678-1234-4abc-8def-123456789abc";

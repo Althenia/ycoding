@@ -688,6 +688,11 @@ enum Job {
         pinned: bool,
         outcome: Result<(), WorkspaceError>,
     },
+    Reacted {
+        revision: u64,
+        message_id: String,
+        outcome: Result<(), WorkspaceError>,
+    },
     Opened {
         revision: u64,
         outcome: Result<AtRevision<crate::folders::OpenedDirectory>, WorkspaceError>,
@@ -2610,6 +2615,24 @@ async fn window_loop(
                             }
                         });
                     }
+                    Intent::React {
+                        revision,
+                        session_id,
+                        message_id,
+                        reaction,
+                    } => {
+                        update(&snapshot, |state| state.reaction_note = None);
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            Job::Reacted {
+                                revision,
+                                outcome: workspace
+                                    .react(revision, &session_id, &message_id, reaction)
+                                    .await,
+                                message_id,
+                            }
+                        });
+                    }
                     Intent::Answer(answer) => {
                         let review = matches!(answer.decision, ui::Decision::Review(_));
                         view.child_answer_attempt = view.child_answer_attempt.wrapping_add(1);
@@ -4135,6 +4158,26 @@ async fn window_loop(
                         update(&snapshot, |state| state.pin_note = Some(note));
                         pending_reads.union(Reads {
                             rail: true,
+                            chat: true,
+                            ..Reads::default()
+                        });
+                    }
+                }
+                Some(Ok(Job::Reacted {
+                    revision,
+                    message_id,
+                    outcome,
+                })) => {
+                    if workspace.revision() == Some(revision) {
+                        if let Err(error) = outcome {
+                            update(&snapshot, |state| {
+                                state.reaction_note = Some(ui::ReactionNote {
+                                    message_id,
+                                    text: error.to_string(),
+                                })
+                            });
+                        }
+                        pending_reads.union(Reads {
                             chat: true,
                             ..Reads::default()
                         });
@@ -8743,6 +8786,7 @@ pub(crate) fn ui_transcript_message(message: workspace::Message) -> ui::Message 
         from_user: message.from_user,
         delivery,
         parts: message.parts,
+        rating: message.rating,
     }
 }
 
@@ -11481,6 +11525,7 @@ mod workspace_page_tests {
                 from_user: false,
                 delivery: ui::DeliveryStatus::Sent,
                 parts: Vec::new(),
+                rating: None,
             }],
         });
         state.chat.requests = ui::Read::Ready(ui::AtRevision {
@@ -11596,6 +11641,7 @@ mod workspace_page_tests {
                 from_user: false,
                 delivery: ui::DeliveryStatus::Sent,
                 parts: Vec::new(),
+                rating: None,
             }],
         });
         state.chat.context = ui::Read::Ready(ui::AtRevision {
@@ -12556,6 +12602,7 @@ mod workspace_page_tests {
                     bytes,
                 })
                 .collect(),
+                rating: None,
             }],
         });
         state
@@ -16749,6 +16796,7 @@ mod workspace_page_tests {
             from_user: message.from_user,
             delivery: ui::DeliveryStatus::Sent,
             parts: message.parts.clone(),
+            rating: None,
         };
         let hidden = crate::view::transcript_body(&rendered, false);
         assert!(!hidden.contains("Thought"));
@@ -16796,6 +16844,7 @@ mod workspace_page_tests {
             from_user: message.from_user,
             delivery: ui::DeliveryStatus::Sent,
             parts: message.parts.clone(),
+            rating: None,
         };
         let groups = crate::view::transcript_blocks(&rendered, Default::default());
         let reasoning = groups
@@ -16849,6 +16898,7 @@ mod workspace_page_tests {
             from_user: message.from_user,
             delivery: ui::DeliveryStatus::Sent,
             parts: message.parts.clone(),
+            rating: None,
         };
         let body = crate::view::transcript_body(&rendered, false);
         assert!(body.contains("See file"));
@@ -17151,6 +17201,7 @@ mod workspace_page_tests {
                 "password=synthetic {}",
                 "x".repeat(20_000)
             ))],
+            rating: None,
         };
         let body = crate::view::transcript_body(&message, true);
         assert!(!body.contains("synthetic"));

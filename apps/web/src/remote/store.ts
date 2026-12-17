@@ -81,7 +81,7 @@ import {
   type ShellOutputFetch,
 } from "./projection"
 import { autonomyCategories, type AutonomyModes, type ExecutionMode } from "./autonomy"
-import type { ModelRefView } from "./projection"
+import type { ModelRefView, ReplyRating } from "./projection"
 import { assertRemoteRequestSize, uploadAttachments } from "./attachment-upload"
 import type {
   RemoteRequestOutcome,
@@ -439,6 +439,8 @@ export type RemoteStore = {
   readonly interrupt: (expectedSessionID?: string) => Promise<void>
   readonly settlePendingInput: (kind: "remove" | "steer", messageID: string) => Promise<string | undefined>
   readonly deleteMessage: (messageID: string) => Promise<string | undefined>
+  readonly rateReply: (messageID: string, rating: ReplyRating | undefined) => Promise<string | undefined>
+  readonly regenerateReply: (messageID: string) => Promise<string | undefined>
   readonly dismissPrediction: (sessionID: string, scope: string, source: string) => void
   readonly requestPrediction: (input: { readonly memory: readonly ("repository" | "knowledge")[]; readonly hint?: string }) => Promise<boolean>
   readonly requestPromptGenerate: (input: { readonly mode: "start" | "steer" | "queue" | "goal"; readonly intent: string; readonly memory: readonly ("repository" | "knowledge")[]; readonly workspaceID?: string; readonly agent?: string; readonly model?: ModelRefView }) => Promise<boolean>
@@ -5784,6 +5786,22 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         if (outcome.error.code === "subagent_read_only") return "Subagent Sessions are read-only."
       }
       return describeOutcome(outcome, "Delete message")
+    },
+    rateReply: async (messageID, rating) => {
+      const owner = transport
+      const sessionID = container.state.activeSessionID
+      if (owner === undefined || sessionID === undefined) return "Connect to the device before rating a reply."
+      const outcome = await owner.request("session.message.rate", { sessionID, input: { messageID, ...(rating === undefined ? {} : { rating }) } })
+      if (outcome.status === "ok" || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID) return undefined
+      return describeOutcome(outcome, "Rate reply")
+    },
+    regenerateReply: async (messageID) => {
+      const owner = transport
+      const sessionID = container.state.activeSessionID
+      if (owner === undefined || sessionID === undefined) return "Connect to the device before regenerating a reply."
+      const outcome = await owner.request("session.regenerate", { sessionID, input: { messageID } })
+      if (outcome.status === "ok" || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID) return undefined
+      return describeOutcome(outcome, "Regenerate reply")
     },
     interrupt: async (expectedSessionID) => {
       const sessionID = container.state.activeSessionID

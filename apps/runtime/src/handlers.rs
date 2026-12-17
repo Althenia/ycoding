@@ -169,6 +169,8 @@ pub fn standard() -> Result<Dispatcher, RegistrationError> {
     dispatcher.handle("session.revert.stage", session_revert::stage)?;
     dispatcher.handle("session.revert.clear", session_revert::clear)?;
     dispatcher.handle("session.prompt", session_prompt)?;
+    dispatcher.handle("session.message.rate", crate::session_reply::rate)?;
+    dispatcher.handle("session.regenerate", crate::session_reply::regenerate)?;
     dispatcher.handle("session.turn.start", native_turn::start)?;
     dispatcher.handle("session.turn.steer", native_turn::steer)?;
     dispatcher.handle("session.turn.interrupt", native_turn::interrupt)?;
@@ -1211,7 +1213,7 @@ pub(crate) fn store_failure(error: Error, id: &session::Id) -> Failure {
     }
 }
 
-fn prompt_failure(error: run_coordinator::Error) -> Failure {
+pub(crate) fn prompt_failure(error: run_coordinator::Error) -> Failure {
     match error {
         run_coordinator::Error::Store(store) => match store.as_ref() {
             Error::Domain {

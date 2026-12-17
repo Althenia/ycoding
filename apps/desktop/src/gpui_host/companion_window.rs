@@ -483,6 +483,7 @@ mod tests {
             from_user,
             delivery: ui::DeliveryStatus::Read,
             parts,
+            rating: None,
         }
     }
 

@@ -573,6 +573,12 @@ fn fold_decoded(
             super::draft::retire_session(tx, &event.aggregate_id)?;
             super::transcript::epoch(tx, &event.aggregate_id, event.seq)?;
         }
+        Some("session.message.rated.1") => super::reply::apply_rated(
+            tx,
+            event,
+            &object.field("messageID").map_err(record_error)?,
+            object.optional("rating").map_err(record_error)?,
+        )?,
         Some("session.task.updated.1") => super::orchestration::apply(tx, event, &decoded.0)?,
         Some("session.deleted.2") => {
             let id = ycoding_schema::session::Id::new(event.aggregate_id.clone())

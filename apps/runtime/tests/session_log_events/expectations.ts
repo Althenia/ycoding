@@ -112,6 +112,7 @@ const variants = [
   "harness.proposed",
   "harness.composed",
   "autonomy.updated",
+  "message.rated",
 ]
 const itemID = "rvw_fixture"
 const fingerprint = "a".repeat(64)
@@ -1000,6 +1001,9 @@ for (const status of ["accepted", "generating", "active"])
 for (const failure of ["calculation_failed", "interrupted", "superseded"])
   add(86, `request-${failure}`, autonomy({ goalRequest: { generation: 2, text: "", maxNoProgress: 1, failure, status: "failed" } }))
 add(86, "sandboxed", { ...autonomy({ execution: "sandboxed" }), effectiveChanged: false })
+add(87, "cleared", { ...base, messageID })
+add(87, "up", { ...base, messageID, rating: "up" }, true)
+add(87, "down", { ...base, messageID, rating: "down" })
 const mapping = variants.flatMap((name, index) =>
   name === undefined
     ? []

@@ -75,6 +75,7 @@ fn assistant(message: &str, completed: Option<i64>) -> session_message::Info {
         error: None,
         retry: None,
         reroutes: None,
+        rating: None,
     }))
 }
 

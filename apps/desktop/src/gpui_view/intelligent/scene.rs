@@ -346,6 +346,7 @@ mod tests {
             from_user: false,
             delivery: crate::ui::DeliveryStatus::Sent,
             parts: vec![],
+            rating: None,
         };
         let body = crate::view::transcript_body(&message, false);
         assert!(body.starts_with("token: [REDACTED]\n"));
@@ -362,6 +363,7 @@ mod tests {
             from_user: false,
             delivery: crate::ui::DeliveryStatus::Sent,
             parts: vec![],
+            rating: None,
         }
     }
 

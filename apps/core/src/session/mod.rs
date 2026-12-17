@@ -73,6 +73,7 @@ mod read_json;
 pub mod read_pipeline;
 pub mod recall;
 pub mod removal;
+pub mod reply;
 pub mod retention;
 mod retired_input;
 pub mod revert;

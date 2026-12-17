@@ -1215,6 +1215,7 @@ pub fn focus_sheet(
             created: 0,
             streaming: false,
             parts: Vec::new(),
+            rating: None,
         })
         .collect::<Vec<_>>();
     list.extend(outgoing.iter().map(Entry::Prompt));
@@ -1936,6 +1937,7 @@ mod tests {
                 result: None,
                 error: None,
             }],
+            rating: None,
         }
     }
 
@@ -2023,6 +2025,7 @@ mod tests {
             author: String::new(),
             streaming: false,
             parts: vec![],
+            rating: None,
         };
         let consumed = ui::Message {
             delivery: ui::DeliveryStatus::Read,
@@ -2082,6 +2085,7 @@ mod tests {
                     bytes: 60,
                 },
             ],
+            rating: None,
         };
         let shown = prompt_texts(&message);
         assert_eq!(shown[0].question, "Explain");
@@ -2144,6 +2148,7 @@ mod tests {
             streaming: false,
             created: 1,
             parts: vec![ui::MessagePart::Text(text.into())],
+            rating: None,
         };
         for (name, mime) in [
             ("Image 2.png", "image/png"),

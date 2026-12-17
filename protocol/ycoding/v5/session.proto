@@ -4,7 +4,7 @@ import "ycoding/v5/foundation.proto";
 import "ycoding/v5/operations.proto";
 import "ycoding/v5/shared.proto";
 
-option (ycoding.v5.operation_range) = { first: 4000 last: 4126 };
+option (ycoding.v5.operation_range) = { first: 4000 last: 4130 };
 
 enum Decision_Item_kind {
   DECISION_ITEM_KIND_PERMISSION = 1 [(ycoding.v5.domain_label) = "permission"];
@@ -3223,6 +3223,7 @@ message Session_Message_Assistant {
   optional Session_StructuredError error = 14;
   optional Session_Message_Assistant_Retry retry = 15;
   optional Session_Message_Assistant_reroutes reroutes = 16;
+  optional Session_Message_Rating rating = 17;
 }
 
 message Session_Message_Assistant_metadata {
@@ -4665,6 +4666,24 @@ message session_log_read_Result {
   required session_log_read_Result_data data = 1;
 }
 
+message session_message_rate_Request_params {
+  required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+}
+
+message session_message_rate_Request_payload {
+  required LosslessString messageID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  optional Session_Message_Rating rating = 2;
+}
+
+message session_message_rate_Request {
+  required session_message_rate_Request_params params = 1;
+  required session_message_rate_Request_payload payload = 2;
+}
+
+message session_message_rate_Result {
+  required Empty data = 1;
+}
+
 message session_message_Request_params {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
   required LosslessString messageID = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
@@ -5211,6 +5230,23 @@ message session_question_reply_Request {
 
 message session_question_reply_Result {
   required Empty data = 1;
+}
+
+message session_regenerate_Request_params {
+  required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+}
+
+message session_regenerate_Request_payload {
+  required LosslessString messageID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+}
+
+message session_regenerate_Request {
+  required session_regenerate_Request_params params = 1;
+  required session_regenerate_Request_payload payload = 2;
+}
+
+message session_regenerate_Result {
+  required SessionAdmissionReceipt data = 1;
 }
 
 message session_remove_Request_params {
@@ -6268,6 +6304,7 @@ message SessionLogItem {
     SessionLogItemValue50 value_50 = 50;
     SessionLogItemValue51 value_51 = 51;
     SessionLogItemValue52 value_52 = 52;
+    SessionLogItemValue87 value_87 = 87;
   }
   reserved 5, 40;
 }
@@ -10625,6 +10662,26 @@ service server_session {
       sensitivity: PRIVATE
     };
   }
+  rpc session_message_rate(session_message_rate_Request) returns (session_message_rate_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 4129
+      diagnostic_name: "session.message.rate"
+      error_types: "ycoding.v5.MessageNotFoundError"
+      error_types: "ycoding.v5.SessionNotFoundError"
+      error_types: "ycoding.v5.UnknownError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: SESSION
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
   rpc session_message(session_message_Request) returns (session_message_Result) {
     option (ycoding.v5.operation) = {
       operation_id: 4040
@@ -10719,6 +10776,29 @@ service server_session {
       error_types: "ycoding.v5.InvalidRequestError"
       error_types: "ycoding.v5.SessionNotFoundError"
       error_types: "ycoding.v5.UnauthorizedError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: SESSION
+      mutation: MUTATION
+      settlement: DURABLY_ADMITTED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: SECRET
+    };
+  }
+  rpc session_regenerate(session_regenerate_Request) returns (session_regenerate_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 4130
+      diagnostic_name: "session.regenerate"
+      error_types: "ycoding.v5.MessageNotFoundError"
+      error_types: "ycoding.v5.HistoryPrunedError"
+      error_types: "ycoding.v5.SessionNotFoundError"
+      error_types: "ycoding.v5.SessionBusyError"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.UnknownError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
       roles: LOCAL_CLIENT
       roles: REMOTE_CLIENT
       roles: RELAY
@@ -11776,6 +11856,15 @@ service server_interaction {
   }
 }
 
+enum SessionLogItemValue87_type {
+  SESSIONLOGITEMVALUE87_TYPE_SESSION_MESSAGE_RATED = 1 [(ycoding.v5.domain_label) = "session.message.rated"];
+}
+
+enum Session_Message_Rating {
+  SESSION_MESSAGE_RATING_UP = 1 [(ycoding.v5.domain_label) = "up"];
+  SESSION_MESSAGE_RATING_DOWN = 2 [(ycoding.v5.domain_label) = "down"];
+}
+
 enum SessionLogItemValue86_type {
   SESSIONLOGITEMVALUE86_TYPE_SESSION_AUTONOMY_UPDATED = 1 [(ycoding.v5.domain_label) = "session.autonomy.updated"];
 }
@@ -11800,6 +11889,38 @@ message GoalRequest {
   required GoalRequestStatus status = 3;
   optional GoalRequestFailure failure = 4;
   required uint64 maxNoProgress = 5;
+}
+
+message SessionLogItemValue87 {
+  required LosslessString id = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  required double created = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/schema.ts#DateTimeUtcFromMillis" }];
+  optional SessionLogItemValue87_metadata metadata = 3;
+  required LosslessString sourceEpoch = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" utf16_min: 1 }];
+  required SessionLogItemValue87_type type = 5;
+  required SessionLogItemValue87_durable durable = 6;
+  optional Location_Ref location = 7;
+  required SessionLogItemValue87_data data = 8;
+}
+
+message SessionLogItemValue87_metadata {
+  repeated SessionLogItemValue87_metadataEntry entries = 1;
+}
+
+message SessionLogItemValue87_metadataEntry {
+  required LosslessString key = 1;
+  required Value value = 2;
+}
+
+message SessionLogItemValue87_durable {
+  required LosslessString aggregateID = 1;
+  required uint64 seq = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "0" integer_max: "9007199254740991" }];
+  required int64 version = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "1" integer_max: "9007199254740991" }];
+}
+
+message SessionLogItemValue87_data {
+  required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  required LosslessString messageID = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  optional Session_Message_Rating rating = 3;
 }
 
 message SessionLogItemValue86 {

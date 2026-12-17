@@ -312,6 +312,8 @@ Before and After name `visual_scene` scenes. Capture each in both themes (append
 | `icon:Microphone` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
 | `icon:Hand` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
 | `icon:Pin` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
+| `icon:ThumbUp` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | `tests/gpui_transcript.rs` |
+| `icon:ThumbDown` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | `tests/gpui_transcript.rs` |
 | `component:action_button` | component | `src/gpui_view.rs` | rest, hover, focus, pressed, disabled | tokens | `atelier-default` | `atelier-default` | `gpui_view::conversation_layout_tests`, `tests/gpui_transcript.rs` |
 | `component:disabled_button` | component | `src/gpui_view.rs` | rest, hover, focus, pressed, disabled | tokens | `atelier-default` | `atelier-default` | `gpui_view::conversation_layout_tests`, `tests/gpui_transcript.rs` |
 | `component:action_button_with_body` | component | `src/gpui_view.rs` | rest, hover, focus, pressed, disabled | tokens | `atelier-default` | `atelier-default` | `gpui_view::conversation_layout_tests`, `tests/gpui_transcript.rs` |

@@ -247,8 +247,10 @@ const EXCLUDED: &[&str] = &[
     "session.interaction.resume",
     "session.interaction.status",
     "session.interaction.stop",
+    "session.message.rate",
     "session.pending.remove",
     "session.pending.steer",
+    "session.regenerate",
 ];
 
 fn peer() -> Peer {
@@ -639,14 +641,14 @@ fn bound_operations_and_exclusions_partition_the_relay_allowlist() {
     assert!(bound.is_disjoint(&excluded));
     assert_eq!(bound.len(), 68);
     let partition = bound.union(&excluded).copied().collect::<BTreeSet<_>>();
-    assert_eq!(relay.len(), 126);
+    assert_eq!(relay.len(), 130);
     assert_eq!(partition, relay);
     let remote = OPERATION_IDS_BY_ROLE
         .iter()
         .find(|(role, _)| *role == v5::PeerRole::RemoteClient as i32)
         .unwrap()
         .1;
-    assert_eq!(remote.len(), 130);
+    assert_eq!(remote.len(), 134);
     for (name, id) in [
         ("remote.mcp.get", 3054),
         ("remote.mcp.set", 3055),
