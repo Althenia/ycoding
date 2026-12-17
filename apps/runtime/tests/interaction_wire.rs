@@ -5,7 +5,9 @@ use std::sync::Arc;
 use ycoding_core::{
     platform::{
         computer::Future,
-        interaction::{Authority, Driver, Error, Operation, Options, Value, from_domain},
+        interaction::{
+            Authority, Capabilities, Driver, Error, Operation, Options, Value, from_domain,
+        },
     },
     ycoding_schema::{JsonValue, parse_json},
 };
@@ -237,4 +239,161 @@ async fn unsupported_host_and_session_scope_mismatch_refuse_before_platform_call
         mismatch.type_name,
         v5::SessionInteractionStatusResult::full_name()
     );
+}
+
+struct LiveChrome;
+impl Driver for LiveChrome {
+    fn platform(&self) -> &'static str {
+        "chrome"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            attended: true,
+            show_me: true,
+            overlay: true,
+            ..Capabilities::default()
+        }
+    }
+    fn call(
+        &self,
+        operation: Operation,
+        input: Value,
+        cancel: watch::Receiver<bool>,
+    ) -> Future<'_, Result<Value, Error>> {
+        Chrome.call(operation, input, cancel)
+    }
+}
+
+#[compio::test]
+async fn live_control_operations_carry_mode_task_and_machine_over_the_wire() {
+    let authority = Authority::new(Options::default());
+    let native = authority.register("chrome", Arc::new(LiveChrome)).unwrap();
+    let mut services = support::services(LocalAuth::disabled(), true);
+    services.core.as_mut().unwrap().interaction = Some(authority.clone());
+    let environment = Arc::new(Environment {
+        services,
+        urls: vec![],
+        subscriptions: Default::default(),
+        uploads: Default::default(),
+    });
+    let dispatcher = standard().unwrap();
+    let capabilities = invoke(
+        &dispatcher,
+        environment.clone(),
+        "session.interaction.capabilities",
+        r#"{"params":{"sessionID":"ses_get"}}"#,
+    )
+    .await;
+    let capabilities =
+        v5::SessionInteractionCapabilitiesResult::decode(capabilities.payload.as_slice()).unwrap();
+    let report = capabilities.data.capabilities;
+    assert_eq!(
+        report.extension_attended,
+        v5::InteractionCapabilityState::InteractionCapabilitystateGranted as i32
+    );
+    assert_eq!(
+        report.helper_attended,
+        v5::InteractionCapabilityState::InteractionCapabilitystateUnknown as i32
+    );
+    assert_ne!(capabilities.data.machine, support::text(""));
+
+    invoke(
+        &dispatcher,
+        environment.clone(),
+        "session.interaction.request",
+        r#"{"params":{"sessionID":"ses_get"},"payload":{"platform":"chrome","control":"attended"}}"#,
+    )
+    .await;
+    let generation = authority.status("ses_get")["generation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let candidate = native.pending()[0].clone();
+    assert_eq!(candidate["control"], "attended");
+    native
+        .inventory(candidate["candidateID"].as_str().unwrap())
+        .await;
+    let proof = format!(
+        r#"{{"candidateID":{},"sessionID":"ses_get","targetID":"10000000-0000-4000-8000-000000000001","authorization":"fixture-consent"}}"#,
+        candidate["candidateID"]
+    );
+    assert!(native.approve(value(&proof)).await);
+    let control = |action: &str| {
+        format!(
+            r#"{{"params":{{"sessionID":"ses_get"}},"payload":{{"generation":"{generation}","action":"{action}"}}}}"#
+        )
+    };
+    let stopped = invoke(
+        &dispatcher,
+        environment.clone(),
+        "session.interaction.control",
+        &control("stop_action"),
+    )
+    .await;
+    assert_eq!(
+        stopped.type_name,
+        v5::SessionInteractionControlResult::full_name()
+    );
+    let Some(v5::interaction_status::Kind::Value3(active)) =
+        v5::SessionInteractionControlResult::decode(stopped.payload.as_slice())
+            .unwrap()
+            .data
+            .kind
+    else {
+        panic!("active status")
+    };
+    assert_eq!(
+        active.control,
+        Some(v5::InteractionControl::Attended as i32)
+    );
+    assert_eq!(active.task.unwrap().intent, 2);
+    assert!(active.machine.is_some());
+    let inhibited = invoke(
+        &dispatcher,
+        environment.clone(),
+        "session.interaction.control",
+        &control("inhibit"),
+    )
+    .await;
+    assert!(matches!(
+        v5::SessionInteractionControlResult::decode(inhibited.payload.as_slice())
+            .unwrap()
+            .data
+            .kind,
+        Some(v5::interaction_status::Kind::Value3(_))
+    ));
+    let paused = invoke(
+        &dispatcher,
+        environment.clone(),
+        "session.interaction.control",
+        &control("pause"),
+    )
+    .await;
+    assert!(matches!(
+        v5::SessionInteractionControlResult::decode(paused.payload.as_slice())
+            .unwrap()
+            .data
+            .kind,
+        Some(v5::interaction_status::Kind::Value4(_))
+    ));
+    assert_eq!(authority.status("ses_get")["reason"], "user_takeover");
+    let invalid = invoke(
+        &dispatcher,
+        environment.clone(),
+        "session.interaction.control",
+        &format!(
+            r#"{{"params":{{"sessionID":"ses_get"}},"payload":{{"generation":"{generation}","action":"pause","text":"no"}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(invalid.type_name, v5::InvalidRequestError::full_name());
+    let wrong = invoke(
+        &dispatcher,
+        environment.clone(),
+        "session.interaction.control",
+        r#"{"params":{"sessionID":"ses_get"},"payload":{"generation":"10000000-0000-4000-8000-000000000099","action":"stop_action"}}"#,
+    )
+    .await;
+    assert_eq!(wrong.type_name, v5::ConflictError::full_name());
+    authority.shutdown().await.unwrap();
 }

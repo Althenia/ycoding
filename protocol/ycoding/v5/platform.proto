@@ -491,6 +491,8 @@ enum Telemetry_RequestSample_operation {
   TELEMETRY_REQUESTSAMPLE_OPERATION_SESSION_INTERACTION_PREVIEW = 118 [(ycoding.v5.domain_label) = "session.interaction.preview"];
   TELEMETRY_REQUESTSAMPLE_OPERATION_SESSION_INTERACTION_STOP = 119 [(ycoding.v5.domain_label) = "session.interaction.stop"];
   TELEMETRY_REQUESTSAMPLE_OPERATION_SESSION_INTERACTION_RESUME = 120 [(ycoding.v5.domain_label) = "session.interaction.resume"];
+  TELEMETRY_REQUESTSAMPLE_OPERATION_SESSION_INTERACTION_CONTROL = 130 [(ycoding.v5.domain_label) = "session.interaction.control"];
+  TELEMETRY_REQUESTSAMPLE_OPERATION_SESSION_INTERACTION_CAPABILITIES = 131 [(ycoding.v5.domain_label) = "session.interaction.capabilities"];
   TELEMETRY_REQUESTSAMPLE_OPERATION_SESSION_MESSAGE_STREAM = 18 [(ycoding.v5.domain_label) = "session.message.stream"];
   TELEMETRY_REQUESTSAMPLE_OPERATION_SESSION_MESSAGE_DELETE = 124 [(ycoding.v5.domain_label) = "session.message.delete"];
   TELEMETRY_REQUESTSAMPLE_OPERATION_SESSION_TODO_LIST = 19 [(ycoding.v5.domain_label) = "session.todo.list"];

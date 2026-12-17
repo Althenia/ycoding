@@ -904,6 +904,28 @@ impl Driver {
                     }
                 }
             }
+            crate::tracks::TrackName::SessionInteraction {
+                session,
+                generation,
+            } => {
+                let Some(core) = self.shared.environment.services.core.clone() else {
+                    request.reject(REQUEST_ERROR_INTERNAL_ERROR, "core unavailable");
+                    return;
+                };
+                let Ok(id) = session::Id::new(session.as_str()) else {
+                    request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "invalid session id");
+                    return;
+                };
+                spawn_read_stream(crate::tracks::run_session_interaction_track(
+                    request,
+                    core,
+                    id,
+                    generation,
+                    self.epoch.clone(),
+                    self.track_stop.subscribe(),
+                ))
+                .detach();
+            }
             crate::tracks::TrackName::Bulk(transfer_id) => {
                 let known = self
                     .transfers

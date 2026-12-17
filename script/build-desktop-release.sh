@@ -27,6 +27,7 @@ printf '%s\n' "$version" | LC_ALL=C awk '
 outdir=
 executable=
 executable_sha=
+speech_library=
 identity=
 if [ "${1:-}" = -- ]; then shift; fi
 for arg do
@@ -34,8 +35,9 @@ for arg do
     --outdir=?*) [ -z "$outdir" ] || fail "Duplicate --outdir"; outdir=${arg#*=} ;;
     --executable=?*) [ -z "$executable" ] || fail "Duplicate --executable"; executable=${arg#*=} ;;
     --executable-sha256=?*) [ -z "$executable_sha" ] || fail "Duplicate --executable-sha256"; executable_sha=${arg#*=} ;;
+    --speech-library=?*) [ -z "$speech_library" ] || fail "Duplicate --speech-library"; speech_library=${arg#*=} ;;
     --sign-identity=?*) [ -z "$identity" ] || fail "Duplicate --sign-identity"; identity=${arg#*=} ;;
-    *) fail "Expected --outdir, --executable, --executable-sha256 and --sign-identity" ;;
+    *) fail "Expected --outdir, --executable, --executable-sha256, --speech-library and --sign-identity" ;;
   esac
 done
 [ "$identity" = "$signer" ] || fail "The pinned release signing identity is required"
@@ -43,6 +45,11 @@ case "$executable" in /*/ycoding-desktop) ;; *) fail "--executable must name an 
 [ -f "$executable" ] && [ ! -L "$executable" ] && [ -s "$executable" ] && [ -x "$executable" ] || fail "Desktop launcher must be an executable regular file"
 printf '%s\n' "$executable_sha" | grep -Eqx '[0-9a-f]{64}' && [ "$(digest "$executable")" = "$executable_sha" ] || fail "Desktop launcher digest does not match the producer"
 [ "$(lipo -archs "$executable")" = arm64 ] || fail "Desktop launcher is not an Apple Silicon artifact"
+case "$speech_library" in /*/libycoding_speech.dylib) ;; *) fail "--speech-library must name an absolute libycoding_speech.dylib artifact" ;; esac
+[ -f "$speech_library" ] && [ ! -L "$speech_library" ] && [ -s "$speech_library" ] || fail "Speech library must be a regular file"
+[ "$(lipo -archs "$speech_library")" = arm64 ] || fail "Speech library is not an Apple Silicon artifact"
+[ "$(otool -D "$speech_library" | tail -n 1)" = @rpath/libycoding_speech.dylib ] || fail "Speech library has an unexpected install name"
+speech_input_sha=$(digest "$speech_library") || fail "Could not hash the speech library"
 
 artifact=${YCODING_RELEASE_RUNTIME_DIR:-}
 case "$artifact" in /*) ;; *) fail "YCODING_RELEASE_RUNTIME_DIR must be an absolute runtime artifact directory" ;; esac
@@ -62,6 +69,7 @@ app="$outdir/YCoding Desktop.app"
 contents="$app/Contents"
 resources="$contents/Resources"
 launcher="$contents/MacOS/ycoding-desktop"
+speech="$contents/Frameworks/libycoding_speech.dylib"
 runtime_path=backend/ycoding-runtime
 runtime="$resources/$runtime_path"
 manifest="$resources/backend-manifest.json"
@@ -86,6 +94,11 @@ mkdir "$contents/MacOS"
 cp "$executable" "$launcher"
 chmod 0755 "$launcher"
 [ "$(digest "$launcher")" = "$executable_sha" ] || fail "Desktop launcher digest changed while copying the producer artifact"
+mkdir "$contents/Frameworks"
+cp "$speech_library" "$speech"
+chmod 0644 "$speech"
+[ "$(digest "$speech")" = "$speech_input_sha" ] || fail "Speech library digest changed while copying the producer artifact"
+/bin/sh "$here/macos-signing.sh" sign speech "$speech" || fail "Speech library signing failed"
 iconutil -c icns -o "$resources/AppIcon.icns" "$here/desktop-release/icon.iconset"
 core=${version%%[-+]*}
 cat > "$contents/Info.plist" <<EOF
@@ -111,9 +124,11 @@ manifest_sha=$(digest "$manifest") || fail "Could not hash the backend manifest"
 [ -s "$contents/_CodeSignature/CodeResources" ] || fail "Desktop app has no resource seal"
 [ "$(digest "$runtime")" = "$runtime_sha" ] && [ "$(digest "$manifest")" = "$manifest_sha" ] || fail "Desktop signing changed the sealed backend"
 launcher_sha=$(digest "$launcher") || fail "Could not hash the signed Desktop launcher"
+speech_sha=$(digest "$speech") || fail "Could not hash the signed speech library"
 
 jq -n --arg version "$version" --arg receipt "$RECEIPT_SHA256" --arg runtime "$runtime_sha" --argjson bytes "$runtime_bytes" \
   --arg launcher "$launcher_sha" --arg input "$executable_sha" --arg manifest "$manifest_sha" \
-  '{version: $version, runtimeReceiptSha256: $receipt, runtime: {sha256: $runtime, bytes: $bytes}, executable: {inputSha256: $input, sha256: $launcher}, manifest: {sha256: $manifest}}' \
+  --arg speech_input "$speech_input_sha" --arg speech "$speech_sha" \
+  '{version: $version, runtimeReceiptSha256: $receipt, runtime: {sha256: $runtime, bytes: $bytes}, executable: {inputSha256: $input, sha256: $launcher}, speech: {inputSha256: $speech_input, sha256: $speech}, manifest: {sha256: $manifest}}' \
   > "$outdir/build-receipt.json"
 complete=true

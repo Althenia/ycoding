@@ -5,6 +5,7 @@ pub mod editor;
 pub mod editor_socket;
 mod endpoint;
 pub mod executor;
+pub mod interaction;
 pub mod lifecycle;
 pub mod live_deltas;
 pub mod monitoring;

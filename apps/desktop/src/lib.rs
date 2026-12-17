@@ -24,6 +24,7 @@ pub mod gpui_view;
 pub mod inspector;
 pub mod interaction;
 pub mod keyboard;
+pub mod live_control;
 pub(crate) mod live_overlay;
 pub mod management;
 pub mod meeting;

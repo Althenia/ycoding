@@ -75,14 +75,10 @@ async function mountPopup(initial, next) {
     "#status",
     "#scope",
     "#scope-note",
-    "#tab-note",
-    "#include-tab",
-    "#revoke",
     "#connect",
     "#forget",
     "#open-panel",
     "#feedback",
-    "#requests",
     "#active",
   ]
   for (const selector of selectors) nodes.set(selector, element())
@@ -91,7 +87,6 @@ async function mountPopup(initial, next) {
   nodes.get("#forget").hidden = true
   nodes.get("#open-panel").hidden = true
   nodes.get("#feedback").hidden = true
-  nodes.get("#requests").hidden = true
   nodes.get("#active").hidden = true
 
   globalThis.document = {
@@ -148,7 +143,7 @@ describe("interaction-chrome popup states and contracts", () => {
     await tick()
     await tick()
     expect(calls.filter((call) => call.type === "status")).toHaveLength(1)
-    slow.resolve({ status: "connected", authorized: true, active: [], pending: [] })
+    slow.resolve({ status: "connected", authorized: true, active: [] })
     await tick()
     expect(nodes.get("#header-status").textContent).toBe("Connected")
     expect(nodes.get("#deck-body").hidden).toBe(true)
@@ -159,9 +154,6 @@ describe("interaction-chrome popup states and contracts", () => {
       ok: true,
       status: "connected",
       authorized: true,
-      routine: true,
-      groupingUnavailable: false,
-      pending: [],
       active: [],
     })
     expect(nodes.get("#header-status").hidden).toBe(false)
@@ -172,9 +164,7 @@ describe("interaction-chrome popup states and contracts", () => {
     expect(nodes.get("#connection").hidden).toBe(true)
     expect(nodes.get("#deck-body").hidden).toBe(true)
     expect(nodes.get("#connect").hidden).toBe(true)
-    expect(nodes.get("#revoke").hidden).toBe(false)
-    expect(nodes.get("#scope-note").textContent).toContain("Routine access is on")
-    expect(nodes.get("#requests").hidden).toBe(true)
+    expect(nodes.get("#scope").hidden).toBe(true)
     expect(nodes.get("#active").hidden).toBe(true)
     expect(nodes.get("#feedback").hidden).toBe(true)
     expect(nodes.get("#forget").hidden).toBe(false)
@@ -190,41 +180,10 @@ describe("interaction-chrome popup states and contracts", () => {
     expect(css).toMatch(/\.deck-body\[hidden\][\s\S]*\.deck-foot\s*\{[^}]*border-top:\s*0/)
   })
 
-  test("connected with tab-group warning or action feedback keeps #deck-body visible and collapses again when cleared", async () => {
-    const { nodes, click, tick } = await mountPopup(
-      [
-        {
-          ok: true,
-          status: "connected",
-          authorized: true,
-          groupingUnavailable: true,
-          pending: [],
-          active: [],
-        },
-        {
-          ok: true,
-          status: "connected",
-          authorized: true,
-          groupingUnavailable: false,
-          pending: [],
-          active: [],
-        },
-      ],
-      { ok: false, code: "busy" },
-    )
-
-    expect(nodes.get("#header-status").hidden).toBe(false)
+  test("connected action feedback keeps #deck-body visible beside the Connected pill", async () => {
+    const { nodes, click } = await mountPopup({ ok: true, status: "connected", authorized: true, active: [] }, { ok: false, code: "busy" })
     expect(nodes.get("#header-status").textContent).toBe("Connected")
-    expect(nodes.get("#status").hidden).toBe(true)
-    expect(nodes.get("#connection").hidden).toBe(true)
-    expect(nodes.get("#requests").hidden).toBe(false)
-    expect(collectText(nodes.get("#requests"))).toContain("Move it out of that group")
-    expect(nodes.get("#deck-body").hidden).toBe(false)
-
-    await tick()
-    expect(nodes.get("#requests").hidden).toBe(true)
     expect(nodes.get("#deck-body").hidden).toBe(true)
-
     await click("#forget", true)
     expect(nodes.get("#header-status").hidden).toBe(false)
     expect(nodes.get("#header-status").textContent).toBe("Connected")
@@ -233,23 +192,19 @@ describe("interaction-chrome popup states and contracts", () => {
     expect(nodes.get("#deck-body").hidden).toBe(false)
   })
 
-  test("disconnected idle shows primary Not connected status and Connect limits routine access to owned tabs", async () => {
+  test("disconnected idle shows primary Not connected status and one Connect that grants everything with no later step", async () => {
     const { nodes, calls, click } = await mountPopup(
       [
         {
           ok: true,
           status: "idle",
           authorized: false,
-          groupingUnavailable: false,
-          pending: [],
           active: [],
         },
         {
           ok: true,
           status: "enrolling",
           authorized: false,
-          groupingUnavailable: false,
-          pending: [],
           active: [],
         },
       ],
@@ -259,45 +214,27 @@ describe("interaction-chrome popup states and contracts", () => {
     expect(nodes.get("#status").textContent).toBe("Not connected")
     expect(nodes.get("#status").dataset.state).toBe("disconnected")
     expect(nodes.get("#connect").hidden).toBe(false)
-    expect(nodes.get("#scope-note").textContent).toContain("new background tabs")
-    expect(nodes.get("#scope-note").textContent).toContain("across reconnects until you revoke it")
-    expect(nodes.get("#scope-note").textContent).toContain("Irreversible actions still need confirmation")
+    expect(nodes.get("#scope-note").textContent).toBe("Connect once. YCoding Sessions can then open, group, read, control and script " +
+      "tabs in this Chrome profile without asking again. Irreversible actions follow each Session’s own permission mode. " +
+      "The connection survives Chrome and computer restarts until you choose Forget this profile.")
     expect(nodes.get("#forget").hidden).toBe(true)
 
     await click("#connect", false)
     expect(calls.filter((call) => call.type === "connect")).toHaveLength(0)
 
     await click("#connect", true)
-    expect(calls.filter((call) => call.type === "connect")).toEqual([{ type: "connect", windowId: 7, scope: "owned" }])
+    expect(calls.filter((call) => call.type === "connect")).toEqual([{ type: "connect", windowId: 7 }])
     expect(nodes.get("#header-status").hidden).toBe(true)
     expect(nodes.get("#status").textContent).toBe("Connecting…")
     expect(nodes.get("#status").dataset.state).toBe("waiting")
     expect(nodes.get("#connect").hidden).toBe(true)
   })
 
-  test.each([false, true])("exact-tab choice needs its own trusted click, paired=%s", async (authorized) => {
-    const { nodes, calls, click } = await mountPopup({ status: authorized ? "connected" : "idle", authorized, choice: "selected" })
-    expect(nodes.get("#include-tab").hidden).toBe(false)
-    expect(nodes.get("#tab-note").textContent).toContain("move this tab into the YCoding control group")
-    expect(nodes.get("#connect").textContent).toBe(authorized ? "Allow background tabs" : "Connect")
-    await click("#include-tab", false)
-    expect(calls.map((item) => item.type)).toEqual(["status"])
-    await click("#include-tab")
-    expect(calls[1]).toEqual({ type: authorized ? "allowRoutine" : "connect", scope: "owned-and-tab", choice: "selected", windowId: 7 })
-  })
-
-  test("a saved profile can opt in and revoke without pairing or selecting another tab", async () => {
-    const paired = { status: "connected", authorized: true, choice: "selected" }
-    const { nodes, calls, click } = await mountPopup([paired, { ...paired, routine: true, included: "other" }, paired])
-    expect(nodes.get("#scope-note").textContent).toContain("Ask each time")
-    await click("#connect")
-    expect(calls[1]).toEqual({ type: "allowRoutine", scope: "owned", windowId: 7 })
-    expect(nodes.get("#include-tab").hidden).toBe(true)
-    expect(nodes.get("#tab-note").textContent).toContain("Another tab")
-    await click("#revoke", false)
-    await click("#revoke")
-    expect(calls.filter((call) => call.type === "revokeRoutine")).toEqual([{ type: "revokeRoutine", windowId: 7 }])
-    expect(nodes.get("#revoke").hidden).toBe(true)
+  test.each(["connected", "offline", "reconnecting"])("a paired profile in state %s shows no access choice, approval or reconnect step", async (state) => {
+    const { nodes } = await mountPopup({ ok: true, status: state, authorized: true, active: [] })
+    expect(nodes.get("#scope").hidden).toBe(true)
+    expect(nodes.get("#connect").hidden).toBe(true)
+    expect(nodes.get("#forget").hidden).toBe(false)
   })
 
   test.each([
@@ -309,15 +246,12 @@ describe("interaction-chrome popup states and contracts", () => {
       ok: true,
       status: state,
       authorized: true,
-      groupingUnavailable: false,
-      pending: [],
       active: [],
     })
     expect(nodes.get("#header-status").hidden).toBe(true)
     expect(nodes.get("#status").textContent).toBe(expected)
     expect(nodes.get("#status").dataset.state).toBe("waiting")
     expect(nodes.get("#connect").hidden).toBe(true)
-    expect(nodes.get("#requests").hidden).toBe(true)
     expect(nodes.get("#active").hidden).toBe(true)
     expect(nodes.get("#feedback").hidden).toBe(true)
   })
@@ -332,107 +266,33 @@ describe("interaction-chrome popup states and contracts", () => {
     { state: "rejected", expected: "Profile disconnected. Connect again to pair." },
     { state: "busy", expected: "Another Chrome profile is connected" },
     { state: "offline", expected: "YCoding is not reachable. Retrying…" },
-  ])("error state $state sets error state, preserves full text, and offers Connect", async ({ state, expected }) => {
+  ])("error state $state sets error state, preserves full text, and offers Connect only to an unpaired profile", async ({ state, expected }) => {
     const { nodes } = await mountPopup({
       ok: true,
       status: state,
       authorized: state === "offline",
-      groupingUnavailable: false,
-      pending: [],
       active: [],
     })
     expect(nodes.get("#header-status").hidden).toBe(true)
     expect(nodes.get("#status").textContent).toBe(expected)
     expect(nodes.get("#status").dataset.state).toBe("error")
-    expect(nodes.get("#connect").hidden).toBe(false)
+    expect(nodes.get("#connect").hidden).toBe(state === "offline")
   })
 
-  test("connected pending, active, paused, and action error preserve all controls and payloads", async () => {
-    const { nodes, calls, click, tick } = await mountPopup(
+  test("connected active, paused, and action error preserve all controls and payloads", async () => {
+    const lease = { sessionID: "sess-1", sessionLabel: "Fix popup", leaseID: "lease-1", epoch: 2, label: "Selected Chrome tab" }
+    const { nodes, tick, click } = await mountPopup(
       [
-        {
-          ok: true,
-          status: "connected",
-          authorized: true,
-          groupingUnavailable: false,
-          pending: [
-            {
-              candidateID: "cand-1",
-              sessionID: "sess-1",
-              sessionLabel: "Fix popup",
-              targetID: "targ-1",
-              purpose: "attach",
-              grouping: "move",
-              url: "http://127.0.0.1:42188/page",
-              target: { label: "Selected Chrome tab", origin: "http://127.0.0.1:42188", pathname: "/page" },
-            },
-          ],
-          active: [],
-        },
-        {
-          ok: true,
-          status: "connected",
-          authorized: true,
-          groupingUnavailable: false,
-          pending: [],
-          active: [
-            {
-              sessionID: "sess-1",
-              sessionLabel: "Fix popup",
-              leaseID: "lease-1",
-              epoch: 2,
-              label: "Selected Chrome tab",
-            },
-          ],
-        },
-        {
-          ok: true,
-          status: "connected",
-          authorized: true,
-          groupingUnavailable: false,
-          pending: [],
-          active: [
-            {
-              sessionID: "sess-1",
-              sessionLabel: "Fix popup",
-              leaseID: "lease-1",
-              epoch: 2,
-              label: "Selected Chrome tab",
-              paused: "user_takeover",
-            },
-          ],
-        },
+        { ok: true, status: "connected", authorized: true, active: [lease] },
+        { ok: true, status: "connected", authorized: true, active: [{ ...lease, paused: "user_takeover" }] },
       ],
       (msg) => (msg.type === "stop" ? { ok: false, code: "cleanup" } : { ok: true, status: "connected" }),
     )
-
-    expect(nodes.get("#header-status").hidden).toBe(false)
-    expect(nodes.get("#header-status").textContent).toBe("Connected")
-    expect(nodes.get("#status").hidden).toBe(true)
-    expect(nodes.get("#connection").hidden).toBe(true)
-    expect(nodes.get("#deck-body").hidden).toBe(false)
-    expect(nodes.get("#requests").hidden).toBe(false)
-    expect(nodes.get("#active").hidden).toBe(true)
-    const pendingButtons = findButtons(nodes.get("#requests"))
-    expect(pendingButtons.map((b) => [b.dataset.kind, b.textContent])).toEqual([
-      ["approve", "Approve and group"],
-      ["reject", "Reject"],
-    ])
-    await click(pendingButtons[0], true)
-    expect(calls.find((c) => c.type === "approve")).toEqual({
-      type: "approve",
-      candidateID: "cand-1",
-      sessionID: "sess-1",
-      targetID: "targ-1",
-      grouping: "move",
-      windowId: 7,
-    })
 
     expect(nodes.get("#header-status").hidden).toBe(true)
     expect(nodes.get("#status").hidden).toBe(false)
     expect(nodes.get("#status").textContent).toBe("Control active")
     expect(nodes.get("#status").dataset.state).toBe("active")
-    expect(nodes.get("#requests").hidden).toBe(true)
     expect(nodes.get("#active").hidden).toBe(false)
     expect(nodes.get("#open-panel").hidden).toBe(false)
     const activeButtons = findButtons(nodes.get("#active"))
@@ -458,6 +318,22 @@ describe("interaction-chrome popup states and contracts", () => {
     expect(nodes.get("#feedback").textContent).toBe("Control stopped. Chrome cleanup was not confirmed.")
   })
 
+  test("Work with me and Show me controls name their mode, and attended takeover says the person has control", async () => {
+    const lease = { sessionID: "sess-1", sessionLabel: "Live", leaseID: "lease-1", epoch: 2, label: "Selected Chrome tab" }
+    const { nodes, tick } = await mountPopup([
+      { ok: true, status: "connected", authorized: true, active: [{ ...lease, control: "attended" }, { ...lease, leaseID: "lease-2", control: "show_me" }] },
+      { ok: true, status: "connected", authorized: true, active: [{ ...lease, control: "attended", paused: "user_takeover" }] },
+      { ok: true, status: "connected", authorized: true, active: [{ ...lease, paused: "user_takeover" }] },
+    ])
+    const rows = collectText(nodes.get("#active"))
+    expect(rows).toContain("Live · Selected Chrome tab · Work with me")
+    expect(rows).toContain("Live · Selected Chrome tab · Show me (read-only)")
+    await tick()
+    expect(collectText(nodes.get("#active"))).toContain("Paused. You have control. Choose Resume when YCoding may continue.")
+    await tick()
+    expect(collectText(nodes.get("#active"))).toContain("Paused. Switch to another tab before resuming.")
+  })
+
   test("markup, CSS, and manifest keep full unwrapped status, one-click pairing, logical order, and embedded fonts", async () => {
     const html = await Bun.file(new URL("../popup.html", import.meta.url)).text()
     const css = await Bun.file(new URL("../popup.css", import.meta.url)).text()
@@ -472,9 +348,8 @@ describe("interaction-chrome popup states and contracts", () => {
     expect(html).toContain('role="alert"')
     expect(html.indexOf('id="status"')).toBeGreaterThan(html.indexOf('id="deck-body"'))
     expect(html).not.toMatch(/<input|match-code|Advanced|127\.0\.0\.1/)
-    expect(html).toContain('aria-label="Routine access"')
-    expect(html).toContain("Connect and include this tab")
-    expect(html).toContain("Revoke routine access")
+    expect(html).toContain('aria-label="Connect this profile"')
+    expect(html).not.toMatch(/include-tab|revoke|id="requests"|tab-note|Ask each time|Allow background tabs|Approve/)
 
     const styleRules = css.split("/* generated:fonts begin")[0]
     expect(styleRules).not.toMatch(/\.status-(?:pill|value)\s*\{[^}]*text-overflow:\s*ellipsis/)

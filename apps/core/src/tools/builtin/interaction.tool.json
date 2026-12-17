@@ -1,5 +1,5 @@
 {
- "description": "Actions run in the background. Request native approval for an exact Chrome tab or macOS window. Poll status, then observe at the active generation and use only fresh element IDs and revisions. Request confirmation for an exact irreversible action before performing it. The user approves in the Chrome extension popup or mini panel; do not act before then. Stop on sensitive fields, CAPTCHAs, or uncertain results. A `paused` status or result requires takeover in the target for actions such as bringing it forward, picking a file, answering a dialog, completing a CAPTCHA, filling a sensitive field, or finishing takeover. Never solve a CAPTCHA or enter sensitive values. Do not retry, observe, or work around a pause. Report what the target needs and end the turn; observe again only after status is `active`. Chrome targets also accept `run` with a fresh revision: `script` mode runs an async function body once in a fresh isolated world, and `code` mode keeps bindings between runs of the same grant until navigation or Stop. A run consumes the revision like an action and is never replayed; observe again before the next action. Sensitive inputs, cookies and web storage are hidden from scripts. Load the browser-use skill before writing scripts. This tool does not return preview pixels. Captures from the target arrive as messages.",
+ "description": "Actions run in the background. Request native approval for an exact Chrome tab or macOS window. Poll status, then observe at the active generation and use only fresh element IDs and revisions. Request confirmation for an exact irreversible action before performing it. For a Chrome extension tab the Session's permission mode settles it at once; for a macOS window the user approves in the native panel; do not act before then. Stop on sensitive fields, CAPTCHAs, or uncertain results. A `paused` status or result requires takeover in the target for actions such as bringing it forward, picking a file, answering a dialog, completing a CAPTCHA, filling a sensitive field, or finishing takeover. Never solve a CAPTCHA or enter sensitive values. Do not retry, observe, or work around a pause. Report what the target needs and end the turn; observe again only after status is `active`. Chrome targets also accept `run` with a fresh revision: `script` mode runs an async function body once in a fresh isolated world, and `code` mode keeps bindings between runs of the same grant until navigation or Stop. A run consumes the revision like an action and is never replayed; observe again before the next action. Sensitive inputs, cookies and web storage are hidden from scripts. Load the browser-use skill before writing scripts. This tool does not return preview pixels. Captures from the target arrive as messages. In a live-control grant (`attended` Work with me or read-only `show_me`, chosen only by the user), observations carry an `intent` revision: pass it and an `expect` postcondition with each perform; a user correction changes the intent and refuses older proposals as `stale`, so observe again. Success is reported only after the next observation confirms `expect` (`postcondition`: `verified`). Use `highlight` with an observed element to point at a control without acting; in `show_me` it is the only action.",
  "inputSchema": {
   "anyOf": [
    {
@@ -78,6 +78,17 @@
      },
      "action": {
       "$ref": "#/$defs/Interaction.Action"
+     },
+     "intent": {
+      "type": "integer",
+      "allOf": [
+       {
+        "exclusiveMinimum": 0
+       }
+      ]
+     },
+     "expect": {
+      "$ref": "#/$defs/Interaction.Expectation"
      }
     },
     "required": [
@@ -117,6 +128,38 @@
      "generation",
      "revision",
      "script"
+    ],
+    "additionalProperties": false
+   },
+   {
+    "type": "object",
+    "properties": {
+     "operation": {
+      "type": "string",
+      "enum": [
+       "highlight"
+      ]
+     },
+     "generation": {
+      "$ref": "#/$defs/Interaction.Generation"
+     },
+     "revision": {
+      "type": "integer",
+      "allOf": [
+       {
+        "exclusiveMinimum": 0
+       }
+      ]
+     },
+     "overlay": {
+      "$ref": "#/$defs/Interaction.Overlay"
+     }
+    },
+    "required": [
+     "operation",
+     "generation",
+     "revision",
+     "overlay"
     ],
     "additionalProperties": false
    }
@@ -631,6 +674,90 @@
      "source"
     ],
     "additionalProperties": false
+   },
+   "Interaction.Expectation": {
+    "type": "object",
+    "properties": {
+     "elementID": {
+      "$ref": "#/$defs/Interaction.ID"
+     },
+     "role": {
+      "type": "string",
+      "allOf": [
+       {
+        "maxLength": 256
+       },
+       {
+        "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+       }
+      ]
+     },
+     "label": {
+      "type": "string",
+      "allOf": [
+       {
+        "maxLength": 256
+       },
+       {
+        "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+       }
+      ]
+     },
+     "value": {
+      "type": "string",
+      "allOf": [
+       {
+        "maxLength": 256
+       },
+       {
+        "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+       }
+      ]
+     },
+     "absent": {
+      "type": "boolean",
+      "enum": [
+       true
+      ]
+     }
+    },
+    "minProperties": 1,
+    "additionalProperties": false
+   },
+   "Interaction.Overlay": {
+    "type": "object",
+    "properties": {
+     "kind": {
+      "type": "string",
+      "enum": [
+       "pointer",
+       "spotlight",
+       "label",
+       "arrow",
+       "rectangle",
+       "freehand",
+       "clear"
+      ]
+     },
+     "elementID": {
+      "$ref": "#/$defs/Interaction.ID"
+     },
+     "label": {
+      "type": "string",
+      "allOf": [
+       {
+        "maxLength": 128
+       },
+       {
+        "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+       }
+      ]
+     }
+    },
+    "required": [
+     "kind"
+    ],
+    "additionalProperties": false
    }
   }
  },
@@ -723,6 +850,17 @@
           },
           "editable": {
            "type": "boolean"
+          },
+          "value": {
+           "type": "string",
+           "allOf": [
+            {
+             "maxLength": 256
+            },
+            {
+             "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+            }
+           ]
           }
          },
          "required": [
@@ -737,6 +875,21 @@
          {
           "maxItems": 200
          }
+        ]
+       },
+       "intent": {
+        "type": "integer",
+        "allOf": [
+         {
+          "exclusiveMinimum": 0
+         }
+        ]
+       },
+       "postcondition": {
+        "type": "string",
+        "enum": [
+         "verified",
+         "unverified"
         ]
        }
       },
@@ -805,6 +958,80 @@
      "result"
     ],
     "additionalProperties": false
+   },
+   {
+    "type": "object",
+    "properties": {
+     "type": {
+      "type": "string",
+      "enum": [
+       "confirmed"
+      ]
+     }
+    },
+    "required": [
+     "type"
+    ],
+    "additionalProperties": false
+   },
+   {
+    "type": "object",
+    "properties": {
+     "type": {
+      "type": "string",
+      "enum": [
+       "highlight"
+      ]
+     },
+     "result": {
+      "anyOf": [
+       {
+        "type": "object",
+        "properties": {
+         "outcome": {
+          "type": "string",
+          "enum": [
+           "shown"
+          ]
+         }
+        },
+        "required": [
+         "outcome"
+        ],
+        "additionalProperties": false
+       },
+       {
+        "type": "object",
+        "properties": {
+         "outcome": {
+          "type": "string",
+          "enum": [
+           "refused"
+          ]
+         },
+         "reason": {
+          "type": "string",
+          "enum": [
+           "stale",
+           "policy",
+           "unsupported"
+          ]
+         }
+        },
+        "required": [
+         "outcome",
+         "reason"
+        ],
+        "additionalProperties": false
+       }
+      ]
+     }
+    },
+    "required": [
+     "type",
+     "result"
+    ],
+    "additionalProperties": false
    }
   ],
   "$defs": {
@@ -831,7 +1058,9 @@
      "dialog",
      "captcha",
      "sensitive",
-     "user_takeover"
+     "user_takeover",
+     "protected",
+     "planner_offline"
     ]
    },
    "Interaction.StopReason": {
@@ -857,6 +1086,12 @@
         "enum": [
          "unavailable"
         ]
+       },
+       "reason": {
+        "type": "string",
+        "enum": [
+         "unsupported"
+        ]
        }
       },
       "required": [
@@ -878,6 +1113,9 @@
        },
        "generation": {
         "$ref": "#/$defs/Interaction.Generation"
+       },
+       "control": {
+        "$ref": "#/$defs/Interaction.Control"
        }
       },
       "required": [
@@ -912,6 +1150,23 @@
           "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
          }
         ]
+       },
+       "control": {
+        "$ref": "#/$defs/Interaction.Control"
+       },
+       "machine": {
+        "type": "string",
+        "allOf": [
+         {
+          "maxLength": 128
+         },
+         {
+          "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+         }
+        ]
+       },
+       "task": {
+        "$ref": "#/$defs/Interaction.Task"
        }
       },
       "required": [
@@ -950,6 +1205,23 @@
        },
        "reason": {
         "$ref": "#/$defs/Interaction.PauseReason"
+       },
+       "control": {
+        "$ref": "#/$defs/Interaction.Control"
+       },
+       "machine": {
+        "type": "string",
+        "allOf": [
+         {
+          "maxLength": 128
+         },
+         {
+          "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+         }
+        ]
+       },
+       "task": {
+        "$ref": "#/$defs/Interaction.Task"
        }
       },
       "required": [
@@ -986,6 +1258,12 @@
          "complete",
          "failed"
         ]
+       },
+       "control": {
+        "$ref": "#/$defs/Interaction.Control"
+       },
+       "task": {
+        "$ref": "#/$defs/Interaction.Task"
        }
       },
       "required": [
@@ -1012,6 +1290,7 @@
     "enum": [
      "unsupported",
      "stale",
+     "stale_input",
      "sensitive",
      "captcha",
      "policy",
@@ -1339,6 +1618,80 @@
       "additionalProperties": false
      }
     ]
+   },
+   "Interaction.Control": {
+    "type": "string",
+    "enum": [
+     "background",
+     "attended",
+     "show_me"
+    ]
+   },
+   "Interaction.Task": {
+    "type": "object",
+    "properties": {
+     "intent": {
+      "type": "integer",
+      "allOf": [
+       {
+        "exclusiveMinimum": 0
+       }
+      ]
+     },
+     "step": {
+      "type": "string",
+      "allOf": [
+       {
+        "maxLength": 128
+       },
+       {
+        "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+       }
+      ]
+     },
+     "outcome": {
+      "type": "string",
+      "enum": [
+       "offered",
+       "dispatched",
+       "verified",
+       "unverified",
+       "uncertain",
+       "failed"
+      ]
+     },
+     "summary": {
+      "type": "string",
+      "allOf": [
+       {
+        "maxLength": 256
+       },
+       {
+        "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+       }
+      ]
+     },
+     "pendingDecisions": {
+      "type": "integer",
+      "allOf": [
+       {
+        "minimum": 0
+       }
+      ]
+     },
+     "voice": {
+      "type": "string",
+      "enum": [
+       "requested",
+       "off"
+      ]
+     }
+    },
+    "required": [
+     "intent",
+     "pendingDecisions"
+    ],
+    "additionalProperties": false
    }
   }
  }

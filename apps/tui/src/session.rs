@@ -301,6 +301,7 @@ pub(crate) struct App {
     pub dot_thread: Option<crate::dot_thread::State>,
     pub meeting: crate::meeting::State,
     pub voice: crate::voice::Voice,
+    pub(crate) interaction: crate::interaction::State,
     pub(crate) sheets: crate::sheet::State,
     hot_press: Option<crate::atelier::Intent>,
     hot_dragged: bool,
@@ -360,6 +361,7 @@ pub(crate) enum Modal {
     Answer(Box<crate::answer::Explore>),
     Chrome(usize),
     Voice,
+    Interaction,
     Projects(Box<crate::projects::Projects>),
     Swarm(crate::swarm::Page),
     Meeting,
@@ -1015,6 +1017,7 @@ enum Reply {
     Switcher(u64, crate::switcher::Outcome),
     DotThread(crate::dot_thread::Outcome),
     Meeting(crate::meeting::Outcome),
+    Interaction(crate::interaction::Outcome),
     Integrations(u64, io::Result<Value>),
     Attachment(String, String, u64, io::Result<Vec<u8>>),
     Picture(String, String, io::Result<Vec<u8>>),
@@ -2670,6 +2673,7 @@ impl App {
             dot_thread: None,
             meeting: crate::meeting::State::default(),
             voice: crate::voice::Voice::default(),
+            interaction: crate::interaction::State::default(),
             sheets: crate::sheet::State::default(),
             hot_press: None,
             hot_dragged: false,
@@ -3518,6 +3522,7 @@ impl App {
             Some("shell.created" | "shell.exited" | "shell.deleted") => self.shell_sync.mark(),
             _ => {}
         }
+        crate::interaction::observe(self, event);
     }
 
     fn due_shells(&mut self) -> Option<(String, u64)> {
@@ -3586,6 +3591,7 @@ impl App {
         crate::services::dots_disconnected(self);
         crate::dot_thread::disconnected(self);
         self.meeting.disconnected();
+        crate::interaction::disconnected(self);
         crate::switcher::disconnected(self);
         self.drafting.creating = false;
         self.frontend_manifests.clear();
@@ -3816,7 +3822,9 @@ impl App {
 
     fn edit(&mut self, key: Key, dimensions: (usize, usize)) -> Action {
         match key {
-            Key::PasteEvent if matches!(self.modal, Modal::Voice) => return Action::None,
+            Key::PasteEvent if matches!(self.modal, Modal::Voice | Modal::Interaction) => {
+                return Action::None;
+            }
             Key::PasteEvent if self.draft_focused() => return self.read_clipboard(),
             Key::PasteEvent => return Action::ClipboardText,
             Key::Paste(ref text) if !text.is_empty() && self.clipboard_pending => {
@@ -3840,7 +3848,9 @@ impl App {
 
     fn edit_at(&mut self, key: Key, dimensions: (usize, usize), now: Instant) -> Action {
         let key = match key {
-            Key::Repeat(_) if matches!(self.modal, Modal::Voice) => return Action::None,
+            Key::Repeat(_) if matches!(self.modal, Modal::Voice | Modal::Interaction) => {
+                return Action::None;
+            }
             Key::Repeat(key)
                 if matches!(self.modal, Modal::Meeting)
                     && matches!(
@@ -5108,6 +5118,10 @@ impl App {
         if self.exits(&key) {
             return Action::Quit;
         }
+        if matches!(self.modal, Modal::Interaction) {
+            crate::interaction::key(self, &key);
+            return Action::None;
+        }
         if matches!(self.modal, Modal::Voice) {
             if key == Key::Escape {
                 self.modal = Modal::None;
@@ -6077,7 +6091,7 @@ impl App {
                 }
                 return Action::None;
             }
-            Modal::Scrap | Modal::Voice => return Action::None,
+            Modal::Scrap | Modal::Voice | Modal::Interaction => return Action::None,
             Modal::None => {}
         }
         match key {
@@ -6943,6 +6957,18 @@ impl App {
             }
             Command::Voice => {
                 self.modal = Modal::Voice;
+                Action::None
+            }
+            Command::Interaction => {
+                self.modal = Modal::Interaction;
+                Action::None
+            }
+            Command::InteractionStop => {
+                crate::interaction::stop(self);
+                Action::None
+            }
+            Command::InteractionResume => {
+                crate::interaction::resume(self);
                 Action::None
             }
             Command::FrontendRoute(package, route) => {
@@ -11623,6 +11649,10 @@ async fn connected(
             let client = client.clone();
             jobs.spawn(async move { Reply::Meeting(job.perform(&client).await) });
         }
+        if let Some(job) = crate::interaction::due(app) {
+            let client = client.clone();
+            jobs.spawn(async move { Reply::Interaction(job.perform(&client).await) });
+        }
         if let Some(op) = crate::dot_thread::due(app, dispatch_at) {
             let client = client.clone();
             let location = app.location.clone();
@@ -11934,6 +11964,9 @@ async fn connected(
                                 ) {
                                     app.shell_sync.mark();
                                 }
+                                if notice_kind.as_deref() == Some("INDEX_NOTICE_CHROME_INVALIDATED") {
+                                    crate::interaction::invalidate(app, notice_session.as_deref());
+                                }
                                 if notice_kind.as_deref() == Some("INDEX_NOTICE_USAGE_UPDATED") {
                                     state.accounting.published(app.id.as_deref(), notice_session.as_deref());
                                 }
@@ -12231,6 +12264,7 @@ async fn connected(
                             Action::Refresh=>{
                                 state.sync_retry.reset();
                                 state.needs_sync|=app.id.is_some();
+                                crate::interaction::invalidate(app, None);
                                 for (_, read) in &mut state.decision_reads {read.invalidate();}
                                 app.fresh &= app.id.is_none();
                                 state.needs_forms=true;
@@ -12800,6 +12834,7 @@ async fn connected(
                             refresh_switcher(&mut state,&mut jobs,client,app,true);
                         }
                     },
+                    Reply::Interaction(outcome)=>crate::interaction::apply(app,outcome),
                     Reply::Meeting(outcome)=>{
                         if let Some(id)=crate::meeting::apply(app,outcome) {
                             transition=Some(Transition::Created(id));

@@ -145,7 +145,7 @@ impl Settings {
     }
 }
 
-fn selection(value: &JsonValue) -> Result<ModelSelection, DecodeError> {
+pub(crate) fn selection(value: &JsonValue) -> Result<ModelSelection, DecodeError> {
     if value == &JsonValue::String("session".into()) {
         return Ok(ModelSelection::Session);
     }

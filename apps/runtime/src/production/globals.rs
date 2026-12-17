@@ -11,6 +11,15 @@ use ycoding_core::{
     ycoding_store::Client,
 };
 
+pub(super) type LivePlanners = Arc<
+    Mutex<
+        Vec<(
+            location::Ref,
+            std::sync::Weak<ycoding_core::tools::policy::helper::Models>,
+        )>,
+    >,
+>;
+
 pub(super) struct Globals {
     pub composition: Composition,
     pub clock: Arc<dyn ycoding_core::session::runner::Clock>,
@@ -35,6 +44,7 @@ pub(super) struct Globals {
     pub semantic: Arc<ycoding_core::resources::recall::semantic::Semantic>,
     pub browser: Arc<browser::service::Service>,
     pub interaction: Arc<ycoding_core::platform::interaction::Authority>,
+    pub live_planners: LivePlanners,
     _interaction_observation: ycoding_core::ycoding_store::ProjectionObservation,
     pub isolated_executor: Arc<dyn browser::isolated::Executor>,
     pub admission: Arc<browser::admission::Admission>,
@@ -160,9 +170,12 @@ impl Globals {
             .map_err(|_| unavailable("wellknown source"))?,
         ));
         let roots = &production.configuration.roots;
+        let live_planners = LivePlanners::default();
         let (interaction, interaction_observation) = interaction(
             &client,
             &events,
+            global.live_control(),
+            live_planners.clone(),
             production
                 .configuration
                 .env
@@ -279,6 +292,7 @@ impl Globals {
             semantic,
             browser,
             interaction,
+            live_planners,
             _interaction_observation: interaction_observation,
             isolated_executor,
             admission,
@@ -624,6 +638,8 @@ fn interaction_application(
 fn interaction(
     client: &Client,
     events: &Feed,
+    live_control: ycoding_core::platform::interaction::planner::Settings,
+    planners: LivePlanners,
     frontend: Option<&str>,
     roots: &ycoding_core::resources::config::Roots,
     composition: &Composition,
@@ -641,7 +657,11 @@ fn interaction(
     let usable = Service::new(client.clone());
     let label = usable.clone();
     let changed = usable.clone();
+    let facts = usable.clone();
+    let sessions = usable.clone();
     let feed = events.clone();
+    let pointer_speed = live_control.pointer_speed.as_str();
+    let login_agent = live_control.login_agent;
     let authority = Authority::new(Options {
         usable: Arc::new(move |raw| {
             session::Id::new(raw)
@@ -684,6 +704,39 @@ fn interaction(
                 tracing::warn!("Interaction state event could not be published");
             }
         }),
+        pointer_speed: Arc::new(move |_| pointer_speed.into()),
+        planner: Arc::new(move |raw| {
+            let sessions = sessions.clone();
+            let planners = planners.clone();
+            let settings = live_control.clone();
+            let id = session::Id::new(raw).ok();
+            Box::pin(async move {
+                let id = id?;
+                let info = ycoding_core::exec::spawn_blocking(move || sessions.get(&id))
+                    .await
+                    .ok()?
+                    .ok()??;
+                let models = planners
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .iter()
+                    .find(|(location, _)| *location == info.location)
+                    .and_then(|(_, models)| models.upgrade())?;
+                interaction::planner::resolve(&models, Some(&info), info.model.as_ref(), &settings)
+                    .await
+                    .map(Arc::new)
+            })
+        }),
+        record: Arc::new(move |raw, fact| {
+            let facts = facts.clone();
+            let raw = raw.to_owned();
+            ycoding_core::exec::spawn(async move {
+                if let Err(error) = live_control_fact(&facts, &raw, &fact).await {
+                    tracing::warn!(reason = error.0, "Live-control fact could not be recorded");
+                }
+            })
+            .detach();
+        }),
         ..Options::default()
     });
     let macos = interaction_application(
@@ -695,6 +748,15 @@ fn interaction(
         frontend,
     )?
     .map(|application| {
+        if login_agent {
+            let agent = application.clone();
+            ycoding_core::exec::spawn_blocking(move || {
+                if interaction::macos::login_agent(&agent, true).is_err() {
+                    tracing::warn!("Interaction shortcut login agent could not be registered");
+                }
+            })
+            .detach();
+        }
         interaction::macos::Adapter::installed(application, interaction::macos::SIGNING_SHA1)
     })
     .transpose()
@@ -741,6 +803,48 @@ fn interaction(
         true
     });
     Ok((authority, observation))
+}
+async fn live_control_fact(
+    sessions: &Service,
+    session: &str,
+    fact: &ycoding_core::platform::interaction::Value,
+) -> Result<(), ycoding_core::platform::interaction::Error> {
+    use ycoding_core::{
+        platform::interaction::Error,
+        ycoding_schema::{ObjectEncoder, parse_json},
+        ycoding_store::session::NewEvent,
+    };
+    let id =
+        ycoding_core::ycoding_schema::session::Id::new(session).map_err(|_| Error("invalid"))?;
+    let line = format!(
+        "Live control: {}",
+        fact["summary"].as_str().unwrap_or_default()
+    );
+    let metadata = ObjectEncoder::new()
+        .field(
+            "liveControl",
+            &parse_json(&fact.to_string()).map_err(|_| Error("invalid"))?,
+        )
+        .finish();
+    sessions
+        .publish(NewEvent {
+            id: crate::ids::event_id()
+                .map_err(|_| Error("unavailable"))?
+                .as_lossless()
+                .clone(),
+            aggregate_id: id.as_lossless().clone(),
+            created: crate::ids::now_millis(),
+            type_: "session.synthetic.1".into(),
+            data: ObjectEncoder::new()
+                .field("sessionID", id.as_lossless())
+                .field("text", line.as_str())
+                .field("description", "Live control")
+                .field("metadata", &metadata)
+                .finish(),
+        })
+        .await
+        .map_err(|_| Error("unavailable"))?;
+    Ok(())
 }
 fn capture_request(
     attachments: &ycoding_core::resources::attachment_store::Store,

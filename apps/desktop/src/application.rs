@@ -323,6 +323,32 @@ impl Application for DesktopApplication {
             .map_err(|_| CHANGED)?
     }
 
+    fn start_live_voice(
+        &self,
+        scope: &crate::voice::Scope,
+    ) -> Result<Box<dyn crate::live_control::Listening>, String> {
+        if crate::voice::Scope::current(&lock(&self.snapshot)).as_ref() != Some(scope) {
+            return Err("The active Session changed. Start listening again.".into());
+        }
+        let commands = lock(&self.commands).clone().ok_or("Desktop is closing.")?;
+        let voice = crate::voice::LiveVoice::start(
+            crate::voice::LiveVoiceSettings {
+                input: crate::voice::SpeechInput::System,
+                output: crate::voice::SpeechOutput::Silent,
+                language: "en-US".into(),
+                stop_phrases: crate::voice::DEFAULT_STOP_PHRASES
+                    .map(String::from)
+                    .to_vec(),
+            },
+            Arc::new(LiveSessionControl {
+                scope: scope.clone(),
+                snapshot: self.snapshot.clone(),
+                commands,
+            }),
+        )?;
+        Ok(Box::new(voice))
+    }
+
     fn shutdown(&self) {
         lock(&self.commands).take();
         if let Some(meeting) = &self.meeting {
@@ -343,6 +369,49 @@ impl Application for DesktopApplication {
 impl Drop for DesktopApplication {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+struct LiveSessionControl {
+    scope: crate::voice::Scope,
+    snapshot: Snapshot,
+    commands: async_channel::Sender<Intent>,
+}
+
+impl LiveSessionControl {
+    fn send(
+        &self,
+        command: impl FnOnce(&crate::interaction::View) -> Option<crate::interaction::Command>,
+    ) {
+        let state = lock(&self.snapshot).clone();
+        if crate::voice::Scope::current(&state).as_ref() != Some(&self.scope) {
+            return;
+        }
+        if let Some(view) = &state.interaction
+            && let Some(command) = command(view)
+        {
+            let _ = self
+                .commands
+                .try_send(Intent::Interaction(view.owner.clone(), command));
+        }
+    }
+}
+
+impl crate::voice::LiveControl for LiveSessionControl {
+    fn inhibit(&self) {
+        self.send(|view| {
+            view.controlled()
+                .cloned()
+                .map(crate::interaction::Command::Inhibit)
+        });
+    }
+
+    fn stop_control(&self) {
+        self.send(|view| {
+            view.engaged()
+                .cloned()
+                .map(crate::interaction::Command::Stop)
+        });
     }
 }
 
@@ -17052,6 +17121,7 @@ mod workspace_page_tests {
             gates: vec![],
             older_history: false,
             picked: None,
+            live: None,
         });
         let line = timeline::timeline(&canvas);
         (canvas.unit.unwrap(), line)
@@ -17169,6 +17239,7 @@ mod workspace_page_tests {
             gates: Vec::new(),
             older_history: false,
             picked: None,
+            live: None,
         });
         let line = timeline::timeline(&canvas);
         let tools: Vec<_> = line
@@ -17338,6 +17409,56 @@ mod workspace_page_tests {
         assert_eq!(transcript.messages[0].author, "Goal · Change strategy");
         assert!(!transcript.messages[0].from_user);
         assert_eq!(transcript.messages[0].text, "Switch to a narrower search.");
+    }
+
+    #[compio::test]
+    async fn live_control_facts_follow_their_prompt_as_read_only_lines() {
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                Ok(workspace_support::success(
+                    request,
+                    transcript_snapshot(
+                        json!([
+                            {"id":"msg_prompt","type":"user","text":"Find the build settings","time":{"created":10}},
+                            {
+                                "id":"msg_fact_verified",
+                                "type":"synthetic",
+                                "text":"ignored wire line",
+                                "description":"Live control",
+                                "metadata":{"liveControl":{"kind":"outcome","outcome":"verified","summary":"Parallel jobs is 8","generation":"g","intent":2,"time":12,"control":"attended"}},
+                                "time":{"created":12}
+                            },
+                            {
+                                "id":"msg_other_synthetic",
+                                "type":"synthetic",
+                                "text":"internal",
+                                "metadata":{"unrelated":true},
+                                "time":{"created":13}
+                            }
+                        ]),
+                        None,
+                    ),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client).unwrap();
+        let transcript = workspace
+            .transcript("ses_example")
+            .await
+            .unwrap()
+            .value
+            .data;
+        let ids = transcript
+            .messages
+            .iter()
+            .map(|message| message.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["msg_prompt", "msg_fact_verified"]);
+        let fact = &transcript.messages[1];
+        assert_eq!(fact.author, "Live control · Verified");
+        assert_eq!(fact.text, "Parallel jobs is 8");
+        assert!(!fact.from_user);
     }
 
     #[test]
@@ -22392,5 +22513,77 @@ mod workspace_page_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         app.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod live_voice_tests {
+    use super::*;
+    use crate::interaction::{Command, Generation, Owner, Platform, Status, View};
+    use crate::voice::LiveControl;
+
+    fn controlled(session: &str) -> (Snapshot, Owner) {
+        let mut state = crate::ui_state_tests::open_session(4, session);
+        state.chat.selected_session = Some(session.into());
+        let owner = Owner {
+            revision: 4,
+            session: crate::session_tools::Session {
+                id: session.into(),
+                directory: "/synthetic".into(),
+                workspace_id: None,
+                parent_id: None,
+                btw: false,
+                standalone: false,
+            },
+        };
+        state.interaction = Some(View {
+            owner: owner.clone(),
+            local: true,
+            status: ui::Read::Ready(Status::Active {
+                platform: Platform::Macos,
+                generation: Generation("gen_live".into()),
+                label: "Selected macOS window".into(),
+            }),
+            revealed: None,
+            preview: ui::Read::Unavailable,
+            busy: None,
+            notice: None,
+            live: None,
+            report: None,
+        });
+        let snapshot = Snapshot::default();
+        *lock(&snapshot) = Arc::new(state);
+        (snapshot, owner)
+    }
+
+    #[test]
+    fn speech_onset_and_the_stop_phrase_reach_only_the_scoped_live_target() {
+        let (snapshot, owner) = controlled("ses_live");
+        let scope = crate::voice::Scope::current(&lock(&snapshot)).unwrap();
+        let (commands, sent) = async_channel::unbounded();
+        let control = LiveSessionControl {
+            scope,
+            snapshot: snapshot.clone(),
+            commands,
+        };
+        let generation = Generation("gen_live".into());
+        control.inhibit();
+        control.stop_control();
+        let received: Vec<_> = std::iter::from_fn(|| sent.try_recv().ok()).collect();
+        assert!(
+            matches!(
+                received.as_slice(),
+                [
+                    Intent::Interaction(first, Command::Inhibit(inhibited)),
+                    Intent::Interaction(second, Command::Stop(stopped)),
+                ] if *first == owner && *second == owner && *inhibited == generation && *stopped == generation
+            ),
+            "{received:?}"
+        );
+        let (other, _) = controlled("ses_other");
+        *lock(&snapshot) = lock(&other).clone();
+        control.inhibit();
+        control.stop_control();
+        assert!(sent.try_recv().is_err(), "another Session is never steered");
     }
 }

@@ -1,5 +1,6 @@
 use super::{
-    Authority, ConsentError, Driver, Error, Native, Operation, now, refused, text, uuid, validation,
+    Authority, Capabilities, ConsentError, Driver, Error, Fence, Native, Operation, Source, now,
+    refused, text, uuid, validation,
 };
 use crate::{exec::TaskHandle, platform::computer::Future};
 use futures_channel::oneshot;
@@ -10,7 +11,10 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     pin::pin,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -18,7 +22,22 @@ pub const APPLICATION: &str = "YCoding Interaction.app";
 pub const BUNDLE_ID: &str = "app.ycoding.interaction";
 pub const EXECUTABLE: &str = "ycoding-interaction";
 const HELPER_VERSION: u32 = 3;
+const HELPER_LIVE_VERSION: u32 = 4;
 pub const SIGNING_SHA1: &str = "f1e7c84dcbf980e9bfd3aa046f56111796a7d363";
+pub fn login_agent(application: &Path, enabled: bool) -> Result<bool, Error> {
+    if !enabled {
+        return Ok(false);
+    }
+    std::process::Command::new(application.join("Contents/MacOS").join(EXECUTABLE))
+        .args(["--login-agent", "register"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()
+        .filter(|status| status.success())
+        .map(|_| true)
+        .ok_or(Error("unavailable"))
+}
 pub struct IsolatedConsent {
     link: Arc<Link>,
     candidate: String,
@@ -67,6 +86,7 @@ pub struct Adapter {
     approving: Mutex<HashSet<String>>,
     tasks: Mutex<Vec<TaskHandle<()>>>,
     cancel: watch::Sender<bool>,
+    capabilities: Mutex<Option<Capabilities>>,
 }
 struct Offer {
     request: Value,
@@ -83,14 +103,17 @@ impl Drop for Offer {
 struct Claim {
     target: Value,
     window: Value,
+    control: Option<String>,
     lease: String,
     link: Arc<Link>,
     state: Mutex<ClaimState>,
+    streaming: AtomicBool,
 }
 #[derive(Default)]
 struct ClaimState {
     last: u64,
     revision: Option<(u64, String, HashMap<String, String>)>,
+    elements: HashMap<String, String>,
     paused: Option<String>,
     confirmation: Option<(Value, u64, Value, String, u64)>,
 }
@@ -213,6 +236,7 @@ impl Adapter {
             approving: Mutex::new(HashSet::new()),
             tasks: Mutex::new(vec![]),
             cancel: watch::channel(false).0,
+            capabilities: Mutex::new(None),
         })
     }
     pub fn mount(self: &Arc<Self>, authority: &Arc<Authority>) -> Result<Native, Error> {
@@ -345,22 +369,53 @@ impl Adapter {
             link.join().await?;
             return Err(Error("unavailable"));
         }
-        if let Err(error) = link
+        let hello = match link
             .request(
                 "hello",
-                json!({"version":HELPER_VERSION,"ownerPID":std::process::id()}),
+                json!({"version":HELPER_VERSION,"maxVersion":HELPER_LIVE_VERSION,"ownerPID":std::process::id()}),
                 cancel,
             )
             .await
         {
-            link.close();
-            link.join().await?;
-            return Err(error.into());
-        }
+            Ok(hello) => hello,
+            Err(error) => {
+                link.close();
+                link.join().await?;
+                return Err(error.into());
+            }
+        };
+        let capabilities = helper_capabilities(&hello);
+        link.live
+            .store(hello["version"] == HELPER_LIVE_VERSION, Ordering::Release);
+        *self.capabilities.lock().unwrap_or_else(|e| e.into_inner()) = Some(capabilities);
         Ok(link)
     }
     fn event(&self, event: Value) {
+        if event["state"] == "shortcut" {
+            if let Some(native) = self
+                .native
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                native.shortcut();
+            }
+            return;
+        }
         let lease = text(&event, "lease").to_ascii_lowercase();
+        if event["state"] == "blocked" {
+            if let (Some(native), Some(stopped_at), Some(blocked_at)) = (
+                self.native
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+                event["stoppedAt"].as_u64(),
+                event["blockedAt"].as_u64(),
+            ) {
+                native.blocked(&lease, stopped_at, blocked_at);
+            }
+            return;
+        }
         let claim = self
             .claims
             .lock()
@@ -390,6 +445,29 @@ impl Adapter {
             "resumed" => {
                 claim.state.lock().unwrap_or_else(|e| e.into_inner()).paused = None;
                 native.resume(&lease);
+            }
+            "steer" => {
+                if let Some((authority, session, generation)) = native.owner(&lease) {
+                    let _ = authority.steer(
+                        &session,
+                        &generation,
+                        text(&event, "instruction"),
+                        Source::Typed,
+                    );
+                }
+            }
+            "voice" => {
+                native.voice(&lease, event["enabled"] == true);
+            }
+            "userInput" => {
+                let (at, quiet_until) = (
+                    event["at"].as_u64().unwrap_or_default(),
+                    event["quietUntil"].as_u64().unwrap_or_default(),
+                );
+                crate::exec::spawn(async move {
+                    native.user_input(&lease, at, quiet_until).await;
+                })
+                .detach();
             }
             _ => {
                 native.stop(
@@ -658,7 +736,16 @@ impl Adapter {
                         .request("authorize", wire.clone(), cancel.clone())
                         .await;
                 }
-                let reply = reply?;
+                let reply = reply.inspect_err(|error| {
+                    if error.0 == "staleRevision" {
+                        let mut state = claim.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.revision.as_ref() == Some(&revision) {
+                            state.revision = None;
+                        }
+                        drop(state);
+                        native.reject_stale(candidate);
+                    }
+                })?;
                 if *cancel.borrow()
                     || *claim.link.cancel.borrow()
                     || claim
@@ -708,10 +795,17 @@ impl Adapter {
                 .get_mut(candidate)
                 .and_then(|o| o.link.take());
             let link = self.take_or_start(cached, cancel.clone()).await?;
-            let reply = match link
-                .request("attach", json!({"target":window}), cancel.clone())
-                .await
-            {
+            let control = request["control"].as_str().map(str::to_owned);
+            let mut attach = json!({"target":window});
+            if let Some(control) = &control {
+                if !link.live.load(Ordering::Acquire) {
+                    link.close();
+                    link.join().await?;
+                    return Err(Error("unsupported").into());
+                }
+                attach["control"] = json!(control);
+            }
+            let reply = match link.request("attach", attach, cancel.clone()).await {
                 Ok(reply) => reply,
                 Err(error) => {
                     link.close();
@@ -733,9 +827,11 @@ impl Adapter {
             let claim = Arc::new(Claim {
                 target,
                 window,
+                control,
                 lease: lease.clone(),
                 link: link.clone(),
                 state: Mutex::new(ClaimState::default()),
+                streaming: AtomicBool::new(false),
             });
             self.prepared
                 .lock()
@@ -889,7 +985,11 @@ impl Adapter {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(text(proof, "authorization"))
                 .ok_or(Error("notAuthorized"))?;
-            if ready.1 != *proof || ready.0.target != input["target"] || *cancel.borrow() {
+            if ready.1 != *proof
+                || ready.0.target != input["target"]
+                || input["control"].as_str() != ready.0.control.as_deref()
+                || *cancel.borrow()
+            {
                 ready.0.link.close();
                 return Err(Error("notAuthorized"));
             }
@@ -958,7 +1058,14 @@ impl Adapter {
                     .as_array()
                     .filter(|v| v.len() <= 200)
                     .ok_or(Error("unavailable"))?;
+                let known = claim
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .elements
+                    .clone();
                 let mut mapping = HashMap::new();
+                let mut element_ids = HashMap::new();
                 let mut elements = vec![];
                 for control in controls {
                     let native = text(control, "id");
@@ -972,7 +1079,11 @@ impl Adapter {
                     {
                         return Err(Error("unavailable"));
                     }
-                    let id = uuid()?;
+                    let id = match known.get(native) {
+                        Some(id) => id.clone(),
+                        None => uuid()?,
+                    };
+                    element_ids.insert(native.to_owned(), id.clone());
                     mapping.insert(id.clone(), native.into());
                     let actions = control["actions"]
                         .as_array()
@@ -984,12 +1095,17 @@ impl Adapter {
                             _ => Err(Error("unavailable")),
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    elements.push(json!({"id":id,"role":label(text(control,"role")),"label":label(text(control,"label")),"editable":actions.contains(&"setValue"),"actions":actions}));
+                    let mut element = json!({"id":id,"role":label(text(control,"role")),"label":label(text(control,"label")),"editable":actions.contains(&"setValue"),"actions":actions});
+                    if let Some(value) = control["value"].as_str() {
+                        element["value"] = json!(label(value));
+                    }
+                    elements.push(element);
                 }
                 let mut state = claim.state.lock().unwrap_or_else(|e| e.into_inner());
                 state.last += 1;
                 let number = state.last;
                 state.revision = Some((number, stamp.into(), mapping));
+                state.elements = element_ids;
                 Ok(json!({"revision":number,"elements":elements}))
             }
             Operation::Perform => {
@@ -1025,6 +1141,14 @@ impl Adapter {
                 fields["revision"] = json!(stamp);
                 if authorized && let Some((_, _, _, receipt, _)) = confirmation {
                     fields["authorization"] = json!(receipt);
+                }
+                if claim.link.live.load(Ordering::Acquire) {
+                    if let Some(intent) = input["intent"].as_u64() {
+                        fields["intent"] = json!(intent);
+                    }
+                    if let Some(captured_at) = input["capturedAt"].as_u64() {
+                        fields["capturedAt"] = json!(captured_at);
+                    }
                 }
                 {
                     let mut state = claim.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1076,6 +1200,83 @@ impl Adapter {
             }
             _ => Err(Error("unsupported")),
         }
+    }
+    async fn frame(&self, input: Value, cancel: watch::Receiver<bool>) -> Result<Value, Error> {
+        let id = text(&input, "id");
+        let claim = self
+            .claims
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+            .ok_or(Error("target_lost"))?;
+        if !claim.link.live.load(Ordering::Acquire) {
+            return Err(Error("unsupported"));
+        }
+        if !claim.streaming.swap(true, Ordering::AcqRel) {
+            claim
+                .link
+                .request(
+                    "stream",
+                    json!({"lease":id,"scope":"window"}),
+                    cancel.clone(),
+                )
+                .await?;
+        }
+        let mut request = json!({"lease":id});
+        if let Some(after) = input.get("after") {
+            request["after"] = after.clone();
+        }
+        Ok(claim.link.request("frame", request, cancel).await?)
+    }
+    async fn present(&self, input: Value, cancel: watch::Receiver<bool>) -> Result<Value, Error> {
+        let id = text(&input, "id");
+        let claim = self
+            .claims
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+            .ok_or(Error("target_lost"))?;
+        if !claim.link.live.load(Ordering::Acquire) {
+            return Err(Error("unsupported"));
+        }
+        let overlay = &input["overlay"];
+        let (stamp, control) = {
+            let state = claim.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((number, stamp, controls)) = state.revision.as_ref() else {
+                return Err(Error("stale"));
+            };
+            if input["revision"].as_u64() != Some(*number) {
+                return Err(Error("stale"));
+            }
+            let control = match overlay.get("elementID") {
+                Some(element) => Some(
+                    controls
+                        .get(element.as_str().unwrap_or_default())
+                        .cloned()
+                        .ok_or(Error("stale"))?,
+                ),
+                None => None,
+            };
+            (stamp.clone(), control)
+        };
+        let mut wire = json!({"kind":overlay["kind"]});
+        if let Some(control) = control {
+            wire["controlID"] = json!(control);
+        }
+        if let Some(text) = overlay.get("label") {
+            wire["label"] = text.clone();
+        }
+        let reply = claim
+            .link
+            .request(
+                "present",
+                json!({"lease":id,"target":claim.window,"revision":stamp,"overlay":wire}),
+                cancel,
+            )
+            .await?;
+        Ok(json!({"shown":reply["shown"] == true}))
     }
     pub async fn shutdown(&self) -> Result<(), Error> {
         let _ = self.cancel.send_replace(true);
@@ -1161,6 +1362,79 @@ impl Driver for MacDriver {
     fn platform(&self) -> &'static str {
         "macos"
     }
+    fn capabilities(&self) -> Capabilities {
+        self.0
+            .upgrade()
+            .map_or_else(Capabilities::default, |adapter| {
+                adapter
+                    .capabilities
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| Capabilities {
+                        attended: true,
+                        show_me: true,
+                        overlay: true,
+                        permissions: serde_json::Map::new(),
+                    })
+            })
+    }
+    fn fence(&self, lease: &str, fence: Fence) {
+        let Some(claim) = self.0.upgrade().and_then(|adapter| {
+            adapter
+                .claims
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(lease)
+                .cloned()
+        }) else {
+            return;
+        };
+        if !claim.link.live.load(Ordering::Acquire) {
+            return;
+        }
+        match fence {
+            Fence::Intent(intent) => {
+                claim
+                    .link
+                    .notify("fence", json!({"lease":lease,"intent":intent}));
+            }
+            Fence::Block => {
+                if !claim
+                    .link
+                    .notify("block", json!({"lease":lease,"stoppedAt":uptime_nanos()}))
+                {
+                    claim.link.close();
+                }
+            }
+        }
+    }
+    fn frame(
+        &self,
+        input: Value,
+        cancel: watch::Receiver<bool>,
+    ) -> Future<'_, Result<Value, Error>> {
+        Box::pin(async move {
+            self.0
+                .upgrade()
+                .ok_or(Error("unavailable"))?
+                .frame(input, cancel)
+                .await
+        })
+    }
+    fn present(
+        &self,
+        input: Value,
+        cancel: watch::Receiver<bool>,
+    ) -> Future<'_, Result<Value, Error>> {
+        Box::pin(async move {
+            self.0
+                .upgrade()
+                .ok_or(Error("unavailable"))?
+                .present(input, cancel)
+                .await
+        })
+    }
     fn call(
         &self,
         op: Operation,
@@ -1206,7 +1480,9 @@ impl Drop for Approval<'_> {
 }
 struct Link {
     pid: u32,
+    live: AtomicBool,
     requests: async_channel::Sender<WireRequest>,
+    notices: async_channel::Sender<(String, Value)>,
     cancel: watch::Sender<bool>,
     task: maitake_sync::Mutex<Option<TaskHandle<Result<(), Error>>>>,
 }
@@ -1349,6 +1625,7 @@ impl Link {
     ) -> Result<Arc<Self>, Error> {
         let generation = uuid()?;
         let (requests, receive) = async_channel::bounded::<WireRequest>(4);
+        let (notices, noticed) = async_channel::bounded::<(String, Value)>(16);
         let (cancel, mut cancelled) = watch::channel(false);
         let task = {
             let ended = cancel.clone();
@@ -1397,6 +1674,7 @@ impl Link {
                 loop {
                     enum LoopEvent {
                         Cancelled,
+                        Notice(Result<(String, Value), async_channel::RecvError>),
                         Request(Result<WireRequest, async_channel::RecvError>),
                         Line(Result<Result<Vec<u8>, ()>, async_channel::RecvError>),
                     }
@@ -1407,16 +1685,38 @@ impl Link {
                             }
                             .fuse()
                         );
+                        let mut notice_fut = pin!(noticed.recv().fuse());
                         let mut req_fut = pin!(receive.recv().fuse());
                         let mut line_fut = pin!(line_rx.recv().fuse());
-                        futures_util::select! {
+                        futures_util::select_biased! {
                             () = cancel_fut => LoopEvent::Cancelled,
+                            notice = notice_fut => LoopEvent::Notice(notice),
                             request = req_fut => LoopEvent::Request(request),
                             result = line_fut => LoopEvent::Line(result),
                         }
                     };
                     match ev {
                         LoopEvent::Cancelled => break,
+                        LoopEvent::Notice(notice) => {
+                            let Ok((operation, mut body)) = notice else {
+                                break;
+                            };
+                            if next == u32::MAX {
+                                break;
+                            }
+                            next += 1;
+                            body["id"] = json!(next);
+                            body["generation"] = json!(generation);
+                            body["operation"] = json!(operation);
+                            if input
+                                .write_all(format!("{body}\n").into_bytes())
+                                .await
+                                .0
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
                         LoopEvent::Request(request) => {
                             let Ok(request) = request else {
                                 break;
@@ -1461,11 +1761,34 @@ impl Link {
                             if reply.get("id").is_none() {
                                 let state = text(&reply, "state");
                                 let reported = text(&reply, "lease").to_ascii_lowercase();
-                                if validation::id(&reported)
-                                    && (matches!(state, "stopped" | "resumed")
-                                        || (state == "paused"
-                                            && reported == lease
-                                            && validation::pause_reason(text(&reply, "reason"))))
+                                let instruction = text(&reply, "instruction");
+                                if state == "shortcut"
+                                    || (validation::id(&reported)
+                                        && (matches!(state, "stopped" | "resumed")
+                                            || (state == "paused"
+                                                && reported == lease
+                                                && validation::pause_reason(text(
+                                                    &reply, "reason",
+                                                )))
+                                            || (state == "steer"
+                                                && reported == lease
+                                                && (1..=4096)
+                                                    .contains(&instruction.chars().count())
+                                                && !instruction.chars().any(char::is_control))
+                                            || (state == "voice"
+                                                && reported == lease
+                                                && reply["enabled"].is_boolean())
+                                            || (state == "blocked"
+                                                && reported == lease
+                                                && reply["stoppedAt"].is_u64()
+                                                && reply["blockedAt"].is_u64())
+                                            || (state == "userInput"
+                                                && reported == lease
+                                                && reply["at"].as_u64().is_some_and(|at| {
+                                                    reply["quietUntil"]
+                                                        .as_u64()
+                                                        .is_some_and(|until| until >= at)
+                                                }))))
                                 {
                                     event(reply);
                                     continue;
@@ -1538,7 +1861,9 @@ impl Link {
         };
         Ok(Arc::new(Self {
             pid,
+            live: AtomicBool::new(false),
             requests,
+            notices,
             cancel,
             task: maitake_sync::Mutex::new(Some(task)),
         }))
@@ -1559,7 +1884,7 @@ impl Link {
             body,
             reply,
         };
-        let result = {
+        {
             let mut req_fut = pin!(
                 async {
                     self.requests
@@ -1584,23 +1909,27 @@ impl Link {
             );
             futures_util::select_biased! {
                 result = req_fut => result,
-                _ = cancel_fut => Err(Error("stopped").into()),
+                _ = cancel_fut => {
+                    if matches!(operation, "choose" | "confirmIsolated") {
+                        self.close();
+                    }
+                    Err(Error("stopped").into())
+                }
                 _ = life_fut => Err(Error(if operation == "perform" {
                     "uncertain"
                 } else {
                     "unavailable"
                 })
                 .into()),
-                () = timeout_fut => Err(Error("uncertain").into()),
+                () = timeout_fut => {
+                    self.close();
+                    Err(Error("uncertain").into())
+                }
             }
-        };
-        if result
-            .as_ref()
-            .is_err_and(|error| matches!(error.0.as_str(), "stopped" | "uncertain"))
-        {
-            self.close();
         }
-        result
+    }
+    fn notify(&self, operation: &str, body: Value) -> bool {
+        self.notices.try_send((operation.into(), body)).is_ok()
     }
     fn close(&self) {
         let _ = self.cancel.send_replace(true);
@@ -1641,6 +1970,39 @@ fn wire_action(action: &Value, controls: &HashMap<String, String>) -> Result<Val
     }
     Ok(fields)
 }
+fn uptime_nanos() -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    #[cfg(target_os = "macos")]
+    let clock = libc::CLOCK_UPTIME_RAW;
+    #[cfg(not(target_os = "macos"))]
+    let clock = libc::CLOCK_MONOTONIC;
+    if unsafe { libc::clock_gettime(clock, &mut now) } != 0 {
+        return 0;
+    }
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+}
+fn helper_capabilities(hello: &Value) -> Capabilities {
+    if hello["version"] != HELPER_LIVE_VERSION {
+        return Capabilities::default();
+    }
+    let reported = &hello["capabilities"];
+    let modes = reported["modes"].as_array().cloned().unwrap_or_default();
+    Capabilities {
+        attended: modes.contains(&json!("attended")),
+        show_me: modes.contains(&json!("show_me")),
+        overlay: reported["overlay"] == true,
+        permissions: ["accessibility", "screenRecording"]
+            .into_iter()
+            .filter_map(|name| {
+                let value = text(&reported["permissions"], name);
+                matches!(value, "granted" | "missing").then(|| (name.to_owned(), json!(value)))
+            })
+            .collect(),
+    }
+}
 fn exact_window(window: &Value) -> bool {
     window["pid"]
         .as_u64()
@@ -1677,7 +2039,8 @@ impl From<ConsentError> for Error {
 }
 fn native_code(code: &str) -> &'static str {
     match code {
-        "staleRevision" => "staleRevision",
+        "staleRevision" | "staleIntent" => "staleRevision",
+        "staleInputContext" => "staleInputContext",
         "stopped" => "stopped",
         "sensitive" => "sensitive",
         "captcha" => "captcha",
@@ -1695,7 +2058,8 @@ fn native_code(code: &str) -> &'static str {
 }
 fn refusal(code: &str) -> &'static str {
     match code {
-        "staleRevision" | "stopped" => "stale",
+        "staleInputContext" => "stale_input",
+        "staleRevision" | "staleIntent" | "stopped" => "stale",
         "sensitive" => "sensitive",
         "captcha" => "captcha",
         "permissionMissing" | "notAuthorized" => "permission",
@@ -2003,6 +2367,7 @@ elif [ '{mode}' = denied ]; then state=refused; fields=',"code":"notAuthorized"'
 elif [ '{mode}' = busy ]; then state=refused; fields=',"code":"busy"'
 elif [ '{mode}' = invalid ]; then fields=',"authorization":"invalid"'
 elif [ '{mode}' = custom ]; then state=refused; fields=',"code":"customRefusal"'
+elif [ '{mode}' = drifted ]; then state=refused; fields=',"code":"staleRevision"'
 else fields=',"authorization":"10000000-0000-4000-8000-000000000002"'; fi;;
 esac
 printf '{{"id":%s,"generation":"%s","state":"%s"%s}}\n' "$id" "$generation" "$state" "$fields"
@@ -2104,7 +2469,7 @@ done"#,
             .await;
         if approved.is_ok() {
             assert_eq!(result["outcome"], "applied");
-        } else if matches!(mode, "stopped" | "revision") {
+        } else if matches!(mode, "stopped" | "revision" | "drifted") {
             assert_eq!(result["reason"], "stale");
         } else {
             assert_eq!(result["reason"], "confirmation_required");
@@ -2163,6 +2528,497 @@ done"#,
             assert_eq!(approved, Err(ConsentError("stale".into())));
             assert_eq!(operations.iter().filter(|op| *op == "authorize").count(), 1);
         }
+    }
+    #[compio::test]
+    async fn a_window_changed_since_observation_makes_the_retried_perform_stale_not_reconfirm() {
+        let (approved, operations) = confirm_fixture("drifted").await;
+        assert_eq!(approved, Err(ConsentError("staleRevision".into())));
+        assert_eq!(operations.iter().filter(|op| *op == "authorize").count(), 1);
+        assert_eq!(operations.iter().filter(|op| *op == "perform").count(), 0);
+    }
+    fn live_helper(version: u32, log: &Path) -> PathBuf {
+        live_helper_holding(version, log, false)
+    }
+    fn live_helper_holding(version: u32, log: &Path, hold_observe: bool) -> PathBuf {
+        let hold = if hold_observe { 1 } else { 0 };
+        let hello = if version >= 4 {
+            r#","version":4,"capabilities":{"modes":["background","attended","show_me"],"overlay":true,"visual":true,"permissions":{"accessibility":"granted","screenRecording":"missing"}}"#
+        } else {
+            ""
+        };
+        executable(&format!(
+            r#"steered=0
+pending=''
+while IFS= read -r line; do
+id=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+generation=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"generation":"\([^"]*\)".*/\1/p')
+operation=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"operation":"\([^"]*\)".*/\1/p')
+printf '%s\n' "$line" >> '{log}'
+fields=''
+case "$operation" in
+fence) continue;;
+block)
+  lease=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"lease":"\([^"]*\)".*/\1/p')
+  stopped=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"stoppedAt":\([0-9]*\).*/\1/p')
+  if [ -n "$pending" ]; then
+    printf '{{"id":%s,"generation":"%s","state":"refused","code":"stopped"}}\n' "$pending" "$generation"
+    pending=''
+  fi
+  printf '{{"generation":"%s","state":"blocked","lease":"%s","stoppedAt":%s,"blockedAt":%s}}\n' "$generation" "$lease" "$stopped" $((stopped + 250000))
+  continue;;
+hello) fields='{hello}';;
+inventory) fields=',"targets":[{{"target":{{"pid":4100,"started":"100:21","bundleID":"local.synthetic.BuildSettings","windowID":72}},"label":"Synthetic"}}]';;
+attach|resume|present) fields=',"lease":"10000000-0000-4000-8000-000000000001","shown":true';;
+observe) if [ {hold} -eq 1 ]; then pending=$id; continue; fi; fields=',"lease":"10000000-0000-4000-8000-000000000001","observation":{{"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","controls":[{{"id":"0.1","role":"AXSlider","label":"Parallel jobs","actions":["drag"],"value":"4"}}]}}';;
+authorize) fields=',"authorization":"10000000-0000-4000-8000-000000000002"';;
+frame) fields=',"frame":{{"sequence":3,"capturedAt":777000,"capturedAtMs":1700000000000,"width":4,"height":4,"jpeg":"AAAA"}},"dropped":0,"pictureRequiredAfter":1';;
+esac
+state=ok
+if [ "$operation" = perform ]; then state=refused; fields=',"code":"staleInputContext"'; fi
+printf '{{"id":%s,"generation":"%s","state":"%s"%s}}\n' "$id" "$generation" "$state" "$fields"
+if [ "$operation" = stream ]; then
+  printf '{{"generation":"%s","state":"shortcut"}}\n' "$generation"
+fi
+if [ "$operation" = observe ] && [ $steered -eq 0 ] && [ {version} -ge 4 ]; then
+  steered=1
+  printf '{{"generation":"%s","state":"steer","lease":"10000000-0000-4000-8000-000000000001","instruction":"just show me where it is"}}\n' "$generation"
+  printf '{{"generation":"%s","state":"voice","lease":"10000000-0000-4000-8000-000000000001","enabled":true}}\n' "$generation"
+fi
+if [ "$operation" = present ]; then
+  printf '{{"generation":"%s","state":"userInput","lease":"10000000-0000-4000-8000-000000000001","at":1,"quietUntil":2}}\n' "$generation"
+fi
+done"#,
+            log = log.display()
+        ))
+    }
+    fn wire(log: &Path) -> Vec<Value> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+    async fn live_fixture(
+        version: u32,
+        control: super::super::Control,
+        options: super::super::Options,
+    ) -> (
+        Arc<Authority>,
+        Arc<Adapter>,
+        Native,
+        PathBuf,
+        PathBuf,
+        Value,
+    ) {
+        let log =
+            std::env::temp_dir().join(format!("ycoding-interaction-live-{}", uuid().unwrap()));
+        let executable = live_helper(version, &log);
+        let adapter = Adapter::new(Options {
+            application: PathBuf::from("/synthetic/YCoding Interaction.app"),
+            executable: executable.clone(),
+            verify: Arc::new(|_, _| Box::pin(async { true })),
+        });
+        let authority = Authority::new(options);
+        let native = authority
+            .register("macos", Arc::new(MacDriver(Arc::downgrade(&adapter))))
+            .unwrap();
+        *adapter.native.lock().unwrap() = Some(native.clone());
+        let status = authority
+            .request_control("ses_live", json!({"platform":"macos"}), control)
+            .unwrap();
+        (authority, adapter, native, log, executable, status)
+    }
+    #[cfg(target_os = "macos")]
+    #[compio::test]
+    async fn a_streamed_frame_time_reaches_the_helper_and_its_stale_input_refusal_skips_the_command()
+     {
+        let shortcuts = Arc::new(Mutex::new(0));
+        let results = Arc::new(Mutex::new(vec![]));
+        let pressed = shortcuts.clone();
+        let reported = results.clone();
+        let (authority, adapter, native, log, executable, status) = live_fixture(
+            4,
+            super::super::Control::Attended,
+            super::super::Options {
+                shortcut: Arc::new(move || *pressed.lock().unwrap() += 1),
+                command_result: Arc::new(move |_, result| reported.lock().unwrap().push(result)),
+                ..Default::default()
+            },
+        )
+        .await;
+        let generation = text(&status, "generation").to_owned();
+        let request = native.pending()[0].clone();
+        let targets = native.inventory(text(&request, "candidateID")).await;
+        adapter
+            .approve(
+                text(&request, "candidateID"),
+                text(&targets[0], "id"),
+                super::super::signal(),
+            )
+            .await
+            .unwrap();
+        let frame = authority
+            .frame("ses_live", &generation, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            (frame["sequence"].clone(), frame["capturedAt"].clone()),
+            (json!(3), json!(777000))
+        );
+        authority.observe("ses_live", &generation).await.unwrap();
+        crate::exec::timeout(Duration::from_secs(2), async {
+            while authority.status("ses_live")["task"]["intent"] != 2 {
+                crate::exec::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("helper steer notification did not reach the authority");
+        let observation = authority.observe("ses_live", &generation).await.unwrap();
+        let revision = observation["revision"].as_u64().unwrap();
+        let action = json!({"platform":"macos","type":"setValue","elementID":observation["elements"][0]["id"],"text":"8"});
+        let id = uuid().unwrap();
+        let captured_at = super::super::now();
+        authority
+            .command(
+                "ses_live",
+                &generation,
+                json!({"op":"begin","commandID":id,"intent":2,"capturedAt":captured_at,"frameCapturedAt":frame["capturedAt"]}),
+            )
+            .await;
+        let ready = json!({"op":"ready","commandID":id,"intent":2,"capturedAt":captured_at,"revision":revision,"action":action});
+        let skipped = json!({"commandID":id,"outcome":"skipped","reason":"stale_input","message":"Skipped command: stale input context."});
+        assert_eq!(
+            authority
+                .command("ses_live", &generation, ready.clone())
+                .await,
+            skipped
+        );
+        assert_eq!(*results.lock().unwrap(), [skipped]);
+        assert_eq!(
+            authority.command("ses_live", &generation, ready).await["reason"],
+            "unknown"
+        );
+        let wire = wire(&log);
+        let operations = wire
+            .iter()
+            .filter_map(|m| m["operation"].as_str())
+            .filter(|op| matches!(*op, "stream" | "frame" | "perform"))
+            .collect::<Vec<_>>();
+        assert_eq!(operations, ["stream", "frame", "perform"]);
+        let stream = wire.iter().find(|m| m["operation"] == "stream").unwrap();
+        assert_eq!(stream["scope"], "window");
+        let perform = wire.iter().find(|m| m["operation"] == "perform").unwrap();
+        assert_eq!(perform["capturedAt"], 777000);
+        crate::exec::timeout(Duration::from_secs(2), async {
+            while *shortcuts.lock().unwrap() == 0 {
+                crate::exec::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("helper shortcut notice did not reach the shortcut entry point");
+        assert_eq!(*shortcuts.lock().unwrap(), 1);
+        authority.shutdown().await.unwrap();
+        adapter.shutdown().await.unwrap();
+        std::fs::remove_file(log).unwrap();
+        std::fs::remove_file(executable).unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    #[compio::test]
+    async fn attended_control_negotiates_v4_fences_intent_and_blocks_before_detach() {
+        let (authority, adapter, native, log, executable, status) =
+            live_fixture(4, super::super::Control::Attended, Default::default()).await;
+        assert_eq!(status["state"], "pending");
+        let generation = text(&status, "generation").to_owned();
+        let request = native.pending()[0].clone();
+        let targets = native.inventory(text(&request, "candidateID")).await;
+        adapter
+            .approve(
+                text(&request, "candidateID"),
+                text(&targets[0], "id"),
+                super::super::signal(),
+            )
+            .await
+            .unwrap();
+        let hello = wire(&log)
+            .into_iter()
+            .find(|m| m["operation"] == "hello")
+            .unwrap();
+        assert_eq!(
+            (hello["version"].clone(), hello["maxVersion"].clone()),
+            (json!(3), json!(4))
+        );
+        let attach = wire(&log)
+            .into_iter()
+            .find(|m| m["operation"] == "attach")
+            .unwrap();
+        assert_eq!(attach["control"], "attended");
+        assert_eq!(
+            authority.capabilities()["macos"]["permissions"],
+            json!({"accessibility":"granted","screenRecording":"missing"})
+        );
+        authority.observe("ses_live", &generation).await.unwrap();
+        crate::exec::timeout(Duration::from_secs(2), async {
+            while authority.status("ses_live")["task"]["intent"] != 2 {
+                crate::exec::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("helper steer notification did not reach the authority");
+        let observation = authority.observe("ses_live", &generation).await.unwrap();
+        assert_eq!(observation["elements"][0]["value"], "4");
+        let element = observation["elements"][0]["id"].clone();
+        let revision = observation["revision"].as_u64().unwrap();
+        assert_eq!(
+            authority
+                .highlight(
+                    "ses_live",
+                    &generation,
+                    revision,
+                    json!({"kind":"spotlight","elementID":element,"label":"Parallel jobs"})
+                )
+                .await,
+            json!({"outcome":"shown"})
+        );
+        assert_eq!(authority.status("ses_live")["task"]["voice"], "requested");
+        crate::exec::timeout(Duration::from_secs(2), async {
+            while authority
+                .highlight("ses_live", &generation, revision, json!({"kind":"clear"}))
+                .await
+                == json!({"outcome":"shown"})
+            {
+                crate::exec::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("helper user input did not clear the observation");
+        let present = wire(&log)
+            .into_iter()
+            .find(|m| m["operation"] == "present")
+            .unwrap();
+        assert_eq!(
+            present["overlay"],
+            json!({"kind":"spotlight","controlID":"0.1","label":"Parallel jobs"})
+        );
+        assert_eq!(present["revision"].as_str().unwrap().len(), 64);
+        authority
+            .steer(
+                "ses_live",
+                &generation,
+                "Actually, just show me where it is",
+                super::super::Source::Typed,
+            )
+            .unwrap();
+        let uptime = || {
+            let mut now = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            assert_eq!(
+                unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut now) },
+                0
+            );
+            now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+        };
+        let before_stop = uptime();
+        assert!(authority.stop("ses_live", &generation));
+        let after_stop = uptime();
+        authority.drain().await.unwrap();
+        let stopped_at = wire(&log)
+            .into_iter()
+            .find(|m| m["operation"] == "block")
+            .and_then(|m| m["stoppedAt"].as_u64());
+        let stopped = authority.status("ses_live");
+        assert_eq!(
+            (stopped["blockedAt"].as_u64(), stopped["cleanup"].clone()),
+            (stopped_at.map(|at| at + 250_000), json!("complete")),
+            "{stopped}"
+        );
+        assert!(
+            stopped_at.is_some_and(|at| (before_stop..=after_stop).contains(&at)),
+            "{stopped_at:?} outside {before_stop}..={after_stop}"
+        );
+        let operations = wire(&log)
+            .into_iter()
+            .filter(|m| matches!(m["operation"].as_str(), Some("fence" | "block" | "detach")))
+            .map(|m| {
+                (
+                    m["operation"].as_str().unwrap().to_owned(),
+                    m["intent"].as_u64(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let block = operations
+            .iter()
+            .position(|(op, _)| op == "block")
+            .expect("no block");
+        assert!(
+            operations[..block].contains(&("fence".to_owned(), Some(3))),
+            "{operations:?}"
+        );
+        assert!(
+            operations[block + 1..].iter().all(|(op, _)| op == "detach"),
+            "{operations:?}"
+        );
+        authority.shutdown().await.unwrap();
+        adapter.shutdown().await.unwrap();
+        std::fs::remove_file(log).unwrap();
+        std::fs::remove_file(executable).unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    #[compio::test]
+    async fn a_new_attended_grant_on_the_same_window_goes_active_after_stop_cleanup_settles() {
+        let (authority, adapter, native, log, executable, status) =
+            live_fixture(4, super::super::Control::Attended, Default::default()).await;
+        let grant = |native: &Native| {
+            let native = native.clone();
+            let adapter = adapter.clone();
+            async move {
+                let request = native.pending()[0].clone();
+                let targets = native.inventory(text(&request, "candidateID")).await;
+                adapter
+                    .approve(
+                        text(&request, "candidateID"),
+                        text(&targets[0], "id"),
+                        super::super::signal(),
+                    )
+                    .await
+            }
+        };
+        grant(&native).await.unwrap();
+        assert!(authority.stop("ses_live", text(&status, "generation")));
+        authority.drain().await.unwrap();
+        let again = authority
+            .request_control(
+                "ses_live",
+                json!({"platform":"macos"}),
+                super::super::Control::Attended,
+            )
+            .unwrap();
+        assert_eq!(again["state"], "pending", "{again}");
+        assert_eq!(grant(&native).await, Ok(()));
+        let active = authority.status("ses_live");
+        assert_eq!(
+            (active["state"].clone(), active["generation"].clone()),
+            (json!("active"), again["generation"].clone())
+        );
+        authority.shutdown().await.unwrap();
+        adapter.shutdown().await.unwrap();
+        std::fs::remove_file(log).unwrap();
+        std::fs::remove_file(executable).unwrap();
+    }
+    async fn granted(adapter: &Arc<Adapter>, native: &Native) {
+        let request = native.pending()[0].clone();
+        let targets = native.inventory(text(&request, "candidateID")).await;
+        adapter
+            .approve(
+                text(&request, "candidateID"),
+                text(&targets[0], "id"),
+                super::super::signal(),
+            )
+            .await
+            .unwrap();
+    }
+    #[compio::test]
+    async fn the_same_control_keeps_its_element_id_across_observations() {
+        let (authority, adapter, native, log, executable, status) =
+            live_fixture(4, super::super::Control::Background, Default::default()).await;
+        let generation = text(&status, "generation").to_owned();
+        granted(&adapter, &native).await;
+        let first = authority.observe("ses_live", &generation).await.unwrap();
+        let second = authority.observe("ses_live", &generation).await.unwrap();
+        assert_ne!(first["revision"], second["revision"]);
+        assert_eq!(first["elements"][0]["label"], "Parallel jobs");
+        assert_eq!(
+            first["elements"][0]["id"], second["elements"][0]["id"],
+            "{first} {second}"
+        );
+        authority.shutdown().await.unwrap();
+        adapter.shutdown().await.unwrap();
+        std::fs::remove_file(log).unwrap();
+        std::fs::remove_file(executable).unwrap();
+    }
+    #[compio::test]
+    async fn stop_during_an_in_flight_observation_still_detaches_and_completes_cleanup() {
+        let log =
+            std::env::temp_dir().join(format!("ycoding-interaction-live-{}", uuid().unwrap()));
+        let executable = live_helper_holding(4, &log, true);
+        let adapter = Adapter::new(Options {
+            application: PathBuf::from("/synthetic/YCoding Interaction.app"),
+            executable: executable.clone(),
+            verify: Arc::new(|_, _| Box::pin(async { true })),
+        });
+        let authority = Authority::new(Default::default());
+        let native = authority
+            .register("macos", Arc::new(MacDriver(Arc::downgrade(&adapter))))
+            .unwrap();
+        *adapter.native.lock().unwrap() = Some(native.clone());
+        let status = authority
+            .request_control(
+                "ses_live",
+                json!({"platform":"macos"}),
+                super::super::Control::Attended,
+            )
+            .unwrap();
+        let generation = text(&status, "generation").to_owned();
+        granted(&adapter, &native).await;
+        let observing = {
+            let authority = authority.clone();
+            let generation = generation.clone();
+            crate::exec::spawn_local(
+                async move { authority.observe("ses_live", &generation).await },
+            )
+        };
+        crate::exec::timeout(Duration::from_secs(2), async {
+            while !wire(&log).iter().any(|m| m["operation"] == "observe") {
+                crate::exec::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the observation never reached the helper");
+        assert!(authority.stop("ses_live", &generation));
+        assert!(observing.await.unwrap().is_err());
+        authority.drain().await.unwrap();
+        let stopped = authority.status("ses_live");
+        assert_eq!(
+            (stopped["state"].clone(), stopped["cleanup"].clone()),
+            (json!("stopped"), json!("complete")),
+            "{stopped}"
+        );
+        assert!(wire(&log).iter().any(|m| m["operation"] == "detach"));
+        authority.shutdown().await.unwrap();
+        adapter.shutdown().await.unwrap();
+        std::fs::remove_file(log).unwrap();
+        std::fs::remove_file(executable).unwrap();
+    }
+    #[compio::test]
+    async fn protocol_3_helper_reports_background_only_and_never_attaches_attended() {
+        let (authority, adapter, native, log, executable, _) =
+            live_fixture(3, super::super::Control::Background, Default::default()).await;
+        let request = native.pending()[0].clone();
+        native.inventory(text(&request, "candidateID")).await;
+        assert_eq!(
+            authority.capabilities()["macos"]["modes"],
+            json!(["background"])
+        );
+        let generation = text(&authority.status("ses_live"), "generation").to_owned();
+        assert!(authority.stop("ses_live", &generation));
+        authority.drain().await.unwrap();
+        let refused = authority
+            .request_control(
+                "ses_old",
+                json!({"platform":"macos"}),
+                super::super::Control::Attended,
+            )
+            .unwrap();
+        assert_eq!(
+            refused,
+            json!({"state":"unavailable","reason":"unsupported"})
+        );
+        assert!(wire(&log).iter().all(|m| m["operation"] != "attach"));
+        authority.shutdown().await.unwrap();
+        adapter.shutdown().await.unwrap();
+        std::fs::remove_file(log).unwrap();
+        std::fs::remove_file(executable).unwrap();
     }
     fn process_alive(pid: i32) -> bool {
         unsafe { libc::kill(pid, 0) == 0 }

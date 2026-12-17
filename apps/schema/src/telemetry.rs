@@ -127,6 +127,8 @@ operations! {
     SessionInteractionPreview => "session.interaction.preview",
     SessionInteractionStop => "session.interaction.stop",
     SessionInteractionResume => "session.interaction.resume",
+    SessionInteractionControl => "session.interaction.control",
+    SessionInteractionCapabilities => "session.interaction.capabilities",
     SessionGuardrailCancel => "session.guardrail.cancel",
     SessionGuardrailRetry => "session.guardrail.retry",
     SessionDeleteMessage => "session.deleteMessage",

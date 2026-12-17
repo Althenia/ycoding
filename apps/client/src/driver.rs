@@ -316,6 +316,23 @@ impl Owner {
             .map_err(|_| Error::Unsent)
     }
 
+    pub(crate) async fn open_track(
+        &self,
+        track: String,
+    ) -> Result<ycoding_moq::TrackReceiver, Error> {
+        if self.stopping() {
+            return Err(Error::Unsent);
+        }
+        let _wake = WakeOnDrop(&self.0.wake);
+        let (reply, answer) = oneshot::channel();
+        self.0
+            .read_commands
+            .send(DriverCommand::Track { track, reply })
+            .await
+            .map_err(|_| Error::Unsent)?;
+        answer.await.unwrap_or(Err(Error::Unsent))
+    }
+
     pub(crate) async fn subscribe_track(
         &self,
         track: String,
@@ -358,6 +375,10 @@ pub(crate) struct TrackSubscription {
 enum DriverCommand {
     Request(Command),
     Voice(voice::Open),
+    Track {
+        track: String,
+        reply: oneshot::Sender<Result<ycoding_moq::TrackReceiver, Error>>,
+    },
     SubscribeTrack {
         track: String,
         kind: TrackKind,
@@ -727,6 +748,9 @@ async fn run(
             match command {
                 DriverCommand::Request(command) => command.reply.reject(Error::Unsent),
                 DriverCommand::Voice(open) => open.reject(Error::Unsent),
+                DriverCommand::Track { reply, .. } => {
+                    let _ = reply.send(Err(Error::Unsent));
+                }
                 DriverCommand::SubscribeTrack { reply, .. } => {
                     let _ = reply.send(Err(Error::Unsent));
                 }
@@ -770,6 +794,9 @@ impl Driver {
                         match command {
                             DriverCommand::Request(command) => self.admit(command),
                             DriverCommand::Voice(open) => voice.open(carrier, open),
+                            DriverCommand::Track { track, reply } => {
+                                let _ = reply.send(open_track(carrier, track));
+                            }
                             DriverCommand::SubscribeTrack { track, kind, reply } => {
                                 self.subscribe_track(carrier, track, kind, reply);
                             }
@@ -863,6 +890,9 @@ impl Driver {
             match event {
                 Event::Command(Ok(DriverCommand::Request(command))) => self.admit(command),
                 Event::Command(Ok(DriverCommand::Voice(open))) => voice.open(carrier, open),
+                Event::Command(Ok(DriverCommand::Track { track, reply })) => {
+                    let _ = reply.send(open_track(carrier, track));
+                }
                 Event::Command(Ok(DriverCommand::SubscribeTrack { track, kind, reply })) => {
                     self.subscribe_track(carrier, track, kind, reply);
                 }
@@ -2252,6 +2282,14 @@ pub(crate) fn publish_done_reason(code: PublishDoneStatus, reason: &str) -> &'st
         }
         PublishDoneStatus::Unknown(_) => "track ended unexpectedly",
     }
+}
+
+fn open_track(carrier: &Carrier, track: String) -> Result<ycoding_moq::TrackReceiver, Error> {
+    carrier.subscribe_track(track).map_err(|error| match error {
+        ycoding_moq::Error::Closed(_) => Error::Unsent,
+        ycoding_moq::Error::Protocol => Error::Protocol(ProtocolError::Malformed),
+        _ => Error::Transport("MoQ track subscribe failed"),
+    })
 }
 
 pub(crate) fn track_rejected_reason(code: u64, _reason: &str) -> &'static str {

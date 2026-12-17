@@ -524,6 +524,33 @@ mod tests {
     }
 
     #[test]
+    fn live_control_operations_are_session_scoped_cli_requests() {
+        let capabilities = request(&[
+            "session.interaction.capabilities",
+            "--param",
+            "sessionID=ses_fixture",
+        ]);
+        assert_eq!(capabilities.operation, "session.interaction.capabilities");
+        assert_eq!(capabilities.scope, Scope::Session("ses_fixture".into()));
+        let control = request(&[
+            "session.interaction.control",
+            "--param",
+            "sessionID=ses_fixture",
+            "--data",
+            r#"{"generation":"gen_1","action":"steer","text":"use the left slider","source":"typed"}"#,
+        ]);
+        assert_eq!(control.operation, "session.interaction.control");
+        assert_eq!(control.scope, Scope::Session("ses_fixture".into()));
+        assert_eq!(
+            control.body,
+            json!({
+                "params": {"sessionID": "ses_fixture"},
+                "payload": {"generation": "gen_1", "action": "steer", "text": "use the left slider", "source": "typed"}
+            })
+        );
+    }
+
+    #[test]
     fn named_session_reads_and_goal_controls_preserve_typed_requests() {
         let read = request(&[
             "session.snapshot",

@@ -27,6 +27,7 @@ const decisions = [
   ["session.interaction.stop", { generation: "gen_1" }],
   ["session.subagent.cancel", { childID: "ses_child" }],
   ["session.team.shell.kill", { shellID: "sh_1" }],
+  ["session.interaction.control", { generation: "gen_1", action: "pause" }],
 ] as const
 const full = { status: "unavailable", reason: "in-flight-limit" }
 const sessionID = "ses_a"

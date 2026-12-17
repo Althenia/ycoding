@@ -1,5 +1,6 @@
 import { commandPreview } from "@ycoding-ai/remote/atelier"
 import type { PromptUnit, UnitShell } from "./prompt-units"
+import type { BoardLive } from "../live-control"
 
 /** How much of the displayed unit's reported state the Canvas mounts; the rest stays one control away. */
 export const CANVAS = { subagents: 4, files: 3, shells: 2 } as const
@@ -34,6 +35,8 @@ export type CanvasInput = {
   readonly rootSessionID?: string
   /** The snapshot cursor still has older history that is not resident. */
   readonly olderHistory: boolean
+  /** The Session's one live-control task, placed on the unit that holds its anchored prompt. */
+  readonly live?: BoardLive
 }
 
 export type LaneID = "prompt" | "agents" | "artifacts" | "gate"
@@ -43,6 +46,7 @@ export type CanvasSheet =
   | { readonly id: string; readonly lane: "agents"; readonly kind: "agent"; readonly unit: PromptUnit; readonly working: boolean }
   | { readonly id: string; readonly lane: "agents"; readonly kind: "subagent"; readonly unitID: string; readonly task: BoardTask; readonly working: boolean }
   | { readonly id: string; readonly lane: "agents"; readonly kind: "more"; readonly unitID: string; readonly count: number }
+  | { readonly id: string; readonly lane: "agents"; readonly kind: "live"; readonly unitID: string; readonly live: BoardLive }
   | { readonly id: string; readonly lane: "artifacts"; readonly kind: "diff"; readonly unitID: string; readonly files: BoardChanges["files"]; readonly additions: number; readonly deletions: number }
   | { readonly id: string; readonly lane: "artifacts"; readonly kind: "shell"; readonly unitID: string; readonly shells: PromptUnit["shells"] }
   | { readonly id: string; readonly lane: "gate"; readonly kind: "gate"; readonly unitID: string; readonly gate: BoardGate }
@@ -113,6 +117,12 @@ function unitFiles(unit: PromptUnit, changes: readonly BoardChanges[]) {
   return changes.filter((change) => ids.has(change.placementMessageID)).flatMap((change) => change.files)
 }
 
+function liveUnit(input: CanvasInput): number {
+  const anchor = input.live?.anchorMessageID
+  const anchored = anchor === undefined ? -1 : input.units.findIndex((unit) => unit.messageIDs.includes(anchor))
+  return anchored >= 0 ? anchored : input.units.length - 1
+}
+
 type UnitLayout = { readonly lanes: readonly CanvasLane[]; readonly links: readonly CanvasLink[]; readonly attached: readonly BoardTask[] }
 
 /**
@@ -146,6 +156,11 @@ function unitLayout(input: CanvasInput, index: number, placed: ReadonlySet<strin
     }
   }
   if (children.length > shown.length) agents.push({ id: `more:${unit.id}`, lane: "agents", kind: "more", unitID: unit.id, count: children.length - shown.length })
+  if (input.live !== undefined && liveUnit(input) === index) {
+    const live: CanvasSheet = { id: `live:${unit.id}`, lane: "agents", kind: "live", unitID: unit.id, live: input.live }
+    agents.push(live)
+    links.push({ id: `link:${(agent ?? prompt).id}->${live.id}`, from: (agent ?? prompt).id, to: live.id, tone: input.live.state === "active" ? "working" : "pending" })
+  }
   const artifacts: CanvasSheet[] = []
   const files = unitFiles(unit, input.changes)
   if (files.length > 0) artifacts.push({ id: `diff:${unit.id}`, lane: "artifacts", kind: "diff", unitID: unit.id, files, additions: sum(files.map((file) => file.additions)), deletions: sum(files.map((file) => file.deletions)) })
@@ -197,6 +212,7 @@ function matches(sheet: CanvasSheet, query: string): boolean {
   if (sheet.kind === "subagent") return has(sheet.task.agent) || has(sheet.task.modelLabel) || has(sheet.task.state ?? "Status not received") || has(sheet.task.description)
   if (sheet.kind === "diff") return sheet.files.some(file => has(file.path))
   if (sheet.kind === "shell") return has("terminal") || sheet.shells.some(shell => has(shellCommand(shell)) || has(shellOutcome(shell)))
+  if (sheet.kind === "live") return has("live control") || has(sheet.live.label) || has(sheet.live.machine) || has(sheet.live.detail)
   return false
 }
 

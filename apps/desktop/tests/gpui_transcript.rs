@@ -1381,6 +1381,7 @@ fn desktop_atelier_board_uses_the_reported_shell_command() {
         gates: vec![],
         older_history: false,
         picked: None,
+        live: None,
     });
     let (_, artifacts) = board
         .lanes

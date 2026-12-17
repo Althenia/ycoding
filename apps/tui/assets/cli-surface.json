@@ -1271,5 +1271,15 @@
     "method": "sessionInteraction.resume",
     "operation": "session.interaction.resume",
     "operationID": 4111
+  },
+  {
+    "method": "sessionInteraction.control",
+    "operation": "session.interaction.control",
+    "operationID": 4127
+  },
+  {
+    "method": "sessionInteraction.capabilities",
+    "operation": "session.interaction.capabilities",
+    "operationID": 4128
   }
 ]

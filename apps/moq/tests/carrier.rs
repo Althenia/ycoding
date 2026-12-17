@@ -1667,3 +1667,165 @@ async fn a_short_publisher_queue_refuses_only_excess_objects() {
         );
     }
 }
+
+async fn until_media_reset(rx: &mut ycoding_moq::TrackReceiver, subgroup: u64, dropped: &[u8]) {
+    loop {
+        match next_track_event(rx).await {
+            TrackEvent::SubgroupReset {
+                subgroup: reset,
+                code,
+            } if reset == subgroup => {
+                assert_eq!(code, RESET_DELIVERY_TIMEOUT);
+                return;
+            }
+            TrackEvent::Frame {
+                subgroup: seen,
+                payload,
+            } if seen == subgroup => {
+                assert_ne!(
+                    payload.as_ref(),
+                    dropped,
+                    "a refused media frame was delivered"
+                );
+            }
+            other => panic!("unexpected media event before the reset: {other:?}"),
+        }
+    }
+}
+
+async fn until_track_ended(rx: &mut ycoding_moq::TrackReceiver) {
+    loop {
+        match next_track_event(rx).await {
+            TrackEvent::Done { code, .. } => {
+                assert_eq!(code, PublishDoneStatus::Known(PublishDoneCode::TrackEnded));
+                return;
+            }
+            TrackEvent::Frame { .. } | TrackEvent::SubgroupEnded { .. } => {}
+            other => panic!("unexpected media event before the end: {other:?}"),
+        }
+    }
+}
+
+async fn expect_sibling(
+    rx: &mut ycoding_moq::TrackReceiver,
+    publisher: &ycoding_moq::TrackPublisher,
+    ordinal: u64,
+) {
+    assert!(publisher.send(frame(ordinal, 96)));
+    assert_eq!(
+        next_track_event(rx).await,
+        TrackEvent::Frame {
+            subgroup: 0,
+            payload: frame(ordinal, 96).into(),
+        }
+    );
+}
+
+async fn exercise_droppable_media_track(mut initiator: Carrier, mut responder: Carrier) {
+    let requests = responder.take_track_requests().unwrap();
+    let media_track = "session/ses-1/interaction/gen-1";
+    let mut sibling_rx = initiator.subscribe_track("session/ses-1/live").unwrap();
+    let sibling = timeout(WAIT, requests.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .accept(1);
+
+    for round in 0..4u64 {
+        let mut media_rx = initiator.subscribe_track(media_track).unwrap();
+        let request = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert_eq!(request.track(), media_track);
+        let media = request.accept_bounded(0, 8);
+        let base = 100 * (round + 1);
+
+        assert!(media.send(frame(base, 48)));
+        assert_eq!(
+            next_track_event(&mut media_rx).await,
+            TrackEvent::Frame {
+                subgroup: 0,
+                payload: frame(base, 48).into(),
+            }
+        );
+
+        let stalled = media.open_subgroup_bounded(1, 2).unwrap();
+        assert!(stalled.send(frame(base + 1, 4096)));
+        assert_eq!(
+            next_track_event(&mut media_rx).await,
+            TrackEvent::Frame {
+                subgroup: stalled.id(),
+                payload: frame(base + 1, 4096).into(),
+            }
+        );
+        assert!(stalled.send(frame(base + 2, 4096)));
+        assert!(stalled.send(frame(base + 3, 4096)));
+        assert!(
+            !stalled.send(frame(base + 4, 4096)),
+            "a full media subgroup must refuse the newest frame instead of queueing it"
+        );
+        let stalled_id = stalled.id();
+        stalled.reset_timeout();
+        until_media_reset(&mut media_rx, stalled_id, &frame(base + 4, 4096)).await;
+        expect_sibling(&mut sibling_rx, &sibling, base + 5).await;
+
+        let fresh = media.open_subgroup_bounded(1, 2).unwrap();
+        assert!(fresh.send(frame(base + 6, 4096)));
+        assert_eq!(
+            next_track_event(&mut media_rx).await,
+            TrackEvent::Frame {
+                subgroup: fresh.id(),
+                payload: frame(base + 6, 4096).into(),
+            }
+        );
+        fresh.finish();
+        assert!(media.send(frame(base + 7, 48)));
+        media.end(PublishDoneCode::TrackEnded, "interaction ended");
+        let mut status_after_reset = false;
+        loop {
+            match next_track_event(&mut media_rx).await {
+                TrackEvent::Frame {
+                    subgroup: 0,
+                    payload,
+                } => {
+                    assert_eq!(payload.as_ref(), frame(base + 7, 48).as_slice());
+                    status_after_reset = true;
+                }
+                TrackEvent::SubgroupEnded { .. } => {}
+                TrackEvent::Done { code, .. } => {
+                    assert_eq!(code, PublishDoneStatus::Known(PublishDoneCode::TrackEnded));
+                    break;
+                }
+                other => panic!("unexpected media event while ending: {other:?}"),
+            }
+        }
+        assert!(
+            status_after_reset,
+            "the final status precedes the track end"
+        );
+        expect_sibling(&mut sibling_rx, &sibling, base + 8).await;
+    }
+
+    let mut abandoned = initiator.subscribe_track(media_track).unwrap();
+    let request = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let media = request.accept_bounded(0, 8);
+    let left = media.open_subgroup_bounded(1, 2).unwrap();
+    assert!(left.send(frame(900, 64)));
+    left.finish();
+    media.end(PublishDoneCode::TrackEnded, "interaction ended");
+    until_track_ended(&mut abandoned).await;
+    expect_sibling(&mut sibling_rx, &sibling, 901).await;
+
+    assert!(initiator.send(frame(902, 64)));
+    expect_frames(&mut responder, 902..903, 64).await;
+    assert!(responder.send(frame(903, 64)));
+    expect_frames(&mut initiator, 903..904, 64).await;
+}
+
+#[compio::test]
+async fn a_stalled_media_subgroup_resets_alone_and_a_stopped_media_track_ends_while_its_sibling_keeps_delivering()
+ {
+    let (initiator, responder) = webtransport_pair(limits::SERVER_FRAME_BYTES).await;
+    exercise_droppable_media_track(initiator, responder).await;
+
+    let (initiator, responder) = websocket_pair(limits::SERVER_FRAME_BYTES).await;
+    exercise_droppable_media_track(initiator, responder).await;
+}

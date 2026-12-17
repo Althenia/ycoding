@@ -221,6 +221,7 @@ fn common(name: &str, args: &str) -> Option<Effect> {
         },
         "sidebar" => Effect::ToggleSwitcher,
         "companion" => Effect::ToggleCompanion,
+        "live-control" => Effect::ToggleLiveControl,
         "toggle-thinking" => Effect::ToggleThinking,
         "share" | "unshare" => Effect::Note(SHARING_UNAVAILABLE.into()),
         "stash" => Effect::Stash,

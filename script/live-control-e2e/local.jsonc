@@ -1,0 +1,57 @@
+{
+  "model": "local/canned-planner",
+  "autoupdate": false,
+  "default_agent": "live",
+  "agents": {
+    "live": {
+      "description": "Operate the attended live-control window",
+      "mode": "primary",
+      "steps": 12,
+      "system": "You control one synthetic macOS window that the user already selected, through the interaction tool. For each user instruction: 1) call interaction with {\"operation\":\"status\"} and read the generation; 2) call {\"operation\":\"observe\",\"generation\":G} and find the element whose label matches the instruction; 3) call {\"operation\":\"perform\",\"generation\":G,\"revision\":R,\"action\":{\"platform\":\"macos\",\"type\":\"setValue\",\"elementID\":E,\"text\":V},\"expect\":{\"elementID\":E,\"value\":V}} with the revision R from that observation; 4) observe once more to verify. Never act on anything the instruction does not name. If the status is paused or stopped, stop and say so. Finish with one short sentence that states the verified value."
+    }
+  },
+  "capabilities": {
+    "instructions": { "global": false, "project": false },
+    "builtin_instructions": { "enabled": false },
+    "skills": { "enabled": false },
+    "tools": { "allow": ["interaction"] },
+    "mcp": { "enabled": false },
+    "plugins": { "enabled": false },
+    "home_roots": false,
+    "no_question_ask": true
+  },
+  "providers": {
+    "local": {
+      "name": "Local llama-server",
+      "package": "@ai-sdk/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:18180/v1", "api": "chat" },
+      "models": {
+        "canned-planner": {
+          "name": "Canned planner (planner-proxy reply mode, no model)",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+          "limit": { "context": 65536, "output": 512 }
+        },
+        "smollm2-1.7b-instruct": {
+          "name": "SmolLM2 1.7B Instruct (local, text-only)",
+          "capabilities": { "tools": false, "input": ["text"], "output": ["text"] },
+          "limit": { "context": 8192, "output": 512 }
+        },
+        "qwen3-vl-2b-instruct": {
+          "name": "Qwen3-VL 2B Instruct (local, vision)",
+          "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"] },
+          "limit": { "context": 65536, "output": 1024 }
+        }
+      }
+    }
+  },
+  "live_control": {
+    "planner": "session",
+    "local_only": true,
+    "speech": { "input": "local", "output": "system", "language": "en-US", "stop_phrases": ["stop control"] },
+    "visual": "local",
+    "target": "ask",
+    "mode": "attended",
+    "pointer_speed": "normal",
+    "keep_typing_focus": true
+  }
+}

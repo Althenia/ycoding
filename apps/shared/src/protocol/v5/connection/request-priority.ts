@@ -22,6 +22,7 @@ export function independentSessionDecision(operation: string): boolean {
     case "session.review.decide":
     case "session.interaction.resume":
     case "session.interaction.stop":
+    case "session.interaction.control":
     case "session.interrupt":
     case "session.turn.interrupt":
     case "session.remove":
@@ -51,6 +52,7 @@ export function requestPriority(operation: string): RequestPriority {
     case "session.subagent.answer":
     case "session.interaction.resume":
     case "session.interaction.stop":
+    case "session.interaction.control":
     case "session.turn.interrupt":
     case "session.interrupt":
     case "session.remove":

@@ -91,6 +91,7 @@ function SyntheticNotice(props: { readonly notice: NonNullable<ReturnType<typeof
     event.preventDefault()
     window.dispatchEvent(new CustomEvent("ycoding:open-session", { detail: { sessionID: notice.memberSessionID, deviceID: remote.state().activeDeviceID } }))
   }}>Open<Icon name="chevron-right" size={16} /></a></div>
+  if (notice.kind === "liveControl") return <p class="transcript-notice transcript-notice--live" data-state={notice.state}><strong><Icon name="monitor" size={16} />{notice.label}</strong><Show when={notice.summary}>{(summary) => <span class="transcript-notice__status">{summary()}</span>}</Show></p>
   if (notice.kind === "goal") return <div class="transcript-notice transcript-notice--goal"><strong><Icon name="target" size={16} />{notice.label}</strong><Markdown text={notice.text} /></div>
   if (notice.kind === "completion") return <div class={`transcript-notice transcript-notice--${notice.status}`}><strong><Icon name={notice.status === "failed" ? "alert" : "check"} size={16} />{notice.label} {notice.status}</strong><Show when={notice.description}>{(description) => <Markdown text={description()} />}</Show></div>
   const heading = <><span class="transcript-notice__mark" aria-hidden="true"><Icon name={notice.status === "failed" ? "alert" : notice.status === "completed" ? "check" : "team"} size={16} /></span><strong>Subagent · {notice.label}</strong><span class="transcript-notice__status">{notice.status}</span></>

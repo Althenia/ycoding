@@ -7,7 +7,7 @@ Runtime configuration for a Location: global roots, layered JSONC documents, var
 - `Roots` (global config, data, cache, state, tmp, bin, log, repos) and first-run seeding of the config directory.
 - `Configuration`: ordered `Entry` documents, `values(key)` and `latest(key)` access, reload, and typed accessors for a few scalar settings.
 - Validation and recovery in `validation.rs`, `{env:}` and `{file:}` substitution in `variable.rs`.
-- Writers for provider, MCP, autonomy, Dots and coordination settings (`operations.rs`, `autonomy.rs`, `native_dots.rs`, `coordination.rs`, `account_connectors.rs`).
+- Writers for provider, MCP, autonomy, Dots, coordination and live-control settings (`operations.rs`, `autonomy.rs`, `native_dots.rs`, `coordination.rs`, `account_connectors.rs`, `live_control.rs`).
 - Standalone-Session capability decoding (`standalone.rs`) and the capability toggles (`capabilities.rs`).
 
 Not here: JSONC parsing itself (`ycoding-jsonc`, `apps/jsonc`), per-domain interpretation of a section (each domain reads its own key, for example `../../session/harness_config.rs`), and the TUI's `cli.json`.
@@ -23,6 +23,7 @@ Not here: JSONC parsing itself (`ycoding-jsonc`, `apps/jsonc`), per-domain inter
 | `operations.rs` | `Target`, `Scope`, `MutationPolicy`, `write_provider`, `write_mcp` |
 | `capabilities.rs` | `ConfigCapabilities`: instructions, skills, tools, MCP, plugins, home roots |
 | `autonomy.rs`, `native_dots.rs`, `coordination.rs`, `account_connectors.rs` | Single-section decoders and writers |
+| `live_control.rs` | Global-only read, write and reset of `live_control`; the decoder is `platform::interaction::planner::Settings` |
 | `standalone.rs` | Configuration for standalone Sessions |
 | `JSONC-LICENSE.txt` | License text for the JSONC scanner; listed in the root `NOTICE` |
 
@@ -35,6 +36,7 @@ Not here: JSONC parsing itself (`ycoding-jsonc`, `apps/jsonc`), per-domain inter
 - Writers are mutation-guarded: `MutationPolicy` decides whether a `Target` (scope `Global` or `Project`) or a frontend package may be written, and writes preserve comments and unrelated keys through `ycoding_jsonc::modify`. Do not rewrite a whole file.
 - Secrets never live in configuration values read here; credentials go through `../credential`. Substituted values are not logged.
 - Global directories come from `Roots` only (XDG variables, `YCODING_CONFIG_DIR`). Never build a `~/.config` or `~/.local/share` path elsewhere.
+- `live_control` is read only from the global `ycoding.json` and `ycoding.jsonc` (`live_control.rs`), so a project file cannot choose a planner, widen visual sharing or turn off `local_only`.
 - Native Dots settings are read only from the global `ycoding.json` and `ycoding.jsonc` (`native_dots.rs`), and a parse diagnostic there disables them; a project file must not be able to enable Dots ([native Dots](../../../../../specs/dots-native-connector.md)).
 - Dependencies: `ycoding-jsonc`, `ycoding-schema`, `../discovery`, `../filesystem`, `../agent::{builtin,prompts}`, `../model::family`, `crate::tools::builtin`, `crate::event_feed`.
 
@@ -46,6 +48,6 @@ Not here: JSONC parsing itself (`ycoding-jsonc`, `apps/jsonc`), per-domain inter
 
 ## Checks
 
-- `cargo test --locked -p ycoding-core --test config_validation --test config_loading --test config_jsonc --test config_ops --test config_dots --test config_coordination --test config_account_connectors --test discovery_wellknown`
+- `cargo test --locked -p ycoding-core --test config_validation --test config_loading --test config_jsonc --test config_ops --test config_dots --test config_coordination --test config_account_connectors --test config_live_control --test discovery_wellknown`
 - `cargo test --locked -p ycoding-core --lib resources::config::`
 - `cargo fmt --all -- --check` and `cargo clippy --locked -p ycoding-core --all-targets -- -D warnings`.

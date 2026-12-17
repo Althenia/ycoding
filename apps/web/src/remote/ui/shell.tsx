@@ -812,7 +812,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
               sessions={() => <SessionPanel project={sessionProject} onSelectSession={openSession} onNavigate={() => { if (phoneLayout()) reader.close("sessions") }} />}
               newChat={() => <NewSessionButton disabled={!canCreateSession()} onClick={() => openNewSession()} />} /></Show>
             <Show when={!conversationHidden() && interactionControlVisible(state().interaction) ? state().interaction : undefined}>{(interaction) =>
-              <InteractionControl view={interaction()} inlinePreview={!interactionDocked()} onReveal={revealInteraction} onStop={remote.store.stopInteraction} onResume={remote.store.resumeInteraction} onRefresh={remote.store.refreshInteraction} />
+              <InteractionControl view={interaction()} inlinePreview={!interactionDocked()} machine={activeDeviceName()} onReveal={revealInteraction} onStop={remote.store.stopInteraction} onResume={remote.store.resumeInteraction} onRefresh={remote.store.refreshInteraction} onSteer={remote.store.steerInteraction} onPause={remote.store.pauseInteraction} onStopAction={remote.store.stopInteractionAction} />
             }</Show>
             <div class="workspace__scroll" ref={scrollHost} onScroll={() => {
               if (!scrollHost || conversationHidden()) return

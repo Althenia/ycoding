@@ -62,6 +62,20 @@ int main(void) {
             frames++;
         }
         assert(frames >= 5 && frames <= 6);
-        puts("5 native synthetic capture, conversion and cursor checks passed");
+        YCVoiceAudio *live = [YCVoiceAudio new];
+        live->slots = LiveSlots;
+        live->keepOldest = YES;
+        for (int i = 0; i < LiveSlots + 5; i++) {
+            pcm[0] = (int16_t)i;
+            capture(live, pcm, FrameSamples, 0);
+        }
+        assert(!atomic_load(&live->lost));
+        assert(atomic_load(&live->dropped) == 5);
+        for (int i = 0; i < LiveSlots; i++) {
+            assert(yc_voice_read((__bridge void *)live, frame));
+            assert(frame[0] == i);
+        }
+        assert(!yc_voice_read((__bridge void *)live, frame));
+        puts("6 native synthetic capture, conversion, cursor and oldest-first live buffer checks passed");
     }
 }

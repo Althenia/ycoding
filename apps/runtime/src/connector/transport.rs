@@ -2394,6 +2394,12 @@ impl Driver {
                 })
                 .detach();
             }
+            crate::tracks::TrackName::SessionInteraction { .. } => {
+                request.reject(
+                    REQUEST_ERROR_UNAUTHORIZED,
+                    "interaction tracks are local only",
+                );
+            }
             crate::tracks::TrackName::Bulk(transfer_id) => {
                 let known = self
                     .transfers

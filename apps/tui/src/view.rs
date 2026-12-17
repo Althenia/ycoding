@@ -2161,6 +2161,7 @@ fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
             | Modal::Chrome(_)
             | Modal::Meeting
             | Modal::Voice
+            | Modal::Interaction
             | Modal::SessionMemory(_)
             | Modal::Sessions(_)
             | Modal::DotThreads(_)
@@ -2222,6 +2223,7 @@ fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
             crate::dialog::overlay(&mut frame, crate::dialog::chrome_panel(*scroll, size))
         }
         Modal::Voice => place(&mut frame, app.voice.panel(size, app.online)),
+        Modal::Interaction => place(&mut frame, crate::interaction::panel(app, size)),
         _ => {}
     }
     frame
@@ -2893,6 +2895,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         | Modal::Service(_)
         | Modal::Chrome(_)
         | Modal::Voice
+        | Modal::Interaction
         | Modal::Projects(_)
         | Modal::Meeting
         | Modal::Swarm(_)
@@ -2934,6 +2937,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             | Modal::Service(_)
             | Modal::Chrome(_)
             | Modal::Voice
+            | Modal::Interaction
             | Modal::Projects(_)
             | Modal::Meeting
             | Modal::Swarm(_)

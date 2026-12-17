@@ -179,6 +179,10 @@ test("the Apple Silicon release compiles both native launchers from the checked-
   for (const step of [compile, verify]) expect(step).not.toContain("RELEASE_TARGET")
   for (const binary of ["ycoding-tui", "ycoding-desktop"])
     expect(compile).toContain(`install -m 755 "$release/${binary}" "$RUNNER_TEMP/launchers/${binary}"`)
+  expect(compile).toContain('speech=$(ls -t "$release"/build/ycoding-client/*/out/libycoding_speech.dylib | head -n 1)')
+  expect(compile).toContain('install -m 644 "$speech" "$RUNNER_TEMP/launchers/libycoding_speech.dylib"')
+  expect(verify).toContain('test "$(lipo -archs "$speech")" = arm64')
+  expect(verify).toContain('test "$(otool -D "$speech" | tail -n 1)" = @rpath/libycoding_speech.dylib')
   expect(verify).toContain('test "$("$tui" --version)" = "ycoding-tui $RELEASE_VERSION"')
   expect(verify).toContain('test "$(lipo -archs "$tui")" = arm64')
   expect(verify).toContain('test "$(lipo -archs "$desktop")" = arm64')
@@ -948,6 +952,7 @@ test("release workflow builds and archives the macOS Desktop app from its native
   expect(darwinStep("Build desktop app")).toContain(build)
   expect(darwinStep("Build desktop app")).toContain('--executable="$RUNNER_TEMP/launchers/ycoding-desktop" --executable-sha256="$DESKTOP_LAUNCHER_SHA256"')
   expect(darwinStep("Build desktop app")).toContain('--sign-identity=f1e7c84dcbf980e9bfd3aa046f56111796a7d363')
+  expect(darwinStep("Build desktop app")).toContain('--speech-library="$RUNNER_TEMP/launchers/libycoding_speech.dylib"')
   expect(jobStep(darwinJob, "Build desktop app").env).toEqual({
     YCODING_RELEASE_RUNTIME_DIR: "${{ runner.temp }}/release-runtime",
     RECEIPT_SHA256: "${{ steps.runtime.outputs.receipt-sha256 }}",
@@ -1010,7 +1015,8 @@ test("release workflow signs the desktop app with the pinned self-signed identit
   expect(archived).toContain('certificate leaf = H"f1e7c84dcbf980e9bfd3aa046f56111796a7d363"')
   expect(archived).toContain('codesign --verify --deep --strict -R "$requirement" "$app"')
   expect(archived).toContain('runtime="$app/Contents/Resources/backend/ycoding-runtime"')
-  expect(archived).toContain('executable:Contents/MacOS/ycoding-desktop manifest:Contents/Resources/backend-manifest.json')
+  expect(archived).toContain('executable:Contents/MacOS/ycoding-desktop manifest:Contents/Resources/backend-manifest.json speech:Contents/Frameworks/libycoding_speech.dylib')
+  expect(archived).toContain(`codesign --verify --strict -R '=identifier "app.ycoding.speech" and certificate leaf = H"f1e7c84dcbf980e9bfd3aa046f56111796a7d363"' "$app/Contents/Frameworks/libycoding_speech.dylib"`)
   expect(desktop.indexOf("- name: Verify archived Desktop signatures")).toBeLessThan(desktop.indexOf("- name: Upload desktop archive"))
   for (const command of ['security list-keychains -d user -s "${original[@]}"', 'security delete-keychain "$keychain"', 'rm -f "$RUNNER_TEMP/ycoding-signing.p12"'])
     expect(cleanup).toContain(command)

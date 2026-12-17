@@ -1,6 +1,9 @@
 use crate::ui::{Page, State as DesktopState};
 
-pub use ycoding_client::voice_device::{Provider, State};
+pub use ycoding_client::voice_device::{
+    DEFAULT_STOP_PHRASES, LiveControl, LiveVoice, LiveVoiceEvent, LiveVoiceSettings, Provider,
+    SpeechInput, SpeechOutput, State,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Scope {
@@ -75,6 +78,31 @@ impl Conversation for ycoding_client::voice_device::Conversation {
     }
 
     fn events(&self) -> async_channel::Receiver<State> {
+        self.events()
+    }
+}
+
+pub trait LiveConversation {
+    fn say(&self, text: &str) -> Result<(), String>;
+    fn mute(&self, muted: bool) -> Result<(), String>;
+    fn stop(&self);
+    fn events(&self) -> async_channel::Receiver<LiveVoiceEvent>;
+}
+
+impl LiveConversation for LiveVoice {
+    fn say(&self, text: &str) -> Result<(), String> {
+        self.say(text)
+    }
+
+    fn mute(&self, muted: bool) -> Result<(), String> {
+        self.mute(muted)
+    }
+
+    fn stop(&self) {
+        self.stop();
+    }
+
+    fn events(&self) -> async_channel::Receiver<LiveVoiceEvent> {
         self.events()
     }
 }

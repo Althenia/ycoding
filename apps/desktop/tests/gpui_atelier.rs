@@ -116,6 +116,32 @@ fn voice_journey_uses_explicit_scoped_controls_without_moving_the_composer() {
         String::from_utf8_lossy(&result.stderr)
     );
 }
+#[test]
+fn live_journey_steers_stops_and_survives_view_switches_without_reexecution() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for viewport in ["1000x600", "1440x900"] {
+        let output =
+            std::env::temp_dir().join(format!("ycoding-live-{}-{viewport}", std::process::id()));
+        let result = Command::new(fixture())
+            .arg("--offscreen")
+            .arg("--live-journey")
+            .arg(&output)
+            .arg(viewport)
+            .output()
+            .expect("run the hidden live control journey");
+        if output.exists() {
+            fs::remove_dir_all(&output).expect("remove the journey's temporary captures");
+        }
+        assert!(
+            result.status.success(),
+            "{viewport}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
+
 fn bottom(rect: Rect) -> f32 {
     rect[1] + rect[3]
 }

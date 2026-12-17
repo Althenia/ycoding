@@ -18,10 +18,12 @@ It does not own protocol definitions (`apps/protocol`), the carrier (`apps/moq`)
 | `src/endpoint.rs` | Endpoint kinds, registration identity checks, health parsing, digest pinning, MoQ dial |
 | `src/driver.rs` | The connection task: sends, settles, per-subscription/per-track event budgets, dynamic MoQ tracks, and resynchronization |
 | `src/voice.rs` | `Client::start_voice`, `VoiceStream`, paired voice tracks, packet sequencing and playback interruption |
+| `src/interaction.rs` | `Client::subscribe_interaction`, `InteractionTrack`, `InteractionUpdate`: the local `session/<id>/interaction/<generation>` status and preview-frame track; holds no state |
 | `src/wire.rs` | Operation lookup by descriptor name, request encoding, log, index and event stream plans |
 | `src/executor.rs`, `src/executor/native.rs`, `src/executor/codex.rs` | `Backend`, `NativeExecutor`, and the decoder for the Codex app-server subset |
 | `src/terminal.rs` | PTY info, ticket and control requests |
 | `src/voice_device.rs`, `src/voice_device/` | Transient native conversational audio for Desktop and TUI, with macOS capture/playback and a synthetic device boundary |
+| `src/voice_device/live.rs`, `src/voice_device/envelope.rs`, `src/voice_device/speech.rs`, `speech.m`, `speech.swift` | Local live-control speech (`LiveVoice`) at 48 kHz/10 ms: FFT speech envelope with adaptive noise floor, onset barge-in with `AudioClear`, partial versus stable transcripts, stop phrase and own-voice filtering over the shared microphone owner; sherpa-onnx (runtime-loaded, 2.0.x) and SpeechAnalyzer (`libycoding_speech.dylib`, macOS 26+, built by `build.rs`) recognizers and `AVSpeechSynthesizer` output |
 | `src/monitoring.rs` | Shared TUI and Desktop text for prepared monitoring observations |
 | `src/project.rs` | TUI and Desktop Project brief and inbox presentation, scoped to the selected group, Master, revision and active state |
 | `src/quota.rs` | Match windows to forecast evidence within one Usage dashboard publication |
@@ -71,4 +73,6 @@ cargo clippy --locked -p ycoding-client --all-targets -- -D warnings
 
 Run `python3 script/rust-workspace-check.py` when dependencies or the test layout change.
 
-On macOS, compile `src/voice_device/macos_test.m` with `xcrun clang -fobjc-arc -framework Foundation -framework AVFoundation` and run the resulting executable from the Session task area. It exercises fixed synthetic samples and completion cursors without opening a device or requesting microphone access.
+Live-control speech: `cargo test --locked -p ycoding-client --lib voice_device::` runs the envelope and listener with synthetic PCM. The real routes are ignored unless assets are supplied: set `YCODING_TEST_SHERPA_LIBRARY` (a sherpa-onnx 2.0.x `libsherpa-onnx-c-api.dylib`) and `YCODING_TEST_SHERPA_MODEL` (a streaming transducer folder), install the en-US SpeechTranscriber assets, then add `-- --include-ignored --test-threads=1`. Compile `src/voice_device/speech_test.m` the same way as `macos_test.m` below and add `-mmacosx-version-min=11.0`. It renders the system voice on the main run loop and times playback cut-off on a muted output-only engine; it never opens the microphone.
+
+On macOS, compile `src/voice_device/macos_test.m` with `xcrun clang -fobjc-arc -framework Foundation -framework AVFoundation -framework AudioToolbox` and run the resulting executable from the Session task area. It exercises fixed synthetic samples and completion cursors without opening a device or requesting microphone access.

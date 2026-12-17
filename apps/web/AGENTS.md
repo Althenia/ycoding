@@ -38,6 +38,10 @@ For Activity counts and compact footer continuity, run `bun test --cwd apps/web 
 
 `src/remote/decision-dock.ts` selects automatic cards for Board, Focus and Timeline, not the Review inventory. Check `bun test --cwd apps/web ./src/remote/decision-dock.test.ts` and the local `Defer preserves` cases in `verify/reading-room.integration.test.ts` for explicit Review, composer focus and reconnect.
 
+### Live control
+
+`src/remote/interaction-control.ts` reads `session.interaction.status` strictly: an unknown `control` mode or malformed `task` hides the row instead of rendering control. Steering, Pause and Stop action go through `session.interaction.control` (`{generation, action, text?, source: "typed"}`); Resume and Stop control keep their own operations. A mutation runs once, never replays, and Stop control stays available while another control or a correction is sending. The client names the controlled machine from the status `machine`, else the selected machine. `src/remote/live-control.ts` turns recorded `session.synthetic` facts (`metadata.liveControl`) into Focus notices and Timeline `control` cards and places one Board `live` sheet on the anchored prompt; these facts are never steer prompts. Run `bun test --cwd apps/web ./src/remote/interaction-control.test.ts ./src/remote/live-control.test.ts ./src/remote/projection.test.ts` and, with the configured browser, `bun test --cwd apps/web verify/interaction-control.integration.test.ts`.
+
 ### Local browser setup
 
 `bun test` loads `test/solid-preload.ts` through `bunfig.toml` to compile JSX with the installed `vite-plugin-solid` compiler in SSR mode. Keep DOM rendering checks in the real-browser integration suites; the Bun source suites have no browser DOM.

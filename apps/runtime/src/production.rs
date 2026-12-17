@@ -2029,6 +2029,17 @@ impl Factory {
                 directory: services.info.directory.clone(),
                 workspace_id: services.info.workspace_id.clone(),
             };
+            {
+                let mut planners = self
+                    .globals
+                    .live_planners
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                planners.retain(|(location, models)| {
+                    *location != reference && models.strong_count() > 0
+                });
+                planners.push((reference.clone(), Arc::downgrade(&helper_models)));
+            }
             let launch = ycoding_core::extension::Launch {
                 rules: configured_rules(&prepared.disk, &roots.home)?,
                 cancellation: Default::default(),

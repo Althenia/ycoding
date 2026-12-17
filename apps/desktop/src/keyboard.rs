@@ -58,7 +58,7 @@ const fn shortcut(
     }
 }
 
-pub const SHORTCUTS: [Shortcut; 15] = [
+pub const SHORTCUTS: [Shortcut; 16] = [
     shortcut(
         "palette",
         "Commands",
@@ -157,6 +157,13 @@ pub const SHORTCUTS: [Shortcut; 15] = [
         "J",
         Modifier::PrimaryShift,
         Context::Page,
+    ),
+    shortcut(
+        "live-control",
+        "Live control",
+        "O",
+        Modifier::PrimaryShift,
+        Context::Session,
     ),
 ];
 

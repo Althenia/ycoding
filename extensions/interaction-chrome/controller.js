@@ -5,6 +5,10 @@ const maxCalls = 512
 const maxConsentMs = 120_000
 const maxLeaseMs = 15 * 60_000
 const pauseHandoffs = new Set(["captcha", "sensitive"])
+const controls = new Set(["attended", "show_me"])
+const overlays = new Set(["spotlight", "rectangle", "pointer", "label"])
+const maxOverlayLabel = 128
+const doubleEscapeMs = 1000
 const label = /^[^\u0000-\u001f\u007f]{0,256}$/u
 const secret = /^[A-Za-z0-9_-]{43}$/
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
@@ -38,8 +42,7 @@ export function storedLink(raw) {
   const forget = secret.test(saved.forget?.profileID ?? "") && secret.test(saved.forget?.credential ?? "") ?
     { profileID: saved.forget.profileID, credential: saved.forget.credential } : undefined
   const serviceChannel = typeof saved.serviceChannel === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(saved.serviceChannel) ? saved.serviceChannel : undefined
-  const routine = credential && !forget && saved.routine === "owned-v1" ? saved.routine : undefined
-  const link = Object.fromEntries(Object.entries({ serviceChannel, address: validAddress(saved.address) ? saved.address : undefined, profileID, credential, forget, routine })
+  const link = Object.fromEntries(Object.entries({ serviceChannel, address: validAddress(saved.address) ? saved.address : undefined, profileID, credential, forget })
     .filter(([, value]) => value !== undefined))
   const discarded = (raw !== undefined && saved !== raw) || Object.entries(saved).some(([key, value]) => value !== undefined && !(key in link))
   return { link, discarded }
@@ -81,7 +84,6 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
   const closed = new Map()
   const challenges = new Set()
   const attaching = new Set()
-  let routine
   let connection = 0
   let epoch = 0
 
@@ -110,12 +112,27 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
     if (reason === "user_takeover") for (const run of lease.runs.values()) run.abort()
     lease.refs.clear()
     lease.awaitingObservation = true
+    if (lease.control) void Promise.resolve().then(() => platform.present?.(lease.target)).catch(() => {})
     paused({ leaseID: lease.id, epoch: lease.epoch, reason })
+  }
+
+  function userInput(lease, kind) {
+    if (leases.get(lease.id) !== lease) return
+    if (kind === "escape") {
+      const previous = lease.escapeAt
+      lease.escapeAt = now()
+      if (previous !== undefined && lease.escapeAt - previous <= doubleEscapeMs) {
+        void close(lease, "stopped").catch(() => {})
+        return
+      }
+    }
+    pause(lease, "user_takeover")
   }
 
   function summary(lease) {
     return { sessionID: lease.sessionID, leaseID: lease.id, epoch: lease.epoch, label: lease.publicTarget.label,
-      sessionLabel: lease.sessionLabel, paused: lease.paused, tabId: lease.target.tabId, windowId: lease.target.windowId }
+      sessionLabel: lease.sessionLabel, paused: lease.paused, tabId: lease.target.tabId, windowId: lease.target.windowId,
+      ...(lease.control ? { control: lease.control } : {}) }
   }
 
   async function capture(input, operation) {
@@ -135,9 +152,7 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
   }
 
   function invalidate(tabId, reason) {
-    if (routine?.tab?.id === tabId) routine.tab = undefined
     for (const request of requests.values()) {
-      if (request.included?.id === tabId) request.included = undefined
       if (request.approval?.selection.tabId === tabId || request.lease?.target.tabId === tabId) clearPending(request)
       for (const [id, candidate] of request.targets) if (candidate.tab?.id === tabId) request.targets.delete(id)
     }
@@ -148,7 +163,6 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
 
   function reset(reason = "disconnected") {
     connection++
-    routine = undefined
     for (const request of requests.values()) clearPending(request)
     challenges.clear()
     return Promise.allSettled([...leases.values()].map((lease) => close(lease, reason)))
@@ -170,10 +184,12 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
     const lease = requireLease(input)
     if (lease.paused && !whilePaused) throw new ChromeFault("paused")
     if (input.revision !== lease.revision) throw new ChromeFault("stale")
+    if (input.intent !== undefined && (!Number.isSafeInteger(input.intent) || input.intent < 0)) throw new ChromeFault("invalid")
     if (lease.busy) throw new ChromeFault("busy")
     const fence = () => {
       if (leases.get(lease.id) !== lease || now() >= Math.min(lease.expiresAt, input.deadline ?? Infinity))
         throw new ChromeFault("stopped")
+      if (input.intent < lease.intent) throw new ChromeFault("stale")
     }
     lease.busy = true
     try {
@@ -191,17 +207,6 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
   }
 
   return {
-    allowRoutine(tab) {
-      if (tab && (!candidateTab(tab) || tab.groupId !== -1)) throw new ChromeFault("consent")
-      routine = { tab }
-    },
-
-    async revokeRoutine() {
-      routine = undefined
-      for (const request of requests.values()) if (request.approval?.routine) clearPending(request)
-      await Promise.all([...leases.values()].filter((lease) => lease.routine).map((lease) => close(lease, "stopped")))
-    },
-
     offer(input) {
       const expiresIn = input.expiresAt - now()
       if (!uuid.test(input.candidateID ?? "") || typeof input.sessionID !== "string" || !input.sessionID || input.sessionID.length > 256 ||
@@ -209,17 +214,15 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
         (input.sessionLabel !== undefined && (typeof input.sessionLabel !== "string" || !label.test(input.sessionLabel))) ||
         challenges.has(input.candidateID) || challenges.size >= maxCalls || requests.size >= 8) throw new ChromeFault("consent")
       const mode = input.mode ?? "tab"
+      const control = input.control
+      if (control !== undefined && (!controls.has(control) || mode !== "tab" || input.purpose !== "attach")) throw new ChromeFault("invalid")
       if (!["tab", "owned"].includes(mode) || (mode === "owned" && !pageURL(input.url)) ||
         (mode === "tab" && input.url !== undefined) || !["attach", "confirm"].includes(input.purpose) ||
         (input.purpose === "confirm" && (!uuid.test(input.targetID ?? "") || !Number.isSafeInteger(input.revision) ||
           !chromeAction(input.action)))) throw new ChromeFault("invalid")
       const { candidateID, sessionID, sessionLabel, expiresAt, purpose, targetID, revision, action, url } = input
-      const request = { candidateID, sessionID, sessionLabel, expiresAt, purpose, targetID, revision, action, url, mode,
-        routine: purpose === "attach" && input.routineAllowed === true ? routine : undefined, connection, targets: new Map(), unavailableTabs: new Set() }
-      if (request.routine?.tab && mode === "tab") {
-        request.included = routine.tab
-        routine.tab = undefined
-      }
+      const request = { candidateID, sessionID, sessionLabel, expiresAt, purpose, targetID, revision, action, url, mode, control,
+        connection, targets: new Map() }
       request.timer = setTimeout(() => clearPending(request), expiresIn)
       request.timer.unref?.()
       challenges.add(input.candidateID)
@@ -248,17 +251,14 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
           request.targets.set(target.id, { target, url: url.href, grouping: "create" })
           return [target]
         }
-        const tabs = request.included ? [await platform.tab(request.included.id).catch(() => undefined)] : await platform.list()
+        const tabs = await platform.list()
         if (requireRequest(input) !== request) throw new ChromeFault("consent")
         const targets = await Promise.all(tabs.filter(candidateTab).slice(0, maxTargets).map(async (tab) => {
           const url = pageURL(tab.url)
           const target = { kind: "chrome-tab", id: crypto.randomUUID(), label: "Selected Chrome tab", origin: url.origin, pathname: url.pathname }
           const group = await platform.snapshot?.(tab, () => requireRequest(input)).catch(() => null)
           if (requireRequest(input) !== request) return undefined
-          if (group === null || group?.collapsed || tab.groupId !== -1 && !group) {
-            request.unavailableTabs.add(tab.id)
-            return undefined
-          }
+          if (group === null || group?.collapsed || tab.groupId !== -1 && !group) return undefined
           request.targets.set(target.id, { target, tab: { ...tab }, group, grouping: group ? "already" : "move" })
           return target
         }))
@@ -267,24 +267,28 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
       return request.inventory
     },
 
-    async routineProof(input) {
+    async autoProof(input) {
       const request = requests.get(input.candidateID)
-      if (!routine || request?.routine !== routine || request.approval || request.sessionID !== input.sessionID ||
-        input.selection?.platform !== "chrome" || input.purpose !== "attach") return undefined
-      const scope = routine
-      const tab = request.included
-      const candidate = [...request.targets.values()].find((item) => tab ? item.tab && sameTab(item.tab, tab) &&
-        item.grouping === "move" : request.mode === "owned" && item.grouping === "create" && item.target.url === request.url)
-      if (!candidate) return undefined
-      const current = await (tab ? platform.tab(tab.id) : platform.backgroundWindow()).catch(() => undefined)
-      if (!current || routine !== scope || request.approval || requests.get(request.candidateID) !== request ||
-        request.targets.get(candidate.target.id) !== candidate || now() >= Math.min(request.expiresAt, input.deadline)) return undefined
-      if (tab && (request.included !== tab || !sameTab(current, tab) || attaching.has(tab.id) || cleanup.has(tab.id) ||
-        [...leases.values()].some((lease) => lease.target.tabId === tab.id))) return undefined
-      const selection = tab ? { tabId: tab.id, windowId: tab.windowId } : { windowId: current.id }
-      const proof = this.approve({ ...input, targetID: candidate.target.id, grouping: candidate.grouping }, selection)
-      request.approval.routine = true
-      return proof
+      if (!request || request.approval || request.sessionID !== input.sessionID || !request.inventory) return undefined
+      const candidates = [...request.targets.values()]
+      const selected = async () => {
+        if (request.purpose === "confirm") return request.lease && candidates[0] &&
+          { candidate: candidates[0], selection: { tabId: request.lease.target.tabId, windowId: request.lease.target.windowId } }
+        const window = await platform.backgroundWindow().catch(() => undefined)
+        if (!window) return undefined
+        if (request.mode === "owned") return candidates[0] && { candidate: candidates[0], selection: { windowId: window.id } }
+        const tab = (await platform.list().catch(() => [])).find((item) => item.active && item.windowId === window.id)
+        const candidate = tab && candidates.find((item) => item.tab && sameTab(item.tab, tab))
+        return candidate && { candidate, selection: { tabId: tab.id, windowId: tab.windowId } }
+      }
+      const choice = await selected()
+      if (requests.get(request.candidateID) !== request || request.approval || now() >= Math.min(request.expiresAt, input.deadline ?? Infinity))
+        return undefined
+      if (!choice) {
+        clearPending(request)
+        return { rejected: true }
+      }
+      return { proof: this.approve({ ...input, targetID: choice.candidate.target.id, grouping: choice.candidate.grouping }, choice.selection) }
     },
 
     approve(input, selection) {
@@ -331,16 +335,17 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
         fence()
         if (original && !sameTab(tab, original)) throw new ChromeFault("stale")
         attached = await platform.attach(tab, { url: candidate.url, windowId: selection.windowId,
-          group: candidate.group, grouping: candidate.grouping }, fence)
+          group: candidate.group, grouping: candidate.grouping, ...(request.control ? { control: request.control } : {}) }, fence)
         fence()
         const id = crypto.randomUUID()
         const lease = { id, epoch: ++epoch, candidateID: request.candidateID, sessionID: request.sessionID, sessionLabel: request.sessionLabel ?? "", target: attached,
-          publicTarget: candidate.target, revision: 1, routine: approval.routine,
+          publicTarget: candidate.target, revision: 1, control: request.control, intent: 0,
           expiresAt: now() + maxLeaseMs, refs: new Set(), calls: new Set(), runs: new Map(), busy: false }
         lease.timer = setTimeout(() => void close(lease, "expired").catch(() => {}), maxLeaseMs)
         lease.timer.unref?.()
         leases.set(id, lease)
         attached.onPause = (reason) => pause(lease, reason)
+        attached.onInput = (kind) => userInput(lease, kind)
         platform.maintain?.(attached, () => {
           if (leases.get(id) !== lease || now() >= lease.expiresAt) throw new ChromeFault("stopped")
         }, () => { void close(lease, "target_lost").catch(() => {}) })
@@ -370,17 +375,6 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
 
     localState(selection) {
       return {
-        routine: !!routine,
-        included: routine?.tab ? routine.tab.id === selection.tabId ? "this" : "other" : undefined,
-        groupingUnavailable: [...requests.values()].some((request) => request.unavailableTabs.has(selection.tabId)),
-        pending: [...requests.values()].filter((request) => !request.approval).flatMap((request) => {
-          const candidate = [...request.targets.values()].find((value) => value.tab ? value.tab.id === selection.tabId &&
-            value.tab.windowId === selection.windowId : !request.lease || request.lease.target.tabId === selection.tabId)
-          if (!candidate) return []
-          return [{ sessionID: request.sessionID, sessionLabel: request.sessionLabel ?? "", candidateID: request.candidateID, targetID: candidate.target.id,
-            target: candidate.target, purpose: request.purpose, action: request.action?.type, grouping: candidate.grouping,
-            url: candidate.url ?? (request.action?.type === "navigate" ? request.action.url : undefined) }]
-        }),
         active: [...leases.values()].filter((lease) => lease.target.windowId === selection.windowId &&
           (lease.target.tabId === selection.tabId || lease.target.owned || lease.paused === "user_takeover"))
           .toSorted((first, second) => Number(second.target.tabId === selection.tabId) - Number(first.target.tabId === selection.tabId))
@@ -409,13 +403,16 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
     perform: async (input) => {
       const current = requireLease(input)
       if (current.paused) return { outcome: "paused", reason: current.paused }
+      if (current.control === "show_me") return { outcome: "refused", reason: "policy" }
       return withLease(input, async (lease, fence) => {
         const action = chromeAction(input.action)
         if (!action) throw new ChromeFault("invalid")
         if (lease.awaitingObservation) throw new ChromeFault("stale")
         if (input.action.elementID !== undefined && !lease.refs.has(input.action.elementID)) throw new ChromeFault("stale")
         if (!uuid.test(input.callID ?? "") || lease.calls.has(input.callID) || lease.calls.size >= maxCalls) throw new ChromeFault("stale")
-        if (input.action.destructive || input.consent !== undefined) {
+        if (input.permission !== undefined && (input.permission !== "session" || input.consent !== undefined)) throw new ChromeFault("consent")
+        const permitted = input.permission === "session"
+        if (!permitted && (input.action.destructive || input.consent !== undefined)) {
           const request = input.consent && requireRequest(input.consent)
           if (!request || request.purpose !== "confirm" || request.lease !== lease || request.revision !== input.revision ||
             chromeAction(request.action) !== action || !request.approval ||
@@ -426,7 +423,7 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
         lease.calls.add(input.callID)
         let dispatched = false
         try {
-          const approved = input.consent ? { ...input.action, destructive: true } : input.action
+          const approved = input.consent || permitted ? { ...input.action, destructive: true } : input.action
           const result = await platform.perform(lease.target, approved, fence, () => {
             dispatched = true
             if (input.action.type === "navigate") lease.awaitingObservation = true
@@ -452,12 +449,12 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
     run: async (input) => {
       const current = requireLease(input)
       if (current.paused) return { outcome: "paused", reason: current.paused }
+      if (current.control === "show_me") return { outcome: "refused", reason: "policy" }
       return withLease(input, async (lease, fence) => {
         const script = scriptRun(input)
         if (!script) throw new ChromeFault("invalid")
         if (lease.awaitingObservation) throw new ChromeFault("stale")
         if (!uuid.test(input.runID ?? "") || lease.calls.has(input.runID) || lease.calls.size >= maxCalls) throw new ChromeFault("stale")
-        if (lease.routine) return { outcome: "refused", reason: "policy" }
         lease.calls.add(input.runID)
         lease.refs.clear()
         lease.awaitingObservation = true
@@ -480,6 +477,36 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
           lease.runs.delete(input.runID)
         }
       })
+    },
+
+    async present(input) {
+      if (!requireLease(input).control) throw new ChromeFault("unsupported")
+      const overlay = input.overlay
+      const clear = overlay?.kind === "clear"
+      if (!clear && !overlays.has(overlay?.kind)) throw new ChromeFault(["arrow", "freehand"].includes(overlay?.kind) ? "unsupported" : "invalid")
+      if (overlay.label !== undefined && (typeof overlay.label !== "string" || overlay.label.length > maxOverlayLabel || !label.test(overlay.label)))
+        throw new ChromeFault("invalid")
+      return withLease(input, async (lease, fence) => {
+        if (clear) {
+          await platform.present(lease.target, undefined, fence)
+          return { cleared: true }
+        }
+        if (lease.awaitingObservation || !lease.refs.has(overlay.elementID)) throw new ChromeFault("stale")
+        await platform.present(lease.target, { kind: overlay.kind, elementID: overlay.elementID, label: overlay.label ?? "" }, fence)
+        return { shown: true }
+      })
+    },
+
+    fence(input) {
+      const lease = requireLease(input)
+      if (!Number.isSafeInteger(input.intent) || input.intent < 1) throw new ChromeFault("invalid")
+      if (input.intent <= lease.intent) return
+      lease.intent = input.intent
+      for (const request of requests.values()) if (request.lease === lease) clearPending(request)
+    },
+
+    block(input) {
+      return close(requireLease(input), "stopped")
     },
 
     cancelRun(input) {
@@ -537,15 +564,11 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
       return close(requireLease(input), "stopped")
     },
 
-    activated(tabId) {
+    activated(tabId, windowId) {
       for (const lease of leases.values()) {
-        if (lease.target.tabId === tabId && !lease.paused && lease.runs.size) pause(lease, "user_takeover")
-      }
-    },
-    moved(tabId) {
-      if (routine?.tab?.id === tabId) routine.tab = undefined
-      for (const request of requests.values()) {
-        if (request.included?.id === tabId && !request.consumed) clearPending(request)
+        if (lease.paused) continue
+        if (lease.control ? lease.target.windowId === windowId && lease.target.tabId !== tabId : lease.target.tabId === tabId && lease.runs.size)
+          pause(lease, "user_takeover")
       }
     },
     invalidate,

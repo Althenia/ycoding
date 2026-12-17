@@ -84,6 +84,7 @@ The `session_control` permission uses `get`, `todos`, `rename`, `pin` or `unpin`
 The connector and local `ycoding_app` catalog describe category changes separately from `defer` and `execution`. Local mutations require `requestID` and changes require user authorization.[^config-doc]
 Permissions Auto settles every `ask` request once, including explicit-decision requests and prior rejections, while a Project coordinator deny, an explicit deny in configured permission rules, a Session ceiling deny and native spending still apply.[^config-doc]
 Decision judgments use the `decision` tool with `provider: "agent"` and the hidden decision agent, whose model comes from `agents.decision.model`, then `efficiency.helper_models.decision`, then the owner Session or default model, and the top-level `decisions` key is rejected.[^config-doc]
+Live control preferences live in the top-level `live_control` key, read only from the global `ycoding.json` and `ycoding.jsonc`; `planner` inherits the Session model by default, `local_only` refuses a non-loopback planner instead of switching models, `visual` defaults to `off`, and the planner channel (tool call, typed JSON proposal or guidance only) follows the model's verified capabilities, never its name.[^config-doc]
 
 A missing recommendation does not force Manual handling. Answers Auto can assess an eligible question on the selected route. An unsupported route leaves it unanswered without a transport switch.[^config-doc]
 

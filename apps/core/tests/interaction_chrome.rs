@@ -93,7 +93,7 @@ async fn enrolled_extension_is_confined_to_the_consented_lease_and_pauses_on_foc
     let candidate = next(&receive, "pending").await["input"].clone();
     let inventory = next(&receive, "request").await;
     assert_eq!(inventory["op"], "inventory");
-    assert_eq!(candidate["routineAllowed"], Value::Null);
+    assert_eq!(candidate["routineAllowed"], true);
     let target = "10000000-0000-4000-8000-000000000001";
     let lease = "10000000-0000-4000-8000-000000000002";
     let approved = json!({"type":"approved","proof":{"candidateID":candidate["candidateID"],"sessionID":"ses_chrome","targetID":target,"authorization":"native-fixture-proof"}}).to_string();

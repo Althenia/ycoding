@@ -337,6 +337,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/launchers"
           install -m 755 "$release/ycoding-tui" "$RUNNER_TEMP/launchers/ycoding-tui"
           install -m 755 "$release/ycoding-desktop" "$RUNNER_TEMP/launchers/ycoding-desktop"
+          speech=$(ls -t "$release"/build/ycoding-client/*/out/libycoding_speech.dylib | head -n 1)
+          install -m 644 "$speech" "$RUNNER_TEMP/launchers/libycoding_speech.dylib"
 
       - name: Verify unsigned Apple Silicon executables
         id: launchers
@@ -347,6 +349,9 @@ jobs:
           test "$(unset YCODING_VERSION; "$runtime" --version)" = "ycoding-runtime $RELEASE_VERSION"
           desktop="$RUNNER_TEMP/launchers/ycoding-desktop"
           test "$(lipo -archs "$desktop")" = arm64
+          speech="$RUNNER_TEMP/launchers/libycoding_speech.dylib"
+          test "$(lipo -archs "$speech")" = arm64
+          test "$(otool -D "$speech" | tail -n 1)" = @rpath/libycoding_speech.dylib
           digest=$(shasum -a 256 < "$desktop" | cut -d' ' -f1)
           printf 'desktop-sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
           tui="$RUNNER_TEMP/launchers/ycoding-tui"
@@ -473,6 +478,7 @@ jobs:
         run: |
           /bin/sh script/build-desktop-release.sh --outdir="$RUNNER_TEMP/desktop" \
             --executable="$RUNNER_TEMP/launchers/ycoding-desktop" --executable-sha256="$DESKTOP_LAUNCHER_SHA256" \
+            --speech-library="$RUNNER_TEMP/launchers/libycoding_speech.dylib" \
             --sign-identity=f1e7c84dcbf980e9bfd3aa046f56111796a7d363
 
       - name: Verify desktop backend version
@@ -514,7 +520,8 @@ jobs:
           codesign --verify --strict -R '=identifier "app.ycoding.runtime" and certificate leaf = H"f1e7c84dcbf980e9bfd3aa046f56111796a7d363"' "$runtime"
           cmp "$runtime" "$RUNNER_TEMP/release-runtime/ycoding-runtime"
           receipt="$RUNNER_TEMP/desktop/build-receipt.json"
-          for entry in executable:Contents/MacOS/ycoding-desktop manifest:Contents/Resources/backend-manifest.json; do
+          codesign --verify --strict -R '=identifier "app.ycoding.speech" and certificate leaf = H"f1e7c84dcbf980e9bfd3aa046f56111796a7d363"' "$app/Contents/Frameworks/libycoding_speech.dylib"
+          for entry in executable:Contents/MacOS/ycoding-desktop manifest:Contents/Resources/backend-manifest.json speech:Contents/Frameworks/libycoding_speech.dylib; do
             actual=$(shasum -a 256 < "$app/${entry#*:}" | cut -d' ' -f1)
             test "$actual" = "$(jq -er --arg field "${entry%%:*}" '.[$field].sha256' "$receipt")"
           done

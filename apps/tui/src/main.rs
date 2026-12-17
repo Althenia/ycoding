@@ -41,6 +41,7 @@ mod home;
 mod image_view;
 mod ink;
 mod inspector;
+mod interaction;
 mod intro;
 mod keymap;
 mod launch;

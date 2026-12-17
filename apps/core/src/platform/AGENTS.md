@@ -20,7 +20,7 @@ It does not own tool definitions or permission checks (`../tools`), guardrail cl
 | `shell/`, `process/`, `pty/` | Shell ledger and paging; spawn, descendant ownership and cleanup (`process/macos.rs` reads native identities and group RSS on macOS); PTY transport and control fencing (Unix and Windows). |
 | `git/`, `worktree/`, `project_copy/` | VCS access, managed worktrees, copy strategy and collision handling. |
 | `sandbox/` | OS confinement (macOS Seatbelt, Linux bubblewrap) selected by `ExecutionMode`. Full Access uses no YCoding sandbox. A one-command escalation in a Sandboxed Session retains the macOS agent automation restrictions. |
-| `browser/`, `computer/`, `interaction/`, `keep_awake/` | Selected-tab browser, native computer, Session Interaction, keep-awake. |
+| `browser/`, `computer/`, `interaction/`, `keep_awake/` | Selected-tab browser, native computer, Session Interaction (with the capability-routed live-control planner in `interaction/planner/`), keep-awake. |
 | `patch.rs`, `diff.rs`, `repository_cache.rs`, `ripgrep_binary.rs`, `project_identity.rs` | Engines and shared data. |
 
 ## Rules
@@ -45,7 +45,7 @@ cargo test --locked -p ycoding-core --test 'filesystem_*' --test 'git_*' --test 
 cargo test --locked -p ycoding-core --lib platform::filesystem::watcher:: -- --test-threads=1
 cargo test --locked --release -p ycoding-core --lib platform::filesystem::watcher::lifecycle::large_tree_fallback_profile -- --exact --ignored --nocapture
 cargo test --locked -p ycoding-core --test pty_platform --test pty_transport --test process_group --test process_spawner
-cargo test --locked -p ycoding-core --test browser_lifecycle --test computer_service --test interaction   # browser, computer, interaction
+cargo test --locked -p ycoding-core --test browser_lifecycle --test computer_service --test interaction --test interaction_live --test live_control_planner   # browser, computer, interaction
 cargo fmt --all -- --check
 cargo clippy --locked -p ycoding-core --all-targets -- -D warnings
 ```

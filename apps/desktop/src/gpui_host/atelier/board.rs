@@ -482,6 +482,7 @@ mod tests {
             origins: None,
             older_history: false,
             picked: None,
+            live: None,
         })
     }
 

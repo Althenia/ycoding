@@ -453,6 +453,14 @@ impl TrackPublisher {
     }
 
     pub fn open_subgroup(&self, priority: u8) -> Result<SubgroupPublisher, Error> {
+        self.open_subgroup_bounded(priority, SUBGROUP_QUEUE_CAP)
+    }
+
+    pub fn open_subgroup_bounded(
+        &self,
+        priority: u8,
+        capacity: usize,
+    ) -> Result<SubgroupPublisher, Error> {
         if self.is_closed() {
             return Err(Error::Closed(None));
         }
@@ -460,7 +468,7 @@ impl TrackPublisher {
             return Err(Error::Closed(None));
         };
         let id = self.next_subgroup.fetch_add(1, Ordering::Relaxed);
-        let (sub_tx, sub_rx) = async_channel::bounded(SUBGROUP_QUEUE_CAP);
+        let (sub_tx, sub_rx) = async_channel::bounded(capacity.clamp(1, SUBGROUP_QUEUE_CAP));
         let (reset_tx, reset_rx) = oneshot::channel();
         cmds.try_send(session::PublishCmd::OpenSubgroup {
             id,

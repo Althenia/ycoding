@@ -530,6 +530,7 @@ fn panel(
     Some(
         div()
             .id("interaction-control")
+            .scene_probe("interaction-control")
             .role(Role::Group)
             .aria_label("Interaction control")
             .flex()
@@ -561,6 +562,9 @@ fn status_label(view: &View) -> String {
             Mutation::Request => "Requesting platform approval…",
             Mutation::Stop => "Stopping interaction…",
             Mutation::Resume => "Resuming interaction…",
+            Mutation::Steer => "Sending your instruction…",
+            Mutation::Pause => "Pausing control…",
+            Mutation::StopAction => "Stopping the current action…",
         }
         .into();
     }
@@ -600,12 +604,14 @@ fn status_label(view: &View) -> String {
             "{} · {}",
             control(*platform, "paused", label),
             match reason {
-                PauseReason::ForegroundRequired => "Needs window focus",
-                PauseReason::FileChooser => "File chooser open",
-                PauseReason::Dialog => "Dialog open",
-                PauseReason::Captcha => "CAPTCHA check",
-                PauseReason::Sensitive => "Sensitive field",
-                PauseReason::UserTakeover => "Paused by you",
+                PauseReason::ForegroundRequired => "Waiting for window focus",
+                PauseReason::FileChooser => "File picker needs you",
+                PauseReason::Dialog => "Dialog needs you",
+                PauseReason::Captcha => "CAPTCHA needs you",
+                PauseReason::Sensitive => "Private field needs you",
+                PauseReason::UserTakeover => "Stepped back",
+                PauseReason::Protected => "Protected app needs you",
+                PauseReason::PlannerOffline => "Planner offline",
             }
         ),
         Read::Ready(Status::Stopped {
@@ -693,6 +699,8 @@ mod tests {
             preview: Read::Unavailable,
             busy: None,
             notice: None,
+            live: None,
+            report: None,
         };
         let (control, cx) = cx.add_window_view(move |window, cx| {
             let focus = cx.focus_handle();

@@ -21,6 +21,9 @@ const bare = Bun.serve({
     if (path === "/own.svg") return new Response(ownIcon, svg)
     if (path === "/icon") return html("Icon", '<link rel="icon" href="/own.svg">')
     if (path.startsWith("/plain")) return html("Plain")
+    if (path === "/settings") return new Response(`<!doctype html><html><head><title>Build settings</title></head><body>
+      <h1>Build settings</h1><button id="jobs" aria-label="Parallel jobs" style="margin:120px 0 0 80px;width:160px;height:40px"
+      onclick="window.clicks=(window.clicks||0)+1">Parallel jobs</button></body></html>`, { headers: { "content-type": "text/html" } })
     return new Response("missing", { status: 404 })
   },
 })
@@ -91,6 +94,53 @@ test("an expired control mark on a page with no icon leaves Chrome's default fav
   await state.cdp.send("Target.closeTarget", { targetId: opened.targetId })
 }, 30_000)
 
+test("an attended tab draws a read-only overlay, applies one approved click, and reports physical input as takeover", async () => {
+  const opened = await open(`http://127.0.0.1:${bare.port}/settings`, undefined)
+  await state.cdp.send("Target.activateTarget", { targetId: opened.targetId })
+  const binding = "ycodingInputFixture"
+  const calls = []
+  state.cdp.listen((message) => {
+    if (message.method === "Runtime.bindingCalled" && message.sessionId === opened.session && message.params.name === binding) calls.push(message.params.payload)
+  })
+  await state.cdp.send("Runtime.enable", {}, opened.session)
+  await state.cdp.send("Runtime.addBinding", { name: binding, executionContextName: "ycoding-interaction" }, opened.session)
+  expect(await operate(opened, "mark")).toEqual({ marked: true })
+  expect(await operate(opened, "watch", { binding })).toEqual({ watching: true })
+  const { elements } = await operate(opened, "observe")
+  const jobs = elements.find((element) => element.label === "Parallel jobs")
+  expect(jobs).toMatchObject({ role: "button" })
+  const page = () => evaluate(opened.session, `(() => {
+    const button = document.querySelector("#jobs").getBoundingClientRect()
+    const overlay = document.querySelector("ycoding-overlay")
+    const hit = document.elementFromPoint(button.left + button.width / 2, button.top + button.height / 2)
+    return { clicks: window.clicks ?? 0, focused: document.activeElement?.tagName, overlay: !!overlay, pointerEvents: overlay && getComputedStyle(overlay).pointerEvents,
+      hit: hit?.id, button: [button.left, button.top, button.width, button.height] }
+  })()`)
+  expect(await operate(opened, "present", { kind: "spotlight", elementID: jobs.id, label: "Parallel jobs" })).toEqual({ shown: true })
+  expect(await page()).toMatchObject({ clicks: 0, focused: "BODY", overlay: true, pointerEvents: "none", hit: "jobs" })
+  expect(await operate(opened, "present")).toEqual({ cleared: true })
+  expect(await page()).toMatchObject({ overlay: false })
+  expect(await operate(opened, "present", { kind: "rectangle", elementID: jobs.id })).toEqual({ shown: true })
+  expect(await operate(opened, "click", { elementID: jobs.id })).toEqual({ applied: true })
+  expect(await page()).toMatchObject({ clicks: 1, overlay: false })
+  await Bun.sleep(300)
+  expect(calls).toEqual([])
+  const [x, y] = (await page()).button
+  await state.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: x + 5, y: y + 5 }, opened.session)
+  await state.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: x + 40, y: y + 20 }, opened.session)
+  await waitFor(async () => calls.length, (count) => count > 0, "a takeover report from physical input")
+  expect(calls).toEqual(["input"])
+  for (const type of ["rawKeyDown", "keyUp"]) await state.cdp.send("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }, opened.session)
+  await waitFor(async () => calls.length, (count) => count > 1, "an Escape report")
+  expect(calls).toEqual(["input", "escape"])
+  expect(await operate(opened, "clear")).toEqual({ cleared: true })
+  await state.cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: x + 10, y: y + 10, button: "left", clickCount: 1 }, opened.session)
+  await Bun.sleep(300)
+  expect(calls).toEqual(["input", "escape"])
+  expect((await page()).clicks).toBe(1)
+  await state.cdp.send("Target.closeTarget", { targetId: opened.targetId })
+}, 30_000)
+
 async function open(url, before) {
   const { targetId } = await state.cdp.send("Target.createTarget", { url, background: true })
   const session = (await state.cdp.send("Target.attachToTarget", { targetId, flatten: true })).sessionId
@@ -103,10 +153,10 @@ async function open(url, before) {
   return { targetId, session, url, context: world.executionContextId, location: new URL(url) }
 }
 
-async function operate(opened, operation) {
+async function operate(opened, operation, extra = {}) {
   const result = await state.cdp.send("Runtime.callFunctionOn", { executionContextId: opened.context, functionDeclaration: pageOperation.toString(),
     returnByValue: true, awaitPromise: true,
-    arguments: [{ value: { operation, origin: opened.location.origin, pathname: opened.location.pathname, icon } }] }, opened.session)
+    arguments: [{ value: { ...extra, operation, origin: opened.location.origin, pathname: opened.location.pathname, icon } }] }, opened.session)
   return result.result.value
 }
 
@@ -147,9 +197,11 @@ async function connect(address) {
     socket.addEventListener("error", reject, { once: true })
   })
   const pending = new Map()
+  const listeners = new Set()
   let next = 0
   socket.addEventListener("message", (event) => {
     const message = JSON.parse(String(event.data))
+    for (const listener of listeners) listener(message)
     const settle = pending.get(message.id)
     if (!settle) return
     pending.delete(message.id)
@@ -169,6 +221,7 @@ async function connect(address) {
       })
       socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }))
     }),
+    listen: (listener) => listeners.add(listener),
     close: () => socket.close(),
   }
 }

@@ -219,3 +219,193 @@ async fn tool_rejects_unknown_operations_and_never_exposes_preview_pixels() {
     authority.shutdown().await.unwrap();
     fixture.cleanup();
 }
+
+#[test]
+fn live_control_inputs_are_typed_and_the_agent_cannot_choose_a_control_mode() {
+    use ycoding_core::platform::interaction::boundary::decode_input;
+    let generation = "10000000-0000-4000-8000-000000000009";
+    let action = json!({"platform":"macos","type":"press","elementID":TARGET});
+    assert!(decode_input(&json!({"operation":"perform","generation":generation,"revision":1,"intent":2,"expect":{"elementID":TARGET,"value":"8"},"action":action})).is_ok());
+    assert!(decode_input(&json!({"operation":"perform","generation":generation,"revision":1,"expect":{},"action":action})).is_err());
+    assert!(decode_input(&json!({"operation":"perform","generation":generation,"revision":1,"expect":{"text":"x"},"action":action})).is_err());
+    assert!(decode_input(&json!({"operation":"highlight","generation":generation,"revision":1,"overlay":{"kind":"spotlight","elementID":TARGET,"label":"Parallel jobs"}})).is_ok());
+    assert!(decode_input(&json!({"operation":"highlight","generation":generation,"revision":1,"overlay":{"kind":"click","elementID":TARGET}})).is_err());
+    for control in ["attended", "show_me", "background"] {
+        assert!(
+            decode_input(
+                &json!({"operation":"request","selection":{"platform":"macos","control":control}})
+            )
+            .is_err()
+        );
+    }
+}
+
+#[compio::test]
+async fn a_tool_proposal_with_an_obsolete_intent_is_refused_before_dispatch() {
+    let fixture = ToolFixture::new();
+    let authority = Authority::new(Options::default());
+    let native = authority
+        .register("chrome", Arc::new(Chrome(AtomicU64::new(0))))
+        .unwrap();
+    let registry = fixture.registry();
+    let _registration = registry
+        .register(
+            vec![(
+                "interaction".into(),
+                Arc::new(Interaction {
+                    authority: authority.clone(),
+                    paths: fixture.paths(),
+                    policy: fixture.policy.clone(),
+                }) as Arc<dyn Tool>,
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let tools = registry.materialize(&[]);
+    let invoke = |input: Value| {
+        let tools = &tools;
+        let context = fixture.context();
+        async move {
+            let result = tools
+                .invoke(
+                    "interaction",
+                    parse_json(&input.to_string()).unwrap(),
+                    context,
+                )
+                .await
+                .unwrap();
+            stringify_json(&result.output.unwrap().structured)
+        }
+    };
+    invoke(json!({"operation":"request","selection":{"platform":"chrome"}})).await;
+    let generation = authority.status("ses_tool")["generation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let candidate = native.pending()[0].clone();
+    native
+        .inventory(candidate["candidateID"].as_str().unwrap())
+        .await;
+    assert!(native.approve(json!({"candidateID":candidate["candidateID"],"sessionID":"ses_tool","targetID":TARGET,"authorization":"fixture-native-consent"})).await);
+    let observed = invoke(json!({"operation":"observe","generation":generation})).await;
+    assert!(observed.contains("\"intent\":1"), "{observed}");
+    let action = json!({"platform":"chrome","type":"scroll","deltaY":100});
+    let stale = invoke(json!({"operation":"perform","generation":generation,"revision":1,"intent":2,"action":action})).await;
+    assert!(stale.contains("\"reason\":\"stale\""), "{stale}");
+    let applied = invoke(json!({"operation":"perform","generation":generation,"revision":1,"intent":1,"action":action})).await;
+    assert!(applied.contains("\"outcome\":\"applied\""), "{applied}");
+    authority.shutdown().await.unwrap();
+    fixture.cleanup();
+}
+
+const BUTTON: &str = "10000000-0000-4000-8000-000000000007";
+struct Recorder(AtomicU64, std::sync::Mutex<Vec<Value>>);
+impl Driver for Recorder {
+    fn platform(&self) -> &'static str {
+        "chrome"
+    }
+    fn call(
+        &self,
+        op: Operation,
+        input: Value,
+        _: watch::Receiver<bool>,
+    ) -> Future<'_, Result<Value, Error>> {
+        if op == Operation::Perform {
+            self.1.lock().unwrap().push(input);
+        }
+        Box::pin(async move {
+            Ok(match op {
+                Operation::Inventory => {
+                    json!([{"kind":"chrome-tab","id":TARGET,"label":"Fixture","origin":"https://example.test","pathname":"/"}])
+                }
+                Operation::Attach => json!({"id":LEASE}),
+                Operation::Observe => {
+                    json!({"revision":self.0.fetch_add(1,Ordering::SeqCst)+1,"pathname":"/","elements":[{"id":BUTTON,"role":"button","label":"Delete","editable":false}]})
+                }
+                Operation::Perform => json!({"outcome":"applied"}),
+                _ => Value::Null,
+            })
+        })
+    }
+}
+
+#[compio::test]
+async fn chrome_irreversible_actions_follow_the_session_permission_and_denies_win() {
+    for denied in [false, true] {
+        let fixture = ToolFixture::new();
+        if denied {
+            fixture.deny("browser_irreversible", "*");
+        }
+        let authority = Authority::new(Options::default());
+        let driver = Arc::new(Recorder(AtomicU64::new(0), std::sync::Mutex::new(vec![])));
+        let native = authority.register("chrome", driver.clone()).unwrap();
+        let registry = fixture.registry();
+        let _registration = registry
+            .register(
+                vec![(
+                    "interaction".into(),
+                    Arc::new(Interaction {
+                        authority: authority.clone(),
+                        paths: fixture.paths(),
+                        policy: fixture.policy.clone(),
+                    }) as Arc<dyn Tool>,
+                )],
+                ycoding_core::tools::registry::Options::direct(),
+            )
+            .unwrap();
+        let tools = registry.materialize(&[]);
+        let invoke = |input: Value| {
+            let tools = &tools;
+            let context = fixture.context();
+            async move {
+                tools
+                    .invoke(
+                        "interaction",
+                        parse_json(&input.to_string()).unwrap(),
+                        context,
+                    )
+                    .await
+                    .unwrap()
+                    .output
+                    .map(|output| stringify_json(&output.structured))
+            }
+        };
+        invoke(json!({"operation":"request","selection":{"platform":"chrome"}})).await;
+        let generation = authority.status("ses_tool")["generation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let candidate = native.pending()[0].clone();
+        native
+            .inventory(candidate["candidateID"].as_str().unwrap())
+            .await;
+        assert!(native.approve(json!({"candidateID":candidate["candidateID"],"sessionID":"ses_tool","targetID":TARGET,"authorization":"fixture-native-consent"})).await);
+        invoke(json!({"operation":"observe","generation":generation})).await;
+        let action =
+            json!({"platform":"chrome","type":"click","elementID":BUTTON,"destructive":true});
+        let perform =
+            json!({"operation":"perform","generation":generation,"revision":1,"action":action});
+        let first = invoke(perform.clone()).await.unwrap();
+        assert!(first.contains("confirmation_required"), "{first}");
+        let confirmed = invoke(
+            json!({"operation":"confirm","generation":generation,"revision":1,"action":action}),
+        )
+        .await;
+        assert!(native.pending().is_empty());
+        let second = invoke(perform).await.unwrap();
+        let performed = driver.1.lock().unwrap().clone();
+        if denied {
+            assert!(confirmed.is_none());
+            assert!(second.contains("confirmation_required"), "{second}");
+            assert!(performed.is_empty());
+        } else {
+            assert!(confirmed.unwrap().contains("\"type\":\"confirmed\""));
+            assert!(second.contains("\"outcome\":\"applied\""), "{second}");
+            assert_eq!(performed.len(), 1);
+            assert_eq!(performed[0]["permission"], "session");
+            assert!(performed[0].get("consent").is_none());
+        }
+        authority.shutdown().await.unwrap();
+        fixture.cleanup();
+    }
+}

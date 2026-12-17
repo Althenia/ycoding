@@ -25,6 +25,12 @@ pub trait Application {
     ) -> Result<Box<dyn crate::voice::Conversation>, String> {
         Err("Voice is unavailable for this connection.".into())
     }
+    fn start_live_voice(
+        &self,
+        _scope: &crate::voice::Scope,
+    ) -> Result<Box<dyn crate::live_control::Listening>, String> {
+        Err("Live control voice needs the main Desktop window.".into())
+    }
     #[cfg(target_os = "macos")]
     fn media_range(
         &self,

@@ -6,7 +6,7 @@ Use the signed macOS package with Chrome and the YCoding service on the same Mac
 
 1. In `chrome://extensions`, turn on **Developer mode**, choose **Load unpacked**, and select `ycoding-chrome-extension` beside the `ycoding` executable. After updating YCoding, select **Reload** for the unpacked extension. Background control requires YCoding Interaction 1.2.0 and its matching runtime. Reloading preserves the paired profile but not active grants.
 2. Open **YCoding Interaction** and read the access scope. **Connect** pairs this profile and allows eligible Sessions to open, group and control new background tabs without another tab approval. There is no address to enter. To also include only the tab you are on, choose **Connect and include this tab** instead.
-3. Chrome reconnects on its own. A previously paired profile stays on **Ask each time** until you select **Allow background tabs** or **Allow background tabs and this tab**. **Revoke routine access** stops routine control and returns to per-tab approval without forgetting the profile, even when the service is offline.
+3. Chrome reconnects on its own, and a paired profile always allows background-tab access. There is no ask-each-time mode and no separate approval for a Script or Code tab. Irreversible actions follow the Session's permission mode through the `browser_irreversible` permission: Auto approves them, Manual asks in your YCoding client, and a configured deny refuses them ([Session Interaction](../specs/interaction.md)).
 
 ### Service address discovery
 
@@ -33,7 +33,7 @@ Use the signed macOS package with Chrome and the YCoding service on the same Mac
 
 ### Control in Chrome
 
-Choose **Owned tab** for a new background tab with an approved starting URL. For **Existing tab**, approve the selected tab in the extension, or explicitly include that exact tab up front for the next eligible request before disconnect. Reloading, moving, grouping or closing that tab invalidates its inclusion. No other existing tab is included. Local client requests still need per-tab approval, and routine access does not replace Session permission, site policy, or exact irreversible-action confirmation. Script and Code require a separately approved tab. Switch to another tab in the same window before acting. Approval and observation can happen while the target is selected, but clicks, fills, scrolling, navigation and Script or Code runs require an inactive tab.
+Choose **Owned tab** for a new background tab with an approved starting URL. For **Existing tab**, approve the selected tab in the extension, or explicitly include that exact tab up front for the next eligible request before disconnect. Reloading, moving, grouping or closing that tab invalidates its inclusion. No other existing tab is included. Routine access does not replace Session permissions, site policy or the exact `browser_irreversible` confirmation of an irreversible action. Switch to another tab in the same window before acting. Approval and observation can happen while the target is selected, but clicks, fills, scrolling, navigation and Script or Code runs require an inactive tab.
 
 If the page requires confirmation, for example for a submit button, approve the exact action from the extension on that tab and switch away again. Approval is good for one matching action on the same observation. A successful click, fill or scroll keeps the grant active; the next action needs a new observation.
 

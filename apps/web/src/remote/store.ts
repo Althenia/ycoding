@@ -349,6 +349,9 @@ export type RemoteStore = {
   readonly refreshInteraction: () => void
   readonly stopInteraction: (generation: string) => void
   readonly resumeInteraction: (generation: string) => void
+  readonly steerInteraction: (generation: string, text: string) => Promise<boolean>
+  readonly pauseInteraction: (generation: string) => void
+  readonly stopInteractionAction: (generation: string) => void
   readonly watchTeam: (enabled: boolean) => void
   readonly watchFamilyActivity: (enabled: boolean) => void
   readonly loadMoreTeam: () => Promise<void>
@@ -910,6 +913,11 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       resume: async (generation) => {
         const result = await owner.request("session.interaction.resume", { sessionID, input: { generation } })
         if (result.status !== "ok") throw new Error("Interaction Resume was not confirmed")
+      },
+      control: async (generation, action, text) => {
+        const input = text === undefined ? { generation, action } : { generation, action, text, source: "typed" }
+        const result = await owner.request("session.interaction.control", { sessionID, input })
+        if (result.status !== "ok") throw new Error("Interaction control was not confirmed")
       },
     }, { preserve: sameTarget })
   }
@@ -4993,6 +5001,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     refreshInteraction: interaction.refresh,
     stopInteraction: interaction.stop,
     resumeInteraction: interaction.resume,
+    steerInteraction: interaction.steer,
+    pauseInteraction: interaction.pause,
+    stopInteractionAction: interaction.stopAction,
     watchTeam: (enabled) => {
       if (teamWatching === enabled) return
       teamWatching = enabled

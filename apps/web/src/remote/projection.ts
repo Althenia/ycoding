@@ -12,6 +12,7 @@ import { browserScriptPermission, escapeDisplayText, toolDisplayName } from "./p
 import { emptyRecall, foldRecallEvent, recallVisible, type RecallEntry, type RecallState } from "./presentation/cue-recall"
 import { emptyLifecycle, foldLifecycleEvent, lifecycleVisible, type LifecycleEntry, type LifecycleState } from "../../../shared/src/client/lifecycle"
 import { isInternalTranscriptEnvelope } from "./presentation/transcript-visibility"
+import { liveControlNotice, type LiveControlNotice } from "./live-control"
 import { RemoteLimits, isSessionID, isWellFormedBase64, type RemoteCapturedChangesPage, type RemoteCompactionHistory } from "@ycoding-ai/remote"
 import { autonomyCategories, autonomyLabels, readAutonomyMode, readExecutionMode, type AutonomyCategory, type AutonomyModes, type EffectiveAutonomyView, type ExecutionMode } from "./autonomy"
 import { parseUnifiedPatch } from "./file-change-diff"
@@ -703,6 +704,7 @@ export function transcriptMessageVisible(message: RemoteMessageView): boolean {
   if (isCheckpointSummary(message)) return false
   if (isDotSteerSynthetic(message)) return dotSteerDisplay(message) !== undefined
   if ((message.kind === "system" || message.kind === "synthetic") && isInternalTranscriptEnvelope({ type: message.kind, text: message.text, metadata: { ...message.metadata, ...(message.source ? { contextSource: message.source } : {}) } })) return false
+  if (message.kind === "synthetic" && message.metadata?.liveControl !== undefined) return liveControlNotice(message.metadata) !== undefined
   if (message.kind === "synthetic") return Boolean(message.description?.trim()) || classifySyntheticNotice(message) !== undefined
   if (message.kind === "compaction") return message.status === "running" || message.status === "completed" || message.status === "failed" && (message.failureCode === "cancelled" || message.failureCode === "superseded" || message.jobID === undefined && message.failureCode === "aborted")
   if (message.kind === "recall") return recallVisible(message.entry)
@@ -746,7 +748,8 @@ export function isDotSteerSynthetic(message: RemoteMessageView): boolean {
     metadata.review !== undefined ||
     metadata.instruction !== undefined ||
     metadata.compactionCheckpoint !== undefined ||
-    metadata.decisionInputID !== undefined
+    metadata.decisionInputID !== undefined ||
+    metadata.liveControl !== undefined
   )) return false
   if (classifySyntheticNotice(message) !== undefined) return false
   const stripped = stripSteerTransportMarkup(message.text)
@@ -828,9 +831,12 @@ export function classifySyntheticNotice(message: RemoteMessageView):
   | { readonly kind: "completion"; readonly label: string; readonly status: string; readonly description: string }
   | { readonly kind: "goal"; readonly label: string; readonly text: string }
   | { readonly kind: "member"; readonly label: string; readonly event: MemberEventKind; readonly memberSessionID: string; readonly requestID?: string; readonly excerpt?: string; readonly escalatedBy?: string }
+  | LiveControlNotice
   | undefined {
   if (message.kind !== "synthetic") return undefined
   const metadata = message.metadata
+  const live = liveControlNotice(metadata)
+  if (live) return live
   if (metadata?.source === "project_notification") {
     const event = memberEventKinds.find((kind) => kind === metadata.event)
     if (event === undefined || typeof metadata.memberSessionID !== "string" || metadata.memberSessionID.length === 0) return undefined

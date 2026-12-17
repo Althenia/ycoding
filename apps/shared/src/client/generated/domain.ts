@@ -692,6 +692,50 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "4": "captcha",
     "5": "sensitive",
     "6": "user_takeover",
+    "7": "protected",
+    "8": "planner_offline",
+  },
+  "ycoding.v5.Interaction_Control": {
+    "1": "background",
+    "2": "attended",
+    "3": "show_me",
+  },
+  "ycoding.v5.Interaction_StatusValue1_reason": {
+    "1": "unsupported",
+  },
+  "ycoding.v5.Interaction_Task_outcome": {
+    "1": "offered",
+    "2": "dispatched",
+    "3": "verified",
+    "4": "unverified",
+    "5": "uncertain",
+    "6": "failed",
+  },
+  "ycoding.v5.Interaction_Task_voice": {
+    "1": "requested",
+    "2": "off",
+  },
+  "ycoding.v5.Interaction_ControlRequest_action": {
+    "1": "steer",
+    "2": "pause",
+    "3": "stop_action",
+    "4": "inhibit",
+  },
+  "ycoding.v5.Interaction_ControlRequest_source": {
+    "1": "typed",
+    "2": "spoken",
+  },
+  "ycoding.v5.Interaction_CapabilityState": {
+    "1": "granted",
+    "2": "missing",
+    "3": "unsupported",
+    "4": "unknown",
+  },
+  "ycoding.v5.Interaction_Destination_kind": {
+    "1": "local",
+    "2": "remote",
+    "3": "off",
+    "4": "unknown",
   },
   "ycoding.v5.Interaction_StatusValue5_state": {
     "1": "stopped",
@@ -2613,6 +2657,8 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "126": "machine.autonomyDefaults.get",
     "127": "machine.autonomyDefaults.set",
     "129": "coordination.memberExecution",
+    "130": "session.interaction.control",
+    "131": "session.interaction.capabilities",
   },
   "ycoding.v5.Telemetry_RequestSample_outcome": {
     "1": "ok",

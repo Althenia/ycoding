@@ -87,6 +87,7 @@ fn the_catalog_lists_the_sixty_four_reference_commands_in_order() {
             "previous-child",
             "sidebar",
             "companion",
+            "live-control",
             "move",
             "undo",
             "redo",

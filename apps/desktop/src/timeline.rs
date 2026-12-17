@@ -620,6 +620,7 @@ mod tests {
             gates,
             older_history: false,
             picked,
+            live: None,
         });
         (timeline(&canvas), units)
     }
@@ -664,6 +665,7 @@ mod tests {
                 gates: vec![],
                 older_history: false,
                 picked: None,
+                live: None,
             });
             history(&board.groups)
         };
@@ -837,6 +839,7 @@ mod tests {
             gates: Vec::new(),
             older_history: false,
             picked: Some(0),
+            live: None,
         });
         let line = history(&board.groups);
         assert_eq!(

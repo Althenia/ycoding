@@ -16,14 +16,14 @@ fail() {
   exit 1
 }
 
-usage="usage: macos-signing.sh sign|verify cli|runtime|chrome-host|interaction|desktop <path>"
+usage="usage: macos-signing.sh sign|verify cli|runtime|chrome-host|speech|interaction|desktop <path>"
 [ "$#" -eq 3 ] || fail "$usage"
 case "$1" in sign | verify) ;; *) fail "$usage" ;; esac
 action=$1
 component=$2
 target=$3
 case "$component" in
-  cli | runtime | chrome-host) bundle=false options= flags='0x0(none)' ;;
+  cli | runtime | chrome-host | speech) bundle=false options= flags='0x0(none)' ;;
   interaction) bundle=true options=runtime flags='0x10000(runtime)' ;;
   desktop) bundle=true options= flags='0x0(none)' ;;
   *) fail "unknown component $component" ;;

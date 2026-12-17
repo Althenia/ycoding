@@ -144,6 +144,7 @@ impl Desktop {
                 .collect(),
             older_history: older.is_some(),
             picked: None,
+            live: self.live_sheet(),
         };
         let old_button = older.map(|history| {
             let enabled = state.connection.revision() == Some(history.revision)
@@ -1614,6 +1615,7 @@ fn sheet_label(placed: &Placed, unit: &atelier::Unit) -> String {
         Sheet::Diff { .. } => "Open captured changes".into(),
         Sheet::Shells { .. } => "Open all shell calls in Focus".into(),
         Sheet::Gate(gate) => format!("Review {}", view::safe_text(&gate.title)),
+        Sheet::Live(live) => format!("Open live control · {}", live.title),
     }
 }
 
@@ -1933,6 +1935,33 @@ fn sheet_body(
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.current_ink)),
             ),
+        Sheet::Live(live) => card
+            .child(status(
+                "LIVE CONTROL",
+                palette.current_ink,
+                palette.accent_graphic,
+            ))
+            .child(text(&live.title).text_color(rgb(palette.ink)))
+            .child(
+                shell::state_mark(
+                    live.state.clone(),
+                    palette.warning_ink,
+                    palette.warning_graphic,
+                )
+                .when(live.state == "Active", |mark| {
+                    mark.text_color(rgb(palette.success_ink))
+                }),
+            )
+            .when_some(live.step.as_deref(), |card, step| card.child(code(step)))
+            .when_some(live.outcome.as_deref(), |card, outcome| {
+                card.child(text(outcome))
+            })
+            .when(live.decisions > 0, |card| {
+                card.child(
+                    kicker("Decision waiting on this Mac", palette)
+                        .text_color(rgb(palette.warning_ink)),
+                )
+            }),
     }
 }
 
@@ -2699,6 +2728,7 @@ mod tests {
             gates: Vec::new(),
             older_history: false,
             picked: None,
+            live: None,
         };
         let board = atelier::board(&input);
         let links = &board.groups[0].links;

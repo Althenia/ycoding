@@ -637,6 +637,58 @@ enum Interaction_PauseReason {
   INTERACTION_PAUSEREASON_CAPTCHA = 4 [(ycoding.v5.domain_label) = "captcha"];
   INTERACTION_PAUSEREASON_SENSITIVE = 5 [(ycoding.v5.domain_label) = "sensitive"];
   INTERACTION_PAUSEREASON_USER_TAKEOVER = 6 [(ycoding.v5.domain_label) = "user_takeover"];
+  INTERACTION_PAUSEREASON_PROTECTED = 7 [(ycoding.v5.domain_label) = "protected"];
+  INTERACTION_PAUSEREASON_PLANNER_OFFLINE = 8 [(ycoding.v5.domain_label) = "planner_offline"];
+}
+
+enum Interaction_Control {
+  INTERACTION_CONTROL_BACKGROUND = 1 [(ycoding.v5.domain_label) = "background"];
+  INTERACTION_CONTROL_ATTENDED = 2 [(ycoding.v5.domain_label) = "attended"];
+  INTERACTION_CONTROL_SHOW_ME = 3 [(ycoding.v5.domain_label) = "show_me"];
+}
+
+enum Interaction_StatusValue1_reason {
+  INTERACTION_STATUSVALUE1_REASON_UNSUPPORTED = 1 [(ycoding.v5.domain_label) = "unsupported"];
+}
+
+enum Interaction_Task_outcome {
+  INTERACTION_TASK_OUTCOME_OFFERED = 1 [(ycoding.v5.domain_label) = "offered"];
+  INTERACTION_TASK_OUTCOME_DISPATCHED = 2 [(ycoding.v5.domain_label) = "dispatched"];
+  INTERACTION_TASK_OUTCOME_VERIFIED = 3 [(ycoding.v5.domain_label) = "verified"];
+  INTERACTION_TASK_OUTCOME_UNVERIFIED = 4 [(ycoding.v5.domain_label) = "unverified"];
+  INTERACTION_TASK_OUTCOME_UNCERTAIN = 5 [(ycoding.v5.domain_label) = "uncertain"];
+  INTERACTION_TASK_OUTCOME_FAILED = 6 [(ycoding.v5.domain_label) = "failed"];
+}
+
+enum Interaction_Task_voice {
+  INTERACTION_TASK_VOICE_REQUESTED = 1 [(ycoding.v5.domain_label) = "requested"];
+  INTERACTION_TASK_VOICE_OFF = 2 [(ycoding.v5.domain_label) = "off"];
+}
+
+enum Interaction_ControlRequest_action {
+  INTERACTION_CONTROLREQUEST_ACTION_STEER = 1 [(ycoding.v5.domain_label) = "steer"];
+  INTERACTION_CONTROLREQUEST_ACTION_PAUSE = 2 [(ycoding.v5.domain_label) = "pause"];
+  INTERACTION_CONTROLREQUEST_ACTION_STOP_ACTION = 3 [(ycoding.v5.domain_label) = "stop_action"];
+  INTERACTION_CONTROLREQUEST_ACTION_INHIBIT = 4 [(ycoding.v5.domain_label) = "inhibit"];
+}
+
+enum Interaction_ControlRequest_source {
+  INTERACTION_CONTROLREQUEST_SOURCE_TYPED = 1 [(ycoding.v5.domain_label) = "typed"];
+  INTERACTION_CONTROLREQUEST_SOURCE_SPOKEN = 2 [(ycoding.v5.domain_label) = "spoken"];
+}
+
+enum Interaction_CapabilityState {
+  INTERACTION_CAPABILITYSTATE_GRANTED = 1 [(ycoding.v5.domain_label) = "granted"];
+  INTERACTION_CAPABILITYSTATE_MISSING = 2 [(ycoding.v5.domain_label) = "missing"];
+  INTERACTION_CAPABILITYSTATE_UNSUPPORTED = 3 [(ycoding.v5.domain_label) = "unsupported"];
+  INTERACTION_CAPABILITYSTATE_UNKNOWN = 4 [(ycoding.v5.domain_label) = "unknown"];
+}
+
+enum Interaction_Destination_kind {
+  INTERACTION_DESTINATION_KIND_LOCAL = 1 [(ycoding.v5.domain_label) = "local"];
+  INTERACTION_DESTINATION_KIND_REMOTE = 2 [(ycoding.v5.domain_label) = "remote"];
+  INTERACTION_DESTINATION_KIND_OFF = 3 [(ycoding.v5.domain_label) = "off"];
+  INTERACTION_DESTINATION_KIND_UNKNOWN = 4 [(ycoding.v5.domain_label) = "unknown"];
 }
 
 enum Interaction_StatusValue5_state {
@@ -4456,11 +4508,13 @@ message Interaction_Request {
 
 message Interaction_RequestValue1 {
   required Interaction_RequestValue1_platform platform = 1;
+  optional Interaction_Control control = 2;
 }
 
 message Interaction_RequestValue2 {
   required Interaction_RequestValue2_platform platform = 1;
   optional Interaction_RequestValue2_mode mode = 2;
+  optional Interaction_Control control = 3;
 }
 
 message Interaction_RequestValue3 {
@@ -4490,12 +4544,14 @@ message Interaction_Status {
 
 message Interaction_StatusValue1 {
   required Interaction_StatusValue1_state state = 1;
+  optional Interaction_StatusValue1_reason reason = 2;
 }
 
 message Interaction_StatusValue2 {
   required Interaction_StatusValue2_state state = 1;
   required Interaction_Platform platform = 2;
   required LosslessString generation = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.Status" }];
+  optional Interaction_Control control = 4;
 }
 
 message Interaction_StatusValue3 {
@@ -4503,6 +4559,9 @@ message Interaction_StatusValue3 {
   required Interaction_Platform platform = 2;
   required LosslessString generation = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.Status" }];
   required LosslessString label = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.Status" utf16_max: 256 }];
+  optional Interaction_Control control = 5;
+  optional LosslessString machine = 6 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.Status" utf16_max: 128 }];
+  optional Interaction_Task task = 7;
 }
 
 message Interaction_StatusValue4 {
@@ -4511,6 +4570,24 @@ message Interaction_StatusValue4 {
   required LosslessString generation = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.Status" }];
   required LosslessString label = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.Status" utf16_max: 256 }];
   required Interaction_PauseReason reason = 5;
+  optional Interaction_Control control = 6;
+  optional LosslessString machine = 7 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.Status" utf16_max: 128 }];
+  optional Interaction_Task task = 8;
+}
+
+message Interaction_Task {
+  required uint64 intent = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.Task" integer_min: "1" }];
+  optional LosslessString step = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.Task" utf16_max: 128 }];
+  optional Interaction_Task_outcome outcome = 3;
+  optional LosslessString summary = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.Task" utf16_max: 256 }];
+  required uint64 pendingDecisions = 5;
+  optional Interaction_Task_voice voice = 6;
+  optional Interaction_Task_Anchor anchor = 7;
+}
+
+message Interaction_Task_Anchor {
+  required LosslessString messageID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.Task" utf16_max: 128 }];
+  optional LosslessString agent = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.Task" utf16_max: 128 }];
 }
 
 message Interaction_StatusValue5 {
@@ -4519,6 +4596,63 @@ message Interaction_StatusValue5 {
   required LosslessString generation = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.Status" }];
   required Interaction_StopReason reason = 4;
   required Interaction_StatusValue5_cleanup cleanup = 5;
+  optional Interaction_Control control = 6;
+  optional Interaction_Task task = 7;
+}
+
+message session_interaction_control_Request_params {
+  required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/interaction.ts#InteractionGroup" }];
+}
+
+message Interaction_ControlRequest {
+  required LosslessString generation = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.ControlRequest" }];
+  required Interaction_ControlRequest_action action = 2;
+  optional LosslessString text = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.ControlRequest" utf16_min: 1 utf16_max: 4096 }];
+  optional Interaction_ControlRequest_source source = 4;
+}
+
+message session_interaction_control_Request {
+  required session_interaction_control_Request_params params = 1;
+  required Interaction_ControlRequest payload = 2;
+}
+
+message session_interaction_control_Result {
+  required Interaction_Status data = 1;
+}
+
+message session_interaction_capabilities_Request_params {
+  required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/interaction.ts#InteractionGroup" }];
+}
+
+message session_interaction_capabilities_Request {
+  required session_interaction_capabilities_Request_params params = 1;
+}
+
+message Interaction_CapabilityReport {
+  required Interaction_CapabilityState accessibility = 1;
+  required Interaction_CapabilityState screenRecording = 2;
+  required Interaction_CapabilityState helperAttended = 3;
+  required Interaction_CapabilityState extensionAttended = 4;
+}
+
+message Interaction_Destination {
+  required Interaction_Destination_kind kind = 1;
+  optional LosslessString name = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.Destination" utf16_max: 128 }];
+}
+
+message Interaction_Destinations {
+  required Interaction_Destination planner = 1;
+  required Interaction_Destination visual = 2;
+}
+
+message Interaction_Capabilities {
+  required Interaction_CapabilityReport capabilities = 1;
+  required Interaction_Destinations destinations = 2;
+  required LosslessString machine = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.Capabilities" utf16_max: 128 }];
+}
+
+message session_interaction_capabilities_Result {
+  required Interaction_Capabilities data = 1;
 }
 
 message session_interaction_resume_Request_params {
@@ -11848,6 +11982,45 @@ service server_interaction {
       roles: RELAY
       scope: SESSION
       mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc session_interaction_control(session_interaction_control_Request) returns (session_interaction_control_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 4127
+      diagnostic_name: "session.interaction.control"
+      error_types: "ycoding.v5.SessionNotFoundError"
+      error_types: "ycoding.v5.ForbiddenError"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: SESSION
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc session_interaction_capabilities(session_interaction_capabilities_Request) returns (session_interaction_capabilities_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 4128
+      diagnostic_name: "session.interaction.capabilities"
+      error_types: "ycoding.v5.SessionNotFoundError"
+      error_types: "ycoding.v5.ForbiddenError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: SESSION
+      mutation: READ
       settlement: COMPLETED
       paging: UNPAGED
       streaming: TYPED_BULK

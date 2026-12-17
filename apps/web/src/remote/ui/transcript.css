@@ -73,6 +73,10 @@
 .transcript-notice:is([open],[data-open]) :is(summary,.transcript-notice__toggle) > svg { transform:rotate(90deg); }
 .transcript-notice--completed .transcript-notice__status,.transcript-notice--finished .transcript-notice__status { color:var(--yc-success-ink); }
 .transcript-notice--failed .transcript-notice__status { color:var(--yc-danger-ink); }
+.transcript-notice--live { display:flex; align-items:center; flex-wrap:wrap; gap:var(--yc-space-2); }
+.transcript-notice--live[data-state="done"] > strong > svg { color:var(--yc-success-ink); }
+.transcript-notice--live[data-state="waiting"] > strong > svg { color:var(--yc-warning-ink); }
+.transcript-notice--live[data-state="failed"] > strong > svg { color:var(--yc-danger-ink); }
 .transcript-notice--waiting .transcript-notice__status,.transcript-notice--cancelled .transcript-notice__status { color:var(--yc-warning-ink); }
 .transcript-message--compaction { inline-size:100%; }
 .transcript-compaction { display:grid; align-content:start; gap:var(--yc-space-3); min-block-size:196px; min-inline-size:0; color:var(--yc-ink-secondary); font:var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); }

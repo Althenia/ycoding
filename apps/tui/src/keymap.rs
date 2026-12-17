@@ -12,6 +12,11 @@ pub(crate) const VOICE_START: char = 's';
 pub(crate) const VOICE_MUTE: char = 'm';
 pub(crate) const VOICE_INTERRUPT_PLAYBACK: char = 'i';
 pub(crate) const VOICE_STOP: char = 'x';
+pub(crate) const INTERACTION_STOP: char = 'x';
+pub(crate) const INTERACTION_RESUME: char = 'r';
+pub(crate) const INTERACTION_PAUSE: char = 'p';
+pub(crate) const INTERACTION_STOP_ACTION: char = 'a';
+pub(crate) const INTERACTION_CORRECT: char = 'c';
 
 const DEFAULTS: &[(&str, &str)] = &[
     ("command_list", "ctrl+p"),
@@ -34,6 +39,9 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("session_task_pin_toggle", "p"),
     (crate::composer::ANSWER, "r"),
     ("swarm_board", "<leader>w"),
+    ("interaction_stop", "<leader>h"),
+    ("interaction_resume", "<leader>y"),
+    ("interaction_panel", "none"),
     ("project_members", "<leader>p"),
     ("app_exit", "ctrl+c,ctrl+d,<leader>q"),
     ("input_clear", "ctrl+c"),
@@ -260,6 +268,9 @@ const COMMANDS: &[(&str, Command)] = &[
     ("session_queued_prompts", Command::Pending),
     ("session_child_first", Command::Subagents),
     ("swarm_board", Command::Swarm),
+    ("interaction_stop", Command::InteractionStop),
+    ("interaction_resume", Command::InteractionResume),
+    ("interaction_panel", Command::Interaction),
     ("view_toggle", Command::BoardToggle),
     ("project_members", Command::ProjectMembers),
     ("app_exit", Command::Exit),

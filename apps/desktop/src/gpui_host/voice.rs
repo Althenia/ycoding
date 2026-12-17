@@ -173,7 +173,9 @@ impl Desktop {
     ) {
         self.sync_voice_scope();
         match action {
-            Action::Toggle(scope) if self.voice_scope().as_ref() == Some(&scope) => {
+            Action::Toggle(scope)
+                if self.voice_scope().as_ref() == Some(&scope) && !self.live_holds_voice() =>
+            {
                 match self.voice.active.as_ref() {
                     Some(_) if self.voice.stopping => {}
                     Some(active) => {
@@ -361,6 +363,9 @@ impl Desktop {
             }))
             .hover(move |style| style.bg(rgb(palette.hover)))
             .focus_visible(move |style| style.shadow(shell::glow(palette)))
+            .when(self.live_holds_voice(), |entry| {
+                entry.aria_label(format!("{label}, unavailable during live control"))
+            })
             .track_focus(&self.voice.entry_focus)
             .tooltip(super::icons::hint(label, palette)),
         )

@@ -32,6 +32,7 @@ mod footer;
 mod glow;
 pub(crate) mod icons;
 mod interaction;
+mod live_control;
 mod meeting;
 pub(crate) mod motion;
 #[cfg(feature = "visual-fixture")]
@@ -126,9 +127,12 @@ fn motion_enabled(animations: bool, window: &Window, cx: &App) -> bool {
 }
 
 fn activate_interactive_window(window: &mut Window, cx: &App) {
-    if !offscreen_fixture(cx) {
-        window.activate_window();
+    if offscreen_fixture(cx) {
+        #[cfg(feature = "visual-fixture")]
+        visual_fixture::request_activation();
+        return;
     }
+    window.activate_window();
 }
 
 struct Root(Option<Desktop>);
@@ -167,6 +171,7 @@ enum Action {
     ToggleLatencyLog,
     ToggleMonitoring,
     Voice(voice::Action),
+    Live(live_control::Action),
     AtelierZoom(u8),
     AtelierCycle(bool),
     AtelierTab(usize),
@@ -393,6 +398,7 @@ struct Desktop {
     companion_window: Option<gpui::WindowHandle<companion_window::CompanionWindow>>,
     workbench: workbench::Bench,
     voice: voice::Voice,
+    live: live_control::Panel,
     attention: attention::Attention,
     attention_output: AttentionOutput,
     attention_scope: (u64, Option<u64>),
@@ -607,6 +613,7 @@ impl Desktop {
                                 root.refresh(window, cx);
                             }
                             root.sync_voice_scope();
+                            root.sync_live(window, cx);
                             root.sync_workbench();
                             root.page_find();
                             root.update_inputs();
@@ -813,6 +820,7 @@ impl Desktop {
             companion_window: None,
             workbench,
             voice: voice::Voice::new(voice_provider, cx),
+            live: live_control::Panel::new(cx),
             attention_output: AttentionOutput::new(attention, wake),
             attention: Default::default(),
             attention_scope: (0, None),
@@ -1149,6 +1157,7 @@ impl Desktop {
         }
         self.state = snapshot;
         self.sync_voice_scope();
+        self.sync_live(window, cx);
         if outbox_grew {
             self.scroll.scroll_to_bottom();
         }
@@ -1467,7 +1476,10 @@ impl Desktop {
         *self.completion_keys.borrow_mut() = CompletionKeys {
             open: shown,
             has_items: shown && !items.is_empty(),
-            dismissible: self.request.is_some() || self.find || self.voice.open(),
+            dismissible: self.request.is_some()
+                || self.find
+                || self.voice.open()
+                || self.live_holds_voice(),
             pasted_labels: self
                 .draft
                 .pastes()
@@ -1771,6 +1783,17 @@ impl Desktop {
                     InputEvent::Command {
                         command: InputCommand::Escape,
                         ..
+                    } if field == live_control::CORRECTION => {
+                        sender
+                            .try_send(Action::Live(live_control::Action::Escape))
+                            .is_ok()
+                            && sender
+                                .try_send(Action::Live(live_control::Action::Close))
+                                .is_ok()
+                    }
+                    InputEvent::Command {
+                        command: InputCommand::Escape,
+                        ..
                     } if field == "interaction-url" => sender
                         .try_send(Action::Interaction(interaction::Action::Cancel))
                         .is_ok(),
@@ -1935,6 +1958,7 @@ impl Desktop {
             Action::OpenMeeting => self.open_meeting(window, cx),
             Action::Meeting(action) => self.meeting_action(action, window, cx),
             Action::Voice(action) => self.voice_action(action, window, cx),
+            Action::Live(action) => self.live_action(action, window, cx),
             Action::AtelierView(view) => {
                 self.set_atelier_view(view);
                 self.sync_evidence_tab();
@@ -2407,6 +2431,10 @@ impl Desktop {
                             InputCommand::Tab => window.focus_next(cx),
                             InputCommand::Escape if self.voice.open() => {
                                 self.voice_action(voice::Action::Close, window, cx);
+                            }
+                            InputCommand::Escape if self.live_holds_voice() => {
+                                self.live_action(live_control::Action::Escape, window, cx);
+                                self.live_action(live_control::Action::Close, window, cx);
                             }
                             InputCommand::Escape if self.request.is_some() => {
                                 self.collapse_or_dismiss_request(window, cx, true);
@@ -3598,6 +3626,9 @@ impl Desktop {
             palette::Effect::ToggleCompanion => {
                 self.handle_companion(companion::Action::Toggle, window, cx)
             }
+            palette::Effect::ToggleLiveControl => {
+                self.live_action(live_control::Action::Toggle, window, cx)
+            }
             palette::Effect::NewMeeting => self.open_meeting(window, cx),
             palette::Effect::CompanionWindow => self.open_companion_window(window, cx),
             palette::Effect::Workbench(command) => self.workbench_command(command, window, cx),
@@ -4186,6 +4217,8 @@ impl Desktop {
             Some(Action::CloseSwitcher)
         } else if self.voice.open() {
             Some(Action::Voice(voice::Action::Close))
+        } else if self.live.open {
+            Some(Action::Live(live_control::Action::Close))
         } else if self.request.is_some() {
             Some(Action::CloseRequest)
         } else if self.find {
@@ -4296,6 +4329,10 @@ impl Desktop {
                             ],
                         )
                     {
+                        if !event.is_held {
+                            let _ =
+                                escape_target.try_send(Action::Live(live_control::Action::Escape));
+                        }
                         if let Some(action) = escape.clone().filter(|_| !event.is_held) {
                             let _ = escape_target.try_send(action);
                         }
@@ -5182,8 +5219,12 @@ impl Desktop {
             .items_center()
             .gap_2()
             .child(attach)
-            .children(self.voice_entry(palette));
-        let composer = composer.relative().children(self.voice_strip(palette));
+            .children(self.voice_entry(palette))
+            .children(self.live_entry(palette));
+        let composer = composer
+            .relative()
+            .children(self.voice_strip(palette))
+            .children(self.live_panel(palette));
         if stacked {
             return composer.child(editor.w_full()).child(
                 tools

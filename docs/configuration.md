@@ -576,6 +576,7 @@ The MCP shape where server names appear directly under `mcp` is also rejected. U
 | `harness`               | object                                | Recursive harness adaptation: `enabled`, `mode`, probe budgets and the authorization ceiling. Omit the object, set `"enabled": false`, or select `"mode": "disabled"` to turn adaptation off. See [harness.md](./harness.md#configuration). |
 | `efficiency`            | object                                | Helper-model, prompt-cache, and provider-continuation policy.                                         |
 | `image_analyzer`        | object                                | Image analysis fallback for text-only models.                                                         |
+| `live_control`          | object                                | Live control planner, speech, visual sharing and panel preferences; read from the global file only. See [Live control](#live-control). |
 | `experimental`          | object                                | Subagent depth and resource policies.                                                                 |
 
 ### Shell sandboxing and memory limits
@@ -639,6 +640,7 @@ The field reference below expands the overview. `unset` means the field is optio
 | `provider_usage`                                  | `Config.ProviderUsage`                                                         | unset           | Read-only provider-usage client bridge.                                                                  |
 | `efficiency`                                      | `Config.Efficiency`                                                            | runtime-derived | Helper-model, cache, and continuation policy.                                                            |
 | `image_analyzer`                                  | `Config.ImageAnalyzer`                                                         | unset           | Vision fallback for text-only models: provider/model, prompt, and thresholds.                            |
+| `live_control`                                    | `Config.LiveControl`                                                           | defaults below  | Live control preferences; only the global `ycoding.json`/`ycoding.jsonc` is read.                        |
 | `dots`                                            | `Config.Dots`                                                                  | disabled        | Set `enabled: true` to enable the external Dot conversation peer for the Location.                       |
 | `capabilities`                                    | `Config.Capabilities`                                                          | unset           | Capability toggles; each leaf is last-wins across layers. See [Capability toggles](#capability-toggles). |
 | `experimental`                                    | `Config.Experimental`                                                          | unset           | Experimental runtime policy.                                                                             |
@@ -834,6 +836,84 @@ The optional `efficiency` block controls provider-request amplification and prom
 
 `prompt_cache.family_scope: "family-experiment"` applies only to direct public OpenAI HTTP Responses requests with GPT-5.6-or-later generated breakpoints, a valid admitted shared-context snapshot and verified account identity. Compatible requests within the stored root family can share the experimental key; account, model, variant, effective options, permissions, tools, system, Location, connection or snapshot differences partition it. `openai_mode: "implicit"`, Codex, WebSockets, OpenRouter and other routes keep Session-local keys. The setting changes neither provider retention nor continuation ownership. It makes no live cache-hit or savings guarantee; see [provider efficiency](./provider-efficiency.md#selected-context-and-compatible-family-experiments).
 
+## Live control
+
+`live_control` holds the preferences for [Session Interaction](./runtime.md#session-interaction) live control: which model plans each step, where speech and visual context go, and how the floating panel behaves. YCoding reads it only from the global `ycoding.json` and `ycoding.jsonc`; a project file cannot choose a planner, widen visual sharing or turn off `local_only`. Invalid units are dropped with a `config.diagnostics` entry, and an unreadable global file leaves every default in place. Settings never start a microphone, a capture stream or a planner request on launch.
+
+A working local-only configuration, with a non-OpenAI model served by `llama-server` on loopback:
+
+```jsonc
+{
+  "providers": {
+    "llama": {
+      "name": "Local llama-server",
+      "package": "@ai-sdk/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:8080/v1" },
+      "models": { "qwen3-8b": { "name": "Qwen3 8B (local)" } }
+    }
+  },
+  "live_control": {
+    "planner": "llama/qwen3-8b",
+    "local_only": true,
+    "speech": { "input": "system", "output": "system", "language": "en-US", "stop_phrases": ["stop control"] },
+    "visual": "local",
+    "target": "ask",
+    "mode": "attended",
+    "shortcut": "cmd+shift+l",
+    "pointer_speed": "normal",
+    "keep_typing_focus": true,
+    "login_agent": false,
+    "instructions": "Prefer keyboard actions."
+  }
+}
+```
+
+| Field | Values | Default | Effect |
+| --- | --- | --- | --- |
+| `planner` | `session` or a [model selector](#model-selectors) | `session` | The model that plans each step. `session` inherits the Session's selected model and profile. A missing or unavailable model is reported; YCoding never selects another model. |
+| `local_only` | boolean | `false` | Refuses a planner whose route is not HTTP on a loopback host (`localhost`, `127.0.0.0/8`, `::1`) with the gap `local planner`, instead of switching models or sending data off the Mac. |
+| `speech.input` | `system`, `local`, `off` | `system` | `system` uses on-device Apple speech recognition; `local` uses the local streaming recognizer (sherpa-onnx) with the model directory in `speech.local_model`; `off` keeps typing only. |
+| `speech.output` | `system`, `silent` | `system` | Local speech synthesis or no spoken output. |
+| `speech.language`, `speech.voice` | non-blank string | system locale and voice | Recognition and synthesis language (BCP 47) and the installed voice identifier. |
+| `speech.stop_phrases` | non-blank string[] | client default | Local phrases that trigger Stop control while listening, independent of the planner. |
+| `speech.local_model` | non-blank path | unset | Model directory for `speech.input: "local"`. |
+| `visual` | `off`, `local`, `planner` | `off` | `local` allows window-scoped capture and on-device text recognition only; `planner` also sends one bounded window image per step to the planner when its catalog lists image input. |
+| `target` | `ask`, `suggest_last` | `ask` | `suggest_last` preselects the previously approved app in the target picker; the user still selects it and a new grant is issued. |
+| `mode` | `attended`, `background`, `show` | `attended` | Default panel mode: Work with me, Work in background, or read-only Show me. |
+| `shortcut` | non-blank string | client default | Shortcut that opens the floating panel. |
+| `pointer_speed` | `slow`, `normal`, `fast`, `instant` | `normal` | Speed of the visible pointer in attended mode. The service reads it from the global configuration when it starts and sends it with each attended or show-me attach. |
+| `keep_typing_focus` | boolean | `true` | Keeps keyboard focus in the steering field so typing while the microphone is on is a correction. |
+| `login_agent` | boolean | `false` | When `true`, the macOS service runs `ycoding-interaction --login-agent register` at start, adding the YCoding Interaction shortcut agent as a login item. It is never registered otherwise; setting it back to `false` does not remove an existing login item. |
+| `instructions` | string | unset | Extra planner instructions appended to the planner system text. |
+
+The runtime writes these preferences with `Configuration::write_live_control` and resets them with `Configuration::reset_live_control`, which replaces the section with `{}` in the global file while preserving comments and unrelated keys. Both writes are refused unless the Location's mutation policy allows global configuration changes.
+
+### Planner routing
+
+The planner is routed by the capabilities the selected model's catalog entry and route verify, never by brand or model name:
+
+| Verified capability | Channel | Behavior |
+| --- | --- | --- |
+| `capabilities.tools` | Tool | One forced `live_control_step` tool call. Its input is validated and mapped to the existing `interaction` operation. |
+| No tools, route supports JSON schema output | Proposal | The model receives numbered controls (labels, roles, allowed actions, no control IDs) and must answer with exactly one strictly typed JSON proposal. Extra text, unknown controls, a stale revision or an action the control does not allow is rejected before dispatch, with one bounded correction; a second rejection leaves the planner in guidance mode with no action. |
+| Neither | Guidance | The model explains where to act. Its prose is shown to the user and never parsed for commands. |
+| `capabilities.input` lists `image` or `vision`, and `visual: "planner"` | Adds an image | One bounded window frame per step. A suggested point must name the current frame, lie inside the window and resolve to exactly one observed control; otherwise the location is highlighted and the user is asked to act. |
+
+The proposal schema offers a `point` field only when a frame is shared with the planner. Show me requests only highlight or guidance steps. A new intent revision (a correction, pause or Stop) cancels the in-flight planner request and its late answer is discarded. Missing capabilities are reported by name and remedy: `structured action output`, `image input` and `local planner`.
+
+### Talker loop
+
+Each live-control Session runs one talker loop (`planner::talker::talk`) beside the Session runner, so steering never waits for a Step or its tool calls to finish. It keeps only the newest observation and the newest frame, and streams each proposal as events:
+
+| Event | Meaning |
+| --- | --- |
+| `Begin` | A planner request started for an intent revision and observation revision, stamped with the capture time of the newest frame. |
+| `Delta` | Streamed model text for preview; never executed. Deltas may be dropped under backpressure. |
+| `Ready` | A validated plan for that intent. Only a `Ready` proposal may be turned into an `interaction` input. |
+| `Cancelled` | The proposal ended without a plan: `superseded` (a new instruction), `stop_action` (the Stop action control), `stopped` (Stop control), `planner_offline`, or the pause reason, such as `user_takeover`. |
+
+A committed instruction (typed, or a stable spoken transcript) cancels the in-flight proposal before it can become `Ready` and plans the new intent; while a task is live, the instruction is a correction and the planner sees it after the instruction it corrects. Pause cancels the in-flight proposal and plans nothing until Resume, which carries the new intent revision and waits for a fresh observation. The Stop action ends the live task, so the next instruction starts a new one. Revisable speech never starts a plan; while the user is speaking a finished proposal is held and released when speech ends, or discarded if the speech becomes a correction. After an action the next step is planned only from a fresh observation revision, with the last outcomes as context; a highlight or guidance step ends the task, and one instruction plans at most eight steps.
+
 ## Image analysis fallback
 
 Text-only models cannot natively receive `image/*` media. When `image_analyzer` is configured, YCoding replaces provider images with a deterministic text description so any agent gets consistent understanding. Provider images are managed user attachments and inline `data:` PNG, JPEG, GIF, or WebP images in completed local tool results. A tool-result image's description replaces that image in place inside the same tool result, so the tool call ID and the tool's text are unchanged. Durable Session history keeps the original image. Provider-executed tool results are sent unchanged, and YCoding never fetches a tool-result URI to analyze it.
@@ -1011,7 +1091,7 @@ The `lsp` tool asserts `lsp` and `read` on the target file before any file-based
 
 The `worktree` permission controls listing and creating managed Git worktrees; its built-in default is `allow`, and the read-only BTW advisor asks. Creation also passes through the Session `file_mutation` guardrail. Managed worktrees are stored at `<data>/worktrees/<repo-key>/<name>`, where `repo-key` is `repo_` plus the SHA-256 of the canonical Git common directory, and branch names match directory names. Clean, merged, unreferenced managed worktrees older than `session_retention.days` are reclaimed automatically during [data directory housekeeping](./runtime.md#data-directory-housekeeping). Every checkout listed for the same Git repository (the main checkout and its linked worktrees) is treated as internal for `external_directory`. Built-in agents also allow `external_directory` for `<data>/*`, so the data directory and every descendant, including every managed worktree and another repository's, is reachable without an outside-directory prompt, and the Session guardrail exempts it as a data-directory descendant. Explicit permission denies and Session ceilings still apply to this default. Other outside paths remain external unless covered by the temporary-directory exemption above. Checkout trust comparisons use strict native filesystem resolution for Windows short-name aliases and require both checkout containment and matching canonical Git common directories. Canonicalization failures do not grant checkout trust.
 
-The `interaction` tool asks `interaction` for every operation on a grant, adds `computer` for a macOS window or `browser_read` for a Chrome target, `browser_interact` or `browser_navigate` for actions, and `browser_script` for Script and Code mode runs. Resources are the granted origin and pathname, or the macOS bundle ID. Built-in agents ask for `browser_script` by default; the other interaction actions follow the agent's general rules. Each `browser_script` request carries the run mode, the SHA-256 digest of the source and a single-line source preview of at most 200 characters in its metadata, and the TUI, Web and Desktop permission prompts show the mode, the preview and the first 12 characters of the digest. An explicit `browser_script` rule, a remembered approval or an autonomy mode settles it like any other `ask` action.
+The `interaction` tool asks `interaction` for every operation on a grant, adds `computer` for a macOS window or `browser_read` for a Chrome target, `browser_interact` or `browser_navigate` for actions, and `browser_script` for Script and Code mode runs. Resources are the granted origin and pathname, or the macOS bundle ID. A Chrome `confirm` for an irreversible action asks `browser_irreversible` for the same resources instead of a native extension prompt. Built-in agents ask for `browser_script` and `browser_irreversible` by default, so the Session's permission mode settles them; the other interaction actions follow the agent's general rules. Each `browser_script` request carries the run mode, the SHA-256 digest of the source and a single-line source preview of at most 200 characters in its metadata, and the TUI, Web and Desktop permission prompts show the mode, the preview and the first 12 characters of the digest. An explicit `browser_script` rule, a remembered approval or an autonomy mode settles it like any other `ask` action.
 
 `glob` and `grep` search roots must resolve inside the active Location, including through symlinks. `grep` also accepts an absolute file path directly inside YCoding's managed tool-output directory. A direct file search checks `read` permission before scanning; a directory search checks `read` for each matched file before returning any results. A denied match rejects the search result. `webfetch` checks its `webfetch` URL permission before every HTTP redirect destination, refusing an unapproved destination and limiting chains to ten redirects.
 

@@ -91,6 +91,8 @@ export type SheetHandlers = {
   readonly explore?: BoardExplore
 }
 
+const liveWord = { pending: "Awaiting approval", active: "Active", paused: "Paused" } as const
+
 function StatusMark(props: { readonly status: string; readonly label: string }): JSX.Element {
   return <span class="sheet-status" data-status={props.status}><span class="sheet-status__dot" aria-hidden="true" /><span>{props.label}</span></span>
 }
@@ -175,6 +177,11 @@ function SheetBody(props: { readonly sheet: CanvasSheet; readonly handlers: Shee
     <Show when={sheet.files.length > limit()}><p class="board-sheet__meta">+{sheet.files.length - limit()} more files</p></Show>
     </>
   }
+  if (sheet.kind === "live") return <>
+    <header class="board-sheet__head"><p class="board-sheet__kicker"><Icon name="monitor" size={16} />Live control</p><StatusMark status={sheet.live.state} label={liveWord[sheet.live.state]} /></header>
+    <p class="board-sheet__summary">{sheet.live.label}</p>
+    <p class="board-sheet__meta"><Show when={sheet.live.machine}>{(machine) => <span>{machine()}</span>}</Show><Show when={sheet.live.detail}>{(detail) => <span>{detail()}</span>}</Show></p>
+  </>
   if (sheet.kind === "shell") return <>
     <header class="board-sheet__head"><p class="board-sheet__kicker"><Icon name="terminal" size={16} />Shell</p><span class="board-sheet__meta">{sheet.shells.length === 1 ? "1 command" : `${sheet.shells.length} commands`}</span></header>
     <TerminalAttempts sheet={sheet} handlers={props.handlers} />
@@ -189,6 +196,7 @@ function sheetLabel(sheet: CanvasSheet): string {
   if (sheet.kind === "more") return `${sheet.count} more subagents`
   if (sheet.kind === "diff") return `Edited files: ${sheet.files.length}`
   if (sheet.kind === "shell") return "Terminal"
+  if (sheet.kind === "live") return `Live control: ${sheet.live.label}`
   return `Approval gate: ${sheet.gate.title}`
 }
 
@@ -225,7 +233,7 @@ export function SheetView(props: {
   const key = () => boardSheetKey(props.sheet)
   const selected = () => props.explore?.selected().has(key()) === true
   const selectable = () => props.explore && props.sheet.kind !== "gate" && props.sheet.kind !== "more"
-  return <article class="board-sheet sheet" data-kind={props.sheet.kind} data-lane={props.sheet.lane} data-sheet-id={props.sheet.id} data-status={props.sheet.kind === "prompt" || props.sheet.kind === "agent" ? props.sheet.unit.status : props.sheet.kind === "subagent" ? props.sheet.task.state : undefined}
+  return <article class="board-sheet sheet" data-kind={props.sheet.kind} data-lane={props.sheet.lane} data-sheet-id={props.sheet.id} data-status={props.sheet.kind === "prompt" || props.sheet.kind === "agent" ? props.sheet.unit.status : props.sheet.kind === "subagent" ? props.sheet.task.state : props.sheet.kind === "live" ? props.sheet.live.state : undefined}
     data-selected={selected() ? "" : undefined} data-related={props.related ? "" : undefined}
     data-working={(props.sheet.kind === "agent" || props.sheet.kind === "subagent") && props.sheet.working ? "" : undefined}
     tabindex="0" aria-label={sheetLabel(props.sheet)} data-cursor={props.sheet.kind === "gate" ? "surface" : "action"}

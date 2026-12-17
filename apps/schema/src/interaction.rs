@@ -46,7 +46,15 @@ uuid_type!(Id);
 uuid_type!(Generation);
 crate::schema::literal_enum_type!(Platform, { Chrome => "chrome", Macos => "macos" });
 crate::schema::literal_enum_type!(Refusal, { Unsupported => "unsupported", Stale => "stale", Sensitive => "sensitive", Captcha => "captcha", Policy => "policy", Permission => "permission", TargetLost => "target_lost", ConfirmationRequired => "confirmation_required", Busy => "busy" });
-crate::schema::literal_enum_type!(PauseReason, { ForegroundRequired => "foreground_required", FileChooser => "file_chooser", Dialog => "dialog", Captcha => "captcha", Sensitive => "sensitive", UserTakeover => "user_takeover" });
+crate::schema::literal_enum_type!(PauseReason, { ForegroundRequired => "foreground_required", FileChooser => "file_chooser", Dialog => "dialog", Captcha => "captcha", Sensitive => "sensitive", UserTakeover => "user_takeover", Protected => "protected", PlannerOffline => "planner_offline" });
+crate::schema::literal_enum_type!(Control, { Background => "background", Attended => "attended", ShowMe => "show_me" });
+crate::schema::literal_enum_type!(UnavailableReason, { Unsupported => "unsupported" });
+crate::schema::literal_enum_type!(Outcome, { Offered => "offered", Dispatched => "dispatched", Verified => "verified", Unverified => "unverified", Uncertain => "uncertain", Failed => "failed" });
+crate::schema::literal_enum_type!(ControlAction, { Steer => "steer", Pause => "pause", StopAction => "stop_action", Inhibit => "inhibit" });
+crate::schema::literal_enum_type!(InputSource, { Typed => "typed", Spoken => "spoken" });
+crate::schema::literal_enum_type!(Voice, { Requested => "requested", Off => "off" });
+crate::schema::literal_enum_type!(CapabilityState, { Granted => "granted", Missing => "missing", Unsupported => "unsupported", Unknown => "unknown" });
+crate::schema::literal_enum_type!(DestinationKind, { Local => "local", Remote => "remote", Off => "off", Unknown => "unknown" });
 crate::schema::literal_enum_type!(StopReason, { Stopped => "stopped", Rejected => "rejected", Expired => "expired", Disconnected => "disconnected", TargetLost => "target_lost", Uncertain => "uncertain", Permission => "permission", Shutdown => "shutdown" });
 crate::schema::literal_enum_type!(ScriptMode, { Script => "script", Code => "code" });
 crate::schema::literal_enum_type!(Cleanup, { Pending => "pending", Complete => "complete", Failed => "failed" });
@@ -998,6 +1006,272 @@ impl DomainEncode for Capture {
             .field("frame", &self.frame)
             .optional("title", &self.title)
             .optional("url", &self.url)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Task {
+    pub intent: crate::schema::PositiveInt,
+    pub step: Option<LosslessString>,
+    pub outcome: Option<Outcome>,
+    pub summary: Option<LosslessString>,
+    pub pending_decisions: crate::schema::NonNegativeInt,
+    pub voice: Option<Voice>,
+    pub anchor: Option<Anchor>,
+}
+impl DomainDecode for Task {
+    fn decode_at(value: &JsonValue, path: &JsonPath) -> Result<Self, DecodeError> {
+        let object = ObjectDecoder::new(value, path)?;
+        let bounded = |key: &str, max: usize| -> Result<Option<LosslessString>, DecodeError> {
+            object
+                .optional::<JsonValue>(key)?
+                .map(|value| text(&value, &path.key(key), max))
+                .transpose()
+        };
+        Ok(Self {
+            intent: object.field("intent")?,
+            step: bounded("step", 128)?,
+            outcome: object.optional("outcome")?,
+            summary: bounded("summary", 256)?,
+            pending_decisions: object.field("pendingDecisions")?,
+            voice: object.optional("voice")?,
+            anchor: object.optional("anchor")?,
+        })
+    }
+}
+impl DomainEncode for Task {
+    fn encode(&self) -> JsonValue {
+        ObjectEncoder::new()
+            .field("intent", &self.intent)
+            .optional("step", &self.step)
+            .optional("outcome", &self.outcome)
+            .optional("summary", &self.summary)
+            .field("pendingDecisions", &self.pending_decisions)
+            .optional("voice", &self.voice)
+            .optional("anchor", &self.anchor)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Anchor {
+    pub message_id: LosslessString,
+    pub agent: Option<LosslessString>,
+}
+impl DomainDecode for Anchor {
+    fn decode_at(value: &JsonValue, path: &JsonPath) -> Result<Self, DecodeError> {
+        let object = ObjectDecoder::new(value, path)?;
+        let message_id: JsonValue = object.field("messageID")?;
+        Ok(Self {
+            message_id: text(&message_id, &path.key("messageID"), 128)?,
+            agent: object
+                .optional::<JsonValue>("agent")?
+                .map(|value| text(&value, &path.key("agent"), 128))
+                .transpose()?,
+        })
+    }
+}
+impl DomainEncode for Anchor {
+    fn encode(&self) -> JsonValue {
+        ObjectEncoder::new()
+            .field("messageID", &self.message_id)
+            .optional("agent", &self.agent)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Report {
+    pub status: Status,
+    pub reason: Option<UnavailableReason>,
+    pub control: Option<Control>,
+    pub machine: Option<LosslessString>,
+    pub task: Option<Task>,
+}
+impl DomainDecode for Report {
+    fn decode_at(value: &JsonValue, path: &JsonPath) -> Result<Self, DecodeError> {
+        let status = Status::decode_at(value, path)?;
+        let object = ObjectDecoder::new(value, path)?;
+        let unavailable = status == Status::Unavailable;
+        let granted = matches!(status, Status::Active { .. } | Status::Paused { .. });
+        let tracked = granted || matches!(status, Status::Stopped { .. });
+        let report = Self {
+            reason: if unavailable {
+                object.optional("reason")?
+            } else {
+                None
+            },
+            control: if unavailable {
+                None
+            } else {
+                object.optional("control")?
+            },
+            machine: object
+                .optional::<JsonValue>("machine")?
+                .map(|value| text(&value, &path.key("machine"), 128))
+                .transpose()?,
+            task: object.optional("task")?,
+            status,
+        };
+        if (report.machine.is_some() && !granted) || (report.task.is_some() && !tracked) {
+            return Err(invalid(
+                path,
+                "live-control fields for this Interaction state",
+            ));
+        }
+        Ok(report)
+    }
+}
+impl DomainEncode for Report {
+    fn encode(&self) -> JsonValue {
+        let JsonValue::Object(mut object) = self.status.encode() else {
+            unreachable!("status encodes an object")
+        };
+        let extra = ObjectEncoder::new()
+            .optional("reason", &self.reason)
+            .optional("control", &self.control)
+            .optional("machine", &self.machine)
+            .optional("task", &self.task)
+            .finish();
+        if let JsonValue::Object(extra) = extra {
+            for (key, value) in extra.iter() {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+        JsonValue::Object(object)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Selection {
+    pub request: Request,
+    pub control: Option<Control>,
+}
+impl DomainDecode for Selection {
+    fn decode_at(value: &JsonValue, path: &JsonPath) -> Result<Self, DecodeError> {
+        let object = ObjectDecoder::new(value, path)?;
+        let control = object.optional("control")?;
+        let request = match value {
+            JsonValue::Object(fields) => {
+                let mut fields = fields.clone();
+                fields.remove(&LosslessString::from("control"));
+                Request::decode_at(&JsonValue::Object(fields), path)?
+            }
+            _ => Request::decode_at(value, path)?,
+        };
+        if control.is_some() && matches!(request, Request::ChromeOwned { .. }) {
+            return Err(invalid(
+                path,
+                "a control mode only for an exact window or tab",
+            ));
+        }
+        Ok(Self { request, control })
+    }
+}
+impl DomainEncode for Selection {
+    fn encode(&self) -> JsonValue {
+        let JsonValue::Object(mut object) = self.request.encode() else {
+            unreachable!("request encodes an object")
+        };
+        if let Some(control) = &self.control {
+            object.insert("control".into(), control.encode());
+        }
+        JsonValue::Object(object)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ControlRequest {
+    pub generation: Generation,
+    pub action: ControlAction,
+    pub text: Option<LosslessString>,
+    pub source: Option<InputSource>,
+}
+impl DomainDecode for ControlRequest {
+    fn decode_at(value: &JsonValue, path: &JsonPath) -> Result<Self, DecodeError> {
+        let object = ObjectDecoder::new(value, path)?;
+        let action: ControlAction = object.field("action")?;
+        let text = object
+            .optional::<JsonValue>("text")?
+            .map(|value| text(&value, &path.key("text"), 4096))
+            .transpose()?;
+        let source = object.optional("source")?;
+        let steer = action == ControlAction::Steer;
+        if steer != text.as_ref().is_some_and(|t| !t.is_empty()) || (!steer && source.is_some()) {
+            return Err(invalid(
+                path,
+                "steer text, or no text for pause, stop_action and inhibit",
+            ));
+        }
+        Ok(Self {
+            generation: object.field("generation")?,
+            action,
+            text,
+            source,
+        })
+    }
+}
+impl DomainEncode for ControlRequest {
+    fn encode(&self) -> JsonValue {
+        ObjectEncoder::new()
+            .field("generation", &self.generation)
+            .field("action", &self.action)
+            .optional("text", &self.text)
+            .optional("source", &self.source)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Destination {
+    pub kind: DestinationKind,
+    pub name: Option<LosslessString>,
+}
+impl DomainDecode for Destination {
+    fn decode_at(value: &JsonValue, path: &JsonPath) -> Result<Self, DecodeError> {
+        let object = ObjectDecoder::new(value, path)?;
+        Ok(Self {
+            kind: object.field("kind")?,
+            name: object
+                .optional::<JsonValue>("name")?
+                .map(|value| text(&value, &path.key("name"), 128))
+                .transpose()?,
+        })
+    }
+}
+impl DomainEncode for Destination {
+    fn encode(&self) -> JsonValue {
+        ObjectEncoder::new()
+            .field("kind", &self.kind)
+            .optional("name", &self.name)
+            .finish()
+    }
+}
+crate::schema::record_type!(CapabilityReport {accessibility: CapabilityState => "accessibility", screen_recording: CapabilityState => "screenRecording", helper_attended: CapabilityState => "helperAttended", extension_attended: CapabilityState => "extensionAttended"} {});
+crate::schema::record_type!(Destinations {planner: Destination => "planner", visual: Destination => "visual"} {});
+#[derive(Clone, Debug, PartialEq)]
+pub struct Capabilities {
+    pub capabilities: CapabilityReport,
+    pub destinations: Destinations,
+    pub machine: LosslessString,
+}
+impl DomainDecode for Capabilities {
+    fn decode_at(value: &JsonValue, path: &JsonPath) -> Result<Self, DecodeError> {
+        let object = ObjectDecoder::new(value, path)?;
+        Ok(Self {
+            capabilities: object.field("capabilities")?,
+            destinations: object.field("destinations")?,
+            machine: text(&object.field("machine")?, &path.key("machine"), 128)?,
+        })
+    }
+}
+impl DomainEncode for Capabilities {
+    fn encode(&self) -> JsonValue {
+        ObjectEncoder::new()
+            .field("capabilities", &self.capabilities)
+            .field("destinations", &self.destinations)
+            .field("machine", &self.machine)
             .finish()
     }
 }

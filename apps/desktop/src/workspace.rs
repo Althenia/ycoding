@@ -1467,6 +1467,13 @@ impl Workspace {
                     };
                     (author, body.clone(), false, vec![MessagePart::Text(body)])
                 }
+                "synthetic" => {
+                    let Some((author, line)) = crate::live_control::fact(&message["metadata"])
+                    else {
+                        continue;
+                    };
+                    (author, line.clone(), false, vec![MessagePart::Text(line)])
+                }
                 _ => continue,
             };
             let (created, consumed, streaming) = if role == "compaction" {

@@ -40,6 +40,7 @@ export function BoardInspection(props: {
       if (other.kind === "subagent") return `Subagent: ${other.task.description ?? other.task.sessionID}`
       if (other.kind === "gate") return `Gate: ${other.gate.title}`
       if (other.kind === "shell") return "Terminal"
+      if (other.kind === "live") return "Live control"
       if (other.kind === "agent") return other.unit.agent ?? "Agent"
       return other.kind === "prompt" ? "Prompt" : "Diff"
     })

@@ -123,6 +123,9 @@ pub(crate) enum Command {
     Chrome,
     IsolatedBrowser,
     Voice,
+    Interaction,
+    InteractionStop,
+    InteractionResume,
     Board,
     FocusSheet,
     UnitTimeline,
@@ -141,6 +144,7 @@ enum Scope {
     SessionPalette,
     SessionSlash,
     Voice,
+    Interaction,
     SideChat,
     Running,
     Interruptible,
@@ -1107,6 +1111,30 @@ const ENTRIES: &[Entry] = &[
         Scope::Voice,
     ),
     entry(
+        Command::InteractionStop,
+        "Stop control",
+        "Session",
+        &[],
+        "",
+        Scope::Interaction,
+    ),
+    entry(
+        Command::InteractionResume,
+        "Resume control",
+        "Session",
+        &[],
+        "",
+        Scope::Interaction,
+    ),
+    entry(
+        Command::Interaction,
+        "Live control",
+        "Session",
+        &[],
+        "",
+        Scope::Interaction,
+    ),
+    entry(
         Command::Context,
         "Open context breakdown",
         "Session",
@@ -1248,6 +1276,9 @@ pub(crate) fn route_enabled(app: &App, command: Command) -> bool {
         Command::Scrap => app.settings.builtin_enabled("ycoding.scrap"),
         Command::Diff => app.settings.builtin_enabled("diff-viewer"),
         Command::Voice => app.id.is_some() && app.dot_thread.is_none(),
+        Command::Interaction => crate::interaction::shown(app),
+        Command::InteractionStop => crate::interaction::can_stop(app),
+        Command::InteractionResume => crate::interaction::can_resume(app),
         _ => true,
     }
 }
@@ -1267,7 +1298,7 @@ fn available(app: &App) -> impl Iterator<Item = &'static Entry> {
     let recover = session && app.has_send_recovery();
     let project = session && crate::browse::owned(app);
     ENTRIES.iter().filter(move |entry| match entry.scope {
-        Scope::Always | Scope::Voice => route_enabled(app, entry.command),
+        Scope::Always | Scope::Voice | Scope::Interaction => route_enabled(app, entry.command),
         Scope::Older => older,
         Scope::HistoryError => failed,
         Scope::SendRetry => retry,
@@ -1314,6 +1345,7 @@ fn slashable(app: &App) -> impl Iterator<Item = &'static Entry> {
         | Scope::SendRetry
         | Scope::SendRecovery
         | Scope::ProjectComposer
+        | Scope::Interaction
         | Scope::Gate => false,
     })
 }

@@ -888,6 +888,7 @@ pub enum Sheet {
         hidden: usize,
     },
     Gate(Gate),
+    Live(Box<LiveSheet>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -930,6 +931,17 @@ pub struct Input<'a> {
     pub gates: Vec<Gate>,
     pub older_history: bool,
     pub picked: Option<usize>,
+    pub live: Option<LiveSheet>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveSheet {
+    pub anchor: Option<String>,
+    pub title: String,
+    pub state: String,
+    pub step: Option<String>,
+    pub outcome: Option<String>,
+    pub decisions: u64,
 }
 
 pub fn clamp_unit(total: usize, picked: Option<usize>) -> Option<usize> {
@@ -1195,6 +1207,21 @@ fn compose(input: &Input<'_>, index: Option<usize>) -> Canvas {
             },
         });
     }
+    if let Some(live) = input.live.as_ref().filter(|live| {
+        let anchored = live.anchor.as_ref().filter(|anchor| {
+            input
+                .units
+                .iter()
+                .any(|unit| unit.message_ids.contains(anchor))
+        });
+        anchored.map_or(latest, |anchor| unit.message_ids.contains(anchor))
+    }) {
+        artifacts.push(Placed {
+            id: format!("live:{}", unit.id),
+            lane: Lane::Artifacts,
+            sheet: Sheet::Live(Box::new(live.clone())),
+        });
+    }
     for sheet in &artifacts {
         links.push(Link {
             from: source.clone(),
@@ -1386,6 +1413,7 @@ mod tests {
             gates: Vec::new(),
             older_history: false,
             picked: None,
+            live: None,
         }
     }
 
@@ -1406,6 +1434,55 @@ mod tests {
             message("u2", true, "Now run the suite", 20),
             message("a2", false, "Suite is green", 21),
         ]
+    }
+
+    #[test]
+    fn the_live_task_sits_once_on_its_own_prompt_and_otherwise_on_the_latest() {
+        let units = units(&session(), false);
+        let live = |anchor: Option<&str>| LiveSheet {
+            anchor: anchor.map(str::to_owned),
+            title: "Mac window · Work with me".into(),
+            state: "Active".into(),
+            step: Some("highlight".into()),
+            outcome: None,
+            decisions: 1,
+        };
+        let placed = |anchor| {
+            let board = board(&Input {
+                live: Some(live(anchor)),
+                ..input(&units, &[])
+            });
+            board
+                .groups
+                .iter()
+                .map(|group| {
+                    group
+                        .lanes
+                        .iter()
+                        .flat_map(|(_, sheets)| sheets)
+                        .filter(|placed| matches!(placed.sheet, Sheet::Live(_)))
+                        .map(|placed| {
+                            assert!(group.links.iter().any(|link| link.to == placed.id));
+                            placed.id.clone()
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(placed(Some("u1")), [vec!["live:u1".to_owned()], vec![]]);
+        assert_eq!(
+            placed(Some("msg_gone")),
+            [vec![], vec!["live:u2".to_owned()]]
+        );
+        assert_eq!(placed(None), [vec![], vec!["live:u2".to_owned()]]);
+        assert!(
+            board(&input(&units, &[]))
+                .groups
+                .iter()
+                .all(|group| group.lanes.iter().all(|(_, sheets)| sheets
+                    .iter()
+                    .all(|placed| !matches!(placed.sheet, Sheet::Live(_)))))
+        );
     }
 
     #[test]

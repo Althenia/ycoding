@@ -8,7 +8,7 @@ const root = path.resolve(import.meta.dir, "..")
 const contract = path.join(import.meta.dir, "macos-signing.sh")
 const signer = "f1e7c84dcbf980e9bfd3aa046f56111796a7d363"
 const bundles = new Set(["interaction", "desktop"])
-const components = ["cli", "runtime", "chrome-host", "interaction", "desktop"] as const
+const components = ["cli", "runtime", "chrome-host", "speech", "interaction", "desktop"] as const
 const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-macos-signing-"))
 afterAll(() => fs.rm(workspace, { recursive: true, force: true }))
 
@@ -170,6 +170,7 @@ test("every release producer signs through the one contract and passes no identi
   ])
     expect(text(".github/workflows/release.yml")).toContain(call)
   expect(text("script/build-desktop-release.sh")).toContain('/bin/sh "$here/macos-signing.sh" sign desktop "$app"')
+  expect(text("script/build-desktop-release.sh")).toContain('/bin/sh "$here/macos-signing.sh" sign speech "$speech"')
   expect(text("script/build-desktop-release.sh")).toContain('/bin/sh "$here/macos-signing.sh" verify runtime "$runtime"')
   expect(text("script/build-interaction-macos.ts")).toContain('"sign", "interaction", application')
   expect(text("script/runtime-receipt.sh")).toContain('/bin/sh "$(dirname "$0")/macos-signing.sh" verify runtime "$1"')

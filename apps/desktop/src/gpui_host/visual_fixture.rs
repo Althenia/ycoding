@@ -1,4 +1,16 @@
 use super::*;
+
+thread_local! {
+    static ACTIVATION_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn request_activation() {
+    ACTIVATION_REQUESTS.with(|requests| requests.set(requests.get() + 1));
+}
+
+pub(crate) fn activation_requests() -> usize {
+    ACTIVATION_REQUESTS.with(std::cell::Cell::get)
+}
 use crate::{companion as model, workspace};
 use std::{collections::BTreeMap, fs};
 
@@ -7,6 +19,8 @@ pub(crate) use usage_journey::UsageControls;
 pub use usage_journey::usage_journey;
 mod voice_journey;
 pub use voice_journey::voice_journey;
+mod live_journey;
+pub use live_journey::live_journey;
 mod meeting_journey;
 
 mod plugins;

@@ -10,7 +10,6 @@ use std::{
 };
 use ycoding_schema::voice::VoiceStart;
 
-const DENIED: &str = "Microphone access was denied by macOS. Grant access to the app or terminal, then start voice again.";
 static DEVICE_LEASE: AtomicBool = AtomicBool::new(false);
 
 pub(super) struct Lease;
@@ -32,6 +31,7 @@ unsafe extern "C" {
     fn yc_voice_permission() -> i32;
     fn yc_voice_request_permission();
     fn yc_voice_open() -> *mut c_void;
+    fn yc_voice_open_live() -> *mut c_void;
     fn yc_voice_running(handle: *mut c_void) -> bool;
     fn yc_voice_mute(handle: *mut c_void, muted: bool);
     fn yc_voice_read(handle: *mut c_void, samples: *mut i16) -> bool;
@@ -41,11 +41,19 @@ unsafe extern "C" {
     fn yc_voice_close(handle: *mut c_void);
 }
 
-struct Audio(NonNull<c_void>);
+pub(super) struct Audio(NonNull<c_void>);
 
 impl Audio {
     fn open() -> Result<Self, String> {
-        NonNull::new(unsafe { yc_voice_open() }).map(Self).ok_or_else(|| {
+        Self::from(unsafe { yc_voice_open() })
+    }
+
+    pub(super) fn open_live() -> Result<Self, String> {
+        Self::from(unsafe { yc_voice_open_live() })
+    }
+
+    fn from(handle: *mut c_void) -> Result<Self, String> {
+        NonNull::new(handle).map(Self).ok_or_else(|| {
             "Could not open the macOS microphone and speaker for voice. Check the default audio devices, then start voice again.".into()
         })
     }
@@ -90,11 +98,11 @@ fn epoch() -> String {
     format!("{value:032x}")
 }
 
-async fn permission(stopped: &Receiver<()>) -> Result<bool, String> {
+pub(super) async fn permission(stopped: &Receiver<()>) -> Result<bool, String> {
     match unsafe { yc_voice_permission() } {
         1 => return Ok(!stopped.is_closed()),
         0 => {}
-        _ => return Err(DENIED.into()),
+        _ => return Err(super::MICROPHONE_DENIED.into()),
     }
     if stopped.is_closed() {
         return Ok(false);
@@ -108,7 +116,7 @@ async fn permission(stopped: &Receiver<()>) -> Result<bool, String> {
         match unsafe { yc_voice_permission() } {
             1 => return Ok(true),
             0 => {}
-            _ => return Err(DENIED.into()),
+            _ => return Err(super::MICROPHONE_DENIED.into()),
         }
     }
 }

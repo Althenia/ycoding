@@ -103,11 +103,11 @@ struct IsolatedConsentFence {
 enum Refusal: String, Error, Codable {
     case invalidRequest, notAuthorized, targetChanged, staleRevision, stopped, unsupported, permissionMissing
     case sensitive, captcha, unverified, busy, unavailable, uncertain, confirmationRequired
-    case foregroundRequired, userTakeover, dialog, paused
+    case foregroundRequired, userTakeover, dialog, paused, staleIntent, readOnly, staleInputContext
 }
 
 enum PauseReason: String, Codable, Sendable {
-    case foregroundRequired = "foreground_required", userTakeover = "user_takeover", dialog, captcha, sensitive
+    case foregroundRequired = "foreground_required", userTakeover = "user_takeover", dialog, captcha, sensitive, protected
 
     init?(_ refusal: Refusal) {
         switch refusal {
@@ -300,6 +300,13 @@ enum WindowSafety {
         if percent == 100 { return max }
         let value = min + span * Double(percent) / 100.0
         return value.isFinite ? value : nil
+    }
+
+    static func sliderTarget(_ text: String, min: Double, max: Double) throws -> Double {
+        guard min.isFinite, max.isFinite, max > min, let value = Double(text), value.isFinite, (min...max).contains(value) else {
+            throw Refusal.invalidRequest
+        }
+        return value
     }
 
     static func requireBackground(_ target: InteractionTarget, frontPID: Int32?) throws {

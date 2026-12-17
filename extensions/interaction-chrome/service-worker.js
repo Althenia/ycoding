@@ -1,8 +1,10 @@
-import { candidateTab, ChromeFault, createChromeController, sameTab, storedLink } from "./controller.js"
+import { ChromeFault, createChromeController, storedLink } from "./controller.js"
 import { createDiscovery, pair } from "./discovery.js"
 import { createChromeKernel } from "./kernel.js"
 
-const handshakeVersion = 2
+const handshakeVersion = 3
+const runtimeVersions = new Set([2, 3])
+const controlModes = new Set(["attended", "show_me"])
 const maxFrame = 262_144
 const requestLimit = 2048
 const storageKey = "connection"
@@ -18,20 +20,16 @@ const controller = createChromeController(kernel, {
   paused: (event) => send(channel, { type: "paused", ...event }),
   resumed: (event) => send(channel, { type: "resumed", ...event }),
 })
-const operations = new Set(["inventory", "attach", "observe", "perform", "preview", "resume", "run", "cancelRun", "detach"])
+const operations = new Set(["inventory", "attach", "observe", "perform", "preview", "resume", "run", "cancelRun", "detach", "present"])
 const safeCodes = new Set(["consent", "ownership", "stale", "stopped", "busy", "invalid", "unavailable", "cleanup", "marker",
   "unsupported", "sensitive", "captcha", "policy", "permission", "target_lost", "confirmation_required", "paused"])
 const pages = new Set(["/popup.html", "/panel.html"])
-const choices = new Map()
 let channel
 let status = "idle"
 let attempt = 0
 let retryTimer
 let pairing = false
-let pairingChoice
 let forgetting = false
-let revokingRoutine = false
-let routineSuppressed = false
 let linkRevision = 0
 
 function code(error) {
@@ -69,13 +67,14 @@ function send(current, frame) {
   }
 }
 
-function open(service, first, routine, choice) {
+function open(service, first) {
   const { address } = service
   const url = new URL(address)
   url.protocol = "ws:"
   url.pathname = "/api/interaction/chrome/connect"
   const socket = new WebSocket(url)
-  const current = { socket, first, routine, choice, service: { address, serviceChannel: service.serviceChannel }, ready: false, opened: false, seen: new Set() }
+  const current = { socket, first, service: { address, serviceChannel: service.serviceChannel }, ready: false, opened: false, seen: new Set(),
+    controls: new Set(), unsupported: new Set() }
   channel = current
   status = first.type === "enroll" ? "enrolling" : first.type === "forget" ? "forgetting" : attempt ? "reconnecting" : "connecting"
   current.timer = setTimeout(() => socket.close(), 10_000)
@@ -90,7 +89,6 @@ function open(service, first, routine, choice) {
 async function closed(current, closeCode) {
   if (channel !== current) return
   linkRevision++
-  choices.clear()
   channel = undefined
   clearTimeout(current.timer)
   clearInterval(current.ping)
@@ -127,21 +125,20 @@ function retry() {
 }
 
 async function resume() {
-  if (channel || forgetting || revokingRoutine) return
+  if (channel || forgetting) return
   const revision = linkRevision
   const saved = await load()
   if (channel) return
   if (!saved.forget && (!saved.credential || !saved.profileID)) return
   if (!await api.alarms.get(reconnectAlarm)) await api.alarms.create(reconnectAlarm, { periodInMinutes: 0.5 })
   const service = await discover()
-  if (channel || forgetting || revokingRoutine || revision !== linkRevision) return
+  if (channel || forgetting || revision !== linkRevision) return
   if (service.error || saved.serviceChannel && saved.serviceChannel !== "manual" && saved.serviceChannel !== service.serviceChannel) {
     status = saved.forget ? "forgetting" : service.error ?? "offline"
     return retry()
   }
   if (saved.forget) return open(service, { type: "forget", extensionID: api.runtime.id, ...saved.forget })
-  open(service, { type: "authenticate", extensionID: api.runtime.id, profileID: saved.profileID, credential: saved.credential },
-    routineSuppressed ? undefined : saved.routine)
+  open(service, { type: "authenticate", extensionID: api.runtime.id, profileID: saved.profileID, credential: saved.credential })
 }
 
 async function receive(current, raw) {
@@ -168,12 +165,21 @@ async function receive(current, raw) {
     const selection = frame.input?.selection
     if (frame.input?.purpose === "attach" && (selection?.platform !== "chrome" ||
       selection.mode !== undefined && !["owned", "tab"].includes(selection.mode) ||
-      Object.keys(selection).some((key) => !["platform", "mode", "url"].includes(key)))) {
+      selection.control !== undefined && (!controlModes.has(selection.control) || (selection.mode ?? "tab") !== "tab") ||
+      Object.keys(selection).some((key) => !["platform", "mode", "url", "control"].includes(key)))) {
       current.socket.close()
       return
     }
-    try { controller.offer({ ...frame.input, mode: frame.input?.selection?.mode, url: frame.input?.selection?.url }) }
+    if (selection?.control !== undefined && !current.controls.has(selection.control)) {
+      if (current.unsupported.size < requestLimit) current.unsupported.add(frame.input.candidateID)
+      return
+    }
+    try { controller.offer({ ...frame.input, mode: selection?.mode, url: selection?.url, control: selection?.control }) }
     catch { current.socket.close() }
+    return
+  }
+  if (frame.type === "fence" || frame.type === "block") {
+    try { await controller[frame.type](frame.input ?? {}) } catch (error) { if (error?.code !== "ownership") console.warn("Chrome control fence was not applied") }
     return
   }
   if (frame.type === "cancel") {
@@ -189,12 +195,15 @@ async function receive(current, raw) {
   current.seen.add(frame.id)
   try {
     if (Date.now() >= frame.deadline && frame.op !== "detach" && frame.op !== "cancelRun") throw new ChromeFault("stopped")
+    if (frame.op === "inventory" && current.unsupported.has(frame.input.candidateID)) throw new ChromeFault("unsupported")
     const input = { ...frame.input, deadline: frame.deadline }
     const result = await controller[frame.op](input)
     if (!send(current, { type: "result", id: frame.id, result: result ?? null })) return
     if (frame.op === "inventory") {
-      const proof = await controller.routineProof(input)
-      if (proof && !send(current, { type: "approved", proof })) current.socket.close()
+      const decision = await controller.autoProof(input)
+      const answer = decision?.proof ? { type: "approved", proof: decision.proof } :
+        decision?.rejected ? { type: "rejected", candidateID: input.candidateID } : undefined
+      if (answer && !send(current, answer)) current.socket.close()
     }
   } catch (error) {
     send(current, { type: "error", id: frame.id, code: code(error) })
@@ -203,20 +212,17 @@ async function receive(current, raw) {
 
 async function authenticated(current, frame) {
   const enrolling = current.first.type === "enroll"
-  if (frame.type !== "authenticated" || frame.version !== handshakeVersion ||
+  if (frame.type !== "authenticated" || !runtimeVersions.has(frame.version) ||
     (enrolling ? typeof frame.credential !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(frame.credential) : frame.credential !== undefined)) {
     current.socket.close()
     return
   }
   if (enrolling || current.first.type === "authenticate") {
-    const link = { ...current.service, profileID: current.first.profileID, credential: enrolling ? frame.credential : current.first.credential }
-    if (current.routine) link.routine = current.routine
-    await save(link)
-    current.link = link
+    await save({ ...current.service, profileID: current.first.profileID, credential: enrolling ? frame.credential : current.first.credential })
   }
   if (channel !== current) return
-  if (current.routine && !routineSuppressed) controller.allowRoutine(current.choice?.tab)
-  current.choice = undefined
+  if (frame.version === handshakeVersion && Array.isArray(frame.capabilities?.modes))
+    current.controls = new Set(frame.capabilities.modes.filter((control) => controlModes.has(control)))
   current.ready = true
   clearTimeout(current.timer)
   clearTimeout(retryTimer)
@@ -226,33 +232,13 @@ async function authenticated(current, frame) {
   if (enrolling) await api.alarms.create(reconnectAlarm, { periodInMinutes: 0.5 })
 }
 
-async function connect(message) {
-  if (pairing || forgetting || revokingRoutine) throw new ChromeFault("busy")
+async function connect() {
+  if (pairing || forgetting) throw new ChromeFault("busy")
   pairing = true
   const revision = linkRevision
-  const current = channel
   try {
     const saved = await load()
-    if (saved.forget || revision !== linkRevision || current !== channel) throw new ChromeFault("busy")
-    if (message.type === "reconnect" && saved.credential && !current) return await resume()
-    if (message.type !== (saved.credential ? "allowRoutine" : "connect") || !["owned", "owned-and-tab"].includes(message.scope) ||
-      !Number.isSafeInteger(message.windowId) || (saved.credential ? !current?.ready : current)) throw new ChromeFault("invalid")
-    const choice = message.scope === "owned-and-tab" ? choices.get(message.windowId) : undefined
-    if (message.scope === "owned-and-tab") {
-      if (!choice || message.choice !== choice.id) throw new ChromeFault("consent")
-      pairingChoice = choice
-      const [tab] = await api.tabs.query({ active: true, windowId: message.windowId })
-      if (current !== channel || revision !== linkRevision || !choice.tab || !sameTab(tab, choice.tab)) throw new ChromeFault("stale")
-    }
-    if (current) {
-      const link = { ...current.link, routine: "owned-v1" }
-      await save(link)
-      if (current !== channel) throw new ChromeFault("stopped")
-      current.link = link
-      routineSuppressed = false
-      controller.allowRoutine(choice?.tab)
-      return
-    }
+    if (saved.forget || saved.credential || channel || revision !== linkRevision) throw new ChromeFault("invalid")
     status = "enrolling"
     const service = await pair(api)
     if (channel || revision !== linkRevision) return
@@ -262,42 +248,14 @@ async function connect(message) {
     }
     clearTimeout(retryTimer)
     attempt = 0
-    routineSuppressed = false
-    open(service, { type: "enroll", profileID: service.profileID, profileLabel: profileLabel() }, "owned-v1", choice)
+    open(service, { type: "enroll", profileID: service.profileID, profileLabel: profileLabel() })
   } finally {
-    pairingChoice = undefined
     pairing = false
   }
 }
 
-async function revokeRoutine() {
-  if (pairing || forgetting || revokingRoutine) throw new ChromeFault("busy")
-  revokingRoutine = true
-  routineSuppressed = true
-  const revision = ++linkRevision
-  choices.clear()
-  const current = channel
-  const cleanup = controller.revokeRoutine().then(() => true, () => false)
-  try {
-    await current?.authenticating
-    const saved = await load()
-    if (revision !== linkRevision || !saved.credential || saved.forget) throw new ChromeFault("unavailable")
-    delete saved.routine
-    if (current) {
-      current.routine = undefined
-      current.choice = undefined
-      if (current.link) delete current.link.routine
-    }
-    await save(saved)
-    if (!await cleanup) throw new ChromeFault("cleanup")
-  } finally {
-    await cleanup
-    revokingRoutine = false
-  }
-}
-
 async function forget() {
-  if (forgetting || revokingRoutine) throw new ChromeFault("busy")
+  if (forgetting) throw new ChromeFault("busy")
   forgetting = true
   try {
     await disconnectProfile()
@@ -309,7 +267,6 @@ async function forget() {
 
 async function disconnectProfile() {
   linkRevision++
-  choices.clear()
   clearTimeout(retryTimer)
   attempt = 0
   const current = channel
@@ -338,14 +295,9 @@ async function openPanel(leaseID) {
 
 async function onLocal(message, page) {
   const current = channel
-  if (["connect", "allowRoutine", "reconnect"].includes(message?.type)) {
+  if (message?.type === "connect") {
     if (page !== "/popup.html") throw new ChromeFault("invalid")
-    await connect(message)
-    return { status }
-  }
-  if (message?.type === "revokeRoutine") {
-    if (page !== "/popup.html") throw new ChromeFault("invalid")
-    await revokeRoutine()
+    await connect()
     return { status }
   }
   if (message?.type === "forget") {
@@ -371,33 +323,12 @@ async function onLocal(message, page) {
     await openPanel(message.leaseID)
     return { status }
   }
-  const windowId = page === "/popup.html" && Number.isSafeInteger(message?.windowId) ? message.windowId : undefined
+  if (message?.type !== "status") throw new ChromeFault("invalid")
+  const windowId = page === "/popup.html" && Number.isSafeInteger(message.windowId) ? message.windowId : undefined
   const [tab] = windowId === undefined ? [] : await api.tabs.query({ active: true, windowId })
+  const saved = await load()
   if (!tab || current !== channel) throw new ChromeFault("unavailable")
-  const selection = { tabId: tab.id, windowId: tab.windowId }
-  const state = controller.localState(selection)
-  if (message?.type === "status") {
-    const saved = await load()
-    if (current !== channel) throw new ChromeFault("unavailable")
-    const eligible = tab.groupId === -1 && candidateTab(tab)
-    const prior = choices.get(windowId)
-    if (!eligible) choices.delete(windowId)
-    if (eligible && (!prior?.tab || !sameTab(tab, prior.tab))) choices.set(windowId, { id: crypto.randomUUID(), tab })
-    return { status, authorized: !!saved.credential, savedRoutine: !!saved.routine, choice: choices.get(windowId)?.id, ...state }
-  }
-  if (!current?.ready) throw new ChromeFault("unavailable")
-  if (message?.type === "approve") {
-    const proof = controller.approve(message, selection)
-    if (!send(current, { type: "approved", proof })) throw new ChromeFault("unavailable")
-    return { status }
-  }
-  if (message?.type === "reject") {
-    if (!state.pending.some((request) => request.candidateID === message.candidateID && request.sessionID === message.sessionID) ||
-      !controller.dismiss(message)) throw new ChromeFault("consent")
-    send(current, { type: "rejected", candidateID: message.candidateID })
-    return { status }
-  }
-  throw new ChromeFault("invalid")
+  return { status, authorized: !!saved.credential, ...controller.localState({ tabId: tab.id, windowId: tab.windowId }) }
 }
 
 api.runtime.onMessage.addListener((message, sender, reply) => {
@@ -407,18 +338,7 @@ api.runtime.onMessage.addListener((message, sender, reply) => {
   return true
 })
 
-function discardChoice(id) {
-  if (pairingChoice?.tab?.id === id) pairingChoice.tab = undefined
-  if (channel?.choice?.tab?.id === id) channel.choice.tab = undefined
-  for (const [windowId, choice] of choices) {
-    if (choice.tab && choice.tab.id !== id) continue
-    choices.delete(windowId)
-    choice.tab = undefined
-  }
-}
-
 function lost(id) {
-  discardChoice(id)
   controller.invalidate(id, "target_lost")
 }
 
@@ -429,7 +349,7 @@ function groupChanged(group, removed = false) {
   for (const id of members) if (!kernel.groupingChange(id)) lost(id)
 }
 
-api.tabs.onActivated.addListener(({ tabId }) => controller.activated(tabId))
+api.tabs.onActivated.addListener(({ tabId, windowId }) => controller.activated(tabId, windowId))
 api.tabs.onUpdated.addListener((id, change) => {
   if (change.pinned !== undefined || change.discarded !== undefined) lost(id)
   if ((change.url !== undefined || change.status === "loading") && !kernel.ownedChange(id)) lost(id)
@@ -444,10 +364,6 @@ api.tabs.onCreated.addListener((tab) => {
   if (kernel.foreignMember(tab.groupId, tab.id)) for (const member of members) lost(member)
 })
 api.tabs.onRemoved.addListener(lost)
-api.tabs.onMoved.addListener((id) => {
-  discardChoice(id)
-  controller.moved(id)
-})
 api.tabs.onDetached.addListener((id) => lost(id))
 api.tabs.onAttached.addListener((id) => lost(id))
 api.tabs.onReplaced.addListener((_added, removed) => lost(removed))

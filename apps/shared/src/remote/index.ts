@@ -50,6 +50,8 @@ export const remoteOperations = [
   "session.interaction.preview",
   "session.interaction.stop",
   "session.interaction.resume",
+  "session.interaction.control",
+  "session.interaction.capabilities",
   "mcp.app.view",
   "mcp.app.call",
   "mcp.app.resource",
@@ -163,6 +165,8 @@ export const remoteSessionOperations = [
   "session.interaction.preview",
   "session.interaction.stop",
   "session.interaction.resume",
+  "session.interaction.control",
+  "session.interaction.capabilities",
   "mcp.app.view",
   "mcp.app.call",
   "mcp.app.resource",
@@ -357,6 +361,8 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "session.interaction.preview": "read",
   "session.interaction.stop": "mutation",
   "session.interaction.resume": "mutation",
+  "session.interaction.control": "mutation",
+  "session.interaction.capabilities": "read",
   "mcp.app.view": "read",
   "mcp.app.call": "mutation",
   "mcp.app.resource": "read",
@@ -1065,7 +1071,13 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
     typeof input.uri === "string" && input.uri.length >= 1 && input.uri.length <= 2048 && !/[\u0000-\u001f\u007f]/.test(input.uri)
   if (operation === "session.interrupt") return input === undefined || isRecord(input) &&
     Object.keys(input).every((key) => key === "signalOnly" && typeof input.signalOnly === "boolean")
-  if (operation === "session.interaction.status") return input === undefined
+  if (operation === "session.interaction.status" || operation === "session.interaction.capabilities") return input === undefined
+  if (operation === "session.interaction.control") return isRecord(input) && isInteractionGeneration(input.generation) &&
+    Object.keys(input).every((key) => ["generation", "action", "text", "source"].includes(key)) &&
+    (input.action === "steer"
+      ? typeof input.text === "string" && input.text.length >= 1 && input.text.length <= 4096 && !/[\u0000-\u001f\u007f]/.test(input.text) &&
+        (input.source === undefined || input.source === "typed" || input.source === "spoken")
+      : (input.action === "pause" || input.action === "stop_action") && input.text === undefined && input.source === undefined)
   if (operation === "session.interaction.preview" || operation === "session.interaction.stop" || operation === "session.interaction.resume")
     return isRecord(input) && Object.keys(input).length === 1 && isInteractionGeneration(input.generation)
   if (operation === "dots.get") return input === undefined

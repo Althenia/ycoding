@@ -175,6 +175,21 @@ struct WindowSafetyTests {
         try testSlider(observed: 10, before: 20, after: 75, expected: .staleRevision, writes: 0)
         try testSlider(observed: 20, before: nil, after: 75, expected: .staleRevision, writes: 0)
 
+        var jobs = 4.0
+        var written: [Double] = []
+        do {
+            try WindowHost.setSliderValue(to: try WindowSafety.sliderTarget("6", min: 1, max: 16), min: 1, max: 16, observed: 4,
+                read: { jobs }, write: { value in written.append(value); jobs = value.rounded() })
+        } catch { check(false, "Refused an exact in-range slider value: \(error)") }
+        check(jobs == 6 && written == [6], "Stepped 1–16 slider did not land exactly on 6: wrote \(written), reads \(jobs)")
+        for exact in ["1", "16", "7.5"] {
+            check((try? WindowSafety.sliderTarget(exact, min: 1, max: 16)) == Double(exact), "Did not keep exact slider value \(exact)")
+        }
+        for invalid in ["0", "17", "abc", "nan", "inf", "", " 6"] {
+            do { _ = try WindowSafety.sliderTarget(invalid, min: 1, max: 16); check(false, "Accepted slider value \(invalid)") }
+            catch Refusal.invalidRequest {}
+        }
+
         check(WindowSafety.isWindowManagementControl(role: "AXButton", subrole: "", names: ["Refresh"], actions: ["AXPress", "AXRaise"]),
               "Allowed AXRaise control")
         check(WindowSafety.isWindowManagementControl(role: "AXSlider", subrole: "", names: ["Volume"], actions: ["AXRaise"]),

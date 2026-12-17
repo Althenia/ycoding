@@ -250,8 +250,13 @@ mod tests {
         assert_eq!(editor.current(true), "⌘+K, ⌘+P");
         assert_eq!(editor.current(false), "Ctrl+K, Ctrl+P");
         let rows = editor.rows(true);
-        assert_eq!(rows.len(), 70);
+        assert_eq!(rows.len(), 71);
         assert!(rows.iter().any(|row| row.id == "companion"));
+        let live = rows.iter().find(|row| row.id == "live-control").unwrap();
+        assert_eq!(
+            (live.label, live.chords.clone()),
+            ("Live control", vec!["⌘+Shift+O".to_owned()])
+        );
         assert_eq!(
             (rows[0].id, rows[0].label, rows[0].selected),
             ("palette", "Commands", true)

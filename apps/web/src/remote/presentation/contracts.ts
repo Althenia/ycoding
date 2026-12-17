@@ -103,6 +103,8 @@ export type InteractionPauseReason =
   | "captcha"
   | "sensitive"
   | "user_takeover"
+  | "protected"
+  | "planner_offline"
 
 export type InteractionStopReason =
   | "stopped"
@@ -113,6 +115,21 @@ export type InteractionStopReason =
   | "uncertain"
   | "permission"
   | "shutdown"
+
+export type InteractionControlMode = "background" | "attended" | "show_me"
+
+export type InteractionTaskOutcome = "offered" | "dispatched" | "verified" | "unverified" | "uncertain" | "failed"
+
+export type InteractionTask = {
+  intent: number
+  step?: string
+  outcome?: InteractionTaskOutcome
+  summary?: string
+  anchor?: { messageID: string; agent?: string }
+  pendingDecisions: number
+}
+
+export type InteractionLive = { control?: InteractionControlMode; machine?: string; task?: InteractionTask }
 
 export type InteractionFrame = { mimeType: "image/png" | "image/jpeg"; base64: string; width: number; height: number }
 
@@ -226,22 +243,22 @@ export type CoordinationBoardTask = {
 
 export type NativeInteractionStatus =
   | { state: "unavailable" }
-  | { state: "pending"; platform: InteractionPlatform; generation: InteractionGeneration }
-  | { state: "active"; platform: InteractionPlatform; generation: InteractionGeneration; label: string }
-  | {
+  | { state: "pending"; platform: InteractionPlatform; generation: InteractionGeneration; control?: InteractionControlMode }
+  | ({ state: "active"; platform: InteractionPlatform; generation: InteractionGeneration; label: string } & InteractionLive)
+  | ({
       state: "paused"
       platform: InteractionPlatform
       generation: InteractionGeneration
       label: string
       reason: InteractionPauseReason
-    }
-  | {
+    } & InteractionLive)
+  | ({
       state: "stopped"
       platform: InteractionPlatform
       generation: InteractionGeneration
       reason: InteractionStopReason
       cleanup: "pending" | "complete" | "failed"
-    }
+    } & Omit<InteractionLive, "machine">)
 
 export type CoordinationBoardNode = {
   sessionID: string

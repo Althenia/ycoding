@@ -1,6 +1,7 @@
 import { commandPreview } from "@ycoding-ai/remote/atelier"
 import { answerProse } from "./intelligent/answer"
 import { formatPartDuration, toolElapsed, toolTone, type AssistantPart, type RemoteMessageView } from "../projection"
+import { liveControlNotice } from "../live-control"
 import { toolDisplayName } from "../presentation/tool-display"
 import { attachedUnitTasks, type BoardChanges, type BoardGate, type BoardTask } from "./board-model"
 import { isProcessPart, type PromptUnit } from "./prompt-units"
@@ -11,7 +12,7 @@ export type TimelineNode = {
   readonly id: string
   readonly unitID: string
   readonly attachments?: PromptUnit["attachments"]
-  readonly kind: "prompt" | "tool" | "artifact" | "gate" | "reply" | "fork" | "merge"
+  readonly kind: "prompt" | "tool" | "control" | "artifact" | "gate" | "reply" | "fork" | "merge"
   /** Lane column: 0 is the root agent, each subagent takes the lowest free column while it runs. */
   readonly column: number
   readonly label: string
@@ -138,6 +139,10 @@ function rawEvents(input: SwimlaneInput, messages: readonly RemoteMessageView[],
       const outcome = shellOutcome(duration, message.exit)
       const failed = message.status === "failed" || outcome.failed
       return [{ id: `shell:${message.id}`, kind: "tool", label, check: label === "Run tests", summary: outcome.summary, state: failed ? "failed" : message.status === "running" ? "running" : "done", messageID: message.id, time: message.created }, ...artifacts]
+    }
+    if (message.kind === "synthetic") {
+      const live = liveControlNotice(message.metadata)
+      return live === undefined ? artifacts : [{ id: `control:${message.id}`, kind: "control", label: live.label, ...(live.summary === undefined ? {} : { summary: live.summary }), state: live.state, messageID: message.id, time: message.created }, ...artifacts]
     }
     if (message.kind !== "assistant") return artifacts
     const replyState = message.error !== undefined ? "failed" : running && message.completed === undefined ? "running" : "done"

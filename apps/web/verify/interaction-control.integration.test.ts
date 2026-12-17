@@ -12,7 +12,7 @@ const second = "b6559809-6be6-4483-a5a1-5c6046cdfd7b"
 const pixels = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
 const status = `[aria-label="Interaction control"]`
 const preview = `[aria-label="Interaction preview"]`
-const stop = `button[aria-label="Stop interaction"]`
+const stop = `button[aria-label="Stop control"]`
 const resume = `button[aria-label="Resume interaction"]`
 const reveal = `button[aria-label="Show interaction preview"]`
 const detach = `button[aria-label="Open picture-in-picture"]`
@@ -87,7 +87,7 @@ test("Interaction status distinguishes pending and stops pending consent once", 
     expect(await page.evaluate(`document.querySelector(${JSON.stringify(status)})`)).toBeNull()
     await page.evaluate(`interactionFixture.change({ state: 'pending', platform: 'chrome', generation: ${JSON.stringify(first)} })`)
     await wait(page, text(status, "Chrome control · Awaiting local approval"))
-    expect(await page.evaluate(`Array.from(document.querySelector(${JSON.stringify(status)}).querySelectorAll('button'), button => button.getAttribute('aria-label'))`)).toEqual(["Stop interaction"])
+    expect(await page.evaluate(`Array.from(document.querySelector(${JSON.stringify(status)}).querySelectorAll('button'), button => button.getAttribute('aria-label'))`)).toEqual(["Stop control"])
     await page.evaluate(`const stop = document.querySelector(${JSON.stringify(stop)}); stop.click(); stop.click()`)
     await wait(page, text(status, "Cleanup pending"))
     expect(await page.evaluate(`requestLog.filter(call => call.operation === 'session.interaction.stop').map(call => call.input)`)).toEqual([{ generation: first }])
@@ -164,8 +164,8 @@ test("Interaction paused shows plain-word reason with Resume next to Stop", asyn
   try {
     await wait(page, `requestLog.some(call => call.operation === 'session.interaction.status')`)
     await page.evaluate(`interactionFixture.change({ state: 'paused', platform: 'chrome', label: 'Checkout tab', reason: 'file_chooser', generation: ${JSON.stringify(first)} })`)
-    await wait(page, text(status, "Chrome control paused · Checkout tab · File chooser open"))
-    expect(await page.evaluate(`Array.from(document.querySelector(${JSON.stringify(status)}).querySelectorAll('button'), button => button.getAttribute('aria-label'))`)).toEqual(["Resume interaction", "Stop interaction"])
+    await wait(page, text(status, "Chrome control paused · Checkout tab · File picker needs you"))
+    expect(await page.evaluate(`Array.from(document.querySelector(${JSON.stringify(status)}).querySelectorAll('button'), button => button.getAttribute('aria-label'))`)).toEqual(["Resume interaction", "Stop control"])
     expect(await page.evaluate(`(() => { const r = document.querySelector(${JSON.stringify(resume)}); const s = document.querySelector(${JSON.stringify(stop)}); return r && s ? r.getBoundingClientRect().right <= s.getBoundingClientRect().left + 1 : false; })()`)).toBe(true)
     await click(page, stop)
     await wait(page, text(status, "Cleanup pending"))
@@ -304,5 +304,92 @@ test("Interaction PiP has no fallback when the browser API is unsupported", asyn
     await revealPiPFrame(page)
     expect(await page.evaluate(`document.querySelector(${JSON.stringify(detach)})`)).toBeNull()
     expect(await page.evaluate(`${interactionCalls}.map(call => call.operation).filter(operation => operation !== 'session.interaction.status')`)).toEqual(["session.interaction.preview"])
+  } finally { await page.close() }
+}, 30_000)
+
+const attended = (state: "active" | "paused", extra: Record<string, unknown> = {}) => ({
+  state, platform: "macos", generation: first, label: "Selected macOS window", control: "attended", machine: "Build Mac",
+  task: { intent: 2, step: "highlight", outcome: "verified", summary: "Parallel jobs slider highlighted", anchor: { messageID: "msg_live" }, pendingDecisions: 1 },
+  ...(state === "paused" ? { reason: "user_takeover" } : {}), ...extra,
+})
+const correction = `input[aria-label="Correction"]`
+const controlCalls = `requestLog.filter(call => call.operation === 'session.interaction.control').map(call => call.input)`
+const labels = `Array.from(document.querySelector(${JSON.stringify(status)}).querySelectorAll('button'), button => button.getAttribute('aria-label'))`
+
+test("Live control names the controlled machine, mode, step and verified outcome without a screen feed", async () => {
+  const page = await open(1440)
+  try {
+    await wait(page, `requestLog.some(call => call.operation === 'session.interaction.status')`)
+    await page.evaluate(`interactionFixture.change(${JSON.stringify(attended("active"))})`)
+    await wait(page, text(status, "macOS control active · Selected macOS window · Work with me"))
+    expect(await page.evaluate(`document.querySelector(${JSON.stringify(status)}).textContent`)).toContain("Controlling Build Mac")
+    expect(await page.evaluate(`document.querySelector(${JSON.stringify(status)}).textContent`)).toContain("Step highlight · Verified · Parallel jobs slider highlighted · 1 decision pending on the Mac")
+    expect(await page.evaluate(labels)).toEqual(["Show interaction preview", "Open picture-in-picture", "Pause control", "Stop action", "Stop control", "Send correction"])
+    expect(await page.evaluate(stopReachable)).toBe(true)
+    await page.evaluate(`interactionFixture.change(${JSON.stringify({ state: "active", platform: "chrome", generation: second, label: "Selected Chrome tab" })})`)
+    await wait(page, text(status, "Controlling Studio Mac"))
+    expect(await page.evaluate(`requestLog.filter(call => call.operation === 'session.interaction.preview')`)).toEqual([])
+  } finally { await page.close() }
+}, 30_000)
+
+test("Live control sends a typed correction once and keeps Stop control reachable while it is sent", async () => {
+  const page = await open(390)
+  try {
+    await wait(page, `requestLog.some(call => call.operation === 'session.interaction.status')`)
+    await page.evaluate(`interactionFixture.change(${JSON.stringify(attended("active"))}); interactionFixture.holdControl()`)
+    await wait(page, `document.querySelector(${JSON.stringify(correction)}) !== null`)
+    await page.evaluate(`(() => { const field = document.querySelector(${JSON.stringify(correction)}); field.focus(); field.value = 'Actually, just show me where it is'; field.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' })) })()`)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    await wait(page, `${controlCalls}.length === 1`)
+    expect(await page.evaluate(controlCalls)).toEqual([{ generation: first, action: "steer", text: "Actually, just show me where it is", source: "typed" }])
+    expect(await page.evaluate(stopReachable)).toBe(true)
+    expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
+    await page.evaluate(`interactionFixture.releaseControl()`)
+    await wait(page, `document.querySelector(${JSON.stringify(correction)}).value === ''`)
+    expect(await page.evaluate(controlCalls)).toHaveLength(1)
+    expect(await page.evaluate(`requestLog.filter(call => call.operation === 'session.prompt').length`)).toBe(0)
+  } finally { await page.close() }
+}, 30_000)
+
+test("Live control Pause and Stop action keep the grant and are distinct from Stop control", async () => {
+  const page = await open(1440)
+  try {
+    await wait(page, `requestLog.some(call => call.operation === 'session.interaction.status')`)
+    await page.evaluate(`interactionFixture.change(${JSON.stringify(attended("active"))})`)
+    await wait(page, `document.querySelector('button[aria-label="Pause control"]') !== null`)
+    await click(page, `button[aria-label="Pause control"]`)
+    await wait(page, text(status, "macOS control paused · Selected macOS window · Work with me · Stepped back"))
+    expect(await page.evaluate(labels)).toEqual(["Resume interaction", "Stop action", "Stop control", "Send correction"])
+    await click(page, `button[aria-label="Stop action"]`)
+    await wait(page, `${controlCalls}.length === 2`)
+    expect(await page.evaluate(controlCalls)).toEqual([{ generation: first, action: "pause" }, { generation: first, action: "stop_action" }])
+    await wait(page, text(status, "Not verified whether the last step took effect"))
+    expect(await page.evaluate(`requestLog.filter(call => call.operation === 'session.interaction.stop').length`)).toBe(0)
+    expect(await page.evaluate(`document.querySelector(${JSON.stringify(stop)}) !== null`)).toBe(true)
+  } finally { await page.close() }
+}, 30_000)
+
+test("Board, Focus and Timeline share one live task and its facts without another read, grant or lost draft", async () => {
+  const page = await open(1440)
+  try {
+    const composer = `document.querySelector('.composer-resident:not([inert]) .composer__input')`
+    await wait(page, `requestLog.some(call => call.operation === 'session.interaction.status') && ${composer} !== null`)
+    await page.evaluate(`(() => { const field = ${composer}; field.focus(); field.value = 'Keep this draft'; field.dispatchEvent(new InputEvent('input', { bubbles: true })) })()`)
+    const { task: _task, ...unanchored } = attended("active")
+    await page.evaluate(`interactionFixture.change(${JSON.stringify({ ...unanchored, task: { intent: 2, step: "highlight", outcome: "offered", pendingDecisions: 1 } })})`)
+    await wait(page, text(status, "Step highlight · Offered · 1 decision pending on the Mac"))
+    await page.evaluate(`interactionFixture.fact(${JSON.stringify({ kind: "correction", generation: first, intent: 2, time: Date.now(), control: "attended", source: "typed", summary: "Show me where it is" })}, 'msg_live_fact_1')`)
+    const before = await page.evaluate(interactionCalls)
+    await click(page, "#atelier-tab-board")
+    await wait(page, `${text('.board-sheet[data-kind="live"]', "macOS control active · Selected macOS window · Work with me")} && ${text('.board-sheet[data-kind="live"]', "Controlling Build Mac")}`)
+    expect(await page.evaluate(`document.querySelectorAll('.board-sheet[data-kind="live"]').length`)).toBe(1)
+    await click(page, "#atelier-tab-focus")
+    await wait(page, `${text(".transcript-notice--live", "Live control · Typed correction")} && ${text(".transcript-notice--live", "Show me where it is")}`)
+    await click(page, "#atelier-tab-timeline")
+    await wait(page, text('.swimlanes__card[data-kind="control"]', "Live control · Typed correction"))
+    expect(await page.evaluate(stopReachable)).toBe(true)
+    expect(await page.evaluate(interactionCalls)).toEqual(before)
+    expect(await page.evaluate(`${composer}.value`)).toBe("Keep this draft")
   } finally { await page.close() }
 }, 30_000)

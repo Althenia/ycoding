@@ -47,6 +47,8 @@ export function pageOperation(input) {
   }
   if (input.operation === "clear") {
     control?.preview?.observer.disconnect()
+    control?.overlay?.remove()
+    control?.unwatch?.()
     control?.clear()
     return { cleared: true }
   }
@@ -156,6 +158,84 @@ export function pageOperation(input) {
     }
     return { elements }
   }
+  if (input.operation === "watch") {
+    const notify = globalThis[input.binding]
+    if (!control || typeof notify !== "function") return { refusal: "permission" }
+    control.unwatch?.()
+    const types = ["pointerdown", "pointermove", "wheel", "keydown", "touchstart"]
+    const seen = { at: 0, x: undefined, y: undefined }
+    const listener = (event) => {
+      if (!event.isTrusted) return
+      if (event.type === "keydown" && event.key === "Escape") {
+        notify("escape")
+        return
+      }
+      if (event.type === "pointermove") {
+        const still = seen.x === undefined || Math.abs(event.screenX - seen.x) + Math.abs(event.screenY - seen.y) < 3
+        seen.x = event.screenX
+        seen.y = event.screenY
+        if (still) return
+      }
+      if (event.timeStamp - seen.at < 200) return
+      seen.at = event.timeStamp
+      notify("input")
+    }
+    for (const type of types) window.addEventListener(type, listener, { capture: true, passive: true })
+    control.unwatch = () => {
+      for (const type of types) window.removeEventListener(type, listener, { capture: true })
+      control.unwatch = undefined
+    }
+    return { watching: true }
+  }
+  if (input.operation === "present") {
+    state.overlay?.remove()
+    if (input.kind === undefined) return { cleared: true }
+    const ref = state.refs.get(input.elementID)
+    const element = ref?.element
+    if (!element || !isVisible(element) || label(element) !== ref.name) return { refusal: "stale" }
+    const host = document.createElement("ycoding-overlay")
+    host.style.cssText = "all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647"
+    const root = host.attachShadow({ mode: "closed" })
+    const box = document.createElement("div")
+    const pointer = input.kind === "pointer"
+    box.style.cssText = "position:fixed;box-sizing:border-box;border:2px solid #67D7A4;pointer-events:none;" +
+      (pointer ? "border-radius:999px;background:#67D7A4;" : "border-radius:6px;") +
+      (input.kind === "spotlight" ? "box-shadow:0 0 0 9999px rgba(36,40,47,0.28);" : "")
+    box.hidden = input.kind === "label"
+    const tag = document.createElement("div")
+    tag.style.cssText = "position:fixed;max-width:240px;padding:2px 6px;border-radius:6px;background:#24282F;color:#F2F3F5;" +
+      "font:600 12px/1.4 Geist,system-ui,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none"
+    tag.textContent = input.label ?? ""
+    tag.hidden = !input.label
+    root.append(box, tag)
+    const overlay = { host }
+    const place = () => {
+      if (!element.isConnected) {
+        overlay.remove()
+        return
+      }
+      const bounds = element.getBoundingClientRect()
+      Object.assign(box.style, pointer ?
+        { left: `${bounds.left + bounds.width / 2 - 7}px`, top: `${bounds.top + bounds.height / 2 - 7}px`, width: "14px", height: "14px" } :
+        { left: `${bounds.left - 4}px`, top: `${bounds.top - 4}px`, width: `${bounds.width + 8}px`, height: `${bounds.height + 8}px` })
+      Object.assign(tag.style, { left: `${Math.max(0, bounds.left - 4)}px`, top: `${Math.max(0, bounds.top - 30)}px` })
+    }
+    const resized = new ResizeObserver(place)
+    overlay.remove = () => {
+      resized.disconnect()
+      window.removeEventListener("scroll", place, { capture: true })
+      window.removeEventListener("resize", place)
+      host.remove()
+      if (state.overlay === overlay) state.overlay = undefined
+    }
+    resized.observe(element)
+    window.addEventListener("scroll", place, { capture: true, passive: true })
+    window.addEventListener("resize", place, { passive: true })
+    document.documentElement.append(host)
+    state.overlay = overlay
+    place()
+    return { shown: true }
+  }
   if (input.operation === "preview") {
     const text = document.body?.innerText
     const privateText = /https?:\/\/|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}|(?:\d[ -]?){8,}|medical record|patient |social security|passport|account number|bank statement|api[ _-]*key|access[ _-]*token|authorization/iu
@@ -187,6 +267,7 @@ export function pageOperation(input) {
     return { safe: true, ticket: preview.ticket }
   }
   if (hasCaptcha) return { refusal: "captcha" }
+  state.overlay?.remove()
   if (input.operation === "scroll") {
     window.scrollBy({ top: input.deltaY, behavior: "instant" })
     state.refs.clear()

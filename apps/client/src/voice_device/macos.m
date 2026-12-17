@@ -1,8 +1,9 @@
 #import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <stdatomic.h>
 #import <stdint.h>
 
-enum { FrameSamples = 480, CaptureSlots = 16, MaxBuffers = 16 };
+enum { FrameSamples = 480, CaptureSlots = 16, LiveSlots = 128, MaxBuffers = 16 };
 static const uint64_t Frozen = UINT64_C(1) << 63;
 
 typedef struct {
@@ -31,7 +32,11 @@ typedef struct {
     _Atomic(uint64_t) readHead;
     _Atomic(uint64_t) writeHead;
     _Atomic(bool) lost;
-    Captured frames[CaptureSlots];
+    uint32_t slots;
+    BOOL keepOldest;
+    double rate;
+    _Atomic(uint64_t) dropped;
+    Captured frames[LiveSlots];
     uint64_t tapGeneration;
     uint64_t conversionGeneration;
     size_t partialLength;
@@ -41,6 +46,14 @@ typedef struct {
 @end
 
 @implementation YCVoiceAudio
+-(instancetype)init {
+    if ((self = [super init])) {
+        slots = CaptureSlots;
+        rate = 24000;
+    }
+    return self;
+}
+
 -(void)close {
     atomic_fetch_or(&cursor->played, Frozen);
     atomic_fetch_or(&gate, 1);
@@ -71,11 +84,13 @@ static void capture(YCVoiceAudio *audio, const int16_t *samples, size_t length, 
         audio->partialLength += count;
         if (audio->partialLength != FrameSamples) continue;
         uint64_t write = atomic_load_explicit(&audio->writeHead, memory_order_relaxed);
-        if (write - atomic_load_explicit(&audio->readHead, memory_order_acquire) < CaptureSlots) {
-            Captured *slot = &audio->frames[write % CaptureSlots];
+        if (write - atomic_load_explicit(&audio->readHead, memory_order_acquire) < audio->slots) {
+            Captured *slot = &audio->frames[write % audio->slots];
             slot->generation = gate;
             memcpy(slot->samples, audio->partial, sizeof(slot->samples));
             atomic_store_explicit(&audio->writeHead, write + 1, memory_order_release);
+        } else if (audio->keepOldest) {
+            atomic_fetch_add(&audio->dropped, 1);
         } else {
             atomic_store(&audio->lost, true);
             return;
@@ -91,7 +106,7 @@ static void complete(YCVoiceCursor *cursor, uint32_t length) {
 
 static AVAudioNodeTapBlock make_capture_tap(YCVoiceAudio *audio, AVAudioFormat *device) {
     const AVAudioFrameCount capacity = 4096;
-    AVAudioFormat *wire = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatInt16 sampleRate:24000 channels:1 interleaved:NO];
+    AVAudioFormat *wire = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatInt16 sampleRate:audio->rate channels:1 interleaved:NO];
     AVAudioConverter *converter = [[AVAudioConverter alloc] initFromFormat:device toFormat:wire];
     AVAudioPCMBuffer *converted = [[AVAudioPCMBuffer alloc] initWithPCMFormat:wire frameCapacity:capacity];
     AVAudioPCMBuffer *source = [[AVAudioPCMBuffer alloc] initWithPCMFormat:device frameCapacity:capacity];
@@ -160,10 +175,18 @@ void yc_voice_request_permission(void) {
     }
 }
 
-void *yc_voice_open(void) {
+static void prefer_io_frames(AVAudioIONode *node, UInt32 frames) {
+    AudioUnit unit = node.audioUnit;
+    if (unit) AudioUnitSetProperty(unit, kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, 0, &frames, sizeof frames);
+}
+
+static void *open_audio(double rate, uint32_t slots, BOOL keepOldest, AVAudioFrameCount ioFrames) {
     @autoreleasepool {
         YCVoiceAudio *audio = [YCVoiceAudio new];
         audio->cursor = [YCVoiceCursor new];
+        audio->rate = rate;
+        audio->slots = slots;
+        audio->keepOldest = keepOldest;
         @try {
             audio->engine = [AVAudioEngine new];
             AVAudioInputNode *input = audio->engine.inputNode;
@@ -174,11 +197,13 @@ void *yc_voice_open(void) {
             if (!tap) return NULL;
 
             audio->player = [AVAudioPlayerNode new];
-            audio->renderFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:24000 channels:1];
+            audio->renderFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:rate channels:1];
             [audio->engine attachNode:audio->player];
             [audio->engine connect:audio->player to:audio->engine.mainMixerNode format:audio->renderFormat];
             __weak YCVoiceAudio *weakAudio = audio;
-            [input installTapOnBus:0 bufferSize:512 format:device block:tap];
+            prefer_io_frames(input, ioFrames);
+            prefer_io_frames(audio->engine.outputNode, ioFrames);
+            [input installTapOnBus:0 bufferSize:ioFrames format:device block:tap];
             audio->tapped = YES;
             if (![audio->engine startAndReturnError:nil]) {
                 [audio close];
@@ -194,6 +219,14 @@ void *yc_voice_open(void) {
             return NULL;
         }
     }
+}
+
+void *yc_voice_open(void) {
+    return open_audio(24000, CaptureSlots, NO, 512);
+}
+
+void *yc_voice_open_live(void) {
+    return open_audio(48000, LiveSlots, YES, 480);
 }
 
 bool yc_voice_running(void *handle) {
@@ -216,7 +249,7 @@ bool yc_voice_read(void *handle, int16_t *samples) {
     uint64_t last = atomic_load_explicit(&audio->writeHead, memory_order_acquire);
     uint64_t gate = atomic_load(&audio->gate);
     for (uint64_t read = atomic_load_explicit(&audio->readHead, memory_order_relaxed); read != last; ++read) {
-        const Captured *slot = &audio->frames[read % CaptureSlots];
+        const Captured *slot = &audio->frames[read % audio->slots];
         bool use = slot->generation == gate && !(gate & 1);
         if (use) memcpy(samples, slot->samples, sizeof(slot->samples));
         atomic_store_explicit(&audio->readHead, read + 1, memory_order_release);

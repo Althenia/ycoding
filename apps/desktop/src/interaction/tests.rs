@@ -58,7 +58,7 @@ fn pending_grants_can_be_revoked_without_reading_preview() {
     let mut flow = Flow::new(owner(), true);
     assert!(!flow.view.visible());
     let call = assert_status(flow.next());
-    flow.finish(call, Output::Status(Ok(Status::Unavailable)));
+    flow.finish(call, Output::Status(Ok((Status::Unavailable, None))));
     assert!(flow.view.can_request());
     assert!(!flow.view.visible());
     flow.command(Command::Request(Request::Macos));
@@ -70,7 +70,7 @@ fn pending_grants_can_be_revoked_without_reading_preview() {
     ));
     flow.finish(call, Output::Mutation(Ok(())));
     let call = assert_status(flow.next());
-    flow.finish(call, Output::Status(Ok(pending())));
+    flow.finish(call, Output::Status(Ok((pending(), None))));
 
     let generation = Generation(GENERATION.into());
     flow.command(Command::Reveal(generation.clone()));
@@ -107,7 +107,7 @@ fn preview_requires_explicit_reveal_and_discards_stale_event_generations() {
     let generation = Generation(GENERATION.into());
     let mut flow = Flow::new(owner(), true);
     let call = assert_status(flow.next());
-    flow.finish(call, Output::Status(Ok(active(generation.clone()))));
+    flow.finish(call, Output::Status(Ok((active(generation.clone()), None))));
     assert!(flow.next().is_none());
     flow.command(Command::Reveal(generation.clone()));
     let preview = flow.next().unwrap();
@@ -129,7 +129,7 @@ fn preview_requires_explicit_reveal_and_discards_stale_event_generations() {
     assert!(flow.view.revealed.is_none());
     assert!(matches!(flow.view.preview, Read::Unavailable));
     let call = assert_status(flow.next());
-    flow.finish(call, Output::Status(Ok(active(newer.clone()))));
+    flow.finish(call, Output::Status(Ok((active(newer.clone()), None))));
     assert!(flow.next().is_none());
     flow.command(Command::Reveal(newer.clone()));
     let preview = flow.next().unwrap();
@@ -146,12 +146,15 @@ async fn stop_does_not_wait_for_an_in_flight_resume() {
     let call = assert_status(flow.next());
     flow.finish(
         call,
-        Output::Status(Ok(Status::Paused {
-            platform: Platform::Macos,
-            generation: generation.clone(),
-            label: "Fixture".into(),
-            reason: PauseReason::Dialog,
-        })),
+        Output::Status(Ok((
+            Status::Paused {
+                platform: Platform::Macos,
+                generation: generation.clone(),
+                label: "Fixture".into(),
+                reason: PauseReason::Dialog,
+            },
+            None,
+        ))),
     );
     flow.command(Command::Resume(generation.clone()));
     let resume = crate::runtime::spawn(std::future::pending::<()>());
@@ -204,6 +207,12 @@ impl Client for ClientFixture {
             "session.interaction.resume" => {
                 json!({"state":"active","platform":"macos","generation":GENERATION,"label":"Fixture"})
             }
+            "session.interaction.control" => {
+                json!({"state":"active","platform":"macos","generation":GENERATION,"label":"Fixture","control":"attended","task":{"intent":3,"pendingDecisions":0}})
+            }
+            "session.interaction.capabilities" => {
+                json!({"capabilities":{"accessibility":"granted","screenRecording":"missing","helperAttended":"granted","extensionAttended":"unsupported"},"destinations":{"planner":{"kind":"local","name":"llama-server"},"visual":{"kind":"off"}},"machine":"Synthetic Mac"})
+            }
             "session.interaction.stop" => {
                 json!({"state":"stopped","platform":"macos","generation":GENERATION,"reason":"stopped","cleanup":"failed"})
             }
@@ -248,7 +257,7 @@ async fn native_interaction_calls_carry_the_exact_session_revision_and_generatio
     let generation = Generation(GENERATION.into());
     assert!(matches!(
         execute(&workspace, &owner, Call::Status).await,
-        Output::Status(Ok(Status::Unavailable))
+        Output::Status(Ok((Status::Unavailable, Some(_))))
     ));
     let proposals = [
         (Request::Macos, json!({"platform":"macos"})),
@@ -424,4 +433,243 @@ fn interaction_owner_excludes_archived_standalone_and_team_views() {
     state.chat.tool_session.as_mut().unwrap().standalone = false;
     state.page = Page::Team;
     assert!(Owner::current(&state).is_none());
+}
+
+fn ready(status: Status) -> Flow {
+    let mut flow = Flow::new(owner(), true);
+    let call = assert_status(flow.next());
+    flow.finish(call, Output::Status(Ok((status, None))));
+    flow
+}
+
+fn steer(generation: &Generation, text: &str) -> Command {
+    Command::Steer {
+        generation: generation.clone(),
+        text: text.into(),
+        spoken: false,
+    }
+}
+
+#[compio::test]
+async fn corrections_replace_unsent_ones_and_stop_control_cancels_them_without_waiting() {
+    let generation = Generation(GENERATION.into());
+    let mut flow = ready(active(generation.clone()));
+    flow.command(steer(&generation, "Find the build settings"));
+    let first = flow.next().unwrap();
+    assert!(
+        matches!(&first, Call::Mutation(Command::Steer { text, .. }) if text == "Find the build settings")
+    );
+    let sending = crate::runtime::spawn(std::future::pending::<()>());
+    flow.flight = Some((1, first, sending.abort_handle()));
+    flow.command(steer(&generation, "Actually, show me"));
+    flow.command(steer(&generation, "Actually, just show me where it is"));
+    assert!(flow.next().is_none(), "one mutation in flight per target");
+    flow.command(Command::Stop(generation.clone()));
+    assert!(
+        matches!(flow.next(), Some(Call::Mutation(Command::Stop(sent))) if sent == generation),
+        "Stop control is dispatched while a correction is still in flight"
+    );
+    flow.finish(
+        Call::Mutation(Command::Stop(generation.clone())),
+        Output::Mutation(Ok(())),
+    );
+    assert_status(flow.next());
+    assert!(
+        flow.next().is_none(),
+        "queued corrections never outlive Stop"
+    );
+    sending.abort();
+}
+
+#[test]
+fn only_the_latest_unsent_correction_is_sent_after_the_current_one() {
+    let generation = Generation(GENERATION.into());
+    let mut flow = ready(active(generation.clone()));
+    flow.command(steer(&generation, "first"));
+    let first = flow.next().unwrap();
+    flow.command(steer(&generation, "second"));
+    flow.command(steer(&generation, "third"));
+    flow.command(steer(&Generation(OTHER.into()), "stale target"));
+    flow.finish(first, Output::Mutation(Ok(())));
+    let next = flow.next().unwrap();
+    assert!(
+        matches!(&next, Call::Mutation(Command::Steer { text, .. }) if text == "third"),
+        "{:?}",
+        matches!(next, Call::Status)
+    );
+}
+
+#[compio::test]
+async fn stop_action_bypasses_a_correction_and_takeover_needs_an_explicit_resume() {
+    let generation = Generation(GENERATION.into());
+    let mut flow = ready(active(generation.clone()));
+    flow.command(Command::Resume(generation.clone()));
+    assert!(flow.next().is_none(), "an active task cannot be resumed");
+    flow.command(Command::Pause(generation.clone()));
+    let pause = flow.next().unwrap();
+    assert!(matches!(&pause, Call::Mutation(Command::Pause(sent)) if *sent == generation));
+    assert_eq!(flow.view.busy, Some(Mutation::Pause));
+    flow.finish(pause, Output::Mutation(Ok(())));
+    let call = assert_status(flow.next());
+    flow.finish(
+        call,
+        Output::Status(Ok((
+            Status::Paused {
+                platform: Platform::Macos,
+                generation: generation.clone(),
+                label: "Fixture".into(),
+                reason: PauseReason::UserTakeover,
+            },
+            None,
+        ))),
+    );
+    flow.command(steer(&generation, "Keep going"));
+    let correction = flow.next().unwrap();
+    let sending = crate::runtime::spawn(std::future::pending::<()>());
+    flow.flight = Some((2, correction, sending.abort_handle()));
+    flow.command(Command::StopAction(generation.clone()));
+    assert!(
+        matches!(flow.next(), Some(Call::Mutation(Command::StopAction(sent))) if sent == generation)
+    );
+    assert_eq!(flow.view.busy, Some(Mutation::StopAction));
+    sending.abort();
+}
+
+#[test]
+fn live_control_starts_only_from_an_idle_local_status() {
+    let generation = Generation(GENERATION.into());
+    let mut flow = ready(active(generation.clone()));
+    flow.command(Command::Live(
+        Request::Macos,
+        crate::live_control::Mode::WorkWithMe,
+    ));
+    assert!(flow.next().is_none());
+    let mut flow = ready(Status::Unavailable);
+    flow.command(Command::Live(
+        Request::Macos,
+        crate::live_control::Mode::ShowMe,
+    ));
+    assert!(matches!(
+        flow.next(),
+        Some(Call::Mutation(Command::Live(
+            Request::Macos,
+            crate::live_control::Mode::ShowMe
+        )))
+    ));
+    let mut remote = Flow::new(owner(), false);
+    let call = assert_status(remote.next());
+    remote.finish(call, Output::Status(Ok((Status::Unavailable, None))));
+    remote.command(Command::Live(
+        Request::Macos,
+        crate::live_control::Mode::WorkWithMe,
+    ));
+    assert!(
+        remote.next().is_none(),
+        "a remote backend cannot start a grant"
+    );
+}
+
+#[compio::test]
+async fn live_control_calls_use_the_contract_operations_and_payloads() {
+    let client = Arc::new(ClientFixture {
+        endpoint: "http://127.0.0.1:1234".parse().unwrap(),
+        calls: Mutex::new(vec![]),
+    });
+    let workspace = Workspace::default();
+    workspace.connect(7, client.clone()).unwrap();
+    let owner = owner();
+    let generation = Generation(GENERATION.into());
+    let mutate = |command| execute(&workspace, &owner, Call::Mutation(command));
+    for command in [
+        Command::Live(Request::Macos, crate::live_control::Mode::WorkWithMe),
+        Command::Live(
+            Request::ChromeTab {
+                explicit_mode: true,
+            },
+            crate::live_control::Mode::ShowMe,
+        ),
+        Command::Steer {
+            generation: generation.clone(),
+            text: "Actually, just show me".into(),
+            spoken: true,
+        },
+        Command::Pause(generation.clone()),
+        Command::StopAction(generation.clone()),
+    ] {
+        assert!(matches!(mutate(command).await, Output::Mutation(Ok(()))));
+    }
+    assert!(matches!(
+        mutate(Command::Pause(Generation(OTHER.into()))).await,
+        Output::Mutation(Err("Pause was not confirmed. Check the reported status."))
+    ));
+    let capabilities = execute(&workspace, &owner, Call::Capabilities).await;
+    assert!(matches!(
+        execute(&workspace, &owner, Call::Inhibit(generation.clone())).await,
+        Output::Mutation(Ok(()))
+    ));
+    let Output::Capabilities(Some(report)) = capabilities else {
+        panic!("capabilities were not read")
+    };
+    assert_eq!(
+        report.access(crate::live_control::Capability::ScreenRecording),
+        crate::live_control::Access::Missing
+    );
+    assert_eq!(report.machine.as_deref(), Some("Synthetic Mac"));
+    let control = |action: &str| json!({"generation":GENERATION,"action":action});
+    let expected = [
+        (
+            "request",
+            json!({"payload":{"platform":"macos","control":"attended"}}),
+        ),
+        (
+            "request",
+            json!({"payload":{"platform":"chrome","mode":"tab","control":"show_me"}}),
+        ),
+        (
+            "control",
+            json!({"payload":{"generation":GENERATION,"action":"steer","text":"Actually, just show me","source":"spoken"}}),
+        ),
+        ("control", json!({"payload":control("pause")})),
+        ("control", json!({"payload":control("stop_action")})),
+        (
+            "control",
+            json!({"payload":{"generation":OTHER,"action":"pause"}}),
+        ),
+        ("capabilities", json!({})),
+        ("control", json!({"payload":control("inhibit")})),
+    ];
+    let calls = client.calls.lock().unwrap();
+    assert_eq!(calls.len(), expected.len());
+    for (call, (name, mut expected)) in calls.iter().zip(expected) {
+        let op = OPERATIONS
+            .iter()
+            .find(|op| op.operation_id == call.operation_id)
+            .unwrap();
+        assert_eq!(op.diagnostic_name, format!("session.interaction.{name}"));
+        expected["params"] = json!({"sessionID":SESSION});
+        let expected_payload =
+            domain_json::encode(&op.request_type, &domain(expected), 1024 * 1024).unwrap();
+        assert_eq!(call.payload, expected_payload, "{name} request payload");
+    }
+}
+
+#[test]
+fn speech_onset_inhibits_the_controlled_target_without_holding_back_its_correction() {
+    let generation = Generation(GENERATION.into());
+    let mut flow = ready(active(generation.clone()));
+    flow.command(Command::Inhibit(Generation(OTHER.into())));
+    assert!(flow.next().is_none(), "a stale target is never inhibited");
+    flow.command(Command::Inhibit(generation.clone()));
+    let inhibit = flow.next().unwrap();
+    assert!(matches!(&inhibit, Call::Inhibit(sent) if *sent == generation));
+    assert!(
+        flow.view.busy.is_none(),
+        "inhibit never disables the controls"
+    );
+    flow.command(steer(&generation, "Actually, the second one"));
+    flow.finish(inhibit, Output::Mutation(Err("refused")));
+    assert!(flow.view.notice.is_none(), "inhibit is advisory");
+    assert!(
+        matches!(flow.next(), Some(Call::Mutation(Command::Steer { text, .. })) if text == "Actually, the second one")
+    );
 }

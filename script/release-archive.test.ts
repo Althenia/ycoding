@@ -26,7 +26,19 @@ test("native Desktop packaging declares why it accesses the microphone", async (
   expect(plist).toContain("<key>NSMicrophoneUsageDescription</key><string>YCoding uses your microphone only when you start a voice conversation.</string>")
 })
 
-async function nativeDesktopFixture(root: string, release: string, runtime = runtimeBytes) {
+test("native Desktop packaging bundles the signed on-device speech library where the client loads it", async () => {
+  const producer = await Bun.file(path.join(import.meta.dir, "build-desktop-release.sh")).text()
+  const loader = await Bun.file(path.join(import.meta.dir, "../apps/client/src/voice_device/speech.rs")).text()
+  expect(loader).toContain('dir.join("../Frameworks/libycoding_speech.dylib")')
+  expect(producer).toContain('speech="$contents/Frameworks/libycoding_speech.dylib"')
+  expect(producer).toContain('cp "$speech_library" "$speech"')
+  expect(producer.indexOf('sign speech "$speech"')).toBeLessThan(producer.indexOf('sign desktop "$app"'))
+  expect(producer).toContain("speech: {inputSha256: $speech_input, sha256: $speech}")
+})
+
+const speechLibrary = "Contents/Frameworks/libycoding_speech.dylib"
+
+async function nativeDesktopFixture(root: string, release: string, runtime = runtimeBytes, speech = true) {
   const source = path.join(root, "desktop", desktop)
   const contents = path.join(source, "Contents")
   await Bun.write(path.join(contents, "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
@@ -47,6 +59,7 @@ async function nativeDesktopFixture(root: string, release: string, runtime = run
   await fs.chmod(path.join(contents, "Resources", runtimePath), 0o755)
   await Bun.write(path.join(contents, "Resources/backend-manifest.json"), JSON.stringify({ version: release, files: { [runtimePath]: sha256(runtime) } }))
   await Bun.write(path.join(contents, "_CodeSignature/CodeResources"), "synthetic signature\n")
+  if (speech) await Bun.write(path.join(source, speechLibrary), "synthetic signed speech library\n")
   return source
 }
 
@@ -169,7 +182,7 @@ test.each([
   }
 })
 
-test.each(["valid", "wrong version", "wrong identifier", "wrong executable", "manifest digest", "manifest extra field", "manifest duplicate path", "manifest escape", "symlink runtime", "nonexecutable runtime", "missing seal", "extra asset"])("0.14 combined finalization validates %s app layout and metadata", async (kind) => {
+test.each(["valid", "without speech library", "stray framework", "empty speech library", "wrong version", "wrong identifier", "wrong executable", "manifest digest", "manifest extra field", "manifest duplicate path", "manifest escape", "symlink runtime", "nonexecutable runtime", "missing seal", "extra asset"])("0.14 combined finalization validates %s app layout and metadata", async (kind) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-native-desktop-archive-"))
   try {
     const source = await nativeDesktopFixture(root, kind === "wrong version" ? "0.14.0" : splitVersion)
@@ -193,12 +206,15 @@ test.each(["valid", "wrong version", "wrong identifier", "wrong executable", "ma
     if (kind === "nonexecutable runtime") await fs.chmod(path.join(resources, runtimePath), 0o644)
     if (kind === "missing seal") await fs.unlink(path.join(source, "Contents/_CodeSignature/CodeResources"))
     if (kind === "extra asset") await Bun.write(path.join(resources, "legacy.js"), "unexpected\n")
+    if (kind === "without speech library") await fs.rm(path.join(source, "Contents/Frameworks"), { recursive: true })
+    if (kind === "stray framework") await Bun.write(path.join(source, "Contents/Frameworks/libother.dylib"), "unexpected\n")
+    if (kind === "empty speech library") await Bun.write(path.join(source, speechLibrary), "")
     const dir = path.join(root, "prepared")
     await prepareNativeCli(root, splitVersion)
     zipDesktop(source, path.join(dir, `YCoding-Desktop-v${splitVersion}-darwin-arm64.zip`))
     const final = execute(root, ["finalize", splitVersion, dir, "release"])
     const manifestPath = path.join(root, "release", `ycoding-${splitVersion}-checksums.txt`)
-    if (kind === "valid") {
+    if (kind === "valid" || kind === "without speech library") {
       expect(final.exitCode, final.stderr.toString()).toBe(0)
       expect((await Bun.file(manifestPath).text()).trim().split("\n")).toHaveLength(4)
     } else {
@@ -693,4 +709,21 @@ test("release inventories distinguish combined builds from historical CLI-only r
   for (const release of ["0.1.0", "0.1.1", "0.1.2-rc.1", "0.1.2", "0.1.10", "0.2.0", "0.14.1", "0.16.0", "1.0.0"]) expect(releaseArchives(release)).toEqual([
     `ycoding-${release}-darwin-arm64.tar.gz`, `YCoding-Desktop-v${release}-darwin-arm64.zip`,
   ])
+})
+
+if (process.platform === "darwin") test("native Desktop create requires the bundled on-device speech library", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-desktop-speech-"))
+  try {
+    const missing = await nativeDesktopFixture(root, splitVersion, runtimeBytes, false)
+    const refused = execute(root, ["create-desktop", splitVersion, missing, "refused"])
+    expect(refused.exitCode).not.toBe(0)
+    expect(refused.stderr.toString()).toContain("Invalid desktop release payload: speech library")
+    const app = await nativeDesktopFixture(root, splitVersion)
+    const created = execute(root, ["create-desktop", splitVersion, app, "prepared"])
+    expect(created.exitCode, created.stderr.toString()).toBe(0)
+    const listing = Bun.spawnSync(["unzip", "-Z1", path.join(root, "prepared", `YCoding-Desktop-v${splitVersion}-darwin-arm64.zip`)], { stdout: "pipe" }).stdout.toString()
+    expect(listing).toContain(`${desktop}/${speechLibrary}`)
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
 })

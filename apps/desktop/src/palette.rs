@@ -891,6 +891,7 @@ pub enum Effect {
     AtelierView(crate::atelier::View),
     AtelierCycle(bool),
     ToggleCompanion,
+    ToggleLiveControl,
     CompanionWindow,
     Workbench(crate::workbench::Command),
     ToggleThinking,

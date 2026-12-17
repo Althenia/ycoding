@@ -6,7 +6,9 @@ mod consent_tests;
 pub mod isolated;
 #[cfg(unix)]
 mod isolated_pipe;
+mod live;
 pub mod macos;
+pub mod planner;
 mod script;
 mod validation;
 
@@ -82,6 +84,72 @@ impl From<Error> for ConsentError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    Background,
+    Attended,
+    ShowMe,
+}
+impl Control {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Attended => "attended",
+            Self::ShowMe => "show_me",
+        }
+    }
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "background" => Some(Self::Background),
+            "attended" => Some(Self::Attended),
+            "show_me" => Some(Self::ShowMe),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fence {
+    Intent(u64),
+    Block,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Typed,
+    Spoken,
+}
+impl Source {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Typed => "typed",
+            Self::Spoken => "spoken",
+        }
+    }
+}
+#[derive(Clone, Debug, Default)]
+pub struct Capabilities {
+    pub attended: bool,
+    pub show_me: bool,
+    pub overlay: bool,
+    pub permissions: serde_json::Map<String, Value>,
+}
+impl Capabilities {
+    fn supports(&self, control: Control) -> bool {
+        match control {
+            Control::Background => true,
+            Control::Attended => self.attended,
+            Control::ShowMe => self.show_me,
+        }
+    }
+    fn report(&self) -> Value {
+        let modes = [Control::Background, Control::Attended, Control::ShowMe]
+            .into_iter()
+            .filter(|c| self.supports(*c))
+            .map(Control::as_str)
+            .collect::<Vec<_>>();
+        json!({"modes":modes,"overlay":self.overlay,"permissions":self.permissions})
+    }
+}
+
 pub trait Driver: Send + Sync {
     fn platform(&self) -> &'static str;
     fn call(
@@ -90,16 +158,48 @@ pub trait Driver: Send + Sync {
         input: Value,
         cancel: watch::Receiver<bool>,
     ) -> Future<'_, Result<Value, Error>>;
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+    fn fence(&self, _lease: &str, _fence: Fence) {}
+    fn present(
+        &self,
+        _input: Value,
+        _cancel: watch::Receiver<bool>,
+    ) -> Future<'_, Result<Value, Error>> {
+        Box::pin(async { Err(Error("unsupported")) })
+    }
+    fn frame(
+        &self,
+        _input: Value,
+        _cancel: watch::Receiver<bool>,
+    ) -> Future<'_, Result<Value, Error>> {
+        Box::pin(async { Err(Error("unsupported")) })
+    }
 }
 pub type SessionCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub type SessionLabel = Arc<dyn Fn(&str) -> Result<String, Error> + Send + Sync>;
 pub type Changed = Arc<dyn Fn(&str, &str) + Send + Sync>;
+pub type Record = Arc<dyn Fn(&str, Value) + Send + Sync>;
+pub type Destinations = Arc<dyn Fn(&str) -> Value + Send + Sync>;
+pub type CommandResult = Arc<dyn Fn(&str, Value) + Send + Sync>;
+pub type PointerSpeed = Arc<dyn Fn(&str) -> String + Send + Sync>;
+pub type Shortcut = Arc<dyn Fn() + Send + Sync>;
+pub type PlannerSource =
+    Arc<dyn Fn(&str) -> Future<'static, Option<Arc<planner::Planner>>> + Send + Sync>;
+type Talker = async_channel::Sender<planner::talker::Signal>;
 pub type CaptureAdmission =
     Arc<dyn Fn(String, String, Value) -> Future<'static, Result<(), Error>> + Send + Sync>;
 pub struct Options {
     pub usable: SessionCheck,
     pub label: SessionLabel,
     pub changed: Changed,
+    pub record: Record,
+    pub destinations: Destinations,
+    pub command_result: CommandResult,
+    pub pointer_speed: PointerSpeed,
+    pub planner: PlannerSource,
+    pub shortcut: Shortcut,
     pub timeout: Duration,
 }
 impl Default for Options {
@@ -108,9 +208,77 @@ impl Default for Options {
             usable: Arc::new(|_| true),
             label: Arc::new(|_| Ok(String::new())),
             changed: Arc::new(|_, _| {}),
+            record: Arc::new(|_, _| {}),
+            destinations: Arc::new(
+                |_| json!({"planner":{"kind":"unknown"},"visual":{"kind":"off"}}),
+            ),
+            command_result: Arc::new(|_, _| {}),
+            pointer_speed: Arc::new(|_| "normal".into()),
+            planner: Arc::new(|_| Box::pin(async { None })),
+            shortcut: Arc::new(|| {}),
             timeout: Duration::from_secs(10),
         }
     }
+}
+const ATTENDED_LIFETIME: Duration = Duration::from_secs(300);
+const BACKGROUND_LIFETIME: Duration = Duration::from_secs(900);
+#[derive(Default)]
+struct Task {
+    instructed: bool,
+    step: Option<String>,
+    outcome: Option<&'static str>,
+    expect: Option<Value>,
+    voice: Option<&'static str>,
+    anchor: Option<Value>,
+}
+#[derive(Default)]
+struct Stream {
+    commands: HashMap<String, Command>,
+    last_input: u64,
+    guard_until: u64,
+    picture_after: u64,
+}
+struct Command {
+    intent: u64,
+    captured_at: u64,
+    revision: Option<u64>,
+    action: Value,
+    expect: Option<Value>,
+    frame_at: Option<u64>,
+}
+impl Command {
+    fn merge(&mut self, update: &Value) {
+        if let Some(captured_at) = update["capturedAt"].as_u64() {
+            self.captured_at = captured_at;
+        }
+        if let Some(revision) = update["revision"].as_u64() {
+            self.revision = Some(revision);
+        }
+        if update["action"].is_object() {
+            self.action = update["action"].clone();
+        }
+        if update["expect"].is_object() {
+            self.expect = Some(update["expect"].clone());
+        }
+        if let Some(frame_at) = update["frameCapturedAt"].as_u64() {
+            self.frame_at = Some(frame_at);
+        }
+    }
+    fn preview(&self, id: &str) -> Option<Value> {
+        let element = self.action["elementID"].as_str()?;
+        Some(match self.action["text"].as_str() {
+            Some(text) => {
+                json!({"kind":"typing","elementID":element,"label":text.chars().take(128).collect::<String>(),"commandID":id})
+            }
+            None => json!({"kind":"pointer","elementID":element,"commandID":id}),
+        })
+    }
+}
+const MAX_COMMANDS: usize = 16;
+const INHIBIT_QUIET: u64 = 2_000;
+type Presenter = (Arc<dyn Driver>, String, watch::Receiver<bool>);
+fn skipped(id: &str, reason: &str) -> Value {
+    json!({"commandID":id,"outcome":"skipped","reason":reason,"message":"Skipped command: stale input context."})
 }
 struct Candidate {
     request: Value,
@@ -137,6 +305,123 @@ struct Entry {
     calls: HashSet<String>,
     cancel: watch::Sender<bool>,
     timer: Option<TaskHandle<()>>,
+    control: Control,
+    capabilities: Capabilities,
+    intent: watch::Sender<u64>,
+    elements: HashSet<String>,
+    task: Task,
+    stream: Stream,
+    talker: Option<Talker>,
+}
+impl Entry {
+    fn signal(&self, signal: planner::talker::Signal) {
+        if let Some(talker) = &self.talker {
+            let _ = talker.try_send(signal);
+        }
+    }
+    fn presenter(&self) -> Option<Presenter> {
+        self.lease
+            .clone()
+            .filter(|_| self.capabilities.overlay)
+            .map(|lease| (self.driver.clone(), lease, self.cancel.subscribe()))
+    }
+    fn live(&self) -> bool {
+        self.capabilities.attended || self.capabilities.show_me
+    }
+    fn recorded(&self) -> bool {
+        self.control != Control::Background || self.task.instructed
+    }
+    fn current(&self, generation: &str) -> bool {
+        self.generation == generation
+            && !*self.cancel.borrow()
+            && matches!(text(&self.status, "state"), "active" | "paused")
+    }
+    fn intent(&self) -> u64 {
+        *self.intent.borrow()
+    }
+    fn advance(&mut self) -> u64 {
+        let next = self.intent() + 1;
+        let _ = self.intent.send_replace(next);
+        self.revision = None;
+        self.candidate = None;
+        self.task.expect = None;
+        next
+    }
+    fn pending_decisions(&self) -> u64 {
+        u64::from(self.candidate.as_ref().is_some_and(|c| {
+            c.request["purpose"] == "confirm"
+                && c.proof.is_none()
+                && c.request["expiresAt"].as_u64().is_some_and(|v| v > now())
+        }))
+    }
+    fn view(&self) -> Value {
+        let mut status = self.status.clone();
+        if self.control != Control::Background {
+            status["control"] = json!(self.control.as_str());
+        }
+        if self.recorded() && matches!(text(&status, "state"), "active" | "paused" | "stopped") {
+            let mut task =
+                json!({"intent":self.intent(),"pendingDecisions":self.pending_decisions()});
+            if let Some(step) = &self.task.step {
+                task["step"] = json!(step);
+            }
+            if let Some(outcome) = self.task.outcome {
+                task["outcome"] = json!(outcome);
+                if let Some(step) = &self.task.step {
+                    task["summary"] = json!(format!("{step} {outcome}"));
+                }
+            }
+            if let Some(voice) = self.task.voice {
+                task["voice"] = json!(voice);
+            }
+            if let Some(anchor) = &self.task.anchor {
+                task["anchor"] = anchor.clone();
+            }
+            status["task"] = task;
+        }
+        status
+    }
+    fn fact(&self, kind: &str) -> Option<Value> {
+        self.recorded().then(|| {
+            let mut fact = json!({"kind":kind,"generation":self.generation,"intent":self.intent(),"time":now(),"control":self.control.as_str()});
+            fact["summary"] = json!(match kind {
+                "instruction" => "Instruction accepted".to_owned(),
+                "correction" => "Correction accepted".to_owned(),
+                "approval" => "Action approved".to_owned(),
+                _ => match (&self.task.step, self.task.outcome) {
+                    (Some(step), Some(outcome)) if kind == "outcome" => format!("{step} {outcome}"),
+                    _ => kind.to_owned(),
+                },
+            });
+            fact
+        })
+    }
+}
+fn step(action: &Value) -> String {
+    let kind = text(action, "type");
+    match (
+        kind,
+        action["positionPercent"].as_u64(),
+        text(action, "direction"),
+    ) {
+        ("drag", Some(percent), _) => format!("drag {percent}%"),
+        ("key", _, direction) if !direction.is_empty() => format!("key {direction}"),
+        _ => kind.chars().take(32).collect(),
+    }
+}
+fn satisfied(expect: &Value, observation: &Value) -> bool {
+    let matches = |element: &Value| {
+        ["elementID", "role", "label", "value"].iter().all(|key| {
+            let field = if *key == "elementID" { "id" } else { key };
+            expect
+                .get(*key)
+                .is_none_or(|wanted| element.get(field) == Some(wanted))
+        })
+    };
+    let found = observation["elements"]
+        .as_array()
+        .is_some_and(|elements| elements.iter().any(matches));
+    found != (expect["absent"] == true)
 }
 impl Drop for Entry {
     fn drop(&mut self) {
@@ -342,8 +627,168 @@ impl Authority {
             .unwrap_or_else(|e| e.into_inner())
             .entries
             .get(session)
-            .map(|e| e.status.clone())
+            .map(Entry::view)
             .unwrap_or_else(|| json!({"state":"unavailable"}))
+    }
+    pub fn intent(&self, session: &str) -> Option<watch::Receiver<u64>> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .get(session)
+            .map(|e| e.intent.subscribe())
+    }
+    pub fn capabilities(&self) -> Value {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Value::Object(
+            state
+                .drivers
+                .iter()
+                .map(|(key, driver)| (key.clone(), driver.capabilities().report()))
+                .collect(),
+        )
+    }
+    pub fn destinations(&self, session: &str) -> Value {
+        (self.options.destinations)(session)
+    }
+    pub fn request_control(
+        self: &Arc<Self>,
+        session: &str,
+        selection: Value,
+        control: Control,
+    ) -> Result<Value, Error> {
+        self.open(session, selection, control)
+    }
+    pub fn steer(
+        self: &Arc<Self>,
+        session: &str,
+        generation: &str,
+        instruction: &str,
+        source: Source,
+    ) -> Result<Value, Error> {
+        let length = instruction.chars().count();
+        if !(1..=4096).contains(&length) || instruction.chars().any(char::is_control) {
+            return Err(Error("invalid"));
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = state.entries.get_mut(session).ok_or(Error("stale"))?;
+        if !entry.current(generation) {
+            return Err(Error("stale"));
+        }
+        let intent = entry.advance();
+        let kind = if entry.task.instructed {
+            "correction"
+        } else {
+            "instruction"
+        };
+        entry.task.instructed = true;
+        entry.signal(planner::talker::Signal::Instruction {
+            text: instruction.into(),
+            intent,
+        });
+        if entry.control != Control::Background {
+            if let Some(mut timer) = entry.timer.take() {
+                timer.abort();
+            }
+            entry.timer = Some(self.expiry(session, generation, ATTENDED_LIFETIME));
+        }
+        let mut fact = entry.fact(kind);
+        if let Some(fact) = fact.as_mut() {
+            fact["source"] = json!(source.as_str());
+        }
+        let fence = entry
+            .lease
+            .clone()
+            .map(|lease| (entry.driver.clone(), lease));
+        let view = entry.view();
+        drop(state);
+        if let Some((driver, lease)) = fence {
+            driver.fence(&lease, Fence::Intent(intent));
+        }
+        (self.options.changed)(session, generation);
+        if let Some(fact) = fact {
+            (self.options.record)(session, fact);
+        }
+        Ok(view)
+    }
+    pub fn pause(&self, session: &str, generation: &str, reason: &str) -> bool {
+        self.pause_session(session, generation, reason)
+    }
+    pub fn stop_action(&self, session: &str, generation: &str) -> Value {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = state.entries.get_mut(session) else {
+            return json!({"state":"unavailable"});
+        };
+        if !entry.current(generation) {
+            return entry.view();
+        }
+        let intent = entry.advance();
+        entry.signal(planner::talker::Signal::StopAction);
+        let fact = entry.fact("termination").map(|mut fact| {
+            fact["scope"] = json!("action");
+            fact["reason"] = json!("stopped");
+            fact
+        });
+        let fence = entry
+            .lease
+            .clone()
+            .map(|lease| (entry.driver.clone(), lease));
+        let view = entry.view();
+        drop(state);
+        if let Some((driver, lease)) = fence {
+            driver.fence(&lease, Fence::Intent(intent));
+        }
+        (self.options.changed)(session, generation);
+        if let Some(fact) = fact {
+            (self.options.record)(session, fact);
+        }
+        view
+    }
+    pub async fn highlight(
+        self: &Arc<Self>,
+        session: &str,
+        generation: &str,
+        revision: u64,
+        overlay: Value,
+    ) -> Value {
+        let prepared = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = state.entries.get_mut(session) else {
+                return refused("stale");
+            };
+            if !entry.current(generation)
+                || entry.status["state"] != "active"
+                || entry.revision != Some(revision)
+            {
+                return refused("stale");
+            }
+            if !valid_overlay(&overlay, &entry.elements) {
+                return refused("policy");
+            }
+            if !entry.capabilities.overlay {
+                return refused("unsupported");
+            }
+            let Some(lease) = entry.lease.clone() else {
+                return refused("stale");
+            };
+            entry.task.step = Some("highlight".into());
+            entry.task.outcome = None;
+            (entry.driver.clone(), lease, entry.cancel.subscribe())
+        };
+        let (driver, lease, cancel) = prepared;
+        let shown = crate::exec::timeout(
+            self.options.timeout,
+            driver.present(
+                json!({"id":lease,"revision":revision,"overlay":overlay}),
+                cancel,
+            ),
+        )
+        .await;
+        (self.options.changed)(session, generation);
+        match shown {
+            Ok(Ok(_)) => json!({"outcome":"shown"}),
+            _ => refused("unsupported"),
+        }
     }
     pub fn target(&self, session: &str, generation: &str) -> Option<Value> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -355,13 +800,13 @@ impl Authority {
         .flatten()
     }
     pub fn request(self: &Arc<Self>, session: &str, selection: Value) -> Result<Value, Error> {
-        self.request_with_scope(session, selection, false)
+        self.open(session, selection, Control::Background)
     }
-    fn request_with_scope(
+    fn open(
         self: &Arc<Self>,
         session: &str,
         mut selection: Value,
-        routine_allowed: bool,
+        control: Control,
     ) -> Result<Value, Error> {
         if !valid("Request", &selection) {
             return Ok(json!({"state":"unavailable"}));
@@ -380,10 +825,16 @@ impl Authority {
         if let Some(prior) = state.entries.get(session)
             && (prior.status["state"] != "stopped" || prior.status["cleanup"] == "pending")
         {
-            return Ok(prior.status.clone());
+            return Ok(prior.view());
         }
         if state.closed || !state.drivers.contains_key(&key) {
             return Ok(json!({"state":"unavailable"}));
+        }
+        let capabilities = state.drivers[&key].capabilities();
+        if !capabilities.supports(control)
+            || (control != Control::Background && selection.get("url").is_some())
+        {
+            return Ok(json!({"state":"unavailable","reason":"unsupported"}));
         }
         if !state.entries.contains_key(session) && state.entries.len() >= 128 {
             let terminal = state
@@ -401,8 +852,11 @@ impl Authority {
             json!({"state":"pending","platform":selection["platform"],"generation":generation});
         let label = (self.options.label)(session);
         let mut request = json!({"candidateID":uuid()?,"sessionID":session,"sessionLabel":label.as_ref().map(|s|bounded_label(s)).unwrap_or_default(),"purpose":"attach","selection":selection,"expiresAt":now()+60000});
-        if routine_allowed && key == "chrome" {
+        if key == "chrome" {
             request["routineAllowed"] = json!(true);
+        }
+        if control != Control::Background {
+            request["control"] = json!(control.as_str());
         }
         let timer = self.expiry(session, &generation, Duration::from_secs(60));
         let driver = state.drivers[&key].clone();
@@ -431,8 +885,16 @@ impl Authority {
                 calls: HashSet::new(),
                 cancel: watch::channel(false).0,
                 timer: Some(timer),
+                control,
+                capabilities,
+                intent: watch::channel(1).0,
+                elements: HashSet::new(),
+                task: Task::default(),
+                stream: Stream::default(),
+                talker: None,
             },
         );
+        let status = state.entries[session].view();
         drop(state);
         (self.options.changed)(session, &generation);
         if label.is_err() {
@@ -458,7 +920,37 @@ impl Authority {
             }
         })
     }
+    fn talk(
+        self: &Arc<Self>,
+        session: &str,
+        generation: &str,
+        platform: &'static str,
+        planner: Arc<planner::Planner>,
+        read_only: bool,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = state
+            .entries
+            .get_mut(session)
+            .filter(|e| e.current(generation) && e.talker.is_none())
+        {
+            entry.talker = Some(live::start(
+                self, session, generation, platform, planner, read_only,
+            ));
+        }
+    }
     pub fn stop(self: &Arc<Self>, session: &str, generation: &str) -> bool {
+        let block = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .entries
+                .get(session)
+                .filter(|e| e.generation == generation && e.status["state"] != "stopped")
+                .and_then(|e| e.lease.clone().map(|lease| (e.driver.clone(), lease)))
+        };
+        if let Some((driver, lease)) = block {
+            driver.fence(&lease, Fence::Block);
+        }
         self.retire(session, Some(generation), "stopped")
     }
     pub fn revoke(self: &Arc<Self>, session: &str) {
@@ -479,8 +971,14 @@ impl Authority {
         }
         entry.status = json!({"state":"stopped","platform":entry.driver.platform(),"generation":entry.generation,"reason":reason,"cleanup":if entry.target.is_some(){"pending"}else{"complete"}});
         let _ = entry.cancel.send_replace(true);
-        entry.revision = None;
-        entry.candidate = None;
+        entry.advance();
+        entry.signal(planner::talker::Signal::Stop);
+        entry.talker = None;
+        let fact = entry.fact("termination").map(|mut fact| {
+            fact["scope"] = json!("control");
+            fact["reason"] = json!(reason);
+            fact
+        });
         if let Some(mut timer) = entry.timer.take() {
             timer.abort();
         }
@@ -495,6 +993,9 @@ impl Authority {
         });
         drop(state);
         (self.options.changed)(session, &generation);
+        if let Some(fact) = fact {
+            (self.options.record)(session, fact);
+        }
         if let Some((driver, lease, key, target)) = cleanup {
             self.detach(Cleanup {
                 session: session.to_owned(),
@@ -683,7 +1184,33 @@ impl Authority {
         entry.revision = result["revision"].as_u64();
         entry.confirmation_targets.clear();
         entry.last_revision = entry.revision.unwrap_or_default();
+        entry.elements = result["elements"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|e| text(e, "id").to_owned())
+            .collect();
+        let mut result = result;
+        result["intent"] = json!(entry.intent());
+        let fact = entry.task.expect.take().and_then(|expect| {
+            let outcome = if satisfied(&expect, &result) {
+                "verified"
+            } else {
+                "unverified"
+            };
+            result["postcondition"] = json!(outcome);
+            entry.task.outcome = Some(outcome);
+            entry.fact("outcome").map(|mut fact| {
+                fact["outcome"] = json!(outcome);
+                fact
+            })
+        });
         call.settled = true;
+        drop(state);
+        if let Some(fact) = fact {
+            (self.options.changed)(session, generation);
+            (self.options.record)(session, fact);
+        }
         Ok(result)
     }
     pub fn confirmation(
@@ -693,6 +1220,25 @@ impl Authority {
         revision: u64,
         action: Value,
     ) -> Result<Option<Value>, Error> {
+        self.offer(session, generation, revision, action, false)
+    }
+    pub fn confirm_by_permission(
+        self: &Arc<Self>,
+        session: &str,
+        generation: &str,
+        revision: u64,
+        action: Value,
+    ) -> Result<Option<Value>, Error> {
+        self.offer(session, generation, revision, action, true)
+    }
+    fn offer(
+        self: &Arc<Self>,
+        session: &str,
+        generation: &str,
+        revision: u64,
+        action: Value,
+        permitted: bool,
+    ) -> Result<Option<Value>, Error> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = state.entries.get_mut(session).ok_or(Error("stale"))?;
         if entry.generation != generation
@@ -700,6 +1246,9 @@ impl Authority {
             || entry.revision != Some(revision)
         {
             return Err(Error("stale"));
+        }
+        if entry.control == Control::ShowMe {
+            return Err(Error("unavailable"));
         }
         if entry.busy
             || entry
@@ -721,16 +1270,28 @@ impl Authority {
             return Err(Error("unavailable"));
         }
         require_confirmation(&mut entry.confirmation_targets, &action);
+        if permitted && target["kind"] == "macos-window" {
+            return Err(Error("unavailable"));
+        }
         let request = json!({"candidateID":uuid()?,"sessionID":session,"sessionLabel":entry.label,"purpose":"confirm","targetID":target["id"],"revision":revision,"action":action,"expiresAt":now()+60000});
         entry.candidate = Some(Candidate {
             request: request.clone(),
             targets: HashMap::new(),
             busy: false,
-            proof: None,
+            proof: permitted.then(|| json!({"permission":"session"})),
         });
+        entry.task.step = Some(step(&request["action"]));
+        entry.task.outcome = Some("offered");
+        let fact = permitted.then(|| entry.fact("approval")).flatten();
         let key = entry.key.clone();
         drop(state);
-        let _ = self.pending.try_broadcast((key, request));
+        (self.options.changed)(session, generation);
+        if let Some(fact) = fact {
+            (self.options.record)(session, fact);
+        }
+        if !permitted {
+            let _ = self.pending.try_broadcast((key, request));
+        }
         Ok(None)
     }
     pub async fn perform(
@@ -741,17 +1302,67 @@ impl Authority {
         call_id: &str,
         action: Value,
     ) -> Value {
+        self.propose(session, generation, revision, call_id, action, None, None)
+            .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn propose(
+        self: &Arc<Self>,
+        session: &str,
+        generation: &str,
+        revision: u64,
+        call_id: &str,
+        action: Value,
+        intent: Option<u64>,
+        expect: Option<Value>,
+    ) -> Value {
+        let picture_after = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .get(session)
+            .filter(|e| e.current(generation) && e.live())
+            .map(|e| e.stream.picture_after);
+        let frame_at = match picture_after {
+            Some(after) => self.frame_after(session, generation, after).await,
+            None => None,
+        };
+        self.dispatch(
+            session, generation, revision, call_id, action, intent, expect, frame_at,
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch(
+        self: &Arc<Self>,
+        session: &str,
+        generation: &str,
+        revision: u64,
+        call_id: &str,
+        action: Value,
+        intent: Option<u64>,
+        expect: Option<Value>,
+        frame_at: Option<u64>,
+    ) -> Value {
         let mut call = match self.begin(session, generation, false) {
             Ok(call) => call,
             Err(error) => return self.rejected(session, generation, error),
         };
-        let consent = {
+        let (consent, live) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let entry = state
                 .entries
                 .get_mut(session)
                 .expect("active call owns an entry");
-            if entry.revision != Some(revision) || entry.calls.contains(call_id) {
+            if entry.control == Control::ShowMe {
+                call.settled = true;
+                return refused("policy");
+            }
+            if entry.revision != Some(revision)
+                || entry.calls.contains(call_id)
+                || intent.is_some_and(|i| i != entry.intent())
+            {
                 call.settled = true;
                 return refused("stale");
             }
@@ -791,13 +1402,30 @@ impl Authority {
             entry.calls.insert(call_id.into());
             entry.revision = None;
             entry.candidate = None;
-            consent
+            entry.task.step = Some(step(&action));
+            entry.task.outcome = None;
+            entry.task.expect = expect.filter(valid_expectation);
+            let live = entry
+                .live()
+                .then(|| (entry.intent(), entry.control.as_str()));
+            (consent, live)
         };
         call.mutating = true;
         let mut input =
             json!({"id":call.lease,"revision":revision,"callID":call_id,"action":action});
-        if let Some(consent) = consent {
-            input["consent"] = consent;
+        match consent {
+            Some(consent) if consent == json!({"permission":"session"}) => {
+                input["permission"] = json!("session");
+            }
+            Some(consent) => input["consent"] = consent,
+            None => {}
+        }
+        if let Some((intent, control)) = live {
+            input["intent"] = json!(intent);
+            input["control"] = json!(control);
+            if let Some(frame_at) = frame_at {
+                input["capturedAt"] = json!(frame_at);
+            }
         }
         let result = call
             .invoke(Operation::Perform, input, self.options.timeout)
@@ -805,6 +1433,7 @@ impl Authority {
             .ok()
             .filter(|v| valid("ActionResult", v));
         let Some(result) = result else {
+            self.outcome(session, generation, "uncertain");
             self.retire(session, Some(generation), "uncertain");
             call.settled = true;
             return json!({"outcome":"uncertain"});
@@ -822,12 +1451,305 @@ impl Authority {
             call.live(entry)
         };
         if !live {
+            self.outcome(session, generation, "uncertain");
             call.settled = true;
             return json!({"outcome":"uncertain"});
+        }
+        match text(&result, "outcome") {
+            "applied" => {
+                if let Some(entry) = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entries
+                    .get_mut(session)
+                    .filter(|e| e.generation == generation)
+                {
+                    entry.stream.picture_after = now();
+                }
+                self.outcome(session, generation, "dispatched")
+            }
+            "refused" => self.outcome(session, generation, "failed"),
+            "uncertain" => self.outcome(session, generation, "uncertain"),
+            _ => {}
         }
         self.settle_result(session, generation, &result);
         call.settled = true;
         result
+    }
+    pub async fn command(
+        self: &Arc<Self>,
+        session: &str,
+        generation: &str,
+        update: Value,
+    ) -> Value {
+        let id = text(&update, "commandID").to_owned();
+        let (Some(intent), Some(captured_at)) =
+            (update["intent"].as_u64(), update["capturedAt"].as_u64())
+        else {
+            return refused("policy");
+        };
+        if !validation::id(&id) {
+            return refused("policy");
+        }
+        enum Next {
+            Preview(Option<Value>, Option<u64>),
+            Settle(Value),
+            Dispatch(Command),
+        }
+        let (next, presenter) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = state
+                .entries
+                .get_mut(session)
+                .filter(|e| e.current(generation))
+            else {
+                return refused("stale");
+            };
+            if entry.status["state"] != "active" {
+                return json!({"outcome":"paused","reason":entry.status["reason"]});
+            }
+            let presenter = entry.presenter();
+            let current = entry.intent();
+            let next = match text(&update, "op") {
+                "begin" | "delta" if intent != current => {
+                    entry.stream.commands.remove(&id);
+                    Next::Settle(skipped(&id, "stale_intent"))
+                }
+                "begin"
+                    if entry.stream.commands.contains_key(&id)
+                        || entry.stream.commands.len() >= MAX_COMMANDS =>
+                {
+                    return refused("stale");
+                }
+                "begin" | "delta" => {
+                    let command = match entry.stream.commands.get_mut(&id) {
+                        Some(command) => command,
+                        None if update["op"] == "begin" => {
+                            entry.stream.commands.entry(id.clone()).or_insert(Command {
+                                intent,
+                                captured_at,
+                                revision: None,
+                                action: Value::Null,
+                                expect: None,
+                                frame_at: None,
+                            })
+                        }
+                        None => return refused("stale"),
+                    };
+                    command.merge(&update);
+                    Next::Preview(command.preview(&id), command.revision)
+                }
+                "ready" => match entry.stream.commands.remove(&id) {
+                    None => Next::Settle(skipped(&id, "unknown")),
+                    Some(mut command) => {
+                        command.merge(&update);
+                        let stream = &entry.stream;
+                        if command.intent != current || intent != current {
+                            Next::Settle(skipped(&id, "stale_intent"))
+                        } else if command.captured_at < stream.last_input.max(stream.picture_after)
+                        {
+                            Next::Settle(skipped(&id, "stale_input"))
+                        } else if now() < stream.guard_until {
+                            Next::Settle(skipped(&id, "user_input"))
+                        } else if command.revision.is_none() || !command.action.is_object() {
+                            Next::Settle(skipped(&id, "incomplete"))
+                        } else {
+                            Next::Dispatch(command)
+                        }
+                    }
+                },
+                "cancelled" => {
+                    entry.stream.commands.remove(&id);
+                    Next::Settle(json!({"commandID":id,"outcome":"cancelled"}))
+                }
+                _ => return refused("policy"),
+            };
+            (next, presenter)
+        };
+        let result = match next {
+            Next::Preview(overlay, revision) => {
+                let Some(overlay) = overlay else {
+                    return json!({"state":"pending"});
+                };
+                return match self.show(presenter, revision, overlay).await {
+                    true => json!({"state":"previewing"}),
+                    false => json!({"state":"pending"}),
+                };
+            }
+            Next::Settle(result) => result,
+            Next::Dispatch(command) => {
+                let result = self
+                    .dispatch(
+                        session,
+                        generation,
+                        command.revision.expect("dispatch has a revision"),
+                        &id,
+                        command.action,
+                        Some(command.intent),
+                        command.expect,
+                        command.frame_at,
+                    )
+                    .await;
+                if result == refused("stale_input") {
+                    skipped(&id, "stale_input")
+                } else {
+                    json!({"commandID":id,"outcome":"executed","result":result})
+                }
+            }
+        };
+        self.show(presenter, None, json!({"kind":"clear","commandID":id}))
+            .await;
+        (self.options.command_result)(session, result.clone());
+        result
+    }
+    async fn show(
+        &self,
+        presenter: Option<Presenter>,
+        revision: Option<u64>,
+        overlay: Value,
+    ) -> bool {
+        let Some((driver, lease, cancel)) = presenter else {
+            return false;
+        };
+        let mut input = json!({"id":lease,"overlay":overlay});
+        if let Some(revision) = revision {
+            input["revision"] = json!(revision);
+        }
+        matches!(
+            crate::exec::timeout(self.options.timeout, driver.present(input, cancel)).await,
+            Ok(Ok(_))
+        )
+    }
+    pub async fn frame(
+        &self,
+        session: &str,
+        generation: &str,
+        after: Option<u64>,
+    ) -> Option<Value> {
+        let (driver, lease, cancel) = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = state
+                .entries
+                .get(session)
+                .filter(|e| e.current(generation) && e.control != Control::Background)?;
+            (
+                entry.driver.clone(),
+                entry.lease.clone()?,
+                entry.cancel.subscribe(),
+            )
+        };
+        let mut input = json!({"id":lease});
+        if let Some(after) = after {
+            input["after"] = json!(after);
+        }
+        let reply = crate::exec::timeout(self.options.timeout, driver.frame(input, cancel))
+            .await
+            .ok()?
+            .ok()?;
+        let frame = &reply["frame"];
+        (frame["sequence"].as_u64().is_some()
+            && frame["capturedAt"].as_u64().is_some()
+            && frame["capturedAtMs"].as_u64().is_some()
+            && frame["jpeg"].as_str().is_some())
+        .then(|| frame.clone())
+    }
+    async fn frame_after(&self, session: &str, generation: &str, after_ms: u64) -> Option<u64> {
+        for _ in 0..5 {
+            let frame = self.frame(session, generation, None).await?;
+            if frame["capturedAtMs"].as_u64()? > after_ms {
+                return frame["capturedAt"].as_u64();
+            }
+            crate::exec::sleep(Duration::from_millis(100)).await;
+        }
+        None
+    }
+    pub async fn inhibit(&self, session: &str, generation: &str) -> bool {
+        let at = now();
+        self.user_input(session, generation, at, at + INHIBIT_QUIET)
+            .await
+    }
+    pub fn anchor(
+        &self,
+        session: &str,
+        generation: &str,
+        message_id: &str,
+        agent: Option<&str>,
+    ) -> bool {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = state
+                .entries
+                .get_mut(session)
+                .filter(|e| e.current(generation))
+            else {
+                return false;
+            };
+            let mut anchor = json!({"messageID":bounded_label(message_id)});
+            if let Some(agent) = agent {
+                anchor["agent"] = json!(bounded_label(agent));
+            }
+            entry.task.anchor = Some(anchor);
+        }
+        (self.options.changed)(session, generation);
+        true
+    }
+    async fn user_input(&self, session: &str, generation: &str, at: u64, quiet_until: u64) -> bool {
+        let (skipped_ids, presenter) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = state
+                .entries
+                .get_mut(session)
+                .filter(|e| e.current(generation))
+            else {
+                return false;
+            };
+            entry.stream.last_input = entry.stream.last_input.max(at);
+            entry.stream.guard_until = entry.stream.guard_until.max(quiet_until);
+            entry.revision = None;
+            let mut ids = entry
+                .stream
+                .commands
+                .drain()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>();
+            ids.sort();
+            (ids, entry.presenter())
+        };
+        for id in skipped_ids {
+            self.show(
+                presenter.clone(),
+                None,
+                json!({"kind":"clear","commandID":id}),
+            )
+            .await;
+            (self.options.command_result)(session, skipped(&id, "user_input"));
+        }
+        true
+    }
+    fn outcome(&self, session: &str, generation: &str, outcome: &'static str) {
+        let fact = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = state
+                .entries
+                .get_mut(session)
+                .filter(|e| e.generation == generation)
+            else {
+                return;
+            };
+            entry.task.outcome = Some(outcome);
+            if outcome == "dispatched" && entry.task.expect.is_some() {
+                None
+            } else {
+                entry.fact("outcome").map(|mut fact| {
+                    fact["outcome"] = json!(outcome);
+                    fact
+                })
+            }
+        };
+        if let Some(fact) = fact {
+            (self.options.record)(session, fact);
+        }
     }
     fn rejected(&self, session: &str, generation: &str, error: Error) -> Value {
         let current = self.status(session);
@@ -871,7 +1793,7 @@ impl Authority {
             call.settled = true;
             return Ok(refused("unsupported"));
         }
-        if !valid("ScriptRequest", &script) {
+        if !valid("ScriptRequest", &script) || self.control(session) == Some(Control::ShowMe) {
             call.settled = true;
             return Ok(refused("policy"));
         }
@@ -945,8 +1867,45 @@ impl Authority {
         }
         entry.status["state"] = json!("paused");
         entry.status["reason"] = json!(reason);
-        entry.revision = None;
-        entry.candidate = None;
+        let intent = entry.advance();
+        entry.signal(planner::talker::Signal::Pause {
+            reason: reason.into(),
+        });
+        let fact = entry.fact("pause").map(|mut fact| {
+            fact["reason"] = json!(reason);
+            fact
+        });
+        let fence = entry
+            .lease
+            .clone()
+            .map(|lease| (entry.driver.clone(), lease));
+        drop(state);
+        if let Some((driver, lease)) = fence {
+            driver.fence(&lease, Fence::Intent(intent));
+        }
+        (self.options.changed)(session, generation);
+        if let Some(fact) = fact {
+            (self.options.record)(session, fact);
+        }
+        true
+    }
+    fn control(&self, session: &str) -> Option<Control> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .get(session)
+            .map(|e| e.control)
+    }
+    fn voice(&self, session: &str, generation: &str, enabled: bool) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = state.entries.get_mut(session) else {
+            return false;
+        };
+        if !entry.current(generation) {
+            return false;
+        }
+        entry.task.voice = Some(if enabled { "requested" } else { "off" });
         drop(state);
         (self.options.changed)(session, generation);
         true
@@ -969,6 +1928,9 @@ impl Authority {
             .expect("status object")
             .remove("reason");
         entry.revision = None;
+        entry.signal(planner::talker::Signal::Resume {
+            intent: entry.intent(),
+        });
         drop(state);
         (self.options.changed)(session, generation);
         true
@@ -1150,6 +2112,7 @@ impl Native {
                 } else {
                     "rejected"
                 },
+                false,
             )
         {
             tracing::warn!(
@@ -1350,14 +2313,15 @@ impl Native {
                 {
                     return false;
                 }
-                state
-                    .entries
-                    .get_mut(&session)
-                    .expect("found entry")
-                    .candidate
-                    .as_mut()
-                    .expect("found candidate")
-                    .proof = Some(proof);
+                let entry = state.entries.get_mut(&session).expect("found entry");
+                entry.candidate.as_mut().expect("found candidate").proof = Some(proof);
+                let fact = entry.fact("approval");
+                let generation = entry.generation.clone();
+                drop(state);
+                (authority.options.changed)(&session, &generation);
+                if let Some(fact) = fact {
+                    (authority.options.record)(&session, fact);
+                }
                 return true;
             }
             let target_key = (self.key.clone(), text(&target, "id").to_owned());
@@ -1368,18 +2332,24 @@ impl Native {
             let entry = state.entries.get_mut(&session).expect("found entry");
             entry.candidate = None;
             entry.target = Some(target.clone());
-            (entry.generation.clone(), target, entry.cancel.subscribe())
+            (
+                entry.generation.clone(),
+                target,
+                entry.cancel.subscribe(),
+                entry.control,
+            )
         };
-        let (generation, target, mut cancel) = prepared;
+        let (generation, target, mut cancel, control) = prepared;
+        let mut input = json!({"target":target,"proof":proof});
+        if control != Control::Background {
+            input["control"] = json!(control.as_str());
+            input["pointerSpeed"] = json!((authority.options.pointer_speed)(&session));
+        }
         let attached = {
             let mut call_fut = pin!(
                 crate::exec::timeout(
                     authority.options.timeout,
-                    self.driver.call(
-                        Operation::Attach,
-                        json!({"target":target,"proof":proof}),
-                        cancel.clone(),
-                    ),
+                    self.driver.call(Operation::Attach, input, cancel.clone(),),
                 )
                 .fuse()
             );
@@ -1404,41 +2374,61 @@ impl Native {
             }
             return false;
         };
-        let mut state = authority.state.lock().unwrap_or_else(|e| e.into_inner());
-        let owned = state
-            .entries
-            .get(&session)
-            .is_some_and(|e| self.owned(&state, e));
-        let Some(entry) = state.entries.get_mut(&session) else {
-            return false;
-        };
-        if !owned || entry.generation != generation || entry.status["state"] != "pending" {
-            drop(state);
-            authority.detach(Cleanup {
-                session,
-                generation,
-                driver: self.driver.clone(),
-                lease,
-                key: self.key.clone(),
-                target: Some(text(&target, "id").into()),
-                reason: "target_lost",
-            });
-            return false;
+        {
+            let mut state = authority.state.lock().unwrap_or_else(|e| e.into_inner());
+            let owned = state
+                .entries
+                .get(&session)
+                .is_some_and(|e| self.owned(&state, e));
+            let Some(entry) = state.entries.get_mut(&session) else {
+                return false;
+            };
+            if !owned || entry.generation != generation || entry.status["state"] != "pending" {
+                drop(state);
+                authority.detach(Cleanup {
+                    session,
+                    generation,
+                    driver: self.driver.clone(),
+                    lease,
+                    key: self.key.clone(),
+                    target: Some(text(&target, "id").into()),
+                    reason: "target_lost",
+                });
+                return false;
+            }
+            entry.lease = Some(lease);
+            entry.status = json!({"state":"active","platform":self.driver.platform(),"generation":generation,"label":validation::target_label(&target)});
+            if let Some(mut timer) = entry.timer.take() {
+                timer.abort();
+            }
+            let lifetime = if control == Control::Background {
+                BACKGROUND_LIFETIME
+            } else {
+                ATTENDED_LIFETIME
+            };
+            entry.timer = Some(authority.expiry(&session, &generation, lifetime));
         }
-        entry.lease = Some(lease);
-        entry.status = json!({"state":"active","platform":self.driver.platform(),"generation":generation,"label":validation::target_label(&target)});
-        if let Some(mut timer) = entry.timer.take() {
-            timer.abort();
-        }
-        entry.timer = Some(authority.expiry(&session, &generation, Duration::from_secs(900)));
-        drop(state);
         (authority.options.changed)(&session, &generation);
+        if control != Control::Background
+            && let Some(planner) = (authority.options.planner)(&session).await
+        {
+            authority.talk(
+                &session,
+                &generation,
+                self.driver.platform(),
+                planner,
+                control == Control::ShowMe,
+            );
+        }
         true
     }
     pub fn reject(&self, candidate_id: &str) -> bool {
-        self.reject_with_reason(candidate_id, "rejected")
+        self.reject_with_reason(candidate_id, "rejected", false)
     }
-    fn reject_with_reason(&self, candidate_id: &str, reason: &'static str) -> bool {
+    pub(super) fn reject_stale(&self, candidate_id: &str) -> bool {
+        self.reject_with_reason(candidate_id, "rejected", true)
+    }
+    fn reject_with_reason(&self, candidate_id: &str, reason: &'static str, stale: bool) -> bool {
         let Some(authority) = self.authority.upgrade() else {
             return false;
         };
@@ -1463,6 +2453,9 @@ impl Native {
             .is_some_and(|c| c.request["purpose"] == "confirm")
         {
             entry.candidate = None;
+            if stale {
+                entry.revision = None;
+            }
             return true;
         }
         let generation = entry.generation.clone();
@@ -1487,6 +2480,68 @@ impl Native {
     }
     pub fn resume(&self, lease: &str) -> bool {
         self.owner(lease).is_some_and(|(a, s, g)| a.unpause(&s, &g))
+    }
+    pub async fn user_input(&self, lease: &str, at: u64, quiet_until: u64) -> bool {
+        let Some((authority, session, generation)) = self.owner(lease) else {
+            return false;
+        };
+        authority
+            .user_input(&session, &generation, at, quiet_until)
+            .await
+    }
+    pub fn blocked(&self, lease: &str, stopped_at: u64, blocked_at: u64) -> bool {
+        let Some(authority) = self.authority.upgrade() else {
+            return false;
+        };
+        let stopped = {
+            let mut state = authority.state.lock().unwrap_or_else(|e| e.into_inner());
+            let current = state
+                .drivers
+                .get(&self.key)
+                .is_some_and(|d| Arc::ptr_eq(d, &self.driver));
+            state
+                .entries
+                .iter_mut()
+                .find(|(_, e)| {
+                    current
+                        && e.key == self.key
+                        && e.lease.as_deref() == Some(lease)
+                        && e.status["state"] == "stopped"
+                })
+                .map(|(session, entry)| {
+                    entry.status["stoppedAt"] = json!(stopped_at);
+                    entry.status["blockedAt"] = json!(blocked_at);
+                    (session.clone(), entry.generation.clone())
+                })
+        };
+        let Some((session, generation)) = stopped else {
+            return false;
+        };
+        tracing::info!(
+            latency_us = blocked_at.saturating_sub(stopped_at) / 1_000,
+            "Live control Stop blocked helper input"
+        );
+        (authority.options.changed)(&session, &generation);
+        true
+    }
+    pub fn shortcut(&self) -> bool {
+        let Some(authority) = self.authority.upgrade() else {
+            return false;
+        };
+        if authority
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed
+        {
+            return false;
+        }
+        (authority.options.shortcut)();
+        true
+    }
+    pub fn voice(&self, lease: &str, enabled: bool) -> bool {
+        self.owner(lease)
+            .is_some_and(|(a, s, g)| a.voice(&s, &g, enabled))
     }
     pub fn stop(&self, lease: &str, reason: &'static str) -> bool {
         if !matches!(reason, "stopped" | "target_lost" | "permission") {
@@ -1650,6 +2705,41 @@ fn requires_confirmation(targets: &HashSet<String>, action: &Value) -> bool {
     targets.contains("") || targets.contains(text(action, "elementID"))
 }
 
+fn bounded_text(value: &Value, max: usize) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| s.chars().count() <= max && !s.chars().any(char::is_control))
+}
+fn valid_expectation(expect: &Value) -> bool {
+    expect.as_object().is_some_and(|fields| {
+        !fields.is_empty()
+            && fields.iter().all(|(key, value)| match key.as_str() {
+                "elementID" => value.as_str().is_some_and(validation::id),
+                "role" | "label" | "value" => bounded_text(value, 256),
+                "absent" => value == true,
+                _ => false,
+            })
+    })
+}
+fn valid_overlay(overlay: &Value, elements: &HashSet<String>) -> bool {
+    let Some(fields) = overlay.as_object() else {
+        return false;
+    };
+    let kind = text(overlay, "kind");
+    let element = overlay.get("elementID");
+    fields
+        .keys()
+        .all(|k| matches!(k.as_str(), "kind" | "elementID" | "label"))
+        && matches!(
+            kind,
+            "pointer" | "spotlight" | "label" | "arrow" | "rectangle" | "freehand" | "clear"
+        )
+        && overlay.get("label").is_none_or(|l| bounded_text(l, 128))
+        && match element {
+            Some(id) => id.as_str().is_some_and(|id| elements.contains(id)),
+            None => kind == "clear",
+        }
+}
 fn valid_action(target: &Value, action: &Value) -> bool {
     if !valid("Action", action)
         || action["platform"]

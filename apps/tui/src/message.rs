@@ -5466,6 +5466,21 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
                 project_notification_row(&mut frame, source.unwrap_or_default(), metadata, width);
                 return frame.lines;
             }
+            if kind == "synthetic" && !metadata["liveControl"].is_null() {
+                if let Some((status, color, summary)) = crate::interaction::fact_row(metadata) {
+                    frame.blank();
+                    compact_status_row(
+                        &mut frame,
+                        width,
+                        "◆",
+                        "Live control",
+                        &status,
+                        color,
+                        summary.as_deref(),
+                    );
+                }
+                return frame.lines;
+            }
             if kind == "synthetic" && text.trim().is_empty() {
                 return frame.lines;
             }
@@ -8390,6 +8405,54 @@ width boundary|t14
             text.contains("Claim completed · unit tests exited 0"),
             "expected compact project notification:\n{text}"
         );
+    }
+
+    #[test]
+    fn live_control_facts_render_one_compact_row_each_and_distinguish_outcomes() {
+        let fact = |id: &str, fact: Value| {
+            json!({"id": id, "type": "synthetic", "text": "Live control update", "description": "Live control",
+                "metadata": {"liveControl": fact}, "time": {"created": 10}})
+        };
+        let base = json!({"generation": "cf3aa01e-85ca-42fd-af3a-dd706075cb34", "intent": 2, "time": 10, "control": "attended", "summary": "Parallel jobs \u{1b}[31mslider"});
+        let with = |extra: Value| {
+            let mut value = base.clone();
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            value
+        };
+        let messages = json!([
+            {"id": "msg_user_1", "type": "user", "text": "Find the build settings", "time": {"created": 1, "consumed": 2}},
+            fact("msg_f1", with(json!({"kind": "correction", "source": "spoken"}))),
+            fact("msg_f2", with(json!({"kind": "outcome", "outcome": "dispatched"}))),
+            fact("msg_f3", with(json!({"kind": "outcome", "outcome": "verified"}))),
+            fact("msg_f4", with(json!({"kind": "pause", "reason": "user_takeover"}))),
+            fact("msg_f5", with(json!({"kind": "termination", "scope": "action", "reason": "stopped"}))),
+            fact("msg_f6", with(json!({"kind": "replay"}))),
+        ]);
+        let app = app(messages);
+        let frame = view::session_frame(&app, (110, 50), "local", None, 0);
+        let text = frame
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected in [
+            "Live control spoken correction · Parallel jobs \\u{1b}[31mslider",
+            "Live control sent, not yet verified · Parallel jobs",
+            "Live control verified · Parallel jobs",
+            "Live control paused · Stepped back · Parallel jobs",
+            "Live control stopped action · Parallel jobs",
+        ] {
+            assert!(text.contains(expected), "missing {expected}:\n{text}");
+        }
+        assert!(
+            !text.contains("Notice") && !text.contains('\u{1b}'),
+            "{text}"
+        );
+        assert_eq!(text.matches("Live control").count(), 5, "{text}");
     }
 
     #[test]

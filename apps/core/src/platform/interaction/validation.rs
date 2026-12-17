@@ -106,6 +106,8 @@ pub(super) fn pause_reason(reason: &str) -> bool {
             | "captcha"
             | "sensitive"
             | "user_takeover"
+            | "protected"
+            | "planner_offline"
     )
 }
 pub(super) fn allows_target(platform: &str, target: &Value) -> bool {

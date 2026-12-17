@@ -27,7 +27,8 @@ async function read() {
   const result = await chrome.runtime.sendMessage({ type: "panel", leaseID }).catch(() => undefined)
   lease = result?.lease
   session.textContent = lease?.sessionLabel || "YCoding Session"
-  const state = !lease ? "Control ended" : lease.paused ? pauseReasons[lease.paused] ?? "Paused" : `Controlling ${lease.label}`
+  const paused = lease?.control && lease.paused === "user_takeover" ? "You have control" : pauseReasons[lease?.paused] ?? "Paused"
+  const state = !lease ? "Control ended" : lease.paused ? paused : `Controlling ${lease.label}`
   status.textContent = notice && Date.now() < notice.until ? notice.text : state
   resume.hidden = !lease?.paused
   capture.disabled = busy || !lease

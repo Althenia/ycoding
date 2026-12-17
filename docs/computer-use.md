@@ -4,6 +4,8 @@ The agent uses `interaction` for one approved macOS window. The chooser can list
 
 For web pages, use the [Chrome extension](./browser-extension.md#control-in-chrome). The window chooser excludes known browsers and refuses embedded web areas. The production tool catalog does not offer `computer` or `browser` as alternatives.
 
+The agent's own requests always run in the background. From a local client you can instead ask for `attended` control, where you steer, pause or stop the current action while the agent works, or `show_me`, where the agent can only point at controls in the window. A helper that does not support the mode refuses it as `unsupported`. Each instruction advances the task's intent revision, so an action planned before your correction is refused before it reaches the window ([live control](../specs/interaction.md#live-control)).
+
 ## YCoding Interaction helper on macOS
 
 The runtime verifies `YCoding Interaction.app` (bundle ID `app.ycoding.interaction`) and opens a background instance through LaunchServices, reusing one helper connection across `inventory`, `choose`, and `attach` for the same consent offer and closing it immediately on rejection, expiry, cancellation, or shutdown. The helper connects to a private Unix socket, checks the owner's PID and exits on disconnect or owner exit. The runtime verifies the connecting process against the pinned signing requirement before the handshake. Attaching checks `AXIsProcessTrusted()` without triggering a macOS modal permission prompt and fails closed when Accessibility access is missing. It acts on one approved window at a time and keeps a non-activating Stop panel visible while a lease is active. The helper adds no menu bar item.

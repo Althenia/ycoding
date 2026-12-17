@@ -200,6 +200,7 @@ fn defaults(data: &Path, tmp: &Path) -> Result<Vec<permission::Rule>, Error> {
         rule("chatgpt_*", "*", "ask"),
         rule("claude_*", "*", "ask"),
         rule("browser_script", "*", "ask"),
+        rule("browser_irreversible", "*", "ask"),
         rule("sandbox_escalation", "*", "ask"),
         rule("external_directory", "*", "ask"),
         rule(

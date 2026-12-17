@@ -19,16 +19,12 @@
       <section id="connection" class="status-panel" aria-label="Connection status">
         <p id="status" class="status-value" role="status" aria-live="polite" data-state="waiting">Checking…</p>
       </section>
-      <section id="requests" class="deck-list" aria-label="Pending decisions" hidden></section>
       <section id="active" class="deck-list" aria-label="Active control" hidden></section>
       <p id="feedback" class="feedback" role="alert" hidden></p>
     </main>
-    <section id="scope" class="status-panel" aria-label="Routine access" hidden>
+    <section id="scope" class="status-panel" aria-label="Connect this profile" hidden>
       <p id="scope-note" class="pair-note"></p>
       <button id="connect" type="button" class="btn btn--primary" hidden>Connect</button>
-      <p id="tab-note" class="pair-note" hidden></p>
-      <button id="include-tab" type="button" hidden>Connect and include this tab</button>
-      <button id="revoke" type="button" class="btn btn--stop" hidden>Revoke routine access</button>
     </section>
     <footer class="deck-foot">
       <button id="forget" type="button" class="btn btn--ghost" hidden>Forget this profile</button>

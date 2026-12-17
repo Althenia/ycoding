@@ -1353,6 +1353,10 @@ $desktop_name/Contents/Resources/backend-manifest.json
 $desktop_name/Contents/_CodeSignature/
 $desktop_name/Contents/_CodeSignature/CodeResources
 EOF
+  speech_library="$desktop_name/Contents/Frameworks/libycoding_speech.dylib"
+  if grep -Fqx "$speech_library" "$temporary/zip-names"; then
+    printf '%s\n' "$desktop_name/Contents/Frameworks/" "$speech_library" >> "$temporary/zip-required"
+  fi
   LC_ALL=C awk '
     FILENAME == ARGV[1] { required[$0] = 1; count++; next }
     FILENAME == ARGV[2] {

@@ -7,7 +7,7 @@ import { AnswerTrail } from "./intelligent/continuity"
 import "./timeline.css"
 
 const laneWord: Readonly<Record<TimelineNode["state"], string>> = { interrupted: "Interrupted", done: "Done", running: "Running", waiting: "Waiting on you", failed: "Failed" }
-const kindLabel = { prompt: "Prompt", reply: "Reply", artifact: "Changes", tool: "Tool", fork: "Delegation", merge: "Return", gate: "Request" } as const
+const kindLabel = { prompt: "Prompt", reply: "Reply", artifact: "Changes", tool: "Tool", control: "Live control", fork: "Delegation", merge: "Return", gate: "Request" } as const
 const filters = [
   { value: "all", label: "All events" },
   { value: "checks", label: "Checks" },
@@ -131,7 +131,7 @@ function NodeMark(props: { readonly node: TimelineNode; readonly cy: number }): 
   return <g class="swimlanes__node" data-kind={props.node.kind} data-state={props.node.state}>
     <Show when={props.node.kind === "gate"}><path class="swimlanes__gate" d={`M ${cx()} ${cy() - 8} L ${cx() + 8} ${cy()} L ${cx()} ${cy() + 8} L ${cx() - 8} ${cy()} Z`} /></Show>
     <Show when={props.node.kind === "artifact"}><rect class="swimlanes__artifact" x={cx() - 5} y={cy() - 5} width="10" height="10" rx="2" /></Show>
-    <Show when={props.node.kind === "tool" || props.node.kind === "merge"}><circle class="swimlanes__ring" cx={cx()} cy={cy()} r="6" /></Show>
+    <Show when={props.node.kind === "tool" || props.node.kind === "control" || props.node.kind === "merge"}><circle class="swimlanes__ring" cx={cx()} cy={cy()} r="6" /></Show>
     <Show when={props.node.kind === "prompt" || props.node.kind === "reply" || props.node.kind === "fork"}><circle class="swimlanes__dot" cx={cx()} cy={cy()} r={props.node.kind === "reply" ? 4 : 5} /></Show>
   </g>
 }

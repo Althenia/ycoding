@@ -12,10 +12,21 @@ use ycoding_schema::voice::{FRAME_BYTES, FRAME_SAMPLES, VoiceCommand, VoiceEvent
 
 pub use ycoding_schema::voice::VoiceProvider as Provider;
 
+#[cfg(any(target_os = "macos", test))]
+mod envelope;
+#[cfg(test)]
+mod envelope_tests;
+mod live;
+#[cfg(test)]
+mod live_tests;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod speech;
 #[cfg(test)]
 mod tests;
+
+pub use live::{LiveControl, LiveVoiceEvent, LiveVoiceSettings, SpeechInput, SpeechOutput};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
@@ -146,6 +157,123 @@ impl Drop for Conversation {
     }
 }
 
+pub const DEFAULT_STOP_PHRASES: [&str; 2] = ["stop control", "stop everything"];
+
+pub struct LiveVoice {
+    #[cfg(target_os = "macos")]
+    commands: Sender<live::LiveCommand>,
+    #[cfg(target_os = "macos")]
+    end: Sender<()>,
+    events: Receiver<LiveVoiceEvent>,
+}
+
+impl LiveVoice {
+    pub fn readiness(settings: &LiveVoiceSettings) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        return speech::readiness(settings);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = settings;
+            Err(UNSUPPORTED.into())
+        }
+    }
+
+    pub fn install_speech_assets(language: &str) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        return speech::install(language);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = language;
+            Err(UNSUPPORTED.into())
+        }
+    }
+
+    pub fn start(
+        settings: LiveVoiceSettings,
+        control: std::sync::Arc<dyn LiveControl>,
+    ) -> Result<Self, String> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (settings, control);
+            Err(UNSUPPORTED.into())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let lease = macos::reserve()?;
+            let (commands, input) = async_channel::bounded(8);
+            let (end, ended) = async_channel::bounded(1);
+            let (events, updates) = async_channel::bounded(128);
+            std::thread::Builder::new()
+                .name("ycoding-live-voice".into())
+                .spawn(move || {
+                    let result = compio::runtime::Runtime::new()
+                        .map_err(|_| "Could not start the live voice worker.".to_owned())
+                        .and_then(|runtime| {
+                            runtime.block_on(speech::conversation(
+                                settings, control, input, ended, &events,
+                            ))
+                        });
+                    drop(lease);
+                    live::finish(result, &events);
+                })
+                .map_err(|_| "Could not start the live voice worker.".to_owned())?;
+            Ok(Self {
+                commands,
+                end,
+                events: updates,
+            })
+        }
+    }
+
+    pub fn events(&self) -> Receiver<LiveVoiceEvent> {
+        self.events.clone()
+    }
+
+    pub fn say(&self, text: &str) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        return self.send(live::LiveCommand::Say(text.to_owned()));
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = text;
+            Err(UNSUPPORTED.into())
+        }
+    }
+
+    pub fn mute(&self, muted: bool) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        return self.send(live::LiveCommand::Mute(muted));
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = muted;
+            Err(UNSUPPORTED.into())
+        }
+    }
+
+    pub fn stop(&self) {
+        #[cfg(target_os = "macos")]
+        self.end.close();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn send(&self, command: live::LiveCommand) -> Result<(), String> {
+        if self.end.is_closed() {
+            return Err("Live voice has ended.".into());
+        }
+        self.commands
+            .try_send(command)
+            .map_err(|error| match error {
+                async_channel::TrySendError::Closed(_) => "Live voice has ended.".into(),
+                async_channel::TrySendError::Full(_) => "Live voice is busy; try again.".into(),
+            })
+    }
+}
+
+impl Drop for LiveVoice {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[cfg(any(target_os = "macos", test))]
 struct Publish {
     states: Sender<State>,
@@ -162,6 +290,8 @@ impl Publish {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+const MICROPHONE_DENIED: &str = "Microphone access was denied by macOS. Grant access to the app or terminal, then start voice again.";
 #[cfg(any(target_os = "macos", test))]
 const DEVICE_LOST: &str = "The voice audio device stopped, changed, or could not keep up. Check the input and output devices, then start voice again.";
 #[cfg(any(target_os = "macos", test))]

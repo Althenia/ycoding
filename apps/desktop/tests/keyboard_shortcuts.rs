@@ -68,7 +68,7 @@ fn the_catalog_is_the_palette_plus_every_advertised_slash_command_without_aliase
     let mut expected = vec!["palette"];
     expected.extend(BUILT_IN_SLASH_COMMANDS.iter().map(|command| command.name));
     assert_eq!(ids, expected);
-    assert_eq!(ids.len(), 70);
+    assert_eq!(ids.len(), 71);
     assert_eq!(
         parse_overrides(Some(
             r#"{"companion":{"key":"J","modifier":"primary-shift"}}"#
@@ -110,6 +110,7 @@ fn default_bindings_match_the_desktop_reference() {
             ("previous-child", "Ctrl+ArrowLeft"),
             ("sidebar", "Ctrl+Shift+B"),
             ("companion", "Ctrl+Shift+J"),
+            ("live-control", "Ctrl+Shift+O"),
             ("canvas", "Ctrl+1"),
             ("focus-sheet", "Ctrl+2"),
             ("timeline", "Ctrl+3"),
@@ -174,6 +175,15 @@ fn default_bindings_match_the_desktop_reference() {
     };
     assert_eq!(desktop_shortcut(&companion, PAGE, &none), Some("companion"));
     assert_eq!(desktop_shortcut(&companion, EDITABLE, &none), None);
+    let live_control = KeyInput {
+        shift: true,
+        ..meta("o")
+    };
+    assert_eq!(
+        desktop_shortcut(&live_control, EDITABLE, &none),
+        Some("live-control"),
+        "live control opens from the composer"
+    );
     assert_eq!(desktop_shortcut(&meta("b"), PAGE, &none), None);
     assert_eq!(desktop_shortcut(&meta("n"), MODAL, &none), None);
     assert_eq!(desktop_shortcut(&meta("k"), MODAL, &none), None);

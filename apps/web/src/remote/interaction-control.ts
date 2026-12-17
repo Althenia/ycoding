@@ -1,14 +1,9 @@
-import type { NativeInteractionStatus, InteractionFrame, SessionInteractionRequestInput } from "./presentation/contracts"
+import type { InteractionControlMode, InteractionFrame, InteractionLive, InteractionPauseReason, InteractionTask, InteractionTaskOutcome, NativeInteractionStatus, SessionInteractionRequestInput } from "./presentation/contracts"
 
-export type InteractionPauseReason = "foreground_required" | "file_chooser" | "dialog" | "captcha" | "sensitive" | "user_takeover"
-export type InteractionStatus = NativeInteractionStatus | {
-  readonly state: "paused"
-  readonly platform: InteractionPlatform
-  readonly generation: string
-  readonly label: string
-  readonly reason: InteractionPauseReason
-}
+export type { InteractionPauseReason }
+export type InteractionStatus = NativeInteractionStatus
 export type InteractionPlatform = "chrome" | "macos"
+export type InteractionControlAction = "steer" | "pause" | "stop_action"
 type Frame = Omit<InteractionFrame, "base64"> & { readonly bytes: Uint8Array<ArrayBuffer> }
 type Request = SessionInteractionRequestInput["payload"]
 type ReadStatus = InteractionStatus | "unsupported" | "error"
@@ -17,6 +12,7 @@ type Source = {
   preview: (generation: string, signal: AbortSignal) => Promise<unknown>
   stop: (generation: string) => Promise<unknown>
   resume?: (generation: string) => Promise<unknown>
+  control?: (generation: string, action: InteractionControlAction, text?: string) => Promise<unknown>
   request?: (proposal: Request) => Promise<unknown>
 }
 
@@ -25,42 +21,89 @@ export type InteractionView = {
   readonly revealed: boolean
   readonly frame?: Frame
   readonly readingFrame?: boolean
-  readonly busy?: "stop" | "request" | "resume"
+  readonly busy?: "stop" | "request" | "resume" | InteractionControlAction
   readonly notice?: string
 }
 
 const idle: InteractionView = { status: "checking", revealed: false }
 const frameLimit = 160 * 1024
+export const steerLimit = 4096
 const record = (value: unknown): Record<string, unknown> | undefined => value !== null && typeof value === "object" && !Array.isArray(value)
   ? Object.fromEntries(Object.entries(value)) : undefined
 export const interactionGeneration = (value: unknown): value is string =>
   typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
+const plainText = (value: unknown, limit: number): value is string =>
+  typeof value === "string" && value.length > 0 && value.length <= limit && !/[\u0000-\u001f\u007f]/u.test(value)
 
 const pauseReasonLabels: Record<InteractionPauseReason, string> = {
-  foreground_required: "Needs window focus",
-  file_chooser: "File chooser open",
-  dialog: "Dialog open",
-  captcha: "CAPTCHA check",
-  sensitive: "Sensitive field",
-  user_takeover: "Paused by you",
+  foreground_required: "Waiting for window focus",
+  file_chooser: "File picker needs you",
+  dialog: "Dialog needs you",
+  captcha: "CAPTCHA needs you",
+  sensitive: "Private field needs you",
+  user_takeover: "Stepped back",
+  protected: "Protected app needs you",
+  planner_offline: "Planner offline",
 }
-const isPauseReason = (value: unknown): value is InteractionPauseReason =>
+export const isInteractionPauseReason = (value: unknown): value is InteractionPauseReason =>
   typeof value === "string" && Object.hasOwn(pauseReasonLabels, value)
+const controlLabels: Record<InteractionControlMode, string> = { background: "Work in background", attended: "Work with me", show_me: "Show me" }
+const isControl = (value: unknown): value is InteractionControlMode => typeof value === "string" && Object.hasOwn(controlLabels, value)
+const outcomeLabels: Record<InteractionTaskOutcome, string> = {
+  offered: "Offered", dispatched: "Sent, not yet verified", verified: "Verified", unverified: "Expected result not observed",
+  uncertain: "Not verified whether the last step took effect", failed: "Failed",
+}
+export const isInteractionOutcome = (value: unknown): value is InteractionTaskOutcome => typeof value === "string" && Object.hasOwn(outcomeLabels, value)
+export const interactionOutcomeLabel = (outcome: InteractionTaskOutcome) => outcomeLabels[outcome]
+const invalid = Symbol("invalid")
+
+function readTask(value: unknown): InteractionTask | typeof invalid {
+  const task = record(value)
+  if (!task || typeof task.intent !== "number" || !Number.isInteger(task.intent) || task.intent < 1 ||
+    typeof task.pendingDecisions !== "number" || !Number.isInteger(task.pendingDecisions) || task.pendingDecisions < 0 ||
+    (task.step !== undefined && !plainText(task.step, 128)) || (task.summary !== undefined && !plainText(task.summary, 256)) ||
+    (task.outcome !== undefined && !isInteractionOutcome(task.outcome))) return invalid
+  const anchor = record(task.anchor)
+  if (task.anchor !== undefined && (!anchor || !plainText(anchor.messageID, 256) || (anchor.agent !== undefined && !plainText(anchor.agent, 128)))) return invalid
+  return {
+    intent: task.intent, pendingDecisions: task.pendingDecisions,
+    ...(plainText(task.step, 128) ? { step: task.step } : {}),
+    ...(isInteractionOutcome(task.outcome) ? { outcome: task.outcome } : {}),
+    ...(plainText(task.summary, 256) ? { summary: task.summary } : {}),
+    ...(anchor && plainText(anchor.messageID, 256) ? { anchor: { messageID: anchor.messageID, ...(plainText(anchor.agent, 128) ? { agent: anchor.agent } : {}) } } : {}),
+  }
+}
+
+function readLive(status: Record<string, unknown>, withMachine: boolean): InteractionLive | typeof invalid {
+  if ((status.control !== undefined && !isControl(status.control)) || (withMachine && status.machine !== undefined && !plainText(status.machine, 128))) return invalid
+  const task = status.task === undefined ? undefined : readTask(status.task)
+  if (task === invalid) return invalid
+  return {
+    ...(isControl(status.control) ? { control: status.control } : {}),
+    ...(withMachine && plainText(status.machine, 128) ? { machine: status.machine } : {}),
+    ...(task ? { task } : {}),
+  }
+}
 
 export function readInteractionStatus(value: unknown): InteractionStatus | undefined {
   const status = record(value)
   if (status?.state === "unavailable") return { state: "unavailable" }
   if (!status || !interactionGeneration(status.generation) || (status.platform !== "chrome" && status.platform !== "macos")) return undefined
   const selection: { generation: string; platform: InteractionPlatform } = { generation: status.generation, platform: status.platform }
-  if (status.state === "pending") return { state: "pending", ...selection }
-  if (status.state === "active" && typeof status.label === "string" && status.label.length <= 256 && !/[\u0000-\u001f\u007f]/u.test(status.label))
-    return { state: "active", ...selection, label: status.label }
-  if (status.state === "paused" && typeof status.label === "string" && status.label.length <= 256 && !/[\u0000-\u001f\u007f]/u.test(status.label) && isPauseReason(status.reason))
-    return { state: "paused", ...selection, label: status.label, reason: status.reason }
+  if (status.state === "pending") {
+    if (status.control !== undefined && !isControl(status.control)) return undefined
+    return { state: "pending", ...selection, ...(isControl(status.control) ? { control: status.control } : {}) }
+  }
+  const live = readLive(status, status.state !== "stopped")
+  if (live === invalid) return undefined
+  const label = plainText(status.label, 256) || status.label === "" ? status.label : undefined
+  if (status.state === "active" && label !== undefined) return { state: "active", ...selection, label, ...live }
+  if (status.state === "paused" && label !== undefined && isInteractionPauseReason(status.reason))
+    return { state: "paused", ...selection, label, reason: status.reason, ...live }
   if (status.state !== "stopped" || (status.cleanup !== "pending" && status.cleanup !== "complete" && status.cleanup !== "failed")) return undefined
   const reason = status.reason
   if (reason === "stopped" || reason === "rejected" || reason === "expired" || reason === "disconnected" || reason === "target_lost" || reason === "uncertain" || reason === "permission" || reason === "shutdown")
-    return { state: "stopped", ...selection, reason, cleanup: status.cleanup }
+    return { state: "stopped", ...selection, reason, cleanup: status.cleanup, ...live }
   return undefined
 }
 
@@ -128,13 +171,33 @@ export function interactionViewLabel(status: InteractionView["status"]) {
   if (status.state === "unavailable") return "Interaction unavailable"
   const platform = status.platform === "chrome" ? "Chrome" : "macOS"
   if (status.state === "pending") return status.platform === "chrome" ? "Chrome control · Awaiting local approval" : "Awaiting approval in macOS"
-  if (status.state === "active") return `${platform} control active${status.label ? ` · ${status.label}` : ""}`
-  if (status.state === "paused") return `${platform} control paused${status.label ? ` · ${status.label}` : ""} · ${interactionPauseReasonLabel(status.reason)}`
+  const mode = status.control ? ` · ${controlLabels[status.control]}` : ""
+  if (status.state === "active") return `${platform} control active${status.label ? ` · ${status.label}` : ""}${mode}`
+  if (status.state === "paused") return `${platform} control paused${status.label ? ` · ${status.label}` : ""}${mode} · ${interactionPauseReasonLabel(status.reason)}`
   const reason = {
     stopped: "", rejected: " · Approval declined", expired: " · Grant expired", disconnected: " · Platform disconnected",
     target_lost: " · Target lost", uncertain: " · Last action unconfirmed", permission: " · Permission lost", shutdown: " · Backend stopped",
   }[status.reason]
   return `${platform} control stopped · Cleanup ${status.cleanup}${reason}`
+}
+
+export function interactionMachineLabel(status: InteractionView["status"], fallback: string | undefined) {
+  if (typeof status === "string" || status.state === "unavailable") return undefined
+  const machine = "machine" in status ? status.machine ?? fallback : fallback
+  return machine ? `Controlling ${machine}` : undefined
+}
+
+export function interactionTaskLabel(status: InteractionView["status"]) {
+  if (typeof status === "string" || status.state === "unavailable" || status.state === "pending" || !status.task) return undefined
+  const task = status.task
+  const decisions = task.pendingDecisions === 1 ? "1 decision" : `${String(task.pendingDecisions)} decisions`
+  const parts = [
+    task.step ? `Step ${task.step}` : undefined,
+    task.outcome ? outcomeLabels[task.outcome] : undefined,
+    task.summary,
+    task.pendingDecisions > 0 ? `${decisions} pending on the ${status.platform === "macos" ? "Mac" : "browser"}` : undefined,
+  ].filter((part): part is string => part !== undefined)
+  return parts.length > 0 ? parts.join(" · ") : undefined
 }
 
 export function createInteractionControl(publish: (view: InteractionView | undefined) => void) {
@@ -213,7 +276,7 @@ export function createInteractionControl(publish: (view: InteractionView | undef
     previewAgain = false
     owner = source ? { source, signal: new AbortController() } : undefined
     if (options?.preserve) {
-      if (view.readingFrame || view.busy !== undefined) update({ readingFrame: false, busy: undefined })
+      if (view.readingFrame || view.busy !== undefined || view.revealed || view.frame) update({ readingFrame: false, busy: undefined, revealed: false, frame: undefined })
       if (owner) void refresh()
       return
     }
@@ -237,20 +300,33 @@ export function createInteractionControl(publish: (view: InteractionView | undef
     if (!revealed) clearPreview()
   }
 
+  const unconfirmed: Record<NonNullable<InteractionView["busy"]>, string> = {
+    stop: "Stop control was not confirmed. Check the reported status.",
+    resume: "Resume was not confirmed. Check the reported status.",
+    request: "The request was not confirmed. Check the reported status.",
+    steer: "The correction was not confirmed. It was not resent.",
+    pause: "Pause was not confirmed. Check the reported status.",
+    stop_action: "Stop action was not confirmed. Check the reported status.",
+  }
+
   const mutate = async (kind: NonNullable<InteractionView["busy"]>, send: () => Promise<unknown>) => {
     const scope = owner
-    if (!scope || view.busy === "stop" || (kind !== "stop" && view.busy)) return
+    if (!scope || view.busy === "stop" || (kind !== "stop" && view.busy)) return false
     const revision = ++mutationRevision
     const current = () => owner === scope && revision === mutationRevision
     clearPreview()
     update({ busy: kind, revealed: false, notice: undefined })
-    try { await send() }
-    catch {
-      if (current()) update({ notice: kind === "stop" ? "Stop was not confirmed. Check the reported status." : kind === "resume" ? "Resume was not confirmed. Check the reported status." : "The request was not confirmed. Check the reported status." })
-    }
-    if (!current()) return
+    const confirmed = await send().then(() => true, () => false)
+    if (!confirmed && current()) update({ notice: unconfirmed[kind] })
+    if (!current()) return confirmed
     update({ busy: undefined, status: "checking" })
     void refresh()
+    return confirmed
+  }
+
+  const live = (generation: string, states: ReadonlyArray<string>) => {
+    const status = view.status
+    return typeof status !== "string" && states.includes(status.state) && "generation" in status && status.generation === generation
   }
 
   return {
@@ -258,6 +334,20 @@ export function createInteractionControl(publish: (view: InteractionView | undef
     stop: (generation: string) => {
       const scope = owner
       if (scope && stoppableGeneration(view.status) === generation) void mutate("stop", () => scope.source.stop(generation))
+    },
+    steer: async (generation: string, text: string) => {
+      const control = owner?.source.control
+      const instruction = text.trim()
+      if (!control || instruction === "" || instruction.length > steerLimit || !live(generation, ["active", "paused"])) return false
+      return mutate("steer", () => control(generation, "steer", instruction))
+    },
+    pause: (generation: string) => {
+      const control = owner?.source.control
+      if (control && live(generation, ["active"])) void mutate("pause", () => control(generation, "pause"))
+    },
+    stopAction: (generation: string) => {
+      const control = owner?.source.control
+      if (control && live(generation, ["active", "paused"])) void mutate("stop_action", () => control(generation, "stop_action"))
     },
     resume: (generation: string) => {
       const resume = owner?.source.resume

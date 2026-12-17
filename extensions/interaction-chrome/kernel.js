@@ -12,6 +12,8 @@ const activeIcon = { 16: "icons/active-16.png", 32: "icons/active-32.png" }
 const idleIcon = { 16: "icons/idle-16.png", 32: "icons/idle-32.png" }
 const maxFrameBytes = 160 * 1024
 const storedGroups = "controlGroups"
+const worldName = "ycoding-interaction"
+const userInputs = new Set(["input", "escape"])
 export const scriptMethods = new Set(["Runtime.enable", "Runtime.disable", "Runtime.evaluate", "Runtime.callFunctionOn",
   "Runtime.releaseObjectGroup", "Runtime.terminateExecution", "Page.getFrameTree", "Page.createIsolatedWorld",
   "Page.addScriptToEvaluateOnNewDocument", "Page.removeScriptToEvaluateOnNewDocument"])
@@ -173,7 +175,7 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
   async function settleDocument(target, fence) {
     const frame = await mainFrame(target, fence)
     if (!frame?.id || !frame.loaderId || !matchesFrame(frame, target)) throw new ChromeFault("target_lost")
-    const world = await command(target, fence, "Page.createIsolatedWorld", { frameId: frame.id, worldName: "ycoding-interaction" })
+    const world = await command(target, fence, "Page.createIsolatedWorld", { frameId: frame.id, worldName })
     if (!Number.isSafeInteger(world.executionContextId)) throw new ChromeFault("target_lost")
     target.frame = frame.id
     target.document = frame.loaderId
@@ -181,6 +183,10 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
     if (!(await run(target, fence, { operation: "markCheck" })).available) throw new ChromeFault("permission")
     const marker = await run(target, fence, { operation: "mark" })
     if (!marker.marked) throw new ChromeFault("permission")
+    if (target.binding) {
+      await command(target, fence, "Runtime.addBinding", { name: target.binding, executionContextName: worldName })
+      if (!(await run(target, fence, { operation: "watch", binding: target.binding })).watching) throw new ChromeFault("permission")
+    }
     const badge = { tabId: target.tabId }
     await step(fence, () => api.action.setBadgeBackgroundColor({ ...badge, color: badgeBackground }))
     await step(fence, () => api.action.setBadgeText({ ...badge, text: "ON" }))
@@ -238,7 +244,7 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
     const tab = await step(fence, () => api.tabs.get(target.tabId))
     if (tab.id !== target.tabId || tab.windowId !== target.windowId || tab.groupId !== target.group || tab.pinned || tab.discarded || tab.incognito ||
       target.closing || target.documentChanged || target.nativeDetached) throw new ChromeFault("target_lost")
-    return target.held ?? (tab.active === false ? undefined : "user_takeover")
+    return target.held ?? (target.control || tab.active === false ? undefined : "user_takeover")
   }
 
   async function navigate(target, url, fence, dispatched = () => {}) {
@@ -299,7 +305,8 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
         fence()
         const tab = original ?? await api.tabs.create({ active: false, windowId: scope.windowId, url: "about:blank" })
         const url = pageURL(owned ? scope.url : tab.url)
-        target = { tabId: tab.id, windowId: tab.windowId, owned, origin: url?.origin, pathname: url?.pathname, url: url?.href, previewEpoch: 0 }
+        target = { tabId: tab.id, windowId: tab.windowId, owned, origin: url?.origin, pathname: url?.pathname, url: url?.href, previewEpoch: 0,
+          control: scope.control }
         if (owned) creating.add(tab.id)
         grouping.add(tab.id)
         fence()
@@ -323,6 +330,7 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
         target.debuggerAttached = true
         stillAttached()
         await command(target, stillAttached, "Page.enable")
+        if (target.control) target.binding = `ycodingInput${crypto.randomUUID().replaceAll("-", "")}`
         if (owned) {
           await command(target, stillAttached, "Page.setInterceptFileChooserDialog", { enabled: true, cancel: true })
           await command(target, stillAttached, "Page.setLifecycleEventsEnabled", { enabled: true })
@@ -455,9 +463,15 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
       await settleDocument(target, fence)
       if (!await verify(target, fence)) throw new ChromeFault("target_lost")
     },
+    async present(target, overlay, fence = () => {}) {
+      if (target.closing || target.documentChanged || target.nativeDetached) throw new ChromeFault("target_lost")
+      const result = await run(target, fence, { operation: "present", ...overlay })
+      if (overlay ? result.shown !== true : result.cleared !== true) throw new ChromeFault(result.refusal ?? "stale")
+    },
     async capture(target, fence) {
       if (target.dialogOpen || target.navigating || target.nativeDetached) throw new ChromeFault("busy")
       if (!await verify(target, fence)) throw new ChromeFault("target_lost")
+      if (target.control) await run(target, fence, { operation: "present" })
       const before = await run(target, fence, { operation: "sensitiveBoxes", patterns: redactionPatterns })
       if (!Array.isArray(before.boxes)) throw new ChromeFault(before.refusal ?? "sensitive")
       const image = await command(target, fence, "Page.captureScreenshot", { format: "png", fromSurface: true, captureBeyondViewport: false })
@@ -514,6 +528,8 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
       const target = attached.get(source?.tabId)
       for (const listener of target?.listeners ?? []) listener(method, params)
       if (target && previewTransitions.has(method)) target.previewEpoch++
+      if (target?.binding && method === "Runtime.bindingCalled" && params.name === target.binding && userInputs.has(params.payload))
+        target.onInput?.(params.payload)
       if (target?.frame && !target.navigating &&
         ((method === "Page.frameNavigated" || method === "Page.documentOpened") && params.frame?.id === target.frame ||
           method === "Page.navigatedWithinDocument" && params.frameId === target.frame)) target.documentChanged = true

@@ -71,7 +71,7 @@ pub async fn execute(
             None
         };
         return Ok(
-            json!({"type":"status","status":authority.request_with_scope(session,selection.clone(),true).map_err(|e|e.to_string())?}),
+            json!({"type":"status","status":authority.request(session,selection.clone()).map_err(|e|e.to_string())?}),
         );
     }
     let generation = text(&input, "generation");
@@ -193,9 +193,47 @@ pub async fn execute(
                 .observe(session, generation)
                 .await
                 .map_err(|_| "Interaction observation was withheld or became stale")?;
-            return Ok(
-                json!({"type":"observation","observation":{"revision":observed["revision"],"elements":observed["elements"]}}),
-            );
+            let mut observation = json!({"revision":observed["revision"],"elements":observed["elements"],"intent":observed["intent"]});
+            if let Some(postcondition) = observed.get("postcondition") {
+                observation["postcondition"] = postcondition.clone();
+            }
+            return Ok(json!({"type":"observation","observation":observation}));
+        }
+        "highlight" => {
+            return Ok(json!({"type":"highlight","result":authority
+                .highlight(
+                    session,
+                    generation,
+                    input["revision"].as_u64().ok_or("Invalid revision")?,
+                    input["overlay"].clone(),
+                )
+                .await}));
+        }
+        "confirm" if !macos => {
+            permission(
+                policy,
+                context,
+                "browser_irreversible",
+                resources.clone(),
+                metadata.clone(),
+            )
+            .await?;
+            return authority
+                .confirm_by_permission(
+                    session,
+                    generation,
+                    input["revision"].as_u64().ok_or("Invalid revision")?,
+                    input["action"].clone(),
+                )
+                .map(|refused| {
+                    refused.map_or_else(
+                        || json!({"type":"confirmed"}),
+                        |result| json!({"type":"result","result":result}),
+                    )
+                })
+                .map_err(|_| {
+                    "Interaction confirmation is unavailable for this action and revision".into()
+                });
         }
         "confirm" => {
             return authority
@@ -253,7 +291,7 @@ pub async fn execute(
         &hash[20..32]
     );
     Ok(
-        json!({"type":"result","result":authority.perform(session,generation,revision,&call_id,input["action"].clone()).await}),
+        json!({"type":"result","result":authority.propose(session,generation,revision,&call_id,input["action"].clone(),input["intent"].as_u64(),input.get("expect").cloned()).await}),
     )
 }
 async fn permission(

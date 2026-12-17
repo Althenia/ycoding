@@ -84,6 +84,9 @@ function desktopPayload(hash: string) {
 const nativeDesktopPayload = ["", "Contents/", "Contents/Info.plist", "Contents/MacOS/", `Contents/MacOS/${desktopExecutable}`, "Contents/Resources/",
   "Contents/Resources/AppIcon.icns", "Contents/Resources/backend/", `Contents/Resources/${backendRuntime}`, `Contents/Resources/${backendManifest}`,
   "Contents/_CodeSignature/", "Contents/_CodeSignature/CodeResources"].map((entry) => `${desktopApplication}/${entry}`).sort()
+const speechLibrary = "Contents/Frameworks/libycoding_speech.dylib"
+const nativeSpeechPayload = [...nativeDesktopPayload, ...["Contents/Frameworks/", speechLibrary].map((entry) => `${desktopApplication}/${entry}`)].sort()
+const nativeLayout = (entries: string[]) => [nativeDesktopPayload, nativeSpeechPayload].some((expected) => JSON.stringify(entries) === JSON.stringify(expected))
 
 function nativeDesktopDigest(manifest: string, plist: string, version: string) {
   const dictionary = /^(?:<\?xml version="1\.0" encoding="UTF-8"\?>\s*)?(?:<!DOCTYPE plist PUBLIC "-\/\/Apple\/\/DTD PLIST 1\.0\/\/EN" "http:\/\/www\.apple\.com\/DTDs\/PropertyList-1\.0\.dtd">\s*)?<plist version="1\.0">\s*<dict>([\s\S]*?)<\/dict>\s*<\/plist>\s*$/.exec(plist)?.[1]
@@ -202,7 +205,9 @@ async function validateDesktopPayload(app: string, version: string) {
   const contents = path.join(app, "Contents")
   const entries = [`${desktopApplication}/`, ...(await tree(app)).map((entry) => `${desktopApplication}/${entry}`)].sort()
   if (usesSplitLayout(version)) {
-    if (JSON.stringify(entries) !== JSON.stringify(nativeDesktopPayload)) throw new Error("Invalid desktop release payload: unexpected or missing entries")
+    if (!nativeLayout(entries)) throw new Error("Invalid desktop release payload: unexpected or missing entries")
+    const speech = await fs.lstat(path.join(app, speechLibrary)).catch(() => undefined)
+    if (!speech?.isFile() || speech.size === 0) throw new Error("Invalid desktop release payload: speech library")
     const resources = path.join(contents, "Resources")
     const runtime = path.join(resources, backendRuntime)
     for (const file of [path.join(contents, "MacOS", desktopExecutable), runtime])
@@ -225,8 +230,9 @@ async function validateDesktopArchive(file: string, version: string) {
   const native = usesSplitLayout(version)
   const zipContents = `${desktopApplication}/Contents`
   const zipRuntime = `${zipContents}/Resources/${backendRuntime}`
-  const expected = native ? nativeDesktopPayload : desktopPayload(desktopHash(run(["unzip", "-p", file, `${zipContents}/Resources/metadata.json`]), run(["unzip", "-p", file, `${zipContents}/Info.plist`])))
-  if (JSON.stringify([...names].sort()) !== JSON.stringify(expected)) throw new Error("Invalid desktop release archive entries")
+  const sorted = [...names].sort()
+  if (native ? !nativeLayout(sorted) : JSON.stringify(sorted) !== JSON.stringify(desktopPayload(desktopHash(run(["unzip", "-p", file, `${zipContents}/Resources/metadata.json`]), run(["unzip", "-p", file, `${zipContents}/Info.plist`])))))
+    throw new Error("Invalid desktop release archive entries")
   const modes = run(["unzip", "-Z", "-l", file]).split("\n").filter((line) => /^[bcdhlps-][rwx-]/.test(line))
   if (modes.length !== names.length) throw new Error("Invalid desktop release archive modes")
   for (const [index, name] of names.entries()) {

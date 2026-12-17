@@ -291,6 +291,32 @@ const COORDINATION: Shape = Shape::Object(&[optional(
         optional("expires_at", NONNEGATIVE),
     ]),
 )]);
+const LIVE_CONTROL: Shape = Shape::Object(&[
+    optional("planner", HELPER),
+    optional("local_only", Shape::Bool),
+    optional(
+        "speech",
+        Shape::Object(&[
+            optional("input", Shape::Enum(&["system", "local", "off"])),
+            optional("output", Shape::Enum(&["system", "silent"])),
+            optional("language", Shape::Nonblank),
+            optional("voice", Shape::Nonblank),
+            optional("stop_phrases", Shape::Array(&Shape::Nonblank)),
+            optional("local_model", Shape::Nonblank),
+        ]),
+    ),
+    optional("visual", Shape::Enum(&["off", "local", "planner"])),
+    optional("target", Shape::Enum(&["ask", "suggest_last"])),
+    optional("mode", Shape::Enum(&["attended", "background", "show"])),
+    optional("shortcut", Shape::Nonblank),
+    optional(
+        "pointer_speed",
+        Shape::Enum(&["slow", "normal", "fast", "instant"]),
+    ),
+    optional("keep_typing_focus", Shape::Bool),
+    optional("login_agent", Shape::Bool),
+    optional("instructions", Shape::String),
+]);
 const AUTONOMY_MODE: Shape = Shape::Enum(&["manual", "approve_for_me", "auto"]);
 const SANDBOX: Shape = Shape::Object(&[
     optional("writable_paths", Shape::Array(&Shape::SandboxPath)),
@@ -340,6 +366,7 @@ const ROOT: Shape = Shape::Object(&[
     optional("account_connectors", ACCOUNT_CONNECTORS),
     optional("coordination", COORDINATION),
     optional("autonomy", AUTONOMY),
+    optional("live_control", LIVE_CONTROL),
     optional("watcher", Shape::Object(&[optional("ignore", STRINGS)])),
     optional(
         "formatter",

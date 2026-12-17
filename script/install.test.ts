@@ -50,7 +50,14 @@ describe("combined installer", () => {
     expect(await releaseRequests(prior)).toHaveLength(2)
   })
 
-  test.each(["missing checksum", "duplicate checksum", "bad checksum", "extra", "missing", "link", "bad mode", "wrong signature", "wrong version", "wrong manifest", "other runtime"])("refuses Desktop %s before installing either product", async (fault) => {
+  test("installs the bundled on-device speech library with Desktop", async () => {
+    const f = await desktopFixture("0.1.2", "speech library")
+    const result = await f.run()
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(await readFile(path.join(f.desktop, "Contents/Frameworks/libycoding_speech.dylib"), "utf8")).toBe("speech library")
+  })
+
+  test.each(["missing checksum", "duplicate checksum", "bad checksum", "extra", "stray framework", "empty speech library", "missing", "link", "bad mode", "wrong signature", "wrong version", "wrong manifest", "other runtime"])("refuses Desktop %s before installing either product", async (fault) => {
     const f = await desktopFixture("0.1.2", fault)
     const result = await f.run()
     expect(result.exitCode, result.stderr).not.toBe(0)
@@ -1950,6 +1957,9 @@ print(len(value) if isinstance(value, list) else value)
   if (fault === "link") await symlink("../Info.plist", icon)
   if (fault !== "link" && fault !== "missing") await Bun.write(icon, "icon")
   if (fault === "extra") await Bun.write(path.join(contents, "Resources/extra"), "unexpected")
+  if (fault === "speech library" || fault === "stray framework") await Bun.write(path.join(contents, "Frameworks/libycoding_speech.dylib"), "speech library")
+  if (fault === "stray framework") await Bun.write(path.join(contents, "Frameworks/libother.dylib"), "unexpected")
+  if (fault === "empty speech library") await Bun.write(path.join(contents, "Frameworks/libycoding_speech.dylib"), "")
   await Bun.write(path.join(contents, "_CodeSignature/CodeResources"), fault === "wrong signature" ? "unsigned" : "desktop seal")
   const zip = `YCoding-Desktop-v${version}-darwin-arm64.zip`
   expect(Bun.spawnSync(["zip", "-qry", zip, name], { cwd: f.fixture }).exitCode).toBe(0)

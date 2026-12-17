@@ -1143,7 +1143,7 @@ function createFixtureStore(): Fixture {
   let fixtureNotices: readonly RemoteNotice[] = []
   let previousStatus = { running: new Set(statusRunning), attention: new Set<string>() }
   let noticeSerial = 0
-  const interaction: { status: Record<string, unknown>; preview?: ReturnType<typeof Promise.withResolvers<RemoteRequestOutcome>> } | undefined =
+  const interaction: { status: Record<string, unknown>; preview?: ReturnType<typeof Promise.withResolvers<RemoteRequestOutcome>>; control?: ReturnType<typeof Promise.withResolvers<void>> } | undefined =
     accountParams.has("interaction") ? { status: { state: "unavailable" } } : undefined
   if (interaction) Object.assign(window, { interactionFixture: {
     change: (status: Record<string, unknown>, owner = sessionID) => {
@@ -1154,6 +1154,12 @@ function createFixtureStore(): Fixture {
     releasePreview: (value: unknown) => {
       interaction.preview?.resolve({ status: "ok", value: { data: value } })
       interaction.preview = undefined
+    },
+    fact: (liveControl: Record<string, unknown>, id: string) => handlers?.onEvents?.(sessionID, [{ type: "session.synthetic", id, data: { sessionID, text: "Live control update", description: "Live control", metadata: { liveControl } } }]),
+    holdControl: () => { interaction.control = Promise.withResolvers<void>() },
+    releaseControl: () => {
+      interaction.control?.resolve()
+      interaction.control = undefined
     },
   } })
 
@@ -1207,8 +1213,23 @@ function createFixtureStore(): Fixture {
       if (operation === "session.interaction.status") return { status: "ok", value: { data: interaction.status } }
       if (operation === "session.interaction.preview") return interaction.preview?.promise ?? { status: "ok", value: { data: { state: "unavailable", generation: input?.generation } } }
       if (operation === "session.interaction.stop") {
-        interaction.status = { state: "stopped", platform: "chrome", generation: input?.generation, cleanup: "pending", reason: "stopped" }
+        interaction.status = { state: "stopped", platform: interaction.status.platform ?? "chrome", generation: input?.generation, cleanup: "pending", reason: "stopped" }
         return { status: "ok", value: { data: interaction.status } }
+      }
+      if (operation === "session.interaction.control") {
+        const current = interaction.status
+        if ((current.state !== "active" && current.state !== "paused") || current.generation !== input?.generation)
+          return { status: "failed", error: { code: "invalid_message", message: "The backend rejected a conflicting request" } }
+        const task = typeof current.task === "object" && current.task !== null ? current.task : { intent: 1, pendingDecisions: 0 }
+        const intent = Number(Reflect.get(task, "intent")) + 1
+        const { reason: _reason, ...rest } = current
+        interaction.status = input?.action === "pause"
+          ? { ...current, state: "paused", reason: "user_takeover", task: { ...task, intent } }
+          : input?.action === "stop_action"
+            ? { ...rest, ...(current.state === "paused" ? { reason: current.reason } : {}), task: { intent, outcome: "uncertain", pendingDecisions: 0 } }
+            : { ...current, task: { ...task, intent } }
+        const settled = { status: "ok" as const, value: { data: interaction.status } }
+        return interaction.control ? interaction.control.promise.then(() => settled) : settled
       }
       if (operation === "session.interaction.resume") {
         if (interaction.status.state !== "paused" || interaction.status.generation !== input?.generation)

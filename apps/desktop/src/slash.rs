@@ -17,7 +17,7 @@ const fn command(
     }
 }
 
-pub const BUILT_IN_SLASH_COMMANDS: [SlashCommand; 69] = [
+pub const BUILT_IN_SLASH_COMMANDS: [SlashCommand; 70] = [
     command("new", &["clear"], "Start a new chat"),
     command("docs", &[], "Open documentation"),
     command("exit", &["quit", "q"], "Quit YCoding Desktop"),
@@ -69,6 +69,7 @@ pub const BUILT_IN_SLASH_COMMANDS: [SlashCommand; 69] = [
     command("previous-child", &[], "Open the previous subagent"),
     command("sidebar", &[], "Toggle Session switcher"),
     command("companion", &[], "Toggle Session companion"),
+    command("live-control", &[], "Open live control for this Session"),
     command("move", &[], "Move the session to another workspace"),
     command("undo", &[], "Undo the last turn"),
     command("redo", &[], "Redo the undone turn"),

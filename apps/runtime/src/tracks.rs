@@ -15,7 +15,8 @@ use ycoding_core::ycoding_store::analytics::operations::{self, Metric, Outcome};
 use ycoding_core::{
     event_feed::{Data, Item, Payload, Scope},
     ycoding_schema::{
-        DomainEncode, JsonValue, LosslessString, coordination, session, session_status_event,
+        DomainEncode, JsonValue, LosslessString, coordination, session, session_scope,
+        session_status_event,
     },
 };
 use ycoding_moq::{PublishDoneCode, SubgroupPublisher, TrackPublisher};
@@ -109,6 +110,7 @@ pub(crate) enum TrackName {
     Index,
     SessionLive(String),
     SessionLog { session: String, sub_id: String },
+    SessionInteraction { session: String, generation: String },
     Bulk(String),
 }
 
@@ -130,6 +132,15 @@ impl TrackName {
         }
         if tail == "live" {
             return Some(Self::SessionLive(session.to_owned()));
+        }
+        if let Some(generation) = tail.strip_prefix("interaction/") {
+            if !generation.is_empty() && !generation.contains('/') {
+                return Some(Self::SessionInteraction {
+                    session: session.to_owned(),
+                    generation: generation.to_owned(),
+                });
+            }
+            return None;
         }
         let sub_id = tail.strip_prefix("log/")?;
         if !sub_id.is_empty() && !sub_id.contains('/') {
@@ -1667,6 +1678,187 @@ async fn owner_matches(core: &Core, session_id: &session::Id, owner: &session::I
 }
 
 #[allow(clippy::too_many_arguments)]
+const INTERACTION_FRAME_INTERVAL: Duration = Duration::from_millis(250);
+const INTERACTION_STATUS_QUEUE: usize = 8;
+const INTERACTION_FRAME_QUEUE: usize = 2;
+const INTERACTION_CHANGED: &[&str] = &["session.interaction.changed"];
+
+pub(crate) async fn run_session_interaction_track(
+    request: ycoding_moq::TrackRequest,
+    core: Core,
+    session_id: session::Id,
+    generation: String,
+    connection_epoch: String,
+    mut stop: watch::Receiver<bool>,
+) {
+    use futures_util::FutureExt as _;
+    let track_name = request.track().to_owned();
+    let Some(authority) = core.interaction.clone() else {
+        request.reject(
+            ycoding_moq::REQUEST_ERROR_NOT_SUPPORTED,
+            "interaction unavailable",
+        );
+        return;
+    };
+    match core.sessions.get_async(&session_id).await {
+        Ok(Some(info))
+            if info.scope == session_scope::Scope::Bound && info.time.archived.is_none() => {}
+        Ok(Some(_)) => {
+            request.reject(
+                ycoding_moq::REQUEST_ERROR_UNAUTHORIZED,
+                "interaction is unavailable for this session",
+            );
+            return;
+        }
+        Ok(None) => {
+            request.reject(
+                ycoding_moq::REQUEST_ERROR_DOES_NOT_EXIST,
+                "session not found",
+            );
+            return;
+        }
+        Err(_) => {
+            request.reject(
+                ycoding_moq::REQUEST_ERROR_INTERNAL_ERROR,
+                "session store unavailable",
+            );
+            return;
+        }
+    }
+    let session_text = convert::readable(session_id.as_lossless());
+    let wake = Arc::new(WaitQueue::new());
+    let notify = wake.clone();
+    let Ok(changes) = core.events.subscribe_types(
+        Scope::Session(session_id.clone()),
+        INTERACTION_CHANGED,
+        move || notify.wake(),
+    ) else {
+        request.reject(
+            ycoding_moq::REQUEST_ERROR_INTERNAL_ERROR,
+            "subscriber unavailable",
+        );
+        return;
+    };
+    let Some(mut status) = crate::interaction::track_status(&authority, &session_text, &generation)
+    else {
+        request.reject(
+            ycoding_moq::REQUEST_ERROR_DOES_NOT_EXIST,
+            "no interaction matches this generation",
+        );
+        return;
+    };
+    let publisher = request.accept_bounded(1, INTERACTION_STATUS_QUEUE);
+    let started = Instant::now();
+    let backpressure = || {
+        operations::record_keyed(
+            Metric::MoqTrackBackpressure,
+            1,
+            Outcome::Busy,
+            crate::wire_trace::connection_key(&connection_epoch),
+        );
+    };
+    let mut frames: Option<SubgroupPublisher> = None;
+    let mut next_frame = Instant::now();
+    let (code, reason) = 'track: {
+        if !publisher.send(status.bytes.clone()) {
+            break 'track (PublishDoneCode::TooFarBehind, "status backpressure");
+        }
+        loop {
+            if !status.live {
+                break 'track (PublishDoneCode::TrackEnded, "interaction ended");
+            }
+            let mut changed = false;
+            loop {
+                match changes.next() {
+                    Ok(Some(_)) => changed = true,
+                    Ok(None) => break,
+                    Err(_) => {
+                        backpressure();
+                        break 'track (PublishDoneCode::TooFarBehind, "subscriber overflow");
+                    }
+                }
+            }
+            if changed {
+                let Some(next) =
+                    crate::interaction::track_status(&authority, &session_text, &generation)
+                else {
+                    break 'track (PublishDoneCode::TrackEnded, "interaction replaced");
+                };
+                if next.bytes != status.bytes && !publisher.send(next.bytes.clone()) {
+                    backpressure();
+                    break 'track (PublishDoneCode::TooFarBehind, "status backpressure");
+                }
+                status = next;
+                continue;
+            }
+            let capturing = status.capturing;
+            let stopped = stop.wait_for(|stopped| *stopped).fuse();
+            let closed = publisher.closed().fuse();
+            let signal = wake.wait().fuse();
+            let due = async move {
+                if capturing {
+                    ycoding_core::exec::sleep_until(next_frame).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }
+            .fuse();
+            futures_util::pin_mut!(stopped, closed, signal, due);
+            futures_util::select_biased! {
+                _ = stopped => break 'track (PublishDoneCode::GoingAway, "connection closing"),
+                _ = closed => {
+                    if let Some(subgroup) = frames.take() {
+                        subgroup.finish();
+                    }
+                    return;
+                }
+                _ = signal => continue,
+                _ = due => {}
+            }
+            next_frame = Instant::now() + INTERACTION_FRAME_INTERVAL;
+            let Some(bytes) =
+                crate::interaction::track_frame(&core, &authority, &session_id, &generation).await
+            else {
+                continue;
+            };
+            if frames.is_none() {
+                match publisher.open_subgroup_bounded(1, INTERACTION_FRAME_QUEUE) {
+                    Ok(subgroup) => frames = Some(subgroup),
+                    Err(_) if publisher.is_closed() => return,
+                    Err(_) => {
+                        backpressure();
+                        continue;
+                    }
+                }
+            }
+            if frames
+                .as_ref()
+                .is_some_and(|subgroup| !subgroup.send(bytes))
+                && let Some(subgroup) = frames.take()
+            {
+                backpressure();
+                subgroup.reset_timeout();
+            }
+        }
+    };
+    if let Some(subgroup) = frames.take() {
+        subgroup.finish();
+    }
+    tracing::info!(
+        connection = %connection_epoch,
+        track = %track_name,
+        initiator = "runtime",
+        cause = reason,
+        uptime_ms = started.elapsed().as_millis() as u64,
+        "interaction track ended"
+    );
+    if code == PublishDoneCode::TrackEnded {
+        publisher.end_after_queued(code, reason).await;
+    } else {
+        publisher.end(code, reason);
+    }
+}
+
 pub(crate) async fn run_session_live_track(
     request: ycoding_moq::TrackRequest,
     core: Core,
@@ -2963,7 +3155,16 @@ mod tests {
             TrackName::parse("bulk/t1"),
             Some(TrackName::Bulk("t1".into()))
         );
+        assert_eq!(
+            TrackName::parse("session/ses_1/interaction/gen-1"),
+            Some(TrackName::SessionInteraction {
+                session: "ses_1".into(),
+                generation: "gen-1".into(),
+            })
+        );
         for invalid in [
+            "session/ses_1/interaction/",
+            "session/ses_1/interaction/a/b",
             "",
             "control",
             "session//live",

@@ -1,6 +1,6 @@
 import { createComputed, createSignal, onCleanup, Show } from "solid-js"
 import { Icon } from "../../ui/icon"
-import { interactionControlVisible, interactionViewLabel, resumableGeneration, stoppableGeneration, type InteractionPlatform, type InteractionView } from "../interaction-control"
+import { interactionControlVisible, interactionMachineLabel, interactionTaskLabel, interactionViewLabel, resumableGeneration, steerLimit, stoppableGeneration, type InteractionPlatform, type InteractionView } from "../interaction-control"
 import "./interaction-control.css"
 
 type Frame = NonNullable<InteractionView["frame"]>
@@ -140,6 +140,10 @@ export function InteractionControl(props: {
   readonly onResume?: (generation: string) => void
   readonly onRefresh: () => void
   readonly onRequest?: (platform: InteractionPlatform) => void
+  readonly machine?: string
+  readonly onSteer?: (generation: string, text: string) => Promise<boolean>
+  readonly onPause?: (generation: string) => void
+  readonly onStopAction?: (generation: string) => void
 }) {
   const state = () => typeof props.view.status === "string" ? props.view.status : props.view.status.state
   const busy = () => props.view.busy !== undefined
@@ -148,11 +152,23 @@ export function InteractionControl(props: {
   const generation = () => stoppableGeneration(props.view.status)
   const resumeGeneration = () => resumableGeneration(props.view.status)
   const pip = interactionPictureInPicture(() => props.view)
+  const steerable = () => {
+    const status = props.view.status
+    return typeof status !== "string" && (status.state === "active" || status.state === "paused") && status.control !== undefined ? status.generation : undefined
+  }
+  const [correction, setCorrection] = createSignal("")
+  const submitCorrection = async (event: SubmitEvent) => {
+    event.preventDefault()
+    const current = steerable()
+    if (!current || busy() || !props.onSteer) return
+    if (await props.onSteer(current, correction())) setCorrection("")
+  }
   return <Show when={interactionControlVisible(props.view)}><section class="interaction-control" aria-label="Interaction control">
     <div class="interaction-control__bar">
       <span class="interaction-control__label" role="status" data-state={state()}>
         <Icon name="monitor" size={16} />
         <span>{props.view.busy === "request" && !generation() ? "Requesting platform approval…" : interactionViewLabel(props.view.status)}</span>
+        <Show when={interactionMachineLabel(props.view.status, props.machine)}>{(machine) => <span class="interaction-control__machine">{machine()}</span>}</Show>
       </span>
       <Show when={state() === "active"}>
         <button type="button" class="interaction-control__button" aria-label={props.view.revealed ? "Hide interaction preview" : "Show interaction preview"} aria-expanded={props.view.revealed} aria-disabled={busy()} aria-busy={busy()} onClick={() => { if (!busy()) props.onReveal(!props.view.revealed) }}>{props.view.revealed ? "Hide preview" : "Show preview"}<Icon name={props.view.revealed ? "chevron-up" : "chevron-down"} size={14} /></button>
@@ -168,8 +184,14 @@ export function InteractionControl(props: {
       <Show when={resumeGeneration()} keyed>{(current) =>
         <button type="button" class="interaction-control__button interaction-control__resume" aria-label="Resume interaction" aria-disabled={resumeBusy()} aria-busy={resumeBusy()} onClick={() => { if (!busy()) props.onResume?.(current) }}>{props.view.busy === "resume" ? "Resuming…" : "Resume"}</button>
       }</Show>
+      <Show when={state() === "active" ? steerable() : undefined} keyed>{(current) =>
+        <button type="button" class="interaction-control__button" aria-label="Pause control" aria-disabled={busy()} aria-busy={props.view.busy === "pause"} onClick={() => { if (!busy()) props.onPause?.(current) }}>{props.view.busy === "pause" ? "Pausing…" : "Pause"}</button>
+      }</Show>
+      <Show when={steerable()} keyed>{(current) =>
+        <button type="button" class="interaction-control__button" aria-label="Stop action" aria-disabled={busy()} aria-busy={props.view.busy === "stop_action"} onClick={() => { if (!busy()) props.onStopAction?.(current) }}>{props.view.busy === "stop_action" ? "Stopping action…" : "Stop action"}</button>
+      }</Show>
       <Show when={generation()} keyed>{(current) =>
-        <button type="button" class="interaction-control__button interaction-control__stop" aria-label="Stop interaction" aria-disabled={stopping()} aria-busy={stopping()} onClick={() => props.onStop(current)}><Icon name="stop" size={14} /> {stopping() ? "Stopping…" : "Stop"}</button>
+        <button type="button" class="interaction-control__button interaction-control__stop" aria-label="Stop control" aria-disabled={stopping()} aria-busy={stopping()} onClick={() => props.onStop(current)}><Icon name="stop" size={14} /> {stopping() ? "Stopping…" : "Stop control"}</button>
       }</Show>
       <Show when={props.onRequest && (state() === "unavailable" || state() === "stopped") && props.view.busy === undefined}>
         <button type="button" class="interaction-control__button" onClick={() => props.onRequest?.("chrome")}>Request Chrome control</button>
@@ -177,6 +199,13 @@ export function InteractionControl(props: {
       </Show>
       <Show when={state() === "error"}><button type="button" class="interaction-control__button" onClick={props.onRefresh}>Refresh interaction status</button></Show>
     </div>
+    <Show when={interactionTaskLabel(props.view.status)}>{(task) => <p class="interaction-control__task">{task()}</p>}</Show>
+    <Show when={props.onSteer && steerable()}>
+      <form class="interaction-control__steer" onSubmit={(event) => void submitCorrection(event)}>
+        <input class="interaction-control__field" type="text" aria-label="Correction" placeholder="Type a correction" autocomplete="off" maxLength={steerLimit} value={correction()} onInput={(event) => setCorrection(event.currentTarget.value)} />
+        <button type="submit" class="interaction-control__button" aria-label="Send correction" aria-disabled={busy()} aria-busy={props.view.busy === "steer"}>{props.view.busy === "steer" ? "Sending…" : "Send"}</button>
+      </form>
+    </Show>
     <Show when={props.view.notice}>{(notice) => <p class="interaction-control__notice" role="status">{notice()}</p>}</Show>
     <Show when={props.inlinePreview && props.view.revealed && state() === "active"}><InteractionPreview view={props.view} /></Show>
   </section></Show>

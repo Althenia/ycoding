@@ -1,5 +1,6 @@
 use super::{
-    Authority, Driver, Error, Native, Operation, now, refused, text, uuid, valid, validation,
+    Authority, Capabilities, Control, Driver, Error, Fence, Native, Operation, now, refused, text,
+    uuid, valid, validation,
 };
 use crate::{exec::TaskHandle, platform::computer::Future};
 use futures_channel::oneshot;
@@ -20,7 +21,7 @@ use std::{
 };
 use url::Url;
 
-const HANDSHAKE_VERSION: u8 = 2;
+const LIVE_CONTROL_VERSION: u64 = 3;
 pub const CONNECT_PATH: &str = "/api/interaction/chrome/connect";
 pub const EXTENSION_ID: &str = "gdhiogddidamidlaagllklagfnghpjmn";
 pub struct Peer {
@@ -128,6 +129,7 @@ impl Transport {
             peer,
             ended: AtomicBool::new(false),
             stage: AtomicU64::new(0),
+            version: AtomicU64::new(0),
             requests: AtomicU64::new(0),
             pending_count: AtomicU64::new(0),
             profile: Mutex::new(None),
@@ -318,6 +320,7 @@ type Reply = oneshot::Sender<Result<Value, Error>>;
 struct Lease {
     input: Value,
     awaiting: bool,
+    intent: u64,
 }
 struct Offer {
     session: String,
@@ -329,6 +332,7 @@ struct Connection {
     peer: Peer,
     ended: AtomicBool,
     stage: AtomicU64,
+    version: AtomicU64,
     requests: AtomicU64,
     pending_count: AtomicU64,
     profile: Mutex<Option<String>>,
@@ -342,6 +346,9 @@ struct Connection {
     tasks: Mutex<Vec<TaskHandle<()>>>,
 }
 impl Connection {
+    fn live(&self) -> bool {
+        self.version.load(Ordering::Acquire) >= LIVE_CONTROL_VERSION
+    }
     fn native(&self) -> Result<Native, Error> {
         self.native
             .lock()
@@ -427,9 +434,11 @@ impl Connection {
         }
         let transport = self.transport.upgrade().ok_or(Error("disconnected"))?;
         let id = text(&frame, "profileID");
-        if frame["version"] != HANDSHAKE_VERSION || !secret(id) {
+        let version = frame["version"].as_u64().filter(|v| matches!(v, 2 | 3));
+        let (Some(version), true) = (version, secret(id)) else {
             return Err(Error("authentication"));
-        }
+        };
+        self.version.store(version, Ordering::Release);
         let credential = match text(&frame, "type") {
             "enroll" => {
                 let label = text(&frame, "profileLabel");
@@ -507,7 +516,11 @@ impl Connection {
         *current = Some(Arc::downgrade(self));
         drop(current);
         self.stage.store(2, Ordering::Release);
-        let mut response = json!({"type":"authenticated","version":HANDSHAKE_VERSION});
+        let mut response = json!({"type":"authenticated","version":version});
+        if self.live() {
+            response["capabilities"] =
+                json!({"modes":["background","attended","show_me"],"overlay":true});
+        }
         if let Some(credential) = credential {
             response["credential"] = json!(credential);
         }
@@ -556,11 +569,36 @@ impl Connection {
         }
         Ok(())
     }
-    fn tell_pending(self: &Arc<Self>, request: Value) {
+    fn tell_pending(self: &Arc<Self>, mut request: Value) {
         let id = text(&request, "candidateID").to_owned();
         let Some(expires) = request["expiresAt"].as_u64() else {
             return;
         };
+        let control = [&request["control"], &request["selection"]["control"]]
+            .into_iter()
+            .find_map(Value::as_str)
+            .map(|raw| Control::parse(raw).ok_or(Error("invalid")))
+            .transpose();
+        let control = match control {
+            Ok(control) if control.is_none_or(|c| c == Control::Background || self.live()) => {
+                control.filter(|c| *c != Control::Background)
+            }
+            _ => {
+                if let Ok(native) = self.native() {
+                    native.reject(&id);
+                }
+                return;
+            }
+        };
+        if let Some(fields) = request.as_object_mut() {
+            fields.remove("control");
+        }
+        if let Some(selection) = request["selection"].as_object_mut() {
+            selection.remove("control");
+            if let Some(control) = control {
+                selection.insert("control".into(), json!(control.as_str()));
+            }
+        }
         let (inventory, inventoried) = async_channel::bounded(1);
         {
             let mut offers = self.offers.lock().unwrap_or_else(|e| e.into_inner());
@@ -800,9 +838,80 @@ impl Drop for Count<'_> {
     }
 }
 struct ChromeDriver(Weak<Connection>);
+impl ChromeDriver {
+    fn live(&self) -> Option<Arc<Connection>> {
+        self.0.upgrade().filter(|c| c.live())
+    }
+}
 impl Driver for ChromeDriver {
     fn platform(&self) -> &'static str {
         "chrome"
+    }
+    fn capabilities(&self) -> Capabilities {
+        let live = self.live().is_some();
+        Capabilities {
+            attended: live,
+            show_me: live,
+            overlay: live,
+            ..Capabilities::default()
+        }
+    }
+    fn fence(&self, lease: &str, fence: Fence) {
+        let Some(c) = self.0.upgrade() else {
+            return;
+        };
+        let wire = {
+            let mut leases = c.leases.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = leases.get_mut(lease) else {
+                return;
+            };
+            let mut wire = json!({"leaseID":entry.input["leaseID"],"sessionID":entry.input["sessionID"],"epoch":entry.input["epoch"]});
+            match fence {
+                Fence::Intent(intent) => {
+                    if intent <= entry.intent {
+                        return;
+                    }
+                    entry.intent = intent;
+                    wire["intent"] = json!(intent);
+                }
+                Fence::Block => entry.awaiting = true,
+            }
+            wire
+        };
+        if c.live() {
+            let kind = if fence == Fence::Block {
+                "block"
+            } else {
+                "fence"
+            };
+            c.send(json!({"type":kind,"input":wire}));
+        }
+    }
+    fn present(
+        &self,
+        input: Value,
+        cancel: watch::Receiver<bool>,
+    ) -> Future<'_, Result<Value, Error>> {
+        Box::pin(async move {
+            let c = self.live().ok_or(Error("unsupported"))?;
+            let mut wire = {
+                let leases = c.leases.lock().unwrap_or_else(|e| e.into_inner());
+                let lease = leases.get(text(&input, "id")).ok_or(Error("target_lost"))?;
+                if lease.awaiting || input["revision"] != lease.input["revision"] {
+                    return Err(Error("stale"));
+                }
+                lease.input.clone()
+            };
+            wire["overlay"] = input["overlay"].clone();
+            let result = c
+                .invoke("present", wire, cancel, Duration::from_secs(8))
+                .await?;
+            if result["shown"] == true || result["cleared"] == true {
+                Ok(result)
+            } else {
+                Err(Error("invalid"))
+            }
+        })
     }
     fn call(
         &self,
@@ -846,15 +955,15 @@ impl Driver for ChromeDriver {
                 }
                 let reply = result?;
                 let id = text(&reply, "leaseID").to_owned();
-                c.leases.lock().unwrap_or_else(|e|e.into_inner()).insert(id.clone(),Lease {input:json!({"leaseID":id,"sessionID":proof["sessionID"],"epoch":reply["epoch"],"revision":1,"pathname":target["pathname"]}),awaiting:false});
+                c.leases.lock().unwrap_or_else(|e|e.into_inner()).insert(id.clone(),Lease {input:json!({"leaseID":id,"sessionID":proof["sessionID"],"epoch":reply["epoch"],"revision":1,"pathname":target["pathname"]}),awaiting:false,intent:0});
                 attaching.committed = true;
                 return Ok(json!({"id":id}));
             }
             let id = text(&input, "id");
-            let (mut wire, awaiting) = {
+            let (mut wire, awaiting, intent) = {
                 let leases = c.leases.lock().unwrap_or_else(|e| e.into_inner());
                 let lease = leases.get(id).ok_or(Error("target_lost"))?;
-                (lease.input.clone(), lease.awaiting)
+                (lease.input.clone(), lease.awaiting, lease.intent)
             };
             if op == Operation::Detach {
                 c.leases
@@ -886,6 +995,7 @@ impl Driver for ChromeDriver {
             if op == Operation::Perform || op == Operation::Run {
                 if awaiting
                     || (op == Operation::Perform && input["revision"] != wire["revision"])
+                    || input["intent"].as_u64().is_some_and(|n| n < intent)
                     || *cancel.borrow()
                 {
                     return Ok(refused("stale"));

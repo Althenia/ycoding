@@ -13,6 +13,7 @@ struct WindowControl: Codable, Sendable {
     let role: String
     let label: String
     let actions: [String]
+    var value: String?
 }
 
 struct WindowRead: Codable, Sendable {
@@ -176,9 +177,14 @@ enum WindowHost {
                     allowed.append("drag")
                     sliderValues[id] = value.doubleValue
                     hash.update(data: try fingerprint.encode(value.doubleValue))
+                    if settable, attribute(element, kAXMinValueAttribute) is NSNumber, attribute(element, kAXMaxValueAttribute) is NSNumber {
+                        allowed.append("replaceText")
+                    }
                 }
             }
-            let control = WindowControl(id: id, role: role, label: name, actions: allowed)
+            let value = allowed.contains("drag") ? sliderValues[id].map { String(format: "%g", $0) }
+                : allowed.contains("replaceText") ? textValues[id].map { String($0.prefix(256)) } : nil
+            let control = WindowControl(id: id, role: role, label: name, actions: allowed, value: value)
             hash.update(data: try fingerprint.encode(control))
             if !allowed.isEmpty, controls.count < 200 {
                 controls.append(control)
@@ -207,18 +213,44 @@ enum WindowHost {
                         sliderValues: sliderValues, scrollbars: scrollbars, bounds: details.1)
     }
 
-    static func observe(_ target: InteractionTarget) throws -> WindowRead {
-        try WindowSafety.requireBackground(target, frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+    static func observe(_ target: InteractionTarget, mode: ControlMode = .background) throws -> WindowRead {
+        if mode == .background {
+            try WindowSafety.requireBackground(target, frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+        }
         return try snapshot(target).result
     }
 
-    static func confirm(_ target: InteractionTarget, revision: String, controlID: String, action: String) throws -> String {
+    static func confirm(_ target: InteractionTarget, revision: String, controlID: String, action: String,
+                        mode: ControlMode = .background) throws -> String {
         let state = try snapshot(target)
         guard state.result.revision == revision else { throw Refusal.staleRevision }
         guard let control = state.result.controls.first(where: { $0.id == controlID }),
               control.actions.contains(action) else { throw Refusal.unverified }
-        try WindowSafety.requireBackground(target, frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+        if mode == .background {
+            try WindowSafety.requireBackground(target, frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+        }
         return control.label
+    }
+
+    static func controlFrame(_ target: InteractionTarget, revision: String, controlID: String) throws -> CGRect {
+        let state = try snapshot(target)
+        guard state.result.revision == revision else { throw Refusal.staleRevision }
+        guard let frame = state.frames[controlID] else { throw Refusal.unverified }
+        return frame.offsetBy(dx: -state.bounds.minX, dy: -state.bounds.minY)
+    }
+
+    static func placement(_ target: InteractionTarget) -> WindowPlacement? {
+        guard let bounds = try? window(target).1 else { return nil }
+        var display: CGDirectDisplayID = 0
+        var count: UInt32 = 0
+        guard CGGetDisplaysWithRect(bounds, 1, &display, &count) == .success, count == 1 else { return nil }
+        let scale = NSScreen.screens.first {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display
+        }?.backingScaleFactor
+        guard let scale else { return nil }
+        let spaces = SpaceMap()
+        let placed = spaces.spacesForWindows?(spaces.connection, 7, [target.windowID] as CFArray)?.takeRetainedValue() as? [UInt64]
+        return WindowPlacement(windowID: target.windowID, bounds: bounds, displayID: display, scale: scale, space: placed?.sorted().first)
     }
 
     static func setSliderValue(min: Double, max: Double, percent: Int, observed: Double? = nil,
@@ -226,6 +258,11 @@ enum WindowHost {
         guard let target = try WindowSafety.sliderValue(min: min, max: max, percent: percent) else {
             throw Refusal.foregroundRequired
         }
+        try setSliderValue(to: target, min: min, max: max, observed: observed, read: read, write: write)
+    }
+
+    static func setSliderValue(to target: Double, min: Double, max: Double, observed: Double? = nil,
+                               read: () -> Double?, write: (Double) throws -> Void) throws {
         let tolerance = Swift.max(1e-6, (max - min) * 1e-4)
         guard let before = read(), before.isFinite else { throw Refusal.staleRevision }
         if let observed, !observed.isFinite || abs(before - observed) > tolerance {
@@ -243,11 +280,12 @@ enum WindowHost {
                            frontPID: () -> pid_t?,
                            admit: () throws -> Void,
                            verify: () throws -> Void,
+                           background: Bool = true,
                            action: () -> AXError) throws {
         try verifyTarget()
         guard controlSafe() else { throw Refusal.unsupported }
         let front = frontPID()
-        try WindowSafety.requireBackground(target, frontPID: front)
+        if background { try WindowSafety.requireBackground(target, frontPID: front) }
         try verify()
         try admit()
         let status = action()
@@ -269,7 +307,10 @@ enum WindowHost {
     }
 
     static func perform(_ target: InteractionTarget, revision: String, controlID: String?, action: String, text: String?, deltaY: Int?,
-                        positionPercent: Int?, key: String?, confirmed: Bool, admit: () throws -> Void, verify: () throws -> Void) throws -> CGPoint? {
+                        positionPercent: Int?, key: String?, confirmed: Bool, mode: ControlMode = .background,
+                        admit: () throws -> Void, verify: () throws -> Void) throws -> CGPoint? {
+        guard mode.allowsMutation else { throw Refusal.readOnly }
+        let background = mode == .background
         let state = try snapshot(target)
         guard state.result.revision == revision else { throw Refusal.staleRevision }
         guard (action == "drag") == (positionPercent != nil), (action == "key") == (key != nil) else { throw Refusal.invalidRequest }
@@ -279,20 +320,33 @@ enum WindowHost {
                   let current = attribute(bar, kAXValueAttribute) as? NSNumber,
                   current.doubleValue.isFinite, (0...1).contains(current.doubleValue) else { throw Refusal.unsupported }
             let next = min(1, max(0, current.doubleValue + Double(deltaY) / 1_000))
-            try send(target, element: bar, admit: admit, verify: verify) {
+            try send(target, element: bar, background: background, admit: admit, verify: verify) {
                 AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: next))
             }
             return nil
         }
         guard deltaY == nil, let controlID, let control = state.result.controls.first(where: { $0.id == controlID }),
               let element = state.actions[controlID], control.actions.contains(action) else { throw Refusal.unverified }
+        if action == "replaceText", control.role == kAXSliderRole {
+            guard let text, let minNumber = attribute(element, kAXMinValueAttribute) as? NSNumber,
+                  let maxNumber = attribute(element, kAXMaxValueAttribute) as? NSNumber else { throw Refusal.invalidRequest }
+            let value = try WindowSafety.sliderTarget(text, min: minNumber.doubleValue, max: maxNumber.doubleValue)
+            guard confirmed else { throw Refusal.confirmationRequired }
+            try setSliderValue(to: value, min: minNumber.doubleValue, max: maxNumber.doubleValue, observed: state.sliderValues[controlID],
+                               read: { (attribute(element, kAXValueAttribute) as? NSNumber)?.doubleValue }) { written in
+                try send(target, element: element, background: background, admit: admit, verify: verify) {
+                    AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, NSNumber(value: written))
+                }
+            }
+            return nil
+        }
         if action == "replaceText" {
             guard let value = text, value.utf16.count <= 4096, value.utf8.count <= 16_384,
                   value.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { throw Refusal.invalidRequest }
             guard let observed = state.textValues[controlID] else { throw Refusal.unverified }
             try WindowSafety.replaceText(role: control.role, label: control.label, observed: observed, value: value, confirmed: confirmed,
                 read: { attribute(element, kAXValueAttribute) as? String }) { replacement in
-                try send(target, element: element, admit: admit, verify: verify) {
+                try send(target, element: element, background: background, admit: admit, verify: verify) {
                     AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, replacement as CFString)
                 }
             }
@@ -300,7 +354,7 @@ enum WindowHost {
         }
         guard text == nil, confirmed else { throw Refusal.confirmationRequired }
         if action == "press" {
-            try send(target, element: element, admit: admit, verify: verify) {
+            try send(target, element: element, background: background, admit: admit, verify: verify) {
                 AXUIElementPerformAction(element, kAXPressAction as CFString)
             }
             return nil
@@ -317,7 +371,7 @@ enum WindowHost {
                 try setSliderValue(min: minNumber.doubleValue, max: maxNumber.doubleValue, percent: percent,
                                    observed: state.sliderValues[controlID],
                                    read: { (attribute(element, kAXValueAttribute) as? NSNumber)?.doubleValue }) { value in
-                    try send(target, element: element, admit: admit, verify: verify) {
+                    try send(target, element: element, background: background, admit: admit, verify: verify) {
                         AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, NSNumber(value: value))
                     }
                 }
@@ -326,6 +380,13 @@ enum WindowHost {
             }
         }
         guard controlIsSafe(element) else { throw Refusal.unsupported }
+        if !background {
+            guard action == "click", control.role == kAXButtonRole else { throw Refusal.unsupported }
+            try send(target, element: element, background: false, admit: admit, verify: verify) {
+                AXUIElementPerformAction(element, kAXPressAction as CFString)
+            }
+            return CGPoint(x: (frame.midX - state.bounds.minX) / state.bounds.width, y: (frame.midY - state.bounds.minY) / state.bounds.height)
+        }
         try BackgroundInput.perform(action, target: target, window: state.root, element: element, bounds: state.bounds,
                                     frame: frame, destination: destination, key: key, admit: admit, verify: verify)
         guard action != "key" else { return nil }
@@ -333,7 +394,7 @@ enum WindowHost {
         return CGPoint(x: (cursor.x - state.bounds.minX) / state.bounds.width, y: (cursor.y - state.bounds.minY) / state.bounds.height)
     }
 
-    private static func send(_ target: InteractionTarget, element: AXUIElement, admit: () throws -> Void,
+    private static func send(_ target: InteractionTarget, element: AXUIElement, background: Bool, admit: () throws -> Void,
                              verify: () throws -> Void, action: () -> AXError) throws {
         try dispatchAX(target,
                        verifyTarget: { try verifyTarget(target) },
@@ -341,6 +402,7 @@ enum WindowHost {
                        frontPID: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
                        admit: admit,
                        verify: verify,
+                       background: background,
                        action: action)
     }
 

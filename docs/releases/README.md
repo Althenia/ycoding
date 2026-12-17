@@ -52,10 +52,11 @@ These rules bind every change to `.github/workflows/release.yml`, `.github/workf
 | `cli` | `ycoding-native` in the CLI archive, installed as `ycoding` | `app.ycoding.cli` | none |
 | `runtime` | `ycoding-runtime` in the CLI archive and in `YCoding Desktop.app/Contents/Resources/backend/` | `app.ycoding.runtime` | none |
 | `chrome-host` | `ycoding-chrome-host` | `app.ycoding.chrome-host` | none |
+| `speech` | `libycoding_speech.dylib` in `YCoding Desktop.app/Contents/Frameworks/` | `app.ycoding.speech` | none |
 | `interaction` | `YCoding Interaction.app` | `app.ycoding.interaction` | hardened runtime |
 | `desktop` | `YCoding Desktop.app` | `app.ycoding.desktop` | none |
 
-Each designated requirement is `identifier "<identifier>" and certificate leaf = H"f1e7c84dcbf980e9bfd3aa046f56111796a7d363"`, the requirement that `script/install.sh` (also run by `ycoding update`), the Desktop bundle and update check (`apps/desktop/src/resources.rs`) and the runtime's Interaction launcher (`apps/core/src/platform/interaction/macos.rs`) evaluate. Sign nested code before its container: `build-desktop-release.sh` verifies the runtime against the contract before it signs the Desktop app. `script/macos-signing.test.ts` checks that no other release script or workflow signs and that every consumer pins the same certificate and identifiers.
+Each designated requirement is `identifier "<identifier>" and certificate leaf = H"f1e7c84dcbf980e9bfd3aa046f56111796a7d363"`, the requirement that `script/install.sh` (also run by `ycoding update`), the Desktop bundle and update check (`apps/desktop/src/resources.rs`) and the runtime's Interaction launcher (`apps/core/src/platform/interaction/macos.rs`) evaluate. Sign nested code before its container: `build-desktop-release.sh` verifies the runtime against the contract and signs the on-device speech library from `apps/client/build.rs` before it signs the Desktop app. `install.sh` accepts a Desktop archive with or without `Contents/Frameworks/libycoding_speech.dylib`, so earlier releases stay installable; `release-archive.ts create-desktop` requires it for a new build. `script/macos-signing.test.ts` checks that no other release script or workflow signs and that every consumer pins the same certificate and identifiers.
 
 Development builds keep a separate identity and never pass through the contract: the debug-only `local-bundle` Desktop feature verifies `app.ycoding.desktop.local`, uses its own preference directory and has no update installer.
 

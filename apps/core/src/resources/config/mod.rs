@@ -9,6 +9,7 @@ mod account_connectors;
 mod autonomy;
 pub mod capabilities;
 mod coordination;
+mod live_control;
 mod native_dots;
 mod operations;
 mod roots;

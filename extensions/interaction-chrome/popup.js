@@ -5,13 +5,9 @@ const status = document.querySelector("#status")
 const connect = document.querySelector("#connect")
 const scope = document.querySelector("#scope")
 const scopeNote = document.querySelector("#scope-note")
-const tabNote = document.querySelector("#tab-note")
-const includeTab = document.querySelector("#include-tab")
-const revoke = document.querySelector("#revoke")
 const forget = document.querySelector("#forget")
 const openPanel = document.querySelector("#open-panel")
 const feedback = document.querySelector("#feedback")
-const requests = document.querySelector("#requests")
 const active = document.querySelector("#active")
 const pauseReasons = {
   foreground_required: "This step needs the tab in front.",
@@ -21,6 +17,10 @@ const pauseReasons = {
   sensitive: "Enter the sensitive details yourself.",
   user_takeover: "Switch to another tab before resuming.",
 }
+const attendedTakeover = "You have control. Choose Resume when YCoding may continue."
+const controlModes = { attended: "Work with me", show_me: "Show me (read-only)" }
+const connectNote = "Connect once. YCoding Sessions can then open, group, read, control and script tabs in this Chrome profile without asking again. " +
+  "Irreversible actions follow each Session’s own permission mode. The connection survives Chrome and computer restarts until you choose Forget this profile."
 const statusInfo = {
   idle: { text: "Not connected", state: "disconnected" },
   connecting: { text: "Connecting…", state: "waiting" },
@@ -43,8 +43,6 @@ let reading
 let busy = false
 let rendered = ""
 let firstActive
-let connectInput
-let includeInput
 
 function button(label, kind, input) {
   const control = document.createElement("button")
@@ -78,33 +76,15 @@ function syncVisibility() {
   headerStatus.hidden = !headerStatus.textContent.trim()
   status.hidden = !status.textContent.trim()
   feedback.hidden = !feedback.textContent.trim()
-  requests.hidden = requests.children.length === 0
   active.hidden = active.children.length === 0
   connection.hidden = status.hidden
-  deckBody.hidden = connection.hidden && requests.hidden && active.hidden && feedback.hidden
+  deckBody.hidden = connection.hidden && active.hidden && feedback.hidden
 }
 
-function showScope(result, info) {
-  const connected = result?.status === "connected" && result.authorized
-  const reconnect = result?.authorized && !connected
-  const routine = connected && result.routine
-  const savedRoutine = routine || result?.savedRoutine
-  scope.hidden = !connected && !savedRoutine && !["disconnected", "error"].includes(info.state)
-  connect.hidden = scope.hidden || !!routine
-  revoke.hidden = !savedRoutine
-  includeTab.hidden = scope.hidden || reconnect || !result?.choice || !!result.included
-  tabNote.hidden = includeTab.hidden && !result?.included
-  const type = connected ? "allowRoutine" : "connect"
-  connectInput = reconnect ? { type: "reconnect" } : { type, scope: "owned" }
-  includeInput = includeTab.hidden ? undefined : { type, scope: "owned-and-tab", choice: result.choice }
-  connect.textContent = reconnect ? "Reconnect" : connected ? "Allow background tabs" : "Connect"
-  includeTab.textContent = routine ? "Include this tab" : connected ? "Allow background tabs and this tab" : "Connect and include this tab"
-  const intro = routine ? "Routine access is on." : connected ? "Ask each time is on. Allow routine access?" : "Connect to allow routine access."
-  scopeNote.textContent = reconnect ? (savedRoutine ? "Routine access is saved for reconnect. You can revoke it now." : "Reconnect with your saved access settings.") :
-    `${intro} YCoding Sessions ${routine ? "can" : "will be able to"} open, group, read and control new background tabs in this profile without asking again. Access lasts across reconnects until you revoke it. Irreversible actions still need confirmation. Scripts need a separately approved tab.`
-  if (routine) scopeNote.textContent += " Revoking stops routine control."
-  tabNote.textContent = result?.included ? `${result.included === "this" ? "This tab is" : "Another tab is"} included for the next existing-tab request before disconnect. Switch away before actions.` :
-    "Optional: also let the next Session requesting an existing tab before disconnect move this tab into the YCoding control group and control it. Switch away before actions."
+function showScope(result) {
+  scope.hidden = !!result?.authorized || result?.status === undefined || ["enrolling", "connecting", "reconnecting", "forgetting"].includes(result.status)
+  connect.hidden = scope.hidden
+  scopeNote.textContent = connectNote
 }
 
 async function statusRead() {
@@ -128,29 +108,17 @@ async function statusRead() {
     status.textContent = info.text
     status.dataset.state = info.state
   }
-  showScope(result, info)
+  showScope(result)
   forget.hidden = !result?.authorized
   firstActive = result?.active?.[0]
   openPanel.hidden = !firstActive
-  const groupingNotice = result?.groupingUnavailable ? document.createElement("p") : undefined
-  if (groupingNotice) groupingNotice.textContent = "This tab is in one of your tab groups. Move it out of that group to let YCoding control it."
-  requests.replaceChildren(...(groupingNotice ? [groupingNotice] : []), ...(result?.pending ?? []).map((item) => {
-    const input = { candidateID: item.candidateID, sessionID: item.sessionID, targetID: item.targetID, grouping: item.grouping }
-    const action = item.purpose === "attach" ? "Allow control" : `Allow ${item.action}`
-    const grouping = item.grouping === "move" ? " Move only this tab into the YCoding control group." :
-      item.grouping === "already" ? " Keep this tab in the YCoding control group." :
-      item.grouping === "create" ? " Open the tab in the background in the YCoding control group." : ""
-    const requester = item.sessionLabel ? ` for ${item.sessionLabel}` : ""
-    return row(`${action}${requester}: ${item.target.label} · ${item.url ?? `${item.target.origin}${item.target.pathname}`}.${grouping}`, [
-      button(item.grouping === "move" ? "Approve and group" : "Approve", "approve", { type: "approve", ...input }),
-      button("Reject", "reject", { type: "reject", ...input }),
-    ])
-  }))
   active.replaceChildren(...(result?.active ?? []).map((item) => {
     const lease = { sessionID: item.sessionID, leaseID: item.leaseID, epoch: item.epoch }
     const owner = item.sessionLabel ? `${item.sessionLabel} · ` : ""
-    const state = item.paused ? ` · Paused. ${pauseReasons[item.paused] ?? ""}` : ""
-    return row(`${owner}${item.label}${state}`, [
+    const reason = item.control && item.paused === "user_takeover" ? attendedTakeover : pauseReasons[item.paused] ?? ""
+    const state = item.paused ? ` · Paused. ${reason}` : ""
+    const mode = controlModes[item.control] ? ` · ${controlModes[item.control]}` : ""
+    return row(`${owner}${item.label}${mode}${state}`, [
       item.paused ? button("Resume", "resume", { type: "resume", ...lease }) : button("Take over", "takeover", { type: "takeover", ...lease }),
       button("Stop control", "stop", { type: "stop", ...lease }),
     ])
@@ -186,13 +154,7 @@ async function send(message, control) {
 }
 
 connect.addEventListener("click", (event) => {
-  if (event.isTrusted && !connect.hidden) void send(connectInput, connect)
-})
-includeTab.addEventListener("click", (event) => {
-  if (event.isTrusted && includeInput) void send(includeInput, includeTab)
-})
-revoke.addEventListener("click", (event) => {
-  if (event.isTrusted && !revoke.hidden) void send({ type: "revokeRoutine" }, revoke)
+  if (event.isTrusted && !connect.hidden) void send({ type: "connect" }, connect)
 })
 forget.addEventListener("click", (event) => {
   if (event.isTrusted) void send({ type: "forget" }, forget)

@@ -358,6 +358,17 @@
         },
         "editable": {
          "type": "boolean"
+        },
+        "value": {
+         "type": "string",
+         "allOf": [
+          {
+           "maxLength": 256
+          },
+          {
+           "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+          }
+         ]
         }
        },
        "required": [
@@ -773,6 +784,7 @@
     "enum": [
      "unsupported",
      "stale",
+     "stale_input",
      "sensitive",
      "captcha",
      "policy",
@@ -790,7 +802,9 @@
      "dialog",
      "captcha",
      "sensitive",
-     "user_takeover"
+     "user_takeover",
+     "protected",
+     "planner_offline"
     ]
    },
    "Interaction.ActionResult": {
@@ -984,6 +998,7 @@
     "enum": [
      "unsupported",
      "stale",
+     "stale_input",
      "sensitive",
      "captcha",
      "policy",
@@ -1001,7 +1016,9 @@
      "dialog",
      "captcha",
      "sensitive",
-     "user_takeover"
+     "user_takeover",
+     "protected",
+     "planner_offline"
     ]
    },
    "Interaction.ScriptResult": {

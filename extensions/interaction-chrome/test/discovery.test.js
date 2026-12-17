@@ -105,8 +105,8 @@ test("worker follows the paired service on reconnect and never restores a reject
     async function authenticate(socket) {
       expect(socket.url).toBe(`${service.address.replace("http:", "ws:")}/api/interaction/chrome/connect`)
       socket.dispatchEvent(new Event("open"))
-      expect(socket.sent).toEqual([{ type: "authenticate", extensionID: "fixture", profileID, credential, version: 2 }])
-      socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "authenticated", version: 2 }) }))
+      expect(socket.sent).toEqual([{ type: "authenticate", extensionID: "fixture", profileID, credential, version: 3 }])
+      socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "authenticated", version: 3 }) }))
       await tick()
       expect(stored.connection).toEqual({ address: service.address, serviceChannel: service.channel, profileID, credential })
     }
@@ -130,9 +130,8 @@ test("worker follows the paired service on reconnect and never restores a reject
     expect(stored.connection).toEqual({ address: service.address })
     expect(sockets).toHaveLength(2)
     expect(api.calls).toEqual(Array(4).fill({ host: nativeHost, message: { method } }))
-    const local = (type, page, scope) => new Promise((resolve) => messages[0]({ type, windowId: 7, scope }, { id: "fixture", url: getURL(page) }, resolve))
-    const connect = (page) => local("connect", page, "owned")
-    expect(await local("connect", "popup.html")).toEqual({ ok: false, code: "invalid" })
+    const local = (type, page) => new Promise((resolve) => messages[0]({ type, windowId: 7 }, { id: "fixture", url: getURL(page) }, resolve))
+    const connect = (page) => local("connect", page)
     expect(await connect("panel.html")).toEqual({ ok: false, code: "invalid" })
     const available = { ...service, profileID: "n".repeat(43) }
     for (const [reply, status] of [
@@ -151,7 +150,7 @@ test("worker follows the paired service on reconnect and never restores a reject
       const socket = sockets.at(-1)
       if (opened) socket.dispatchEvent(new Event("open"))
       socket.close(code)
-      expect(await local("status", "popup.html")).toMatchObject({ status, authorized: false, active: [], pending: [] })
+      expect(await local("status", "popup.html")).toEqual({ ok: true, status, authorized: false, active: [] })
       expect(scheduled.size).toBe(0)
     }
     expect(await connect("popup.html")).toEqual({ ok: true, status: "enrolling" })
@@ -159,11 +158,12 @@ test("worker follows the paired service on reconnect and never restores a reject
     expect(sockets).toHaveLength(7)
     const socket = sockets.at(-1)
     socket.dispatchEvent(new Event("open"))
-    expect(socket.sent).toEqual([{ type: "enroll", profileID: service.profileID, profileLabel: "Chrome", version: 2 }])
-    socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "authenticated", version: 2, credential }) }))
+    expect(socket.sent).toEqual([{ type: "enroll", profileID: service.profileID, profileLabel: "Chrome", version: 3 }])
+    socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "authenticated", version: 3, credential }) }))
     await tick()
-    expect(stored.connection).toEqual({ address: service.address, serviceChannel: service.channel, profileID: service.profileID, credential, routine: "owned-v1" })
-    expect(await local("status", "popup.html")).toMatchObject({ status: "connected", authorized: true, active: [], pending: [] })
+    expect(stored.connection).toEqual({ address: service.address, serviceChannel: service.channel, profileID: service.profileID, credential })
+    expect(await local("status", "popup.html")).toEqual({ ok: true, status: "connected", authorized: true, active: [] })
+    expect(await connect("popup.html")).toEqual({ ok: false, code: "invalid" })
   } finally {
     sockets.at(-1)?.close(4401)
     await tick()

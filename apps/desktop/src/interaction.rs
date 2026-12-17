@@ -70,6 +70,15 @@ pub enum Command {
     Hide(Generation),
     Stop(Generation),
     Resume(Generation),
+    Live(Request, crate::live_control::Mode),
+    Steer {
+        generation: Generation,
+        text: String,
+        spoken: bool,
+    },
+    Pause(Generation),
+    StopAction(Generation),
+    Inhibit(Generation),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -87,6 +96,8 @@ pub struct View {
     pub preview: Read<Arc<Image>>,
     pub busy: Option<Mutation>,
     pub notice: Option<&'static str>,
+    pub live: Option<crate::live_control::Live>,
+    pub report: Option<crate::live_control::Report>,
 }
 
 impl View {
@@ -118,17 +129,23 @@ pub enum Mutation {
     Request,
     Stop,
     Resume,
+    Steer,
+    Pause,
+    StopAction,
 }
 
 #[derive(Clone)]
 pub(crate) enum Call {
     Status,
+    Capabilities,
     Preview(Generation),
     Mutation(Command),
+    Inhibit(Generation),
 }
 
 pub(crate) enum Output {
-    Status(Result<Status, WorkspaceError>),
+    Status(Result<(Status, Option<crate::live_control::Live>), WorkspaceError>),
+    Capabilities(Option<crate::live_control::Report>),
     Preview(Option<Arc<Image>>),
     Mutation(Result<(), &'static str>),
 }
@@ -137,7 +154,9 @@ pub(crate) struct Flow {
     pub view: View,
     pub flight: Option<(u64, Call, crate::runtime::AbortHandle)>,
     refresh: bool,
+    capabilities: bool,
     mutation: Option<Command>,
+    inhibit: Option<Generation>,
 }
 
 impl Flow {
@@ -151,10 +170,14 @@ impl Flow {
                 preview: Read::Unavailable,
                 busy: None,
                 notice: None,
+                live: None,
+                report: None,
             },
             flight: None,
             refresh: true,
+            capabilities: false,
             mutation: None,
+            inhibit: None,
         }
     }
 
@@ -184,6 +207,7 @@ impl Flow {
                 self.clear_preview();
                 self.view.notice = None;
                 self.refresh = true;
+                self.capabilities = true;
             }
             Command::Reveal(generation)
                 if self.view.busy.is_none() && self.view.active() == Some(generation) =>
@@ -209,13 +233,40 @@ impl Flow {
             {
                 self.mutate(command, Mutation::Resume)
             }
+            Command::Live(request, _) if self.view.can_request() && valid_request(request) => {
+                self.mutate(command, Mutation::Request)
+            }
+            Command::Steer {
+                generation, text, ..
+            } if matches!(self.view.busy, None | Some(Mutation::Steer))
+                && !text.trim().is_empty()
+                && self.view.controlled() == Some(generation) =>
+            {
+                self.view.notice = None;
+                self.view.busy = Some(Mutation::Steer);
+                self.mutation = Some(command);
+            }
+            Command::Pause(generation)
+                if self.view.busy.is_none() && self.view.active() == Some(generation) =>
+            {
+                self.mutate(command, Mutation::Pause)
+            }
+            Command::StopAction(generation)
+                if !matches!(self.view.busy, Some(Mutation::Stop | Mutation::StopAction))
+                    && self.view.controlled() == Some(generation) =>
+            {
+                self.mutate(command, Mutation::StopAction)
+            }
+            Command::Inhibit(generation) if self.view.controlled() == Some(generation) => {
+                self.inhibit = Some(generation.clone());
+            }
             _ => {}
         }
     }
 
     fn mutate(&mut self, command: Command, mutation: Mutation) {
         self.clear_preview();
-        if mutation == Mutation::Stop
+        if matches!(mutation, Mutation::Stop | Mutation::StopAction)
             && let Some((_, call, job)) = self.flight.take()
             && !matches!(call, Call::Mutation(_))
         {
@@ -234,8 +285,14 @@ impl Flow {
         if let Some(command) = self.mutation.take() {
             return Some(Call::Mutation(command));
         }
+        if let Some(generation) = self.inhibit.take() {
+            return Some(Call::Inhibit(generation));
+        }
         if std::mem::take(&mut self.refresh) {
             return Some(Call::Status);
+        }
+        if self.view.busy.is_none() && std::mem::take(&mut self.capabilities) {
+            return Some(Call::Capabilities);
         }
         if self.view.busy.is_none()
             && matches!(self.view.preview, Read::Unavailable)
@@ -254,10 +311,15 @@ impl Flow {
     pub fn finish(&mut self, call: Call, result: Output) {
         match (call, result) {
             (Call::Status, Output::Status(result)) if !self.refresh && self.mutation.is_none() => {
-                self.view.status = result.map_or_else(
-                    |_| Read::Failed("Interaction status could not be read.".into()),
-                    Read::Ready,
-                );
+                let (status, live) = match result {
+                    Ok((status, live)) => (Read::Ready(status), live),
+                    Err(_) => (
+                        Read::Failed("Interaction status could not be read.".into()),
+                        None,
+                    ),
+                };
+                self.view.status = status;
+                self.view.live = live;
                 if self.view.revealed.as_ref() != self.view.active() {
                     self.view.revealed = None;
                 }
@@ -267,6 +329,9 @@ impl Flow {
                 self.view.status = Read::Loading;
                 self.view.notice = result.err();
                 self.refresh = true;
+            }
+            (Call::Capabilities, Output::Capabilities(report)) => {
+                self.view.report = report;
             }
             (Call::Preview(generation), Output::Preview(result))
                 if self.view.revealed.as_ref() == Some(&generation)
@@ -289,6 +354,26 @@ impl Flow {
 }
 
 impl View {
+    pub fn controlled(&self) -> Option<&Generation> {
+        match &self.status {
+            Read::Ready(Status::Active { generation, .. } | Status::Paused { generation, .. }) => {
+                Some(generation)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn engaged(&self) -> Option<&Generation> {
+        match &self.status {
+            Read::Ready(
+                Status::Pending { generation, .. }
+                | Status::Active { generation, .. }
+                | Status::Paused { generation, .. },
+            ) => Some(generation),
+            _ => None,
+        }
+    }
+
     fn generation(&self) -> Option<&Generation> {
         match &self.status {
             Read::Ready(
@@ -360,7 +445,26 @@ pub(crate) async fn execute(workspace: &Workspace, owner: &Owner, call: Call) ->
         Call::Status => Output::Status(
             response("session.interaction.status", json!({}), false)
                 .await
-                .and_then(|value| decode(field(&value, "data")?)),
+                .and_then(|value| {
+                    let data = field(&value, "data")?;
+                    Ok((decode(data)?, crate::live_control::live(data)))
+                }),
+        ),
+        Call::Inhibit(generation) => Output::Mutation(
+            response(
+                "session.interaction.control",
+                json!({"payload":{"generation":generation.0.as_str(),"action":"inhibit"}}),
+                true,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|_| "Speech onset was not delivered."),
+        ),
+        Call::Capabilities => Output::Capabilities(
+            response("session.interaction.capabilities", json!({}), false)
+                .await
+                .ok()
+                .and_then(|value| value.get("data").map(crate::live_control::Report::parse)),
         ),
         Call::Preview(generation) => {
             let result = response(
@@ -395,6 +499,36 @@ pub(crate) async fn execute(workspace: &Workspace, owner: &Owner, call: Call) ->
                         },
                     )
                 }
+                Command::Live(request, mode)
+                    if owner.local(workspace) && valid_request(request) =>
+                {
+                    let control = mode.control();
+                    (
+                        "session.interaction.request",
+                        match request {
+                            Request::ChromeTab { .. } => {
+                                json!({"platform":"chrome","mode":"tab","control":control})
+                            }
+                            _ => json!({"platform":"macos","control":control}),
+                        },
+                    )
+                }
+                Command::Steer {
+                    generation,
+                    text,
+                    spoken,
+                } => (
+                    "session.interaction.control",
+                    json!({"generation":generation.0.as_str(),"action":"steer","text":text,"source":if *spoken { "spoken" } else { "typed" }}),
+                ),
+                Command::Pause(generation) => (
+                    "session.interaction.control",
+                    json!({"generation":generation.0.as_str(),"action":"pause"}),
+                ),
+                Command::StopAction(generation) => (
+                    "session.interaction.control",
+                    json!({"generation":generation.0.as_str(),"action":"stop_action"}),
+                ),
                 Command::Stop(generation) => (
                     "session.interaction.stop",
                     json!({"generation":generation.0.as_str()}),
@@ -409,10 +543,28 @@ pub(crate) async fn execute(workspace: &Workspace, owner: &Owner, call: Call) ->
                 .await
                 .and_then(|value| decode::<Status>(field(&value, "data")?));
             Output::Mutation(match (command, result) {
-                (Command::Request(_), Ok(Status::Unavailable)) => {
+                (Command::Request(_) | Command::Live(..), Ok(Status::Unavailable)) => {
                     Err("The backend cannot accept a request for this platform.")
                 }
-                (Command::Request(_), Ok(_)) => Ok(()),
+                (Command::Request(_) | Command::Live(..), Ok(_)) => Ok(()),
+                (
+                    Command::Steer {
+                        generation: expected,
+                        ..
+                    }
+                    | Command::Pause(expected)
+                    | Command::StopAction(expected),
+                    Ok(Status::Active { generation, .. } | Status::Paused { generation, .. }),
+                ) if expected == generation => Ok(()),
+                (Command::Steer { .. }, _) => {
+                    Err("The correction was not confirmed. Check the reported status.")
+                }
+                (Command::Pause(_), _) => {
+                    Err("Pause was not confirmed. Check the reported status.")
+                }
+                (Command::StopAction(_), _) => {
+                    Err("Stop action was not confirmed. Check the reported status.")
+                }
                 (Command::Stop(expected), Ok(Status::Stopped { generation, .. }))
                     if expected == generation =>
                 {

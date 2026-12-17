@@ -1067,3 +1067,36 @@ fn sandbox_config_accepts_absolute_or_home_paths_and_network_modes_and_rejects_r
         &["$.autonomy.defaults.permissions"],
     );
 }
+
+const LIVE_CONTROL_EXAMPLE: &str = r#"{"live_control":{"planner":"session","local_only":true,"speech":{"input":"system","output":"system","language":"en-US","stop_phrases":["stop control"]},"visual":"local","target":"ask","mode":"attended","shortcut":"cmd+shift+l","pointer_speed":"normal","keep_typing_focus":true,"instructions":"Prefer keyboard actions."}}"#;
+
+#[test]
+fn live_control_accepts_the_documented_example_and_normalizes_its_planner() {
+    recover(LIVE_CONTROL_EXAMPLE, LIVE_CONTROL_EXAMPLE, &[]);
+    recover(
+        r#"{"live_control":{"planner":"llama/qwen3-8b","speech":{"input":"local","output":"silent","local_model":"~/models/sherpa"},"visual":"planner","target":"suggest_last","mode":"show","pointer_speed":"instant"}}"#,
+        r#"{"live_control":{"planner":{"providerID":"llama","model":"qwen3-8b"},"speech":{"input":"local","output":"silent","local_model":"~/models/sherpa"},"visual":"planner","target":"suggest_last","mode":"show","pointer_speed":"instant"}}"#,
+        &[],
+    );
+}
+
+#[test]
+fn live_control_drops_each_invalid_setting_without_discarding_valid_siblings() {
+    recover(
+        r#"{"live_control":{"planner":"gpt-5","local_only":"yes","speech":{"input":"whisper","output":"system","language":" "},"visual":"cloud","target":"any","mode":"foreground","shortcut":"","pointer_speed":3,"keep_typing_focus":true,"auto_grant":true}}"#,
+        r#"{"live_control":{"speech":{"output":"system"},"keep_typing_focus":true}}"#,
+        &[
+            "$.live_control.planner",
+            "$.live_control.local_only",
+            "$.live_control.speech.input",
+            "$.live_control.speech.language",
+            "$.live_control.visual",
+            "$.live_control.target",
+            "$.live_control.mode",
+            "$.live_control.shortcut",
+            "$.live_control.pointer_speed",
+            "$.live_control.auto_grant",
+        ],
+    );
+    recover(r#"{"live_control":true}"#, "{}", &["$.live_control"]);
+}

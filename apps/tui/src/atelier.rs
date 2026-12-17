@@ -794,6 +794,16 @@ pub(crate) fn footer(
         items.extend(status_items(app));
         items
     };
+    if let Some((label, fg)) = crate::interaction::footer(app) {
+        left.insert(
+            0,
+            vec![seg(
+                terminal::trim_cells(&label, (width / 2).max(16)),
+                ink(fg),
+                Some(Intent::Run(Command::Interaction)),
+            )],
+        );
+    }
     if app.id.is_some()
         && let Some((label, fg)) = app.voice.footer()
     {
