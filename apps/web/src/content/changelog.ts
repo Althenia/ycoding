@@ -22,6 +22,70 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.3.4",
+    date: "2026-12-17",
+    title: "Live control, reply ratings and updates that move together",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "Live control lets YCoding work in an approved Mac window or Chrome tab while you watch. In attended control you steer, pause or stop each action as it happens; in show-me control YCoding only points at controls. Type or speak corrections, and say \"stop control\" to stop at once. Speech is recognized and spoken on your Mac, and the live_control settings choose the planning model, including a local one.",
+      },
+      {
+        tag: "Added",
+        text: "Rate a settled assistant reply with thumbs up or thumbs down, or regenerate the latest reply, from its footer on Desktop and Web.",
+      },
+      {
+        tag: "Changed",
+        text: "Updates keep Desktop, the terminal and the runtime on one release. ycoding update and /update also replace an installed YCoding Desktop. Desktop checks for a new release every four hours, installs it by itself when no Session is running or waiting, and offers a restart when another installer updated it.",
+      },
+      {
+        tag: "Changed",
+        text: "The composer microphone is one toggle: select it to start voice chat and again to end it. Choose Gemini Live or OpenAI Realtime once under Settings → Voice.",
+      },
+      {
+        tag: "Changed",
+        text: "Board Changed files lists only changes inside the Session's folder, shown relative to it. On Desktop, Team shows the Master with its subagents indented below, with status chips and aligned columns.",
+      },
+      {
+        tag: "Changed",
+        text: "Desktop and Web controls respond with depth on hover, press and focus, views and panels move into place, loading shows a shimmer, and actions confirm success or failure. With reduced motion, views appear in their final state.",
+      },
+      {
+        tag: "Changed",
+        text: "In Remote, Stop, subagent cancel, shell kill and Project detach or delete go ahead of queued requests, so they take effect promptly on a busy connection.",
+      },
+      {
+        tag: "Changed",
+        text: "Built-in agents write tests as coherent scenarios and size each subagent's model and effort to its task.",
+      },
+      {
+        tag: "Fixed",
+        text: "Evidence links and file paths outside the Session's folder open in Web and Desktop when the Session's permissions allow reading them.",
+      },
+      {
+        tag: "Fixed",
+        text: "Playwright HTML reports open from evidence links in Web.",
+      },
+      {
+        tag: "Fixed",
+        text: "The goal tool can set a new goal after the previous one completed, stopped or ran out.",
+      },
+      {
+        tag: "Fixed",
+        text: "Usage keeps showing provider limits while usage accounting is still being prepared or has failed.",
+      },
+      {
+        tag: "Fixed",
+        text: "An interactive answer that ends right at its closing fence now finishes rendering.",
+      },
+      {
+        tag: "Fixed",
+        text: "Saving a scenario in an interactive answer says when the scenario limit or browser storage is full instead of losing it.",
+      },
+    ],
+  },
+  {
     version: "0.3.3",
     date: "2026-12-17",
     title: "Interactive answers, workbench layouts and clearer usage",
