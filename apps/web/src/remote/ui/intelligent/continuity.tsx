@@ -2,6 +2,7 @@ import { For, Show, createMemo, createSignal } from "solid-js"
 import { answerBlocks, type AnswerBlock } from "./answer"
 import { updateBlock, type Saved } from "./block-state"
 import { change, memoryFor, partLabel, reading, stateFor } from "./engine"
+import { recomputed, savedResult } from "./intelligent-block"
 import "./intelligent.css"
 
 export function AnswerBoard(props: { readonly messageID: string; readonly ordinal: number; readonly text: string }) {
@@ -24,7 +25,11 @@ function Trail(props: { readonly block: AnswerBlock }) {
   const [comparing, setComparing] = createSignal<string>()
   const compared = () => memory().saved.find(entry => entry.id === comparing())
   const comparison = (entry: Saved) => {
-    const saved = reading(props.block.spec, entry.values)
+    const saved = entry.result
+    if (entry.revision !== props.block.revision) {
+      const next = recomputed(props.block.spec, entry)
+      return `${entry.label} · revision ${entry.revision}: ${savedResult(entry)} · same inputs under revision ${props.block.revision}: ${next ? `${next.reading.value}${next.delta ? ` (${next.delta})` : ""}` : "no matching result"}`
+    }
     const current = live()
     if (!saved || !current) return undefined
     const delta = saved.amount === undefined || current.amount === undefined ? undefined : change(props.block.spec, saved.id, saved.amount, current.amount)
@@ -38,7 +43,7 @@ function Trail(props: { readonly block: AnswerBlock }) {
     <p class="answer-trail__live" data-trail-live>Live · {live() ? `${live()!.label} ${live()!.value}` : "No reading"}</p>
     <ol class="answer-trail__saved">
       <For each={memory().saved}>{entry => <li data-trail-saved={entry.id}>
-        <span>{entry.label} · {reading(props.block.spec, entry.values)?.value ?? "No reading"} · revision {entry.revision}</span>
+        <span>{entry.label} · {savedResult(entry)} · revision {entry.revision}</span>
         <button type="button" class="button button--ghost button--small" data-action="compare" aria-pressed={comparing() === entry.id} onClick={() => setComparing(comparing() === entry.id ? undefined : entry.id)}>Compare</button>
         <button type="button" class="button button--ghost button--small" data-action="restore" onClick={() => restore(entry)}>Restore as copy</button>
       </li>}</For>

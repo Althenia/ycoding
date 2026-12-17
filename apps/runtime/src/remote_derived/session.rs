@@ -666,10 +666,10 @@ pub async fn shell_kill(
     invocation: Invocation,
     request: v5::SessionTeamShellKillRequest,
 ) -> Result<v5::SessionTeamShellKillResult, Failure> {
-    let root = target::root_async(&invocation).await?;
+    let scoped = target::session_recorded_async(&invocation).await?;
     let core = invocation.core()?;
     let id = convert::identifier::<shell::Id>(&request.payload.shell_id)?;
-    for (location, platform) in platforms(&invocation, &root).await? {
+    for (location, platform) in platforms(&invocation, &scoped).await? {
         let shell = match platform.shell.get(&id).await {
             Ok(shell) => shell,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -678,14 +678,20 @@ pub async fn shell_kill(
         let owner =
             owner(&shell).ok_or_else(|| target::error(12, "Shell has no verified family owner"))?;
         let member = target::verify_recorded_async(core, &owner).await?;
-        target::check_member(&root, &member, false)?;
+        if scoped.parent_id.is_some() {
+            if member.id != scoped.id {
+                return Err(target::error(12, "Shell is not owned by this Session"));
+            }
+        } else {
+            target::check_member(&scoped, &member, false)?;
+        }
         if member.location != location {
             return Err(target::error(12, "Shell Location does not match its owner"));
         }
 
         platform
             .shell
-            .remove(&id)
+            .revoke(&id)
             .await
             .map_err(|_| target::error(11, "Shell removal outcome is unknown"))?;
         return Ok(v5::SessionTeamShellKillResult { data: v5::Empty {} });

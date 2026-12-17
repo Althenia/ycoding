@@ -562,6 +562,61 @@ impl Shell {
             .set_timeout(Duration::from_millis(duration))
             .await
     }
+    pub async fn revoke(&self, id: &Id) -> io::Result<()> {
+        let session = self.require(id)?;
+        if session.status()? != Status::Running {
+            return self.remove(id).await;
+        }
+        if session.removing.swap(true, Ordering::AcqRel) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "Shell not found"));
+        }
+        let control = match session.control() {
+            Ok(control) => control.clone(),
+            Err(error) => {
+                session.removing.store(false, Ordering::Release);
+                return Err(error);
+            }
+        };
+        let killed = {
+            let mut info = session.info.lock().map_err(poison)?;
+            info.status = Status::Killed;
+            info.exit = None;
+            info.time.completed = Some(Finite::new(super::now()).map_err(io::Error::other)?);
+            info.clone()
+        };
+        session.settle(Ok(killed));
+        self.state.lock().map_err(poison)?.sessions.remove(id);
+        let (parts, state, id) = (self.parts(), self.state.clone(), id.clone());
+        crate::exec::spawn_local(async move {
+            if let Err(error) = async {
+                control.kill(TERMINATION).await?;
+                join(&session).await
+            }
+            .await
+            {
+                if let Ok(mut info) = session.info.lock() {
+                    info.status = Status::Running;
+                    info.time.completed = None;
+                }
+                session.removing.store(false, Ordering::Release);
+                session.fail(&error);
+                if let Ok(mut state) = state.lock() {
+                    state.sessions.insert(id, session);
+                }
+                return;
+            }
+            if let Ok(mut lifetime) = session.lifetime.lock() {
+                lifetime.clear();
+            }
+            if parts.ledger.release(&id).await.is_ok()
+                && crate::exec::fs::remove_file(&session.file).await.is_ok()
+            {
+                let _ = parts.deleted(&id);
+            }
+        })
+        .detach();
+        Ok(())
+    }
     pub async fn remove(&self, id: &Id) -> io::Result<()> {
         let session = self.require(id)?;
         if session.info.lock().map_err(poison)?.status == Status::Running {

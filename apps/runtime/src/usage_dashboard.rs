@@ -56,9 +56,16 @@ pub async fn read(
             "Usage dashboard request cancelled".into(),
         ));
     }
-    if let usage_dashboard::Info::Ready(ready) = &mut data {
-        let (quota, selected) = crate::provider_usage::dashboard(&invocation, refresh).await;
-        ready.quota = matching_quota(&ready.revision, quota, selected.as_deref());
+    let ready = matches!(data, usage_dashboard::Info::Ready(_));
+    let (quota, selected) = crate::provider_usage::dashboard(&invocation, refresh, ready).await;
+    match &mut data {
+        usage_dashboard::Info::Ready(ready) => {
+            ready.quota = matching_quota(Some(&ready.revision), quota, selected.as_deref());
+        }
+        usage_dashboard::Info::Preparing { quota: slot }
+        | usage_dashboard::Info::Error { quota: slot, .. } => {
+            *slot = Some(matching_quota(None, quota, selected.as_deref()));
+        }
     }
     let cancelled = invocation.cancelled.clone();
     ycoding_core::exec::spawn_read_blocking(move || {
@@ -73,12 +80,15 @@ pub async fn read(
     .map_err(|_| unavailable())?
 }
 
-fn accounting_matches(revision: &LosslessString, selected: Option<&LosslessString>) -> bool {
-    selected == Some(revision)
+fn accounting_matches(
+    revision: Option<&LosslessString>,
+    selected: Option<&LosslessString>,
+) -> bool {
+    revision.is_some() && selected == revision
 }
 
 fn matching_quota(
-    revision: &LosslessString,
+    revision: Option<&LosslessString>,
     quota: usage_dashboard::Quota,
     selected: Option<&ycoding_core::resources::model::quota::forecast::Publication>,
 ) -> usage_dashboard::Quota {
@@ -142,6 +152,8 @@ mod tests {
         for source in [
             r#"{"status":"preparing"}"#,
             r#"{"status":"error","message":"Synthetic preparation failed"}"#,
+            r#"{"status":"preparing","quota":{"status":"preparing"}}"#,
+            r#"{"status":"error","message":"Synthetic preparation failed","quota":{"status":"error","message":"Provider quotas are unavailable"}}"#,
         ] {
             let value = usage_dashboard::Info::decode(
                 &ycoding_core::ycoding_schema::parse_json(source).unwrap(),
@@ -397,7 +409,7 @@ mod tests {
                 providers,
                 forecast,
             } = matching_quota(
-                &revision,
+                Some(&revision),
                 usage_dashboard::Quota::Preparing,
                 Some(&selected),
             )
@@ -416,11 +428,11 @@ mod tests {
             forecast: current.backend.clone(),
         };
         assert_eq!(
-            matching_quota(&revision, combined.clone(), Some(&current)),
+            matching_quota(Some(&revision), combined.clone(), Some(&current)),
             combined
         );
         assert_eq!(
-            matching_quota(&revision, usage_dashboard::Quota::Preparing, None),
+            matching_quota(Some(&revision), usage_dashboard::Quota::Preparing, None),
             usage_dashboard::Quota::Preparing
         );
     }
@@ -429,8 +441,10 @@ mod tests {
     fn selected_accounting_revision_must_exist_and_match_exactly() {
         let revision: LosslessString = "accounting-current".into();
         let previous: LosslessString = "accounting-previous".into();
-        assert!(!accounting_matches(&revision, None));
-        assert!(!accounting_matches(&revision, Some(&previous)));
-        assert!(accounting_matches(&revision, Some(&revision)));
+        assert!(!accounting_matches(Some(&revision), None));
+        assert!(!accounting_matches(Some(&revision), Some(&previous)));
+        assert!(accounting_matches(Some(&revision), Some(&revision)));
+        assert!(!accounting_matches(None, Some(&revision)));
+        assert!(!accounting_matches(None, None));
     }
 }

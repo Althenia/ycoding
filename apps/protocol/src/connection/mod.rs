@@ -41,6 +41,11 @@ pub fn independent_session_decision(name: &str) -> bool {
             | "session.interrupt"
             | "session.turn.interrupt"
             | "session.remove"
+            | "session.subagent.cancel"
+            | "session.team.shell.kill"
+            | "shell.remove"
+            | "coordination.detach"
+            | "coordination.delete"
     )
 }
 
@@ -61,6 +66,11 @@ pub fn request_priority(name: &str) -> RequestPriority {
         | "session.interaction.stop"
         | "session.interrupt"
         | "session.remove"
+        | "session.subagent.cancel"
+        | "session.team.shell.kill"
+        | "shell.remove"
+        | "coordination.detach"
+        | "coordination.delete"
         | "session.turn.interrupt" => RequestPriority::Decision,
         "session.switchModel"
         | "session.switchAgent"
@@ -114,6 +124,11 @@ fn deletion_and_interrupts_use_independent_control_capacity() {
         "session.remove",
         "session.interrupt",
         "session.turn.interrupt",
+        "session.subagent.cancel",
+        "session.team.shell.kill",
+        "shell.remove",
+        "coordination.detach",
+        "coordination.delete",
     ] {
         assert_eq!(request_priority(operation), RequestPriority::Decision);
         assert!(independent_session_decision(operation));

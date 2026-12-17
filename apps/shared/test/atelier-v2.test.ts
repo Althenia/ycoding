@@ -194,3 +194,19 @@ test("text keeps an unclosed placeholder once", () => {
   const state = AtelierEval.defaults(block)
   expect(AtelierEval.text(block, "Capacity {capacity}, then {open", state, AtelierEval.evaluate(block, state))).toBe("Capacity 80 items/s, then {open")
 })
+
+test("a closing fence at the very end of a reply is consumed but truncation still warns", () => {
+  const record = '{"v":2,"op":"create","id":"calc","kind":"tool","title":"Calc","fallback":"Doubles x.","inputs":[{"id":"x","type":"slider","label":"X","min":0,"max":10,"step":1,"default":2}],"nodes":[{"id":"y","label":"Y","expr":{"op":"mul","args":[{"ref":"x"},2]}}]}'
+  const closed = "Result:\n```ycoding-ui\n" + record + "\n```"
+  for (const text of [closed, closed.replaceAll("\n", "\r\n")]) {
+    const whole = summary(AtelierStream.compile(text))
+    expect(whole.issues).toEqual([])
+    expect(whole).toEqual(summary(AtelierStream.compile(text + "\n")))
+    const compiler = new AtelierStream.Compiler()
+    for (const byte of new TextEncoder().encode(text)) compiler.pushBytes(new Uint8Array([byte]))
+    expect(summary(compiler.finish())).toEqual(whole)
+  }
+  for (const truncated of ["Result:\n```ycoding-ui\n" + record, "Result:\n```ycoding-ui\n" + record + "\n", "Result:\n```ycoding-ui\n" + record + "\n``"]) {
+    expect(AtelierStream.compile(truncated).issues.map(issue => issue.code)).toEqual(["partial"])
+  }
+})

@@ -2571,6 +2571,12 @@ impl Service {
             .checks
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        for (target, slot) in checks.slots.iter_mut() {
+            if !targets.contains(target) {
+                slot.owners.remove(&owner);
+            }
+        }
+        checks.slots.retain(|_, slot| !slot.owners.is_empty());
         if let Some(running) = checks.running.get(&owner)
             && !running.task.is_finished()
         {

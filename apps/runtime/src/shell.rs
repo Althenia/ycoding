@@ -280,7 +280,7 @@ pub async fn remove(
     .await?;
     services
         .shell
-        .remove(&convert::identifier(&request.params.id)?)
+        .revoke(&convert::identifier(&request.params.id)?)
         .await
         .map_err(|error| failure(&request.params.id, error))?;
     Ok(v5::ShellRemoveResult { data: v5::Empty {} })

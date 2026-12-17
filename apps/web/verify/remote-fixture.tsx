@@ -1278,6 +1278,19 @@ function createFixtureStore(): Fixture {
       return { placementMessageID: "msg_ledger_assistant", ...file, status: "modified", files: [{ ...file, status: "modified", diff }] }
     }) } }
     if (acceptedPreview && operation === "session.capturedChanges.list") return { status: "ok", value: { data: [{ placementMessageID: "msg_assistant", path: "src/remote/store.ts", additions: 2, deletions: 1, status: "modified", files: [{ path: "src/remote/store.ts", diff: "@@ -1 +1,2 @@\n-const old = 1\n+const next = 2\n+export { next }", additions: 2, deletions: 1, status: "modified" }] }] } }
+    const meshArtifacts: unknown = Reflect.get(window, "meshArtifacts")
+    if ((operation === "session.artifact.resolve" || operation === "session.artifact.read") && typeof input?.artifactID === "string" && input.artifactID.startsWith("mesh:") && meshArtifacts && typeof meshArtifacts === "object") {
+      const id = input.artifactID.slice("mesh:".length)
+      const entry: unknown = Reflect.get(meshArtifacts, id)
+      if (targetSessionID !== sessionID || entry === undefined) return { status: "failed", error: { code: "forbidden", message: "Artifact not found" } } as const
+      if (typeof entry === "string") return { status: "failed", error: { code: "forbidden", message: entry } } as const
+      if (!(entry instanceof Uint8Array)) return { status: "failed", error: { code: "invalid_message", message: "Unexpected mesh fixture" } } as const
+      if (operation === "session.artifact.resolve") return { status: "ok", value: { artifactID: `task:${sessionID}:${id}`, ownerSessionID: sessionID, displayName: `${id}.stl`, resolvedPath: `~/.ycoding/data/tasks/${sessionID}/meshes/${id}.stl`,
+        kind: "binary", mime: "model/stl", size: entry.length, modifiedMs: 1_700_000_000_000, revision: `rev_mesh_${id}`, status: "ready", actions: [] } }
+      const offset = Number(input.offset), length = Number(input.length)
+      if (input.expectedRevision !== `rev_mesh_${id}` || input.path !== id) return { status: "failed", error: { code: "invalid_message", message: "Unexpected mesh read" } } as const
+      return { status: "ok", value: { size: entry.length, data: entry.slice(offset, offset + length), revision: `rev_mesh_${id}`, mime: "model/stl" } }
+    }
     if (transcriptProbe && (operation === "session.artifact.resolve" || operation === "session.artifact.list" || operation === "session.artifact.read")) {
       const inputPath = typeof input?.path === "string" ? input.path : ""
       const endpoint = Reflect.get(window, "runtimeEvidence")

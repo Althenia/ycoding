@@ -175,17 +175,25 @@ crate::schema::record_type!(Ready {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Info {
-    Preparing,
-    Error { message: LosslessString },
+    Preparing {
+        quota: Option<Quota>,
+    },
+    Error {
+        message: LosslessString,
+        quota: Option<Quota>,
+    },
     Ready(Box<Ready>),
 }
 impl DomainDecode for Info {
     fn decode_at(value: &JsonValue, path: &JsonPath) -> Result<Self, DecodeError> {
         let object = ObjectDecoder::new(value, path)?;
         match object.field::<LosslessString>("status")?.as_str() {
-            Some("preparing") => Ok(Self::Preparing),
+            Some("preparing") => Ok(Self::Preparing {
+                quota: object.optional("quota")?,
+            }),
             Some("error") => Ok(Self::Error {
                 message: object.field("message")?,
+                quota: object.optional("quota")?,
             }),
             Some("ready") => Ready::decode_at(value, path).map(Box::new).map(Self::Ready),
             _ => Err(path
@@ -197,10 +205,14 @@ impl DomainDecode for Info {
 impl DomainEncode for Info {
     fn encode(&self) -> JsonValue {
         match self {
-            Self::Preparing => ObjectEncoder::new().field("status", "preparing").finish(),
-            Self::Error { message } => ObjectEncoder::new()
+            Self::Preparing { quota } => ObjectEncoder::new()
+                .field("status", "preparing")
+                .optional("quota", quota)
+                .finish(),
+            Self::Error { message, quota } => ObjectEncoder::new()
                 .field("status", "error")
                 .field("message", message)
+                .optional("quota", quota)
                 .finish(),
             Self::Ready(ready) => {
                 let JsonValue::Object(fields) = ready.encode() else {

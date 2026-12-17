@@ -428,3 +428,31 @@ fn text_keeps_an_unclosed_placeholder_once() {
         "Capacity 80 items/s, then {open"
     );
 }
+
+#[test]
+fn a_closing_fence_at_the_very_end_of_a_reply_is_consumed_but_truncation_still_warns() {
+    let record = r#"{"v":2,"op":"create","id":"calc","kind":"tool","title":"Calc","fallback":"Doubles x.","inputs":[{"id":"x","type":"slider","label":"X","min":0,"max":10,"step":1,"default":2}],"nodes":[{"id":"y","label":"Y","expr":{"op":"mul","args":[{"ref":"x"},2]}}]}"#;
+    let closed = format!("Result:\n```ycoding-ui\n{record}\n```");
+    for text in [closed.clone(), closed.replace('\n', "\r\n")] {
+        let whole = compile(&text);
+        assert!(whole.issues.is_empty(), "{:?}", whole.issues);
+        assert_eq!(whole, compile(&format!("{text}\n")));
+        let mut compiler = Compiler::new();
+        for byte in text.as_bytes() {
+            compiler.push_bytes(std::slice::from_ref(byte));
+        }
+        assert_eq!(compiler.finish(), whole);
+    }
+    for truncated in [
+        format!("Result:\n```ycoding-ui\n{record}"),
+        format!("Result:\n```ycoding-ui\n{record}\n"),
+        format!("Result:\n```ycoding-ui\n{record}\n``"),
+    ] {
+        let issues: Vec<&str> = compile(&truncated)
+            .issues
+            .iter()
+            .map(|issue| issue.code.as_str())
+            .collect();
+        assert_eq!(issues, ["partial"], "{truncated:?}");
+    }
+}

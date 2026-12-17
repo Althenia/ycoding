@@ -967,6 +967,9 @@ fn resolve_by_id(context: &ArtifactContext, artifact_id: &str) -> Result<Resolve
         let relative = parse_safe_relative(rel)?;
         return resolve_session_relative(context, relative);
     }
+    if let Some(mesh_id) = artifact_id.strip_prefix("mesh:") {
+        return resolve_mesh(context, mesh_id);
+    }
     if let Some(rest) = artifact_id.strip_prefix("worktree:") {
         let (name, rel) = rest
             .split_once(':')
@@ -978,6 +981,35 @@ fn resolve_by_id(context: &ArtifactContext, artifact_id: &str) -> Result<Resolve
         return managed_worktree_target(context, name, root, relative);
     }
     Err(target::error(1, "Invalid artifactID"))
+}
+
+fn resolve_mesh(context: &ArtifactContext, mesh_id: &str) -> Result<ResolvedTarget, Failure> {
+    let valid = !mesh_id.is_empty()
+        && mesh_id.len() <= 128
+        && mesh_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+    if !valid {
+        return Err(target::error(1, "Invalid artifactID"));
+    }
+    if let Some(tasks_root) = &context.tasks_root
+        && matches!(
+            read_task_manifest(tasks_root, &context.session_id)?,
+            TaskManifestLookup::Absent
+        )
+    {
+        return Err(target::error(7, "Artifact not found"));
+    }
+    let target = resolve_task_manifest_entry(context, &context.session_id, mesh_id)?;
+    let is_stl = target
+        .relative_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("stl"));
+    if !is_stl {
+        return Err(target::error(12, "Artifact is not a mesh"));
+    }
+    Ok(target)
 }
 
 fn resolve_by_path(context: &ArtifactContext, raw: &str) -> Result<ResolvedTarget, Failure> {
@@ -3355,6 +3387,136 @@ mod tests {
         )
         .unwrap();
         assert!(resolve_blocking(&parent_ctx, None, Some("task:ses_ghost:a"), None).is_err());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn connector_code(result: Result<impl Sized, Failure>) -> Option<(i32, &'static str)> {
+        match result {
+            Err(Failure::Connector { code, message }) => Some((code, message)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn mesh_artifacts_resolve_only_from_the_sessions_own_manifest() {
+        let root = temp_root("mesh");
+        let tasks = root.join("tasks");
+        let owner_dir = tasks.join("ses_owner");
+        std::fs::create_dir_all(owner_dir.join("meshes")).unwrap();
+        let bytes = [7u8; 84];
+        std::fs::write(owner_dir.join("meshes").join("cold-plate.stl"), bytes).unwrap();
+        std::fs::write(owner_dir.join("meshes").join("notes.txt"), b"not a mesh").unwrap();
+        std::fs::write(
+            owner_dir.join("artifacts.json"),
+            r#"{"ownerSessionID":"ses_owner","artifacts":[
+                {"id":"cold-plate","path":"meshes/cold-plate.stl"},
+                {"id":"notes","path":"meshes/notes.txt"}
+            ]}"#,
+        )
+        .unwrap();
+        let hidden_dir = tasks.join("ses_hidden");
+        std::fs::create_dir_all(hidden_dir.join("meshes")).unwrap();
+        std::fs::write(hidden_dir.join("meshes").join(".plate.stl"), bytes).unwrap();
+        std::fs::write(
+            hidden_dir.join("artifacts.json"),
+            r#"{"ownerSessionID":"ses_hidden","artifacts":[{"id":"plate","path":"meshes/.plate.stl"}]}"#,
+        )
+        .unwrap();
+        let forged_dir = tasks.join("ses_viewer");
+        std::fs::create_dir_all(&forged_dir).unwrap();
+        std::fs::write(
+            forged_dir.join("artifacts.json"),
+            r#"{"ownerSessionID":"ses_owner","artifacts":[{"id":"cold-plate","path":"../ses_owner/meshes/cold-plate.stl"}]}"#,
+        )
+        .unwrap();
+        let owner = make_context("ses_owner", root.join("owner"), tasks.clone(), &[], &[]);
+        let viewer = make_context(
+            "ses_viewer",
+            root.join("viewer"),
+            tasks.clone(),
+            &[],
+            &["ses_owner"],
+        );
+        let hidden = make_context("ses_hidden", root.join("hidden"), tasks.clone(), &[], &[]);
+        let stranger = make_context(
+            "ses_stranger",
+            root.join("stranger"),
+            tasks.clone(),
+            &[],
+            &[],
+        );
+
+        let resolved = resolve_blocking(&owner, None, Some("mesh:cold-plate"), None).unwrap();
+        assert_eq!(
+            lossless_utf8(&resolved.artifact_id).unwrap(),
+            "task:ses_owner:cold-plate"
+        );
+        assert_eq!(resolved.size, 84);
+        let read = read_blocking(
+            &owner,
+            "cold-plate",
+            None,
+            Some("mesh:cold-plate"),
+            None,
+            0,
+            84,
+        )
+        .unwrap();
+        assert_eq!(read.data, bytes);
+
+        assert_eq!(
+            connector_code(resolve_blocking(&owner, None, Some("mesh:fan-blade"), None)),
+            Some((7, "Artifact not found"))
+        );
+        assert_eq!(
+            connector_code(resolve_blocking(
+                &stranger,
+                None,
+                Some("mesh:cold-plate"),
+                None
+            )),
+            Some((7, "Artifact not found"))
+        );
+
+        assert_eq!(
+            connector_code(resolve_blocking(&owner, None, Some("mesh:notes"), None)),
+            Some((12, "Artifact is not a mesh"))
+        );
+        assert_eq!(
+            connector_code(read_blocking(
+                &owner,
+                "notes",
+                None,
+                Some("mesh:notes"),
+                None,
+                0,
+                8
+            )),
+            Some((12, "Artifact is not a mesh"))
+        );
+        assert_eq!(
+            connector_code(resolve_blocking(&hidden, None, Some("mesh:plate"), None)),
+            Some((12, "Artifact path is not allowed"))
+        );
+        assert_eq!(
+            connector_code(resolve_blocking(
+                &viewer,
+                None,
+                Some("mesh:cold-plate"),
+                None
+            )),
+            Some((12, "Artifact path is not allowed"))
+        );
+        assert_eq!(
+            connector_code(resolve_blocking(
+                &owner,
+                None,
+                Some("mesh:../ses_owner/x"),
+                None
+            )),
+            Some((1, "Invalid artifactID"))
+        );
 
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -29,7 +29,7 @@ impl Service {
 
     pub fn read(&self, quota: domain::Quota, input: &domain::Input) -> domain::Info {
         if self.closed.load(Ordering::Acquire) {
-            return failure(None);
+            return failure(None, None);
         }
         let inputs = [&input.daily, &input.monthly, &input.breakdown]
             .into_iter()
@@ -40,8 +40,8 @@ impl Service {
             .dashboard_isolated(&inputs, input.refresh.unwrap_or(false))
         {
             Ok(Some(prepared)) => prepared,
-            Ok(None) => return domain::Info::Preparing,
-            Err(error) => return failure(Some(&error)),
+            Ok(None) => return domain::Info::Preparing { quota: Some(quota) },
+            Err(error) => return failure(Some(&error), Some(quota)),
         };
         let live = match domain::Live::decode(&self.activity.snapshot((self.clock)().1)) {
             Ok(live) => live,
@@ -63,7 +63,7 @@ impl Service {
         };
         let mut reports = prepared.reports.into_iter();
         if self.closed.load(Ordering::Acquire) {
-            return failure(None);
+            return failure(None, None);
         }
         domain::Info::Ready(Box::new(domain::Ready {
             as_of: prepared.as_of,
@@ -90,7 +90,7 @@ impl Service {
     }
 }
 
-fn failure(error: Option<&ycoding_store::Error>) -> domain::Info {
+fn failure(error: Option<&ycoding_store::Error>, quota: Option<domain::Quota>) -> domain::Info {
     let message = match error {
         Some(ycoding_store::Error::StorageBudgetExceeded) => {
             "YCoding storage budget is exhausted. Reclaim storage and retry Usage."
@@ -117,6 +117,7 @@ fn failure(error: Option<&ycoding_store::Error>) -> domain::Info {
     };
     domain::Info::Error {
         message: message.into(),
+        quota,
     }
 }
 
@@ -144,7 +145,7 @@ mod tests {
             ),
         ] {
             assert!(
-                matches!(failure(Some(error)), domain::Info::Error { message } if message == expected.into())
+                matches!(failure(Some(error), None), domain::Info::Error { message, .. } if message == expected.into())
             );
         }
     }
@@ -246,7 +247,7 @@ mod tests {
             query.refresh = Some(refresh);
             assert!(matches!(
                 service.read(domain::Quota::Preparing, &query),
-                domain::Info::Preparing
+                domain::Info::Preparing { .. }
             ));
             engine.prepare_presentations().unwrap();
         }

@@ -25,6 +25,8 @@ const decisions = [
   ["session.interrupt", {}],
   ["session.interaction.resume", { generation: "gen_1" }],
   ["session.interaction.stop", { generation: "gen_1" }],
+  ["session.subagent.cancel", { childID: "ses_child" }],
+  ["session.team.shell.kill", { shellID: "sh_1" }],
 ] as const
 const full = { status: "unavailable", reason: "in-flight-limit" }
 const sessionID = "ses_a"
@@ -57,6 +59,23 @@ test("a form answer shares its Session mutation lane, and ordinary writes keep t
     f.advance(WireLimit.RATE_WINDOW_MS * 1.25)
     expect(socket.requests().slice(offset).map((r) => r.operation))
       .toEqual(["session.pin", "session.form.reply", ...Array(6).fill("session.list")])
+  } finally { f.transport.close() }
+})
+
+test("project delete overtakes stalled ordinary work and a retry is sent once more", async () => {
+  const f = transportFixture()
+  const socket = f.sockets[0]!
+  try {
+    const ordinary = Array.from({ length: 24 }, () => f.transport.request("session.list"))
+    expect(await f.transport.request("session.permission.list", { sessionID })).toEqual(full)
+    const sent = () => socket.requests().map((r) => r.operation).filter((name) => name === "coordination.delete")
+    const remove = f.transport.request("coordination.delete", { input: { groupID: "cgrp_1" } })
+    expect(sent()).toEqual(["coordination.delete"])
+    socket.result(socket.dispatches.at(-1)!, { data: {} })
+    expect((await remove).status).toBe("ok")
+    void f.transport.request("coordination.delete", { input: { groupID: "cgrp_1" } })
+    expect(sent()).toEqual(["coordination.delete", "coordination.delete"])
+    expect(ordinary.map((pending) => Bun.peek.status(pending))).toEqual(Array(24).fill("pending"))
   } finally { f.transport.close() }
 })
 

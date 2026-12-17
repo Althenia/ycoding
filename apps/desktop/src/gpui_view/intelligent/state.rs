@@ -15,6 +15,7 @@ pub(crate) struct Saved {
     pub number: usize,
     pub revision: u32,
     pub values: State,
+    pub summary: String,
     pub selected: Option<String>,
 }
 
@@ -64,7 +65,14 @@ impl Live {
     pub fn rebase(&mut self, old: &Spec, new: &Spec, revision: u32) {
         let mut values = eval::defaults(new);
         let mut kept = BTreeSet::new();
-        for id in &self.touched {
+        let preset = |id: &String| {
+            new.inputs
+                .iter()
+                .any(|input| &input.id == id && matches!(input.control, Control::Scenario { .. }))
+        };
+        let (presets, explicit): (Vec<&String>, Vec<&String>) =
+            self.touched.iter().partition(|id| preset(id));
+        for id in presets.into_iter().chain(explicit) {
             if compatible(old, new, id)
                 && let Some(value) = self.values.get(id)
                 && let Ok(next) = eval::set(new, &values, id, *value)
@@ -136,7 +144,7 @@ impl Live {
         self.baseline = Some(self.values.clone());
     }
 
-    pub fn save(&mut self) -> usize {
+    pub fn save(&mut self, spec: &Spec) -> usize {
         let number = self.saved.last().map_or(1, |last| last.number + 1);
         if self.saved.len() == SAVED_LIMIT {
             self.saved.remove(0);
@@ -145,6 +153,7 @@ impl Live {
             number,
             revision: self.revision,
             values: self.values.clone(),
+            summary: crate::atelier::result_summary(spec, &self.values),
             selected: self.inspection.selected.clone(),
         });
         number
@@ -212,7 +221,7 @@ mod tests {
         live.set(&spec, "power", Value::Number(80.));
         live.set(&spec, "fan", Value::Number(75.));
         assert_eq!(shown(&live, &spec, "temp"), "65.8 °C");
-        let number = live.save();
+        let number = live.save(&spec);
         live.set(&spec, "workload", Value::Number(2.));
         assert_eq!(shown(&live, &spec, "temp"), "68.2 °C");
         live.inspecting = Some(number);

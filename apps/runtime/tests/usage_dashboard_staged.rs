@@ -1,5 +1,8 @@
 #[path = "../../core/tests/report_support/prepared.rs"]
 mod prepared_support;
+#[allow(dead_code)]
+#[path = "../../core/tests/quota_support/mod.rs"]
+mod quota_support;
 mod support;
 
 use prost::Message;
@@ -318,10 +321,19 @@ async fn missing_stage_returns_preparing_without_provider_resolution_or_pricing_
         .unwrap();
         assert_eq!(
             data,
-            Domain::Object(vec![(
-                "status".encode_utf16().collect(),
-                Domain::Text("preparing".encode_utf16().collect())
-            )])
+            Domain::Object(vec![
+                (
+                    "status".encode_utf16().collect(),
+                    Domain::Text("preparing".encode_utf16().collect())
+                ),
+                (
+                    "quota".encode_utf16().collect(),
+                    Domain::Object(vec![(
+                        "status".encode_utf16().collect(),
+                        Domain::Text("preparing".encode_utf16().collect())
+                    )])
+                ),
+            ])
         );
     }
 }
@@ -934,4 +946,194 @@ async fn manual_refresh_acknowledges_promptly_with_last_good_during_lag_and_isol
 
     dashboard.shutdown().await.unwrap();
     quota.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn provider_limits_survive_missing_failed_and_recovered_accounting_without_provider_calls() {
+    let _world = WORLD_USAGE.lock().await;
+    use ycoding_core::{
+        resources::{credential, model::quota},
+        session::store::Service,
+        ycoding_schema::{location, parse_json, provider, schema::NonNegativeInt},
+    };
+    const TOKEN: &str = "tok-dashboard";
+    let unprepared = Store::disposable(
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        Metadata::new([89; 16], 1),
+    )
+    .unwrap();
+    let credentials = credential::Service::new(unprepared.client());
+    quota_support::account(&credentials, "cred_dashboard", "Dashboard", TOKEN).await;
+    let endpoint = quota_support::Endpoint::start().await;
+    let unprepared_views = usage_view::Service::new(Service::new(unprepared.client()), None);
+    let quota = Arc::new(
+        quota::Service::new(credentials, endpoint.endpoints())
+            .unwrap()
+            .with_store(unprepared.client()),
+    );
+    let reference =
+        location::Ref::decode(&parse_json(r#"{"directory":"/project-accounting"}"#).unwrap())
+            .unwrap();
+    let published = ycoding_core::exec::timeout(
+        std::time::Duration::from_secs(10),
+        quota.publish(
+            &unprepared_views,
+            &reference,
+            1,
+            &[provider::Id("openai".into())],
+            NonNegativeInt::new(1_000).unwrap(),
+        ),
+    )
+    .await;
+    assert!(
+        matches!(published, Ok(Ok(true))),
+        "provider limits publish without local accounting"
+    );
+    assert_eq!(endpoint.calls(TOKEN), 1);
+    let world_store = world().store.clone();
+    let world_views = usage_view::Service::new(Service::new(world_store.clone()), None);
+    let environment = |views: &usage_view::Service| {
+        let mut configured = services(LocalAuth::disabled(), true);
+        let core = configured.core.as_mut().unwrap();
+        let location = core
+            .locations
+            .location(reference.directory.as_lossless(), None)
+            .unwrap();
+        core.platform_default_location = Some(reference.clone());
+        core.provider_usage = Some(Arc::new({
+            let quota = quota.clone();
+            move |_| {
+                Ok(ycoding_runtime::ProviderUsageServices {
+                    quota: quota.clone(),
+                    generation: 1,
+                })
+            }
+        }));
+        let dashboard = usage_dashboard::Service::new(
+            views.clone(),
+            core.generation.clone(),
+            Arc::new(|| (1_000, 0)),
+        );
+        core.usage_dashboard = Some(dashboard.clone());
+        let environment = Arc::new(Environment {
+            services: configured,
+            urls: vec![],
+            subscriptions: Subscriptions::default(),
+            uploads: Staging::default(),
+        });
+        (environment, dashboard, location)
+    };
+    let dispatcher = standard().unwrap();
+    let open = async |environment: &Arc<Environment>, id: &str| {
+        let descriptor = operation("usage.dashboard");
+        let payload = domain_json::encode(
+            &descriptor.request_type,
+            &Domain::Object(vec![(
+                "payload".encode_utf16().collect(),
+                Domain::Object(vec![]),
+            )]),
+            65_536,
+        )
+        .unwrap();
+        let Settled::Result(result) = dispatcher
+            .invoke(
+                environment.clone(),
+                "accounting-client".into(),
+                v5::Request {
+                    request_id: id.into(),
+                    operation_id: descriptor.operation_id,
+                    scope: machine(),
+                    payload,
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("dashboard must settle inline")
+        };
+        let Some(v5::result::Outcome::Success(payload)) = result.outcome else {
+            panic!("{id}: dashboard read failed")
+        };
+        let decoded = v5::UsageDashboardResult::decode(payload.payload.as_slice()).unwrap();
+        let Domain::Object(data) = domain_json::decode(
+            "ycoding.v5.UsageDashboard_Info",
+            &decoded.data.encode_to_vec(),
+        )
+        .unwrap() else {
+            panic!("dashboard object expected")
+        };
+        data
+    };
+    let field = |entries: &[(Vec<u16>, Domain)], name: &str| {
+        entries
+            .iter()
+            .find(|(key, _)| key == &name.encode_utf16().collect::<Vec<_>>())
+            .map(|(_, value)| value.clone())
+    };
+    let text = |value: &str| Some(Domain::Text(value.encode_utf16().collect()));
+    let assert_provider_limits = |data: &[(Vec<u16>, Domain)], phase: &str| {
+        let Some(Domain::Object(quota)) = field(data, "quota") else {
+            panic!("{phase}: provider limits must accompany the dashboard, got {data:?}")
+        };
+        assert_eq!(field(&quota, "status"), text("ready"), "{phase}");
+        let Some(Domain::List(providers)) = field(&quota, "providers") else {
+            panic!("{phase}: provider snapshots expected")
+        };
+        assert!(
+            providers.iter().any(|snapshot| matches!(
+                snapshot,
+                Domain::Object(snapshot) if field(snapshot, "providerID") == text("openai")
+                    && field(snapshot, "status") == text("available")
+                    && field(snapshot, "updatedAt") == Some(Domain::Number(1_000.0))
+            )),
+            "{phase}: the published provider snapshot is served, got {providers:?}"
+        );
+        let Some(Domain::Object(forecast)) = field(&quota, "forecast") else {
+            panic!("{phase}: forecast object expected")
+        };
+        if field(data, "status") != text("ready") {
+            assert_eq!(
+                field(&forecast, "localRates"),
+                None,
+                "{phase}: local rates never render without matching accounting"
+            );
+        }
+    };
+
+    let (unprepared_environment, unprepared_dashboard, _unprepared_location) =
+        environment(&unprepared_views);
+    let missing = open(&unprepared_environment, "accounting-missing").await;
+    assert_eq!(field(&missing, "status"), text("preparing"));
+    assert_provider_limits(&missing, "missing accounting");
+
+    unprepared_views.canonical_capacity_blocked(true);
+    let failed = open(&unprepared_environment, "accounting-failed").await;
+    assert_eq!(field(&failed, "status"), text("error"));
+    assert_provider_limits(&failed, "failed accounting");
+
+    prepared_support::publish(&world_store, &world_views);
+    let (recovered_environment, recovered_dashboard, _recovered_location) =
+        environment(&world_views);
+    let recovered = open(&recovered_environment, "accounting-recovered").await;
+    assert_eq!(field(&recovered, "status"), text("ready"));
+    assert_provider_limits(&recovered, "recovered accounting");
+
+    for index in 0..3 {
+        open(
+            &unprepared_environment,
+            &format!("accounting-reopen-{index}"),
+        )
+        .await;
+        open(&recovered_environment, &format!("recovered-reopen-{index}")).await;
+    }
+    assert_eq!(
+        endpoint.calls(TOKEN),
+        1,
+        "opening Usage reads prepared limits and never calls the provider"
+    );
+    unprepared_dashboard.shutdown().await.unwrap();
+    recovered_dashboard.shutdown().await.unwrap();
+    quota.shutdown().await.unwrap();
+    endpoint.close().await;
 }

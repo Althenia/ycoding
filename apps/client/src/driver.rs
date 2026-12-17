@@ -2609,6 +2609,118 @@ mod budget_tests {
     }
 
     #[test]
+    fn critical_writes_cancel_kill_and_remove_pass_stalled_ordinary_work_once() {
+        let control = |operation: &str| {
+            let (mut command, answer) = test_command("server.get");
+            let (scope, body) = match operation {
+                "session.subagent.cancel" => (
+                    Scope::Session("ses_a".into()),
+                    wire::object([(
+                        "params",
+                        wire::object([
+                            ("parentID", wire::text("ses_a")),
+                            ("childID", wire::text("ses_child")),
+                        ]),
+                    )]),
+                ),
+                "shell.remove" => (
+                    Scope::Location(crate::Location {
+                        directory: "/work".into(),
+                        workspace_id: None,
+                    }),
+                    wire::object([
+                        ("params", wire::object([("id", wire::text("sh_1"))])),
+                        (
+                            "query",
+                            wire::object([(
+                                "location",
+                                wire::object([("directory", wire::text("/work"))]),
+                            )]),
+                        ),
+                    ]),
+                ),
+                "coordination.detach" => (
+                    Scope::Machine,
+                    wire::object([(
+                        "params",
+                        wire::object([
+                            ("groupID", wire::text("cgrp_1")),
+                            ("sessionID", wire::text("ses_member")),
+                        ]),
+                    )]),
+                ),
+                _ => (
+                    Scope::Machine,
+                    wire::object([("params", wire::object([("groupID", wire::text("cgrp_1"))]))]),
+                ),
+            };
+            command.request = Request::new(operation, scope, body, false).unwrap();
+            (command, answer)
+        };
+        for operation in [
+            "session.subagent.cancel",
+            "shell.remove",
+            "coordination.detach",
+            "coordination.delete",
+        ] {
+            let mut driver = test_driver();
+            let mut answers = Vec::new();
+            for _ in 0..LANE_CAPACITY {
+                let (command, answer) = test_command("index.unsubscribe");
+                answers.push(answer);
+                driver.admit(command);
+            }
+            assert!(driver.drain_backlog());
+            let (stalled, answer) = session_write("session.pin", "ses_a");
+            answers.push(answer);
+            driver.admit(stalled);
+            for _ in 0..2 {
+                let (command, answer) = control(operation);
+                answers.push(answer);
+                driver.admit(command);
+                assert!(
+                    driver.drain_backlog(),
+                    "{operation} waited behind stalled ordinary work"
+                );
+            }
+            assert_eq!(driver.pending.len(), LANE_CAPACITY + 2, "{operation}");
+            assert_eq!(driver.write_backlog.len(), 1, "{operation}");
+            let now = driver.now();
+            let mut connection = driver.connection.borrow_mut();
+            let mut sent = Vec::new();
+            while let Some(prepared) = connection.prepare_handoff(now) {
+                let Some(v5::frame::Body::Request(request)) = &prepared.frame().body else {
+                    break;
+                };
+                let name = OPERATIONS
+                    .iter()
+                    .find(|op| op.operation_id == request.operation_id)
+                    .unwrap()
+                    .diagnostic_name
+                    .clone();
+                let size = prepared.frame().encoded_len() as u64;
+                connection.handoff(prepared, size, now).unwrap();
+                if name == operation {
+                    sent.push(sent.len());
+                }
+                if sent.len() == 2 {
+                    break;
+                }
+            }
+            assert_eq!(
+                sent.len(),
+                2,
+                "{operation} retry was not sent exactly once more"
+            );
+            assert!(
+                answers
+                    .iter_mut()
+                    .all(|answer| matches!(answer.try_recv(), Ok(None)))
+            );
+        }
+    }
+
+    #[test]
     fn critical_writes_overtake_reads_without_reordering_model_and_prompt() {
         let mut driver = test_driver();
         let mut answers = Vec::new();

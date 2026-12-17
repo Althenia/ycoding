@@ -2232,6 +2232,14 @@ pub(crate) fn appkit_incident_fixture(query: &Query, fixture: &Value, cleared: b
     report
 }
 
+fn provider_limit_rows(query: &Query, value: &Value, now: u64) -> Vec<Row> {
+    if matches!(query.view, View::Overview | View::Usage) {
+        quota_rows(&value["quota"], now)
+    } else {
+        Vec::new()
+    }
+}
+
 fn quota_rows(quota: &Value, now: u64) -> Vec<Row> {
     let forecast = &quota["forecast"];
     let snapshots = quota_snapshots(quota);
@@ -2390,6 +2398,7 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
             report.freshness = Freshness::Loading;
             report.status =
                 Some("Preparing this report. It appears when the runtime publishes it.".into());
+            report.rows = provider_limit_rows(query, value, now);
             return report;
         }
         _ => {
@@ -2399,6 +2408,7 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
                     .unwrap_or("Usage could not be loaded. Refresh to retry.")
                     .into(),
             );
+            report.rows = provider_limit_rows(query, value, now);
             return report;
         }
     }
@@ -3215,6 +3225,63 @@ mod tests {
         assert_eq!(report.freshness, Freshness::Stale);
         assert!(report.rows[0].lines.iter().any(|line| line
             == "Last checked successfully at 1970-01-01 00:00:05 UTC. The latest check failed."));
+    }
+
+    #[test]
+    fn provider_limits_render_while_accounting_prepares_or_fails() {
+        let quota = json!({"status":"ready","forecast":{},"providers":[
+            {"providerID":"fixture","source":"provider_api","status":"available","updatedAt":6,"windows":[{"unit":"percent","used":20}]}
+        ]});
+        for accounting in [
+            json!({"status":"preparing","quota":quota}),
+            json!({"status":"error","message":"Usage dashboard preparation failed","quota":quota}),
+        ] {
+            let usage = present(
+                &Query {
+                    view: View::Usage,
+                    ..Query::default()
+                },
+                &accounting,
+                10,
+            );
+            assert_eq!(usage.rows.len(), 1, "{accounting}");
+            assert!(usage.rows[0].quota.is_some(), "{accounting}");
+            let overview = present(&Query::default(), &accounting, 10);
+            assert_eq!(
+                overview
+                    .rows
+                    .iter()
+                    .filter(|row| row.quota.is_some())
+                    .count(),
+                1,
+                "{accounting}"
+            );
+            assert!(overview.ledger.is_none(), "{accounting}");
+        }
+        let preparing = present(
+            &Query {
+                view: View::Usage,
+                ..Query::default()
+            },
+            &json!({"status":"preparing","quota":quota}),
+            10,
+        );
+        assert!(preparing.preparing);
+        let failed = present(
+            &Query {
+                view: View::Usage,
+                ..Query::default()
+            },
+            &json!({"status":"error","message":"Usage dashboard preparation failed","quota":quota}),
+            10,
+        );
+        assert_eq!(failed.freshness, Freshness::Unavailable);
+        assert_eq!(
+            failed.status.as_deref(),
+            Some("Usage dashboard preparation failed")
+        );
+        let without = present(&Query::default(), &json!({"status":"preparing"}), 10);
+        assert!(without.rows.is_empty());
     }
 
     #[test]

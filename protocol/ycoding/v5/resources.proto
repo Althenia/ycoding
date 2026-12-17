@@ -2768,11 +2768,13 @@ message UsageDashboard_Info {
 
 message UsageDashboard_Preparing {
   required UsageDashboard_Preparing_status status = 1;
+  optional UsageDashboard_Quota quota = 2;
 }
 
 message UsageDashboard_Error {
   required UsageDashboard_Error_status status = 1;
   required LosslessString message = 2;
+  optional UsageDashboard_Quota quota = 3;
 }
 
 message UsageDashboard_Ready {

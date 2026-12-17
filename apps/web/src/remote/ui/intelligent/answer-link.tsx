@@ -5,6 +5,8 @@ import type { AtelierViewStore } from "../atelier-view"
 import { transcriptRows } from "../transcript-rows"
 import { answerBlocks, answerText } from "./answer"
 import { setAnswerOwner } from "./block-state"
+import { setMeshSource } from "./mesh-artifact"
+import { useRemote } from "../../context"
 
 export type AnswerTarget = { readonly deviceID: string; readonly sessionID: string; readonly messageID: string; readonly part: number; readonly blockID: string }
 
@@ -51,10 +53,12 @@ export function connectAnswers(options: {
   readonly open: (deviceID: string, sessionID: string) => void
 }) {
   const [target, setTarget] = createSignal<AnswerTarget>()
+  const store = useRemote().store
   createEffect(() => {
     const state = options.state()
     const sessionID = state.view?.id
     setAnswerOwner(state.owner && state.activeDeviceID && sessionID ? { accountID: state.owner.id, deviceID: state.activeDeviceID, sessionID } : undefined)
+    setMeshSource(state.activeDeviceID && sessionID ? { deviceID: state.activeDeviceID, sessionID, resolve: store.resolveArtifact, read: store.readArtifact } : undefined)
   })
   const take = () => {
     const hash = window.location.hash

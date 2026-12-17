@@ -15,7 +15,7 @@ use crate::{
         self, AtRevision, Draft, DraftTarget, INVALID_DATA, PageInput, Revision, SessionItem,
         Source, Workspace, WorkspaceError, array, check_location, field, location_request, machine,
         not_confirmed, not_sent, pick, sanitize, session_params, session_record, session_scope,
-        shell_owner, text, validate_session,
+        text, validate_session,
     },
 };
 use futures_util::FutureExt as _;
@@ -9396,7 +9396,11 @@ pub enum SessionChange {
     Compact,
     Redo(String),
     CancelSubagent(String),
-    KillShell(String),
+    KillShell {
+        shell: String,
+        directory: String,
+        workspace: Option<String>,
+    },
     ResolveSkillConflict {
         winner: String,
         loser: String,
@@ -9996,32 +10000,13 @@ impl Workspace {
                 "session.resolveSkillConflict",
                 json!({"params":params,"payload":{"winner":nonempty(&winner)?,"loser":nonempty(&loser)?}}),
             ),
-            SessionChange::KillShell(shell) => {
-                let record = self.session_at(&lease, id).await.map_err(not_sent)?;
-                if record.standalone || record.item.directory.is_empty() {
-                    return Err(WorkspaceError::NotSent(
-                        "This Session has no repository shell location.",
-                    ));
-                }
-                let (scope, query) =
-                    location_request(&record.item.directory, record.workspace_id.as_deref());
-                let input = json!({"params":{"id":shell},"query":query});
-                let result = self
-                    .read(&lease, "shell.get", scope.clone(), input.clone())
-                    .await
-                    .map_err(not_sent)?;
-                check_location(
-                    &result,
-                    &record.item.directory,
-                    record.workspace_id.as_deref(),
-                )
-                .map_err(not_sent)?;
-                let item = field(&result, "data").map_err(not_sent)?;
-                if text(item, "id").map_err(not_sent)? != shell || shell_owner(item) != Some(id) {
-                    return Err(WorkspaceError::NotSent(
-                        "The shell is not owned by this Session.",
-                    ));
-                }
+            SessionChange::KillShell {
+                shell,
+                directory,
+                workspace,
+            } => {
+                let (scope, query) = location_request(nonempty(&directory)?, workspace.as_deref());
+                let input = json!({"params":{"id":nonempty(&shell)?},"query":query});
                 self.mutate(&lease, "shell.remove", scope, input).await?;
                 return Ok(lease.at(None));
             }
@@ -14733,6 +14718,40 @@ mod workspace_page_tests {
             }
             assert_eq!(client.calls().len(), 3);
         }
+    }
+
+    #[compio::test]
+    async fn killing_a_shell_sends_one_scoped_removal_without_lookups() {
+        use workspace_support::{assert_request_data, operation, success};
+        let client = workspace_support::Script::new(move |request| {
+            Box::pin(async move {
+                assert_eq!(operation(&request).diagnostic_name, "shell.remove");
+                assert_eq!(
+                    request.scope.target,
+                    Some(workspace::location_request("/work/project", None).0)
+                );
+                assert_request_data(
+                    &request,
+                    json!({"params":{"id":"sh_fixture"},"query":{"location":{"directory":"/work/project"}}}),
+                );
+                Ok(success(request, json!({"data":{}})))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        workspace
+            .manage_session(
+                2,
+                "ses_fixture",
+                SessionChange::KillShell {
+                    shell: "sh_fixture".into(),
+                    directory: "/work/project".into(),
+                    workspace: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(client.calls().len(), 1);
     }
 
     #[compio::test]

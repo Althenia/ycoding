@@ -157,12 +157,11 @@ impl Compiler {
             self.tail.clear();
             self.push("\u{fffd}");
         }
-        if !self.line.is_empty() && !matches!(self.fence, Fence::Interface { .. }) {
-            let mut line = std::mem::take(&mut self.line);
-            if line.ends_with('\r') {
-                line.pop();
-            }
-            self.consume(&line, false);
+        let line = std::mem::take(&mut self.line);
+        let line = line.strip_suffix('\r').unwrap_or(&line);
+        let closes = line == "```";
+        if !line.is_empty() && (closes || !matches!(self.fence, Fence::Interface { .. })) {
+            self.consume(line, false);
         }
         if matches!(self.fence, Fence::Interface { .. }) {
             self.issue(IssueCode::Partial, None, "fence", true);

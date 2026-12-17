@@ -2899,7 +2899,8 @@ mod tests {
             cancelled: Default::default(),
         };
         for _ in 0..2 {
-            let (quota, publication) = crate::provider_usage::dashboard(&invocation, false).await;
+            let (quota, publication) =
+                crate::provider_usage::dashboard(&invocation, false, true).await;
             assert!(matches!(quota, Quota::Preparing));
             assert!(publication.is_none());
             assert_eq!(locations.memory_counts().0, 0);

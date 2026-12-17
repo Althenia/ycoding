@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "b8110b68dff3c7f40231659b5e7deef329f064547d1bde006e3eabe5a75fa34b"
+export const CONTRACT_DIGEST = "c9a09ce817a7c0fe29caffe44d5d39230693c6e8d2197fd98a11b3e803c6e9f4"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -88607,6 +88607,14 @@ export const messages = {
         repeated: false,
         target: "ycoding.v5.UsageDashboard_Preparing_status",
       },
+      {
+        tag: 2,
+        name: "quota",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.UsageDashboard_Quota",
+      },
     ],
   },
   "ycoding.v5.UsageDashboard_Error": {
@@ -88627,6 +88635,14 @@ export const messages = {
         required: true,
         repeated: false,
         target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 3,
+        name: "quota",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.UsageDashboard_Quota",
       },
     ],
   },

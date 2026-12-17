@@ -11,8 +11,8 @@ use std::{
     time::Duration,
 };
 use ycoding_core::resources::{credential, model::quota};
-use ycoding_schema::{location, parse_json};
-use ycoding_store::{Store, resources::Secret};
+use ycoding_core::ycoding_schema::{location, parse_json};
+use ycoding_core::ycoding_store::{Store, resources::Secret};
 
 #[derive(Clone)]
 pub enum Reply {
@@ -196,7 +196,7 @@ impl Endpoint {
 }
 
 pub fn location(directory: &str) -> location::Ref {
-    use ycoding_schema::DomainDecode;
+    use ycoding_core::ycoding_schema::DomainDecode;
     location::Ref::decode(&parse_json(&format!(r#"{{"directory":"{directory}"}}"#)).unwrap())
         .unwrap()
 }
@@ -221,7 +221,7 @@ pub async fn account(credentials: &credential::Service, id: &str, label: &str, t
 }
 
 pub fn store(seed: u8) -> Store {
-    use ycoding_store::{Metadata, Options, native};
+    use ycoding_core::ycoding_store::{Metadata, Options, native};
     Store::disposable(
         Options::core(),
         native::catalog(native::DatabaseKind::Core),

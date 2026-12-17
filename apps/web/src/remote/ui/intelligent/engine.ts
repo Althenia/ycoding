@@ -7,7 +7,11 @@ export type Evaluation = AtelierEval.Evaluation
 export type Value = AtelierSpec.Value
 
 export function stateFor(spec: Spec, stored: Values | undefined): State {
-  return Object.entries(stored ?? {}).reduce((state, entry) => typeof entry[1] === "string" ? state : assign(spec, state, entry[0], entry[1]), AtelierEval.defaults(spec))
+  const presetsFirst = [...spec.inputs].sort((a, b) => Number(b.control.type === "scenario") - Number(a.control.type === "scenario"))
+  return presetsFirst.reduce((state, input) => {
+    const value = stored?.[input.id]
+    return value === undefined || typeof value === "string" ? state : assign(spec, state, input.id, value)
+  }, AtelierEval.defaults(spec))
 }
 
 export function assign(spec: Spec, state: State, id: string, value: Value): State {

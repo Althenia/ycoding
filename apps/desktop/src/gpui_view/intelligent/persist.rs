@@ -34,6 +34,8 @@ struct Scenario {
     number: usize,
     revision: u32,
     values: BTreeMap<String, Stored>,
+    #[serde(default)]
+    summary: String,
     selected: Option<String>,
 }
 
@@ -100,11 +102,22 @@ impl Disk {
             .saved
             .iter()
             .skip(skipped)
-            .map(|scenario| Saved {
-                number: scenario.number,
-                revision: scenario.revision,
-                values: loaded(&scenario.values),
-                selected: scenario.selected.clone(),
+            .map(|scenario| {
+                let values = loaded(&scenario.values);
+                let summary = match scenario.summary.as_str() {
+                    "" if scenario.revision == live.revision => {
+                        crate::atelier::result_summary(spec, &values)
+                    }
+                    "" => format!("result from revision {} not recorded", scenario.revision),
+                    summary => summary.to_owned(),
+                };
+                Saved {
+                    number: scenario.number,
+                    revision: scenario.revision,
+                    values,
+                    summary,
+                    selected: scenario.selected.clone(),
+                }
             })
             .collect();
         if record.revision != live.revision {
@@ -150,6 +163,7 @@ impl Disk {
                         number: saved.number,
                         revision: saved.revision,
                         values: stored(&saved.values),
+                        summary: saved.summary.clone(),
                         selected: saved.selected.clone(),
                     })
                     .collect(),

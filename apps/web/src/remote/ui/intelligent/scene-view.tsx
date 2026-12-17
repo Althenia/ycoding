@@ -28,6 +28,7 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
   const [labels, setLabels] = createSignal<readonly Label[]>([])
   const [active, setActive] = createSignal(false)
   const [triangles, setTriangles] = createSignal(0)
+  const [geometries, setGeometries] = createSignal(0)
   let canvas!: HTMLCanvasElement
   let stage!: HTMLDivElement
   let renderer: SceneRenderer | undefined
@@ -41,6 +42,7 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
     renderer.setCamera(camera())
     setLabels(renderer.labels())
     setTriangles(renderer.triangles())
+    setGeometries(renderer.geometries())
   }
   const setCamera = (next: Camera) => {
     patch({ camera: next })
@@ -73,11 +75,12 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
     }
     void import("./scene-three").then(module => {
       if (disposed) return
-      renderer = module.createSceneRenderer(canvas, props.scene, { lost: () => {
+      renderer = module.createSceneRenderer(canvas, { lost: () => {
         renderer?.dispose()
         renderer = undefined
         setFallback("The graphics context was lost, so the parts are drawn as a flat front view.")
       } })
+      renderer.setScene(props.scene)
       const resize = () => {
         const box = stage.getBoundingClientRect()
         renderer?.resize(box.width, box.height)
@@ -91,15 +94,8 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
   onCleanup(() => { disposed = true; observer?.disconnect(); renderer?.dispose() })
   createEffect(on(() => [state().selected, state().hidden, state().isolated, state().explode, state().camera], refresh, { defer: true }))
   createEffect(on(() => props.scene, scene => {
-    if (!renderer || disposed) return
-    void import("./scene-three").then(module => {
-      if (disposed || props.scene !== scene) return
-      renderer?.dispose()
-      renderer = module.createSceneRenderer(canvas, scene, { lost: () => setFallback("The graphics context was lost, so the parts are drawn as a flat front view.") })
-      const box = stage.getBoundingClientRect()
-      renderer.resize(box.width, box.height)
-      refresh()
-    })
+    renderer?.setScene(scene)
+    refresh()
   }, { defer: true }))
 
   const pointers = new Map<number, { x: number; y: number }>()
@@ -176,7 +172,7 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
     </div>
     <div class="scene-view__stage" ref={stage} data-active={active() || undefined}>
       <Show when={!fallback()} fallback={<VectorView scene={props.scene} visibility={visibility()} select={select} title={props.title} />}>
-        <canvas ref={canvas} tabindex="0" class="scene-view__canvas" data-cursor={dragging() ? "panning" : "pan"} data-triangles={triangles()} data-yaw={camera().yaw.toFixed(4)}
+        <canvas ref={canvas} tabindex="0" class="scene-view__canvas" data-cursor={dragging() ? "panning" : "pan"} data-triangles={triangles()} data-geometries={geometries()} data-yaw={camera().yaw.toFixed(4)}
           aria-label={`${props.title}. Drag to rotate, Shift-drag to pan, use the parts list to select. Arrow keys rotate, plus and minus zoom, F fits, 0 resets.`}
           aria-describedby={`${props.scope}-detail`}
           onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp} onPointerCancel={event => { pointers.delete(event.pointerId); setDragging(pointers.size > 0) }}

@@ -386,3 +386,92 @@ async fn failed_removal_cleanup_keeps_capturing_output_and_the_command_alive_unt
         assert!(fixture.shell.get(&info.id).await.is_err());
     }
 }
+
+#[compio::test]
+async fn revoke_acknowledges_before_exit_and_reports_exit_and_deletion_once() {
+    let fixture = Fixture::new().await;
+    let mut events = fixture.shell.subscribe();
+    let info = fixture
+        .create(
+            "exec perl -e '$SIG{TERM} = q(IGNORE); $| = 1; print q(ready); sleep 30'",
+            None,
+        )
+        .await;
+    let waiter = fixture.waiter(&info.id);
+    assert!(output_reaches(&fixture, &info.id, "ready").await);
+    let file = PathBuf::from(info.file.to_utf8().unwrap());
+    let acknowledged =
+        ycoding_core::exec::timeout(Duration::from_millis(1500), fixture.shell.revoke(&info.id))
+            .await
+            .expect("revocation waited for the process to exit");
+    acknowledged.unwrap();
+    assert!(
+        process::is_alive(pid(&info)).unwrap(),
+        "the TERM-ignoring command must still be exiting when control is revoked"
+    );
+    assert_eq!(
+        fixture.shell.get(&info.id).await.unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert!(fixture.shell.list().is_empty());
+    assert_eq!(
+        fixture.shell.revoke(&info.id).await.unwrap_err().kind(),
+        io::ErrorKind::NotFound,
+        "a retried revocation must not act twice"
+    );
+    let settled = bounded(waiter).await.unwrap().unwrap();
+    assert_eq!(settled.status, Status::Killed);
+
+    let mut deleted = 0;
+    while deleted == 0 {
+        match bounded(events.recv()).await.unwrap() {
+            ycoding_core::platform::shell::Event::Deleted(id) => {
+                assert_eq!(id, info.id);
+                deleted += 1;
+            }
+            ycoding_core::platform::shell::Event::Exited(_) => {
+                panic!("a revoked shell reports deletion, not a second exit")
+            }
+            _ => {}
+        }
+    }
+    assert!(!process::is_alive(pid(&info)).unwrap());
+    assert!(!file.exists());
+    assert!(fixture.row(&info.id).is_none());
+    assert!(
+        ycoding_core::exec::timeout(Duration::from_millis(300), events.recv())
+            .await
+            .is_err(),
+        "deletion was reported more than once"
+    );
+}
+
+#[compio::test]
+async fn a_revocation_whose_termination_fails_restores_the_live_command_for_a_retry() {
+    let fixture = Fixture::new().await;
+    let info = fixture.create("exec tail -f /dev/null", None).await;
+    fixture.system.set(UNSIGNALLABLE);
+    fixture.shell.revoke(&info.id).await.unwrap();
+    let restored = bounded(async {
+        loop {
+            if let Ok(shell) = fixture.shell.get(&info.id).await {
+                return shell;
+            }
+            ycoding_core::exec::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(restored.status, Status::Running);
+    assert!(process::is_alive(pid(&info)).unwrap());
+    assert!(fixture.row(&info.id).is_some());
+
+    fixture.system.set(HEALTHY);
+    fixture.shell.revoke(&info.id).await.unwrap();
+    bounded(async {
+        while fixture.row(&info.id).is_some() {
+            ycoding_core::exec::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(!process::is_alive(pid(&info)).unwrap());
+}

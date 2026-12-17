@@ -219,6 +219,7 @@ async fn resolve(
 pub(crate) async fn dashboard(
     invocation: &Invocation,
     refresh: bool,
+    accounting_ready: bool,
 ) -> (
     ycoding_core::ycoding_schema::usage_dashboard::Quota,
     Option<std::sync::Arc<ycoding_core::resources::model::quota::forecast::Publication>>,
@@ -228,9 +229,9 @@ pub(crate) async fn dashboard(
         invocation,
         &v5::ProviderUsageQuery {
             location: None,
-            refresh: Some(refresh),
+            refresh: Some(refresh && accounting_ready),
         },
-        true,
+        accounting_ready,
     )
     .await
     {

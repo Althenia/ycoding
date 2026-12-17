@@ -117,11 +117,9 @@ export class Compiler {
     const tail = this.decoder.decode() + (this.high ? "\ufffd" : "")
     this.high = ""
     if (tail) this.push(tail)
-    if (this.line && this.state.type !== "interface") {
-      const line = this.line.replace(/\r$/, "")
-      this.line = ""
-      this.consume(line, false)
-    }
+    const line = this.line.replace(/\r$/, "")
+    this.line = ""
+    if (line && (line === "```" || this.state.type !== "interface")) this.consume(line, false)
     if (this.state.type === "interface") this.issue("partial", undefined, "fence", true)
     return { segments: this.segments, blocks: this.blocks, legacy: this.legacy, issues: this.issues }
   }

@@ -48,12 +48,12 @@ fn canonical_capacity_failure_is_actionable_and_ready_data_survives() {
     let query = input("{}");
     views.canonical_capacity_blocked(true);
     assert!(
-        matches!(service.read(domain::Quota::Preparing, &query), domain::Info::Error { message } if message == "YCoding storage budget is exhausted. Reclaim storage and retry Usage.".into())
+        matches!(service.read(domain::Quota::Preparing, &query), domain::Info::Error { message, .. } if message == "YCoding storage budget is exhausted. Reclaim storage and retry Usage.".into())
     );
     views.canonical_capacity_blocked(false);
     assert!(matches!(
         service.read(domain::Quota::Preparing, &query),
-        domain::Info::Preparing
+        domain::Info::Preparing { .. }
     ));
     prepared_support::publish(&client, &views);
     service.read(domain::Quota::Preparing, &query);
@@ -451,5 +451,40 @@ async fn warm_dashboard_reads_have_a_representative_bounded_cost() {
         );
     }
     assert!(start.elapsed() < Duration::from_secs(2));
+    service.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn provider_limits_accompany_preparing_and_failed_accounting() {
+    let store = Store::disposable(
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        Metadata::new([11; 16], 1),
+    )
+    .unwrap();
+    let _reports = report_support::start(store.client());
+    let views = usage_view::Service::new(store::Service::new(store.client()), None);
+    let service = usage_dashboard::Service::new(
+        views,
+        generation_activity::Service::new(0, 0),
+        Arc::new(|| (1000, 0)),
+    );
+    let carried = domain::Quota::Error {
+        message: "Provider quotas are unavailable".into(),
+    };
+    let quota_of = |info: &domain::Info| {
+        let JsonValue::Object(fields) = info.encode() else {
+            panic!("object expected")
+        };
+        fields.get(&"quota".into()).cloned()
+    };
+    let request = input(r#"{"daily":{"group":"day"}}"#);
+    let preparing = service.read(carried.clone(), &request);
+    assert_eq!(status(&preparing), "preparing");
+    assert_eq!(quota_of(&preparing), Some(carried.encode()));
+    store.client().analytics().unwrap().fail_usage().unwrap();
+    let failed = service.read(carried.clone(), &request);
+    assert_eq!(status(&failed), "error");
+    assert_eq!(quota_of(&failed), Some(carried.encode()));
     service.shutdown().await.unwrap();
 }

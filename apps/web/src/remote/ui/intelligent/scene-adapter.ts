@@ -1,5 +1,6 @@
 import type { AtelierSpec } from "@ycoding-ai/remote/atelier"
 import { IDENTITY, apply, compose, multiply, type Matrix, type Part, type Primitive, type RenderScene, type Solid, type Vec3 } from "./geometry"
+import { meshState, type MeshState } from "./mesh-artifact"
 
 export type Bound = { readonly highlight?: boolean; readonly visible?: boolean; readonly rotation?: number; readonly label?: string }
 
@@ -9,7 +10,11 @@ const TONES: Readonly<Record<AtelierSpec.Tone, string>> = {
 
 const translate = (vector: Vec3): Matrix => compose({ position: vector })
 
-function primitive(shape: AtelierSpec.Shape): Primitive | undefined {
+function primitive(shape: AtelierSpec.Shape, meshes: (artifact: string) => MeshState | undefined): Primitive | undefined {
+  if (shape.type === "mesh") {
+    const mesh = meshes(shape.artifact)
+    return mesh?.status === "ready" ? { kind: "mesh", key: mesh.key, positions: mesh.positions, min: mesh.min, max: mesh.max } : undefined
+  }
   if (shape.type === "box") return { kind: "box", size: shape.size }
   if (shape.type === "cylinder") return { kind: "cylinder", radius: shape.radius, height: shape.height }
   if (shape.type === "cone") return { kind: "cone", radius: shape.radius, height: shape.height }
@@ -18,6 +23,14 @@ function primitive(shape: AtelierSpec.Shape): Primitive | undefined {
   if (shape.type === "tube") return { kind: "tube", points: shape.points, radius: shape.radius, closed: shape.closed }
   if (shape.type === "extrude") return { kind: "extrude", outline: shape.outline, depth: shape.depth }
   return undefined
+}
+
+function missing(shape: AtelierSpec.Shape, meshes: (artifact: string) => MeshState | undefined): string | undefined {
+  if (shape.type !== "mesh") return undefined
+  const mesh = meshes(shape.artifact)
+  if (!mesh) return `its mesh artifact ${shape.artifact} is not available here, so the part has no geometry in this view.`
+  if (mesh.status === "loading") return `its mesh artifact ${shape.artifact} is loading.`
+  return mesh.status === "failed" ? `its mesh artifact ${shape.artifact} could not be loaded: ${mesh.message}.` : undefined
 }
 
 function around(axis: Vec3, degrees: number): Matrix {
@@ -51,7 +64,7 @@ function copies(instances: AtelierSpec.Instances): readonly Matrix[] {
   })
 }
 
-export function renderScene(scene: AtelierSpec.Scene, bound: ReadonlyMap<string, Bound>): RenderScene {
+export function renderScene(scene: AtelierSpec.Scene, bound: ReadonlyMap<string, Bound>, meshes: (artifact: string) => MeshState | undefined = meshState): RenderScene {
   const byID = new Map(scene.parts.map(part => [part.id, part]))
   const world = new Map<string, Matrix>()
   const offsets = new Map<string, Vec3>()
@@ -76,13 +89,13 @@ export function renderScene(scene: AtelierSpec.Scene, bound: ReadonlyMap<string,
   const parts = scene.parts.flatMap((part): Part[] => {
     const binding = bound.get(part.id)
     if (binding?.visible === false) return []
-    const shape = primitive(part.shape)
+    const shape = primitive(part.shape, meshes)
     const matrix = resolve(part)
     const solids: Solid[] = shape ? [{ shape, color: TONES[part.tone], matrices: copies(part.instances).map(copy => multiply(matrix, copy)) }] : []
     return [{
       id: part.id, label: part.label, group: part.group, description: part.text ?? "", connects: part.connects, meshes: solids, explode: explode(part),
       anchor: apply(matrix, part.anchor), value: binding?.label, highlighted: binding?.highlight,
-      missing: shape ? undefined : "Its mesh artifact is not available here, so the part has no geometry in this view.",
+      missing: missing(part.shape, meshes),
     }]
   })
   return { parts, illustrative: true, unit: scene.units }

@@ -268,11 +268,14 @@ fn next_usage_wait(
     needs_retry: bool,
     provider_due: Option<std::time::Duration>,
 ) -> std::time::Duration {
+    let overdue = provider_due.is_some_and(|due| due.is_zero());
     let mut wait = until_next_hour(now_ms);
-    if needs_retry {
+    if needs_retry || overdue {
         wait = wait.min(std::time::Duration::from_secs(30));
     }
-    provider_due.map_or(wait, |due| wait.min(due))
+    provider_due
+        .filter(|due| !due.is_zero())
+        .map_or(wait, |due| wait.min(due))
 }
 
 #[derive(Clone)]
@@ -1287,6 +1290,13 @@ mod tests {
             next_usage_wait(1_800_000, false, Some(std::time::Duration::from_secs(300))),
             std::time::Duration::from_secs(300)
         );
+        for needs_retry in [false, true] {
+            assert_eq!(
+                next_usage_wait(1_800_000, needs_retry, Some(std::time::Duration::ZERO)),
+                std::time::Duration::from_secs(30),
+                "a deadline still overdue after a publication round waits for the retry"
+            );
+        }
     }
 
     #[test]

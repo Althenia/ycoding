@@ -406,18 +406,12 @@ impl Store {
 
     pub(crate) fn saved(&self, key: &str) -> Vec<(usize, u32, String)> {
         let blocks = self.0.borrow();
-        let (Some(live), Some(spec)) = (blocks.live.get(key), blocks.specs.get(key)) else {
+        let Some(live) = blocks.live.get(key) else {
             return vec![];
         };
         live.saved
             .iter()
-            .map(|saved| {
-                (
-                    saved.number,
-                    saved.revision,
-                    result_summary(spec, &saved.values),
-                )
-            })
+            .map(|saved| (saved.number, saved.revision, saved.summary.clone()))
             .collect()
     }
 
@@ -434,7 +428,7 @@ impl Store {
     }
 
     pub(crate) fn save(&self, key: &str) {
-        self.with(key, |live, _| live.save());
+        self.with(key, |live, spec| live.save(spec));
         self.touch(key);
     }
 
@@ -511,13 +505,7 @@ impl Store {
                     saved: live
                         .saved
                         .iter()
-                        .map(|saved| {
-                            (
-                                saved.number,
-                                saved.revision,
-                                result_summary(spec, &saved.values),
-                            )
-                        })
+                        .map(|saved| (saved.number, saved.revision, saved.summary.clone()))
                         .collect(),
                     live: result_summary(spec, &live.values),
                 })
@@ -864,6 +852,105 @@ mod tests {
             0,
             "oldest Session was evicted"
         );
+    }
+
+    fn scenario_file(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir()
+            .join(format!("ycoding-{name}-{}", std::process::id()))
+            .join("scenarios.json")
+    }
+
+    fn reopen(path: &std::path::Path, spec: &Spec, revision: u32) -> Store {
+        let store = Store::default();
+        store.attach(path.to_path_buf());
+        store.runtime("own");
+        store.enter("ses_one");
+        store.prepare("msg_a-cooler", spec, revision);
+        store
+    }
+
+    fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+        if items.len() <= 1 {
+            return vec![items.to_vec()];
+        }
+        (0..items.len())
+            .flat_map(|index| {
+                let mut rest = items.to_vec();
+                let first = rest.remove(index);
+                permutations(&rest).into_iter().map(move |mut tail| {
+                    tail.insert(0, first.clone());
+                    tail
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn input_order_never_changes_live_edits_undo_saving_reopening_or_a_new_revision() {
+        let cooler = compile(COOLER).block("cooler").unwrap().spec.clone();
+        for (index, inputs) in permutations(&cooler.inputs).into_iter().enumerate() {
+            let spec = Spec {
+                inputs,
+                ..cooler.clone()
+            };
+            let order: Vec<&str> = spec.inputs.iter().map(|input| input.id.as_str()).collect();
+            let path = scenario_file(&format!("order-{index}"));
+            let store = reopen(&path, &spec, 1);
+            let temp = |store: &Store| result_summary(&spec, &store.values("msg_a-cooler").0);
+            store.set("msg_a-cooler", &spec, "workload", Value::Number(2.));
+            store.set("msg_a-cooler", &spec, "power", Value::Number(80.));
+            store.set("msg_a-cooler", &spec, "fan", Value::Number(90.));
+            store.undo("msg_a-cooler");
+            store.set("msg_a-cooler", &spec, "fan", Value::Number(75.));
+            let wanted = "65.8 °C · 80 W · 75 % · 60 s";
+            assert_eq!(temp(&store), wanted, "live {order:?}");
+            store.save("msg_a-cooler");
+            store.flush();
+            drop(store);
+            let reopened = reopen(&path, &spec, 1);
+            assert_eq!(temp(&reopened), wanted, "reopened {order:?}");
+            assert_eq!(
+                reopened.saved("msg_a-cooler"),
+                [(1, 1, wanted.to_owned())],
+                "saved {order:?}"
+            );
+            reopened.prepare("msg_a-cooler", &spec, 2);
+            assert_eq!(temp(&reopened), wanted, "new revision {order:?}");
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn saved_summaries_keep_the_result_units_and_revision_they_were_saved_with() {
+        let spec = compile(COOLER).block("cooler").unwrap().spec.clone();
+        let mut patched = spec.clone();
+        let temp = patched
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == "temp")
+            .unwrap();
+        let ycoding_client::atelier::spec::Expr::Apply(_, args) = &mut temp.expr else {
+            panic!("cooler temperature is a sum");
+        };
+        args[0] = ycoding_client::atelier::spec::Expr::Number(30.);
+        temp.unit = Some("degC".into());
+        let path = scenario_file("frozen");
+        let store = reopen(&path, &spec, 1);
+        store.set("msg_a-cooler", &spec, "power", Value::Number(80.));
+        store.set("msg_a-cooler", &spec, "fan", Value::Number(75.));
+        store.save("msg_a-cooler");
+        store.prepare("msg_a-cooler", &patched, 2);
+        let frozen = vec![(1, 1, "65.8 °C · 80 W · 75 % · 60 s".to_owned())];
+        assert_eq!(store.saved("msg_a-cooler"), frozen);
+        let revisions = store.revisions();
+        assert_eq!(revisions[0].saved, frozen);
+        assert_eq!(revisions[0].live, "71.8 degC · 80 W · 75 % · 60 s");
+        store.flush();
+        drop(store);
+        let reopened = reopen(&path, &patched, 2);
+        assert_eq!(reopened.saved("msg_a-cooler"), frozen);
+        assert_eq!(reopened.revisions()[0].saved, frozen);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

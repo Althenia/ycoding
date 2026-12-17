@@ -7,7 +7,10 @@ import type { Camera } from "./geometry"
 export type Value = number | string | boolean
 export type Values = Readonly<Record<string, Value>>
 export type Schema = Readonly<Record<string, string>>
-export type Saved = { readonly id: string; readonly label: string; readonly values: Values; readonly revision: number; readonly selected?: string }
+export type Reading = { readonly id: string; readonly label: string; readonly value: string; readonly amount?: number }
+export type InputText = { readonly id: string; readonly label: string; readonly text: string }
+export type Saved = { readonly id: string; readonly label: string; readonly values: Values; readonly revision: number; readonly selected?: string; readonly inputs: readonly InputText[]; readonly result?: Reading }
+export type SaveOutcome = "saved" | "count" | "bytes" | "storage"
 
 export type BlockState = {
   readonly selected?: string
@@ -29,17 +32,23 @@ type Owner = { readonly accountID: string; readonly deviceID: string; readonly s
 
 export const BLOCK_STATE_KEY = "ycoding.remote.answer-state.v1"
 const LIMIT = 48
+export const SAVED_COUNT = 24
+export const SAVED_BYTES = 16_384
 const blank: BlockState = { hidden: [], isolated: false, explode: 0, values: {}, history: [], saved: [] }
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value)
 const isValues = (value: unknown): value is Values => record(value) && Object.values(value).every(entry => ["number", "string", "boolean"].includes(typeof entry))
 const isSchema = (value: unknown): value is Schema => record(value) && Object.values(value).every(entry => typeof entry === "string")
-const isSaved = (value: unknown): value is Saved => record(value) && typeof value.id === "string" && typeof value.label === "string" && typeof value.revision === "number" && isValues(value.values) && (value.selected === undefined || typeof value.selected === "string")
+const isReading = (value: unknown): value is Reading => record(value) && typeof value.id === "string" && typeof value.label === "string" && typeof value.value === "string" && (value.amount === undefined || typeof value.amount === "number")
+const isInputText = (value: unknown): value is InputText => record(value) && typeof value.id === "string" && typeof value.label === "string" && typeof value.text === "string"
+const isSaved = (value: unknown): value is Saved => record(value) && typeof value.id === "string" && typeof value.label === "string" && typeof value.revision === "number" && isValues(value.values) && (value.selected === undefined || typeof value.selected === "string") &&
+  (value.result === undefined || isReading(value.result)) && (value.inputs === undefined || Array.isArray(value.inputs) && value.inputs.every(isInputText))
+const savedEntry = (value: Saved): Saved => ({ ...value, inputs: value.inputs ?? [] })
 
 const decode = (raw: string): Record<string, Persisted> | undefined => {
   const parsed: unknown = JSON.parse(raw)
   if (!record(parsed)) return undefined
   return Object.fromEntries(Object.entries(parsed).flatMap(([scope, entry]) => record(entry) && isValues(entry.values) && Array.isArray(entry.saved)
-    ? [[scope, { selected: typeof entry.selected === "string" ? entry.selected : undefined, values: entry.values, baseline: isValues(entry.baseline) ? entry.baseline : undefined, saved: entry.saved.filter(isSaved), schema: isSchema(entry.schema) ? entry.schema : undefined }]] : []))
+    ? [[scope, { selected: typeof entry.selected === "string" ? entry.selected : undefined, values: entry.values, baseline: isValues(entry.baseline) ? entry.baseline : undefined, saved: entry.saved.filter(isSaved).map(savedEntry), schema: isSchema(entry.schema) ? entry.schema : undefined }]] : []))
 }
 
 let persisted: Record<string, Persisted> = readStored(browserStorage(), BLOCK_STATE_KEY, decode) ?? {}
@@ -53,8 +62,10 @@ const flush = (keep: (scope: string) => boolean = () => true) => {
   clearTimeout(pending)
   pending = undefined
   const current = live().filter(entry => keep(entry[0])).map(([scope, entry]) => [scope, { selected: entry.selected, values: entry.values, baseline: entry.baseline, saved: entry.saved, schema: entry.schema }] as const)
-  persisted = Object.fromEntries(Object.entries({ ...persisted, ...Object.fromEntries(current) }).filter(entry => keep(entry[0])).slice(-LIMIT))
-  writeStored(browserStorage(), BLOCK_STATE_KEY, JSON.stringify(persisted))
+  const next = Object.fromEntries(Object.entries({ ...persisted, ...Object.fromEntries(current) }).filter(entry => keep(entry[0])).slice(-LIMIT))
+  const written = writeStored(browserStorage(), BLOCK_STATE_KEY, JSON.stringify(next))
+  if (written) persisted = next
+  return written
 }
 
 const flushPending = () => {
@@ -96,4 +107,24 @@ export function updateBlock(scope: string, patch: Partial<BlockState>, durable =
   if (!durable) return
   clearTimeout(pending)
   pending = setTimeout(() => flush(), 250)
+}
+
+export function savedBytes(saved: readonly Saved[]): number {
+  return new TextEncoder().encode(JSON.stringify(saved)).length
+}
+
+export function saveScenario(scope: string, entry: Saved): SaveOutcome {
+  const before = blockState(scope)
+  const saved = [...before.saved, entry]
+  if (saved.length > SAVED_COUNT) return "count"
+  if (savedBytes(saved) > SAVED_BYTES) return "bytes"
+  return commitBlock(scope, { saved }) ? "saved" : "storage"
+}
+
+export function commitBlock(scope: string, patch: Partial<BlockState>): boolean {
+  const before = blockState(scope)
+  updateBlock(scope, patch)
+  if (flush()) return true
+  setStates(scope, reconcile(before))
+  return false
 }

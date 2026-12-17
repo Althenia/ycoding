@@ -1339,16 +1339,21 @@ async fn family_shells_use_recorded_locations_filter_foreign_owners_and_fail_clo
     let JsonValue::String(id) = owned.id.encode() else {
         unreachable!()
     };
+    let kill = || v5::SessionTeamShellKillRequest {
+        payload: v5::SessionTeamShellKillRequestPayload {
+            shell_id: text(id.as_str().unwrap()),
+        },
+    };
+    harness
+        .refuse(NAMES[15], session_scope(&fixture.child), kill(), 7)
+        .await;
+    assert!(fixture.platform.shell.get(&owned.id).await.is_ok());
     let _: v5::SessionTeamShellKillResult = harness
-        .ask(
-            NAMES[15],
-            session_scope(&fixture.root),
-            v5::SessionTeamShellKillRequest {
-                payload: v5::SessionTeamShellKillRequestPayload {
-                    shell_id: text(id.as_str().unwrap()),
-                },
-            },
-        )
+        .ask(NAMES[15], session_scope(&fixture.root), kill())
+        .await;
+    assert!(fixture.platform.shell.get(&owned.id).await.is_err());
+    harness
+        .refuse(NAMES[15], session_scope(&fixture.root), kill(), 7)
         .await;
     harness.close().await;
     fixture.close().await;

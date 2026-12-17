@@ -25,6 +25,11 @@ export function independentSessionDecision(operation: string): boolean {
     case "session.interrupt":
     case "session.turn.interrupt":
     case "session.remove":
+    case "session.subagent.cancel":
+    case "session.team.shell.kill":
+    case "shell.remove":
+    case "coordination.detach":
+    case "coordination.delete":
       return true
     default:
       return false
@@ -49,6 +54,11 @@ export function requestPriority(operation: string): RequestPriority {
     case "session.turn.interrupt":
     case "session.interrupt":
     case "session.remove":
+    case "session.subagent.cancel":
+    case "session.team.shell.kill":
+    case "shell.remove":
+    case "coordination.detach":
+    case "coordination.delete":
       return "decision"
     case "session.switchModel":
     case "session.switchAgent":

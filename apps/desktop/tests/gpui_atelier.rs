@@ -2537,7 +2537,8 @@ fn the_top_bar_reflows_inside_the_reading_track_between_docked_panels_at_640x480
         ));
         let _ = fs::remove_dir_all(&output);
         let run = Command::new(fixture())
-            .args(["--offscreen", "--workbench-journey"])
+            .arg("--offscreen")
+            .arg("--workbench-journey")
             .arg(&output)
             .arg(viewport)
             .output()

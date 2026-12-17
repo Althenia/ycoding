@@ -9,6 +9,7 @@ export type Primitive =
   | { readonly kind: "torus"; readonly radius: number; readonly tube: number }
   | { readonly kind: "tube"; readonly points: readonly Vec3[]; readonly radius: number; readonly closed?: boolean }
   | { readonly kind: "extrude"; readonly outline: readonly (readonly [number, number])[]; readonly depth: number }
+  | { readonly kind: "mesh"; readonly key: string; readonly positions: Float32Array; readonly min: Vec3; readonly max: Vec3 }
 
 export type Solid = { readonly shape: Primitive; readonly color: string; readonly matrices: readonly Matrix[] }
 
@@ -62,6 +63,7 @@ export function apply(matrix: Matrix, [x, y, z]: Vec3): Vec3 {
 }
 
 function localCorners(shape: Primitive): readonly Vec3[] {
+  if (shape.kind === "mesh") return [0, 1].flatMap(u => [0, 1].flatMap(v => [0, 1].map(w => [u ? shape.max[0] : shape.min[0], v ? shape.max[1] : shape.min[1], w ? shape.max[2] : shape.min[2]] as const)))
   if (shape.kind === "extrude") return shape.outline.flatMap(([x, y]) => [[x, y, 0], [x, y, shape.depth]] as const)
   if (shape.kind === "tube") return shape.points.flatMap(([x, y, z]) => [[x - shape.radius, y - shape.radius, z - shape.radius], [x + shape.radius, y + shape.radius, z + shape.radius]] as const)
   const [hx, hy, hz] = shape.kind === "box" ? shape.size.map(value => value / 2)
