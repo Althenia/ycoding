@@ -7,14 +7,12 @@ pub const TITLE: &str = "Master-Session Team View";
 pub const EMPTY: &str = "No direct subagents reported.";
 pub const NO_SELECTION: &str = "Select a reported direct child to inspect it.";
 pub const NO_BLOCKERS: &str = "No waiting or failed direct subagents in the loaded results.";
-pub const TOKENS_UNREPORTED: &str = "No token counts";
 pub const OPEN_CHILD: &str = "Open Dedicated Child Session";
-pub const COLUMNS: [&str; 5] = [
-    "State & Agent",
-    "Assignment",
-    "Model / Effort",
-    "Elapsed / Tokens",
-    "Action",
+pub const COLUMNS: [(&str, &str); 4] = [
+    ("assignment", "Assignment"),
+    ("model", "Model"),
+    ("elapsed", "Elapsed"),
+    ("tokens", "Tokens"),
 ];
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -217,17 +215,13 @@ pub fn model(child: &TeamChild) -> String {
     }
 }
 
-pub fn effort(child: &TeamChild) -> String {
+pub fn effort(child: &TeamChild) -> Option<String> {
     let parts: Vec<&str> = [child.variant.as_deref(), child.profile.as_deref()]
         .into_iter()
         .flatten()
         .filter(|part| !part.is_empty())
         .collect();
-    if parts.is_empty() {
-        "Default effort / profile".into()
-    } else {
-        parts.join(" · ")
-    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 pub fn elapsed(child: &TeamChild, now: u64) -> String {
@@ -265,7 +259,13 @@ pub fn duration(ms: u64) -> String {
             format!("{whole}.{fraction:02} s")
         };
     }
-    format!("{}m {}s", ms / 60_000, (ms % 60_000 + 500) / 1_000)
+    if ms < 3_600_000 {
+        return format!("{}m {}s", ms / 60_000, (ms % 60_000 + 500) / 1_000);
+    }
+    if ms < 86_400_000 {
+        return format!("{}h {}m", ms / 3_600_000, ms % 3_600_000 / 60_000);
+    }
+    format!("{}d {}h", ms / 86_400_000, ms % 86_400_000 / 3_600_000)
 }
 
 pub fn count(value: u64) -> String {
@@ -280,24 +280,33 @@ pub fn count(value: u64) -> String {
     out
 }
 
-fn tokens(child: &TeamChild) -> String {
-    child.tokens.map_or_else(
-        || TOKENS_UNREPORTED.into(),
-        |value| format!("{} tokens", crate::companion::compact(value)),
-    )
+fn tokens(child: &TeamChild) -> Option<String> {
+    child
+        .tokens
+        .map(|value| format!("{} tokens", crate::companion::compact(value)))
 }
 
-pub fn row(child: &TeamChild, now: u64) -> [String; 4] {
-    [
-        format!("{} · {}", agent(child), state_label(&child.status)),
-        child.title.clone(),
-        format!("{} · {}", model(child), effort(child)),
-        format!("{} · {}", elapsed(child, now), tokens(child)),
-    ]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub assignment: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub elapsed: String,
+    pub tokens: Option<String>,
+}
+
+pub fn row(child: &TeamChild, now: u64) -> Row {
+    Row {
+        assignment: child.title.clone(),
+        model: model(child),
+        effort: effort(child),
+        elapsed: elapsed(child, now),
+        tokens: tokens(child),
+    }
 }
 
 pub fn detail(team: &Team, child: &TeamChild, now: u64) -> Vec<(&'static str, String)> {
-    vec![
+    let mut detail = vec![
         (
             "Lineage",
             format!("Master {} › Child {}", team.session_id, child.session_id),
@@ -306,20 +315,19 @@ pub fn detail(team: &Team, child: &TeamChild, now: u64) -> Vec<(&'static str, St
         ("State", state_label(&child.status)),
         ("Assignment Scope", child.title.clone()),
         ("Model", model(child)),
-        ("Effort / Profile", effort(child)),
-        (
-            "Elapsed / Tokens",
-            format!("{} · {}", elapsed(child, now), tokens(child)),
-        ),
-        (
-            "Last Progress Line",
-            child
-                .progress
-                .clone()
-                .unwrap_or_else(|| "Progress not reported".into()),
-        ),
-        ("Pending requests", pending(child)),
-    ]
+    ];
+    detail.extend(effort(child).map(|effort| ("Effort / Profile", effort)));
+    detail.push(("Elapsed", elapsed(child, now)));
+    detail.extend(tokens(child).map(|tokens| ("Tokens", tokens)));
+    detail.push((
+        "Last Progress Line",
+        child
+            .progress
+            .clone()
+            .unwrap_or_else(|| "Progress not reported".into()),
+    ));
+    detail.push(("Pending requests", pending(child)));
+    detail
 }
 
 fn pending(child: &TeamChild) -> String {
@@ -430,20 +438,29 @@ mod tests {
         assert_eq!(detail[2], ("State", "Waiting".into()));
         assert_eq!(detail[4], ("Model", "openai/gpt-5".into()));
         assert_eq!(detail[5], ("Effort / Profile", "high".into()));
-        assert_eq!(
-            detail[6],
-            ("Elapsed / Tokens", "1m 0s · No token counts".into())
-        );
+        assert_eq!(detail[6], ("Elapsed", "1m 0s".into()));
         assert_eq!(detail[7].1, "Progress not reported");
         assert_eq!(detail[8].1, "Which branch?");
+        assert!(
+            detail.iter().all(|(label, _)| !label.contains("Tokens")),
+            "an unreported token count leaves no label behind: {detail:?}"
+        );
+        let settled = super::detail(&team, &team.children[2], 99_999);
+        assert!(
+            settled
+                .iter()
+                .all(|(label, _)| *label != "Effort / Profile"),
+            "an unreported effort leaves no label behind: {settled:?}"
+        );
         assert_eq!(
             row(&team.children[2], 99_999),
-            [
-                "explore · Completed".to_owned(),
-                "Task ses_c".into(),
-                "openai/gpt-5 · Default effort / profile".into(),
-                "2.5 s · No token counts".into()
-            ]
+            Row {
+                assignment: "Task ses_c".into(),
+                model: "openai/gpt-5".into(),
+                effort: None,
+                elapsed: "2.5 s".into(),
+                tokens: None,
+            }
         );
         assert_eq!(pending(&team.children[0]), "No pending question reported.");
         assert_eq!(
@@ -460,6 +477,8 @@ mod tests {
         assert_eq!(duration(1_234), "1.23 s");
         assert_eq!(duration(1_500), "1.5 s");
         assert_eq!(duration(125_400), "2m 5s");
+        assert_eq!(duration(3_725_000), "1h 2m");
+        assert_eq!(duration(90_061_000), "1d 1h");
         assert_eq!(count(0), "0");
         assert_eq!(count(1_234_567), "1,234,567");
     }
@@ -496,7 +515,10 @@ mod tests {
             "3 loaded of 3 reported direct subagents · 1 active"
         );
         assert_eq!(team.next, None);
-        assert_eq!(&row(&team.children[1], 9_000)[3], "2.5 s · 1.3K tokens");
-        assert_eq!(&row(&team.children[2], 9_000)[3], "2.5 s · No token counts");
+        assert_eq!(
+            row(&team.children[1], 9_000).tokens.as_deref(),
+            Some("1.3K tokens")
+        );
+        assert_eq!(row(&team.children[2], 9_000).tokens, None);
     }
 }

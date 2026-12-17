@@ -331,6 +331,7 @@ Before and After name `visual_scene` scenes. Capture each in both themes (append
 | `component:chip` | component | `src/gpui_view/desk.rs` | rest, selected, muted, attention, failed | tokens | `atelier-projects`, `atelier-team` | `atelier-projects`, `atelier-team` | `tests/gpui_atelier.rs`, `presentation::tests` |
 | `component:sheet_card` | component | `src/gpui_view/desk.rs` | rest, selected, muted, attention, failed | tokens | `atelier-projects`, `atelier-team` | `atelier-projects`, `atelier-team` | `tests/gpui_atelier.rs`, `presentation::tests` |
 | `component:status_label` | component | `src/gpui_view/desk.rs` | rest, selected, muted, attention, failed | tokens | `atelier-projects`, `atelier-team` | `atelier-projects`, `atelier-team` | `tests/gpui_atelier.rs`, `presentation::tests` |
+| `component:status_chip` | component | `src/gpui_view/desk.rs` | running, waiting, done, failed, quiet, reduced motion (D108) | tokens, `component:breathe` | `atelier-team` | `atelier-team` | `tests/gpui_workspace.rs` |
 | `component:stat_label` | component | `src/gpui_view/desk.rs` | rest, selected, muted, attention, failed | tokens | `atelier-projects`, `atelier-team` | `atelier-projects`, `atelier-team` | `tests/gpui_atelier.rs`, `presentation::tests` |
 | `component:agent_name` | component | `src/gpui_view/desk.rs` | rest, selected, muted, attention, failed | tokens | `atelier-projects`, `atelier-team` | `atelier-projects`, `atelier-team` | `tests/gpui_atelier.rs`, `presentation::tests` |
 | `component:mono` | component | `src/gpui_host/shell.rs` | rest, hover, focus, connected, waiting, failed | tokens | `atelier-default`, `atelier-offline` | `atelier-default`, `atelier-offline` | `shell::tests`, `tests/gpui_shell.rs` |
@@ -346,6 +347,9 @@ Before and After name `visual_scene` scenes. Capture each in both themes (append
 | `component:breathe` | component | `src/gpui_host/motion.rs` | running, settled, reduced motion | tokens | `atelier-processing` | `atelier-processing` | `motion::tests` |
 | `component:enter` | component | `src/gpui_host/motion.rs` | running, settled, reduced motion | tokens | `atelier-processing` | `atelier-processing` | `motion::tests` |
 | `component:rise` | component | `src/gpui_host/motion.rs` | running, settled, reduced motion | tokens | `atelier-processing` | `atelier-processing` | `motion::tests` |
+| `component:slide_in` | component | `src/gpui_host/motion.rs` | running, settled, reduced motion (D109) | tokens | `atelier-focus` | `atelier-focus` | `motion::tests` |
+| `component:place_in` | component | `src/gpui_host/motion.rs` | running, settled, reduced motion (D109) | tokens | `reading-both` | `reading-both` | `motion::tests` |
+| `component:row_in` | component | `src/gpui_host/motion.rs` | running, settled, reduced motion (D109) | tokens | `atelier-team` | `atelier-team` | `motion::tests` |
 | `component:draw_in` | component | `src/gpui_host/motion.rs` | running, settled, reduced motion | tokens | `atelier-processing` | `atelier-processing` | `motion::tests` |
 | `component:pulse` | component | `src/gpui_host/motion.rs` | running, settled, reduced motion | tokens | `atelier-processing` | `atelier-processing` | `motion::tests` |
 | `component:cycle` | component | `src/gpui_host/motion.rs` | running, settled, reduced motion | tokens | `atelier-processing` | `atelier-processing` | `motion::tests` |

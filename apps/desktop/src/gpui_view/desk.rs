@@ -288,6 +288,52 @@ pub(super) fn status_label(label: &str, status: Status, palette: ShellPalette) -
         .child(label.to_owned())
 }
 
+pub(super) fn status_chip(id: &str, label: &str, status: Status, palette: ShellPalette) -> Div {
+    let (well, dot_color, ink) = match status {
+        Status::Running => (palette.current, palette.accent_graphic, palette.current_ink),
+        Status::Waiting => (
+            palette.warning_tonal,
+            palette.warning_graphic,
+            palette.warning_ink,
+        ),
+        Status::Done => (
+            palette.success_tonal,
+            palette.success_graphic,
+            palette.success_ink,
+        ),
+        Status::Failed => (
+            palette.danger_tonal,
+            palette.danger_graphic,
+            palette.danger_ink,
+        ),
+        Status::Quiet => (palette.recess, palette.secondary_ink, palette.secondary_ink),
+    };
+    let mark = if status == Status::Running {
+        crate::gpui_host::motion::breathe(
+            dot(dot_color, 6.),
+            gpui::ElementId::Name(format!("chip-{id}").into()),
+            Some(dot_color),
+        )
+    } else {
+        dot(dot_color, 6.).into_any_element()
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1p5()
+        .h(px(22.))
+        .px_2()
+        .rounded_full()
+        .bg(rgb(well))
+        .text_color(rgb(ink))
+        .text_size(px(tokens::LABEL.size))
+        .line_height(px(tokens::LABEL.line))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(mark)
+        .child(label.to_owned())
+}
+
 pub(super) fn stat_label(text: &str, palette: ShellPalette) -> Div {
     div()
         .text_size(px(tokens::LABEL.size))

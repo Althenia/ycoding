@@ -169,31 +169,50 @@ impl RenderOnce for Page {
             .aria_label("Direct subagents")
             .gap_3();
         if let Some(master) = master_id {
-            roster = roster.child(
-                desk::sheet_card(palette)
-                    .gap_1()
-                    .p_3()
-                    .child(
-                        div()
-                            .text_size(px(crate::presentation::tokens::LABEL.size))
-                            .text_color(rgb(palette.tertiary_ink))
-                            .child("MASTER SESSION"),
-                    )
-                    .child(
-                        div()
-                            .font_family(desk::SERIF)
-                            .text_size(px(20.))
-                            .line_height(px(28.))
-                            .text_color(rgb(palette.ink))
-                            .child(safe_text(
-                                self.state
-                                    .chat
-                                    .session
-                                    .as_ref()
-                                    .map_or(master.as_str(), |session| session.title.as_str()),
-                            )),
-                    ),
-            );
+            let session = self.state.chat.session.as_ref();
+            let (label, status) = match session {
+                Some(row) if row.waiting => ("waiting", Status::Waiting),
+                Some(row) if row.running => ("running", Status::Running),
+                _ => ("idle", Status::Quiet),
+            };
+            roster = roster
+                .child(desk::stat_label("MASTER SESSION", palette))
+                .child(
+                    desk::sheet_card(palette)
+                        .debug_selector(|| "team-master-row".into())
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .px_4()
+                        .py_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(desk::SERIF)
+                                .text_size(px(20.))
+                                .line_height(px(28.))
+                                .text_color(rgb(palette.ink))
+                                .child(safe_text(
+                                    session
+                                        .map_or(master.as_str(), |session| session.title.as_str()),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .text_color(rgb(palette.tertiary_ink))
+                                .child(safe_text(master)),
+                        )
+                        .child(
+                            desk::status_chip(master, label, status, palette).debug_selector({
+                                let id = format!("team-chip-{master}");
+                                move || id
+                            }),
+                        ),
+                );
         }
         let blockers = team::blockers(&data);
         let show_blockers = state.blockers;
@@ -279,48 +298,74 @@ impl RenderOnce for Page {
             let mut header = div()
                 .debug_selector(|| "team-table-columns".into())
                 .flex()
+                .items_center()
                 .gap_3()
                 .px_4()
-                .pt_3();
-            for label in team::COLUMNS.iter().take(4) {
+                .py_2()
+                .child(column(AGENT_WIDTH).child(desk::stat_label("Agent", palette)));
+            for (key, label) in team::COLUMNS {
                 header = header.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
+                    column_cell(key)
+                        .debug_selector(move || format!("team-col-{key}"))
                         .child(desk::stat_label(label, palette)),
                 );
             }
-            let mut table = desk::sheet_card(palette).overflow_hidden().child(
-                header.pb_3().child(
-                    div()
-                        .w(px(70.))
-                        .child(desk::stat_label(team::COLUMNS[4], palette)),
-                ),
-            );
-            for child in team::children(&data) {
+            let mut table = desk::sheet_card(palette)
+                .overflow_hidden()
+                .child(header.child(div().w(px(ACTION_WIDTH)).flex_none()));
+            for (index, child) in team::children(&data).enumerate() {
                 let current = selected == Some(child);
-                let [_, assignment, model, elapsed] = team::row(child, now);
-                table = table.child(
+                let row = team::row(child, now);
+                let id = child.session_id.clone();
+                let cell = |key: &'static str, text: &str, mono: bool| {
+                    let id = id.clone();
+                    column_cell(key)
+                        .debug_selector(move || format!("team-cell-{key}-{id}"))
+                        .child(line(text, mono, palette))
+                };
+                let entry = gpui::ElementId::NamedInteger(
+                    format!("team-enter-{}-{id}", data.session_id).into(),
+                    index as u64,
+                );
+                table = table.child(crate::gpui_host::motion::row_in(
                     div()
+                        .debug_selector({
+                            let id = id.clone();
+                            move || format!("team-child-{id}")
+                        })
                         .flex()
-                        .items_start()
+                        .items_center()
                         .gap_3()
                         .pl(px(if current { 13. } else { 16. }))
                         .pr_4()
-                        .py_3()
+                        .py_2()
                         .border_t_1()
                         .border_color(rgb(palette.divider))
+                        .hover(move |row| row.bg(rgb(palette.hover)))
                         .when(current, |row| {
                             row.bg(rgb(palette.current))
                                 .border_l(px(3.))
                                 .border_color(rgb(palette.accent_graphic))
                         })
-                        .child(div().flex_1().min_w_0().child(inspect(
+                        .child(column(AGENT_WIDTH).child(inspect(
                             "team-row", child, current, &selection, &data, palette,
                         )))
-                        .child(cell(&assignment, false, palette))
-                        .child(cell(&model, true, palette))
-                        .child(cell(&elapsed, true, palette))
+                        .child(cell("assignment", &row.assignment, false))
+                        .child(cell("model", &row.model, true).when_some(
+                            row.effort,
+                            |cell, effort| {
+                                cell.child(
+                                    line(&effort, true, palette)
+                                        .text_color(rgb(palette.tertiary_ink)),
+                                )
+                            },
+                        ))
+                        .child(cell("elapsed", &row.elapsed, true))
+                        .child(cell(
+                            "tokens",
+                            row.tokens.as_deref().unwrap_or_default(),
+                            true,
+                        ))
                         .child(
                             open_child(
                                 "team-row-open",
@@ -331,16 +376,39 @@ impl RenderOnce for Page {
                                 &self.submit,
                                 palette,
                             )
-                            .w(px(70.)),
+                            .w(px(ACTION_WIDTH))
+                            .flex_none(),
                         ),
-                );
+                    entry,
+                    index,
+                ));
             }
-            roster = roster.child(table);
+            roster = roster
+                .child(desk::stat_label(
+                    &format!(
+                        "DIRECT CHILDREN · {}",
+                        team::count(data.children.len() as u64)
+                    ),
+                    palette,
+                ))
+                .child(
+                    div()
+                        .debug_selector(|| "team-children".into())
+                        .ml(px(16.))
+                        .pl(px(16.))
+                        .border_l_1()
+                        .border_color(rgb(palette.divider))
+                        .child(table),
+                );
         } else {
             let mut grid = div().flex().flex_wrap().gap_3();
             for child in team::children(&data) {
                 let current = selected == Some(child);
-                let [_, assignment, model, elapsed] = team::row(child, now);
+                let row = team::row(child, now);
+                let elapsed = match &row.tokens {
+                    Some(tokens) => format!("{} · {tokens}", row.elapsed),
+                    None => row.elapsed.clone(),
+                };
                 grid = grid.child(
                     desk::sheet_card(palette)
                         .w(px(260.))
@@ -360,9 +428,12 @@ impl RenderOnce for Page {
                             &data,
                             palette,
                         ))
-                        .child(cell(&assignment, false, palette))
-                        .child(cell(&model, true, palette))
-                        .child(cell(&elapsed, true, palette))
+                        .child(line(&row.assignment, false, palette))
+                        .child(line(&row.model, true, palette))
+                        .when_some(row.effort, |card, effort| {
+                            card.child(line(&effort, true, palette))
+                        })
+                        .child(line(&elapsed, true, palette))
                         .child(open_child(
                             "team-card-open",
                             "Open",
@@ -582,10 +653,26 @@ impl RenderOnce for Page {
     }
 }
 
-fn cell(text: &str, mono: bool, palette: ShellPalette) -> Div {
+const AGENT_WIDTH: f32 = 168.;
+const ACTION_WIDTH: f32 = 64.;
+
+fn column(width: f32) -> Div {
+    div().flex_none().w(px(width)).min_w_0()
+}
+
+fn column_cell(key: &str) -> Div {
+    match key {
+        "assignment" => div().flex_1().min_w_0(),
+        "model" => column(220.),
+        "elapsed" => column(96.),
+        _ => column(104.),
+    }
+}
+
+fn line(text: &str, mono: bool, palette: ShellPalette) -> Div {
     desk::tabular(div())
-        .flex_1()
         .min_w_0()
+        .truncate()
         .text_size(px(if mono { 12. } else { 13. }))
         .line_height(px(18.))
         .when(mono, |cell| cell.font_family(MONO))
@@ -626,11 +713,16 @@ fn inspect(
                     .text_color(rgb(palette.ink))
                     .child(name.clone()),
             )
-            .child(desk::status_label(
-                &status.to_lowercase(),
-                state_status(&child.status),
-                palette,
-            )),
+            .child({
+                let id = child.session_id.clone();
+                desk::status_chip(
+                    &id,
+                    &status.to_lowercase(),
+                    state_status(&child.status),
+                    palette,
+                )
+                .debug_selector(move || format!("team-chip-{id}"))
+            }),
         format!(
             "Inspect {}: {}",
             safe_text(team::agent(child)),

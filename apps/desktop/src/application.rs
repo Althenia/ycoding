@@ -8171,9 +8171,15 @@ async fn refresh_with_overlay(
             generation: lock(&snapshot).connection.generation,
             session: id.into(),
         };
+        let directory = lock(&snapshot)
+            .chat
+            .session
+            .as_ref()
+            .filter(|session| session.id == id)
+            .and_then(|session| session.directory.clone());
         let result = crate::runtime::timeout(
             std::time::Duration::from_secs(5),
-            crate::captured_origin::read(&workspace, owner.clone()),
+            crate::captured_origin::read(&workspace, owner.clone(), directory.as_deref()),
         )
         .await;
         publish(&workspace, &snapshot, request.revision, |state| {
@@ -15061,7 +15067,7 @@ mod workspace_page_tests {
             generation: 9,
             session: "ses_origin".into(),
         };
-        let capture = crate::captured_origin::read(&workspace, owner.clone())
+        let capture = crate::captured_origin::read(&workspace, owner.clone(), None)
             .await
             .unwrap();
         assert_eq!(capture.owner, owner);

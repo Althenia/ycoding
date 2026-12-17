@@ -242,7 +242,8 @@ impl Desktop {
         self.workbench_frames(
             window,
             chat && self.atelier_workspace() && self.reading.left && !self.atelier_switcher,
-            chat && self.companion.state.open,
+            chat && (self.companion.state.open
+                || self.companion.reading && !self.state.project_panel),
         )
     }
 
@@ -580,6 +581,7 @@ impl Desktop {
                 }),
             );
         div()
+            .scene_probe(&format!("workbench-{}-bar", panel_key(id)))
             .flex()
             .flex_none()
             .items_center()
@@ -589,6 +591,9 @@ impl Desktop {
             .border_b_1()
             .border_color(rgb(palette.divider))
             .child(grip)
+            .when(id == PanelId::Sessions, |bar| {
+                bar.child(self.sessions_actions(palette))
+            })
             .child(menu)
     }
 
@@ -776,12 +781,16 @@ impl Desktop {
         cx: &mut Context<Root>,
     ) -> AnyElement {
         let shown = frame.rect;
-        div()
+        let from = match (frame.overlay, frame.dock) {
+            (false, Some(Edge::Left)) => (-motion::PANEL_TRAVEL, 0.),
+            (false, Some(Edge::Right)) => (motion::PANEL_TRAVEL, 0.),
+            (false, Some(Edge::Bottom)) => (0., motion::PANEL_TRAVEL),
+            _ => (0., motion::TRAVEL),
+        };
+        let panel = div()
             .id(("workbench-panel", id as usize))
             .scene_probe(&format!("workbench-{}", panel_key(id)))
             .absolute()
-            .left(px(shown.x))
-            .top(px(shown.y))
             .w(px(shown.width))
             .h(px(shown.height))
             .flex()
@@ -818,7 +827,12 @@ impl Desktop {
             .children(self.resize_handles(id, frame, cx))
             .when(self.workbench.menu == Some(id), |panel| {
                 panel.child(self.panel_menu_sheet(id, frame, palette))
-            })
-            .into_any_element()
+            });
+        motion::place_in(
+            panel,
+            ("workbench-enter", id as usize),
+            (shown.x, shown.y),
+            from,
+        )
     }
 }

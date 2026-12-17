@@ -2094,9 +2094,16 @@ fn animated_reading_panels_dock_sessions_beside_the_conversation() {
                 "{id} must sit beside the docked Sessions panel"
             );
         }
-        let panel = both.rect("reading-float");
-        assert_eq!(top(panel), 56.);
-        assert_eq!(panel[2], if width == 1000 { 320. } else { 440. });
+        let panel = both.rect("workbench-inspector");
+        assert_eq!(top(panel), 0.);
+        assert!((right(panel) - width as f32).abs() <= 1.);
+        assert_inside(both.rect("reading-changes"), panel, "Changes");
+        for id in ["composer-dock", "focus-manuscript"] {
+            assert!(
+                right(both.rect(id)) <= left(panel),
+                "{id} must sit beside the docked Inspector"
+            );
+        }
     }
 }
 
@@ -2197,14 +2204,14 @@ fn reading_room_panels_leave_a_centered_conversation_and_real_evidence() {
         let scene = capture(name, (1600, 1000));
         assert_eq!(scene.has("reading-sessions"), left_open);
         assert_eq!(scene.has("reading-changes"), right_open);
-        if right_open {
-            let panel = scene.rect("reading-float");
-            assert_eq!(panel[2], 440.);
+        let end = if right_open {
+            let panel = scene.rect("workbench-inspector");
             assert_inside(scene.rect("reading-changes"), panel, "Changes");
-            assert_eq!(scene.viewport.0 - right(panel), 8.);
-            assert_eq!(top(panel), 56.);
-            assert_eq!(scene.viewport.1 - bottom(panel), 44.);
-        }
+            assert!((right(panel) - scene.viewport.0).abs() <= 1.);
+            left(panel)
+        } else {
+            scene.viewport.0
+        };
         assert_eq!(scene.has("reading-checks"), right_open);
         assert_eq!(scene.has("reading-activity"), right_open);
         assert_eq!(scene.has("reading-patch"), right_open);
@@ -2218,12 +2225,12 @@ fn reading_room_panels_leave_a_centered_conversation_and_real_evidence() {
             0.
         };
         assert!(
-            track[2] > 900. && middle[2] > 900.,
+            track[2] > 640. && middle[2] > 640.,
             "{name}: {track:?}, {middle:?}"
         );
         for rect in [track, middle] {
             assert!(
-                (left(rect) + right(rect) - start - scene.viewport.0).abs() <= 7.,
+                (left(rect) + right(rect) - start - end).abs() <= 7.,
                 "{name}: {rect:?}"
             );
         }
@@ -2582,5 +2589,117 @@ fn the_top_bar_reflows_inside_the_reading_track_between_docked_panels_at_640x480
             }
         }
         fs::remove_dir_all(&output).expect("remove the journey output");
+    }
+}
+
+#[test]
+fn the_board_changed_files_card_lists_only_repository_changes() {
+    for (name, size) in [
+        ("atelier-canvas", (1440, 900)),
+        ("atelier-canvas-daylight", (1000, 600)),
+    ] {
+        let scene = capture(name, size);
+        let files = scene
+            .geometry
+            .keys()
+            .filter_map(|key| key.strip_prefix("atelier-diff-file:"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            files,
+            ["src/page.ts", "test/page.test.ts"],
+            "{name}: only paths inside the Session repository belong on the card"
+        );
+    }
+}
+
+#[test]
+fn a_shell_run_status_and_its_select_action_share_one_line() {
+    for (name, size) in [
+        ("atelier-evidence-board", (1440, 900)),
+        ("atelier-evidence-board-daylight", (1000, 600)),
+    ] {
+        let scene = capture(name, size);
+        for part in ["call_after", "call_before"] {
+            let outcome = scene.rect(&format!("outcome-{part}"));
+            let select = scene.rect(&format!("pick-{part}"));
+            let middle = |rect: Rect| top(rect) + rect[3] / 2.;
+            assert!(
+                (middle(outcome) - middle(select)).abs() <= 1.,
+                "{name} {part}: status {outcome:?} and Select {select:?} sit on different lines"
+            );
+            assert!(
+                right(outcome) <= left(select),
+                "{name} {part}: Select follows the status"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_top_bar_cost_carries_no_stale_marker_when_accounting_lags() {
+    for (name, size) in [
+        ("atelier-timeline-lag", (1440, 900)),
+        ("atelier-timeline-lag-daylight", (1280, 800)),
+    ] {
+        let scene = capture(name, size);
+        let cost = scene.rect("top-bar-cost");
+        assert_inside(cost, scene.rect("main-header"), "top-bar-cost");
+        assert!(
+            !scene.has("top-bar-cost-stale"),
+            "{name}: the cost must not carry a stale marker"
+        );
+    }
+}
+
+#[test]
+fn the_sessions_panel_keeps_its_actions_in_its_one_header_row() {
+    for (name, size) in [
+        ("reading-sessions", (1440, 900)),
+        ("reading-both-daylight", (1000, 600)),
+    ] {
+        let scene = capture(name, size);
+        let bar = scene.rect("workbench-sessions-bar");
+        for action in ["reading-new", "reading-close-sessions"] {
+            assert_inside(scene.rect(action), bar, action);
+        }
+        assert_inside(
+            scene.rect("workbench-sessions-header"),
+            bar,
+            "Sessions grip",
+        );
+        assert!(
+            bottom(bar) - top(scene.rect("workbench-sessions")) <= 49.,
+            "{name}: one header row carries the grip and the actions: {bar:?}"
+        );
+    }
+}
+
+#[test]
+fn the_focus_changes_panel_is_the_movable_inspector_workbench_panel() {
+    for (name, size) in [
+        ("reading-changes", (1600, 1000)),
+        ("reading-both-daylight", (1000, 600)),
+    ] {
+        let scene = capture(name, size);
+        assert!(
+            !scene.has("reading-float"),
+            "{name}: no fixed floating Changes column"
+        );
+        let panel = scene.rect("workbench-inspector");
+        assert_inside(
+            scene.rect("workbench-inspector-header"),
+            panel,
+            "Inspector grip",
+        );
+        assert_inside(
+            scene.rect("workbench-inspector-menu"),
+            panel,
+            "Inspector layout menu",
+        );
+        assert_inside(scene.rect("reading-changes"), panel, "Changes");
+        assert!(
+            right(scene.rect("focus-manuscript")) <= left(panel) + 1.,
+            "{name}: the conversation sits beside the docked Inspector"
+        );
     }
 }

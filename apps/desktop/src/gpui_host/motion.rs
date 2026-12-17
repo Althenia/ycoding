@@ -12,6 +12,93 @@ use gpui::{
 
 pub(crate) const QUICK: Duration = Duration::from_millis(140);
 pub(crate) const TRAVEL: f32 = 4.;
+pub(crate) const BASE: Duration = Duration::from_millis(220);
+pub(crate) const VIEW_TRAVEL: f32 = 12.;
+pub(crate) const PANEL_TRAVEL: f32 = 16.;
+
+const STAGGER: f32 = 20.;
+const STAGGER_ROWS: usize = 8;
+
+fn settle<E: IntoElement + gpui::Styled + 'static>(
+    element: E,
+    id: ElementId,
+    frame: impl Fn(E, f32) -> E + 'static,
+) -> AnyElement {
+    if !crate::gpui_view::frame_motion() {
+        return frame(element, 1.).into_any_element();
+    }
+    element
+        .with_animation(
+            id,
+            Animation::new(BASE).with_easing(ease_out_quint()),
+            move |element, delta| {
+                if delta < 1. {
+                    count();
+                }
+                frame(element, delta)
+            },
+        )
+        .into_any_element()
+}
+
+pub(crate) fn slide_in(
+    element: impl IntoElement + gpui::Styled + 'static,
+    id: impl Into<ElementId>,
+    from: (f32, f32),
+) -> AnyElement {
+    settle(element, id.into(), move |element, delta| {
+        let rest = 1. - delta;
+        element
+            .relative()
+            .left(px(from.0 * rest))
+            .top(px(from.1 * rest))
+            .opacity(delta)
+    })
+}
+
+pub(crate) fn place_in(
+    element: impl IntoElement + gpui::Styled + 'static,
+    id: impl Into<ElementId>,
+    at: (f32, f32),
+    from: (f32, f32),
+) -> AnyElement {
+    settle(element, id.into(), move |element, delta| {
+        let rest = 1. - delta;
+        element
+            .left(px(at.0 + from.0 * rest))
+            .top(px(at.1 + from.1 * rest))
+            .opacity(delta)
+    })
+}
+
+pub(crate) fn row_in(
+    element: impl IntoElement + gpui::Styled + 'static,
+    id: impl Into<ElementId>,
+    index: usize,
+) -> AnyElement {
+    if !crate::gpui_view::frame_motion() {
+        return element.into_any_element();
+    }
+    let quick = QUICK.as_millis() as f32;
+    let lead = index.min(STAGGER_ROWS) as f32 * STAGGER;
+    let total = lead + quick;
+    element
+        .with_animation(
+            id.into(),
+            Animation::new(Duration::from_millis(total as u64)),
+            move |element, delta| {
+                if delta < 1. {
+                    count();
+                }
+                let local = ease_out_quint()(((delta * total - lead) / quick).clamp(0., 1.));
+                element
+                    .relative()
+                    .top(px(TRAVEL * (1. - local)))
+                    .opacity(local)
+            },
+        )
+        .into_any_element()
+}
 
 thread_local! {
     #[cfg(feature = "visual-fixture")]
@@ -304,6 +391,177 @@ pub(crate) fn breath(delta: f32) -> f32 {
 mod tests {
     use gpui::{Context, Render, Window, div, prelude::*, px, size};
     use std::{cell::Cell, rc::Rc, time::Duration};
+
+    struct Stage {
+        frames: Rc<Cell<usize>>,
+        animate: bool,
+        rows: usize,
+    }
+
+    impl Render for Stage {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.frames.set(self.frames.get() + 1);
+            crate::gpui_view::begin_frame(
+                crate::presentation::shell_palette("dark", true),
+                self.animate,
+            );
+            let probe = |name: &'static str| {
+                div()
+                    .debug_selector(move || name.into())
+                    .h(px(20.))
+                    .w(px(80.))
+            };
+            div()
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(super::place_in(
+                    probe("floating").absolute(),
+                    "floating",
+                    (200., 10.),
+                    (0., super::TRAVEL),
+                ))
+                .child(probe("sibling-above"))
+                .child(super::slide_in(
+                    probe("view"),
+                    "view",
+                    (super::VIEW_TRAVEL, 0.),
+                ))
+                .child(super::slide_in(
+                    probe("panel"),
+                    "panel",
+                    (0., super::PANEL_TRAVEL),
+                ))
+                .children((0..self.rows).map(|index| {
+                    super::row_in(
+                        div()
+                            .debug_selector(move || format!("row-{index}"))
+                            .h(px(20.))
+                            .w(px(80.)),
+                        ("row", index),
+                        index,
+                    )
+                }))
+                .child(probe("sibling-below"))
+        }
+    }
+
+    fn stage(
+        cx: &mut gpui::TestAppContext,
+        animate: bool,
+    ) -> (Rc<Cell<usize>>, &mut gpui::VisualTestContext) {
+        let frames = Rc::new(Cell::new(0));
+        let counter = frames.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Stage {
+            frames: counter,
+            animate,
+            rows: 10,
+        });
+        (frames, cx)
+    }
+
+    fn at(cx: &mut gpui::VisualTestContext, name: &'static str) -> gpui::Bounds<gpui::Pixels> {
+        cx.debug_bounds(name)
+            .unwrap_or_else(|| panic!("{name} missing"))
+    }
+
+    fn step(cx: &mut gpui::VisualTestContext, ms: u64) -> usize {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        let frames = cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        frames
+    }
+
+    fn row(index: usize) -> &'static str {
+        [
+            "row-0", "row-1", "row-2", "row-3", "row-4", "row-5", "row-6", "row-7", "row-8",
+            "row-9",
+        ][index]
+    }
+
+    #[gpui::test]
+    fn choreography_slides_and_fades_in_without_moving_neighbours(cx: &mut gpui::TestAppContext) {
+        let (frames, cx) = stage(cx, true);
+        cx.run_until_parked();
+        let (above, below) = (at(cx, "sibling-above"), at(cx, "sibling-below"));
+        let start = (at(cx, "view").left(), at(cx, "panel").top());
+        let floating = at(cx, "floating").origin;
+        assert!(
+            floating.y > px(10.),
+            "a floating panel rises into place: {floating:?}"
+        );
+        let mut previous = start;
+        let mut samples = Vec::new();
+        for _ in 0..12 {
+            step(cx, 20);
+            let now = (at(cx, "view").left(), at(cx, "panel").top());
+            assert!(
+                now.0 <= previous.0 && now.1 <= previous.1,
+                "travel never reverses"
+            );
+            assert_eq!(
+                at(cx, "sibling-above"),
+                above,
+                "a transition moved its neighbour"
+            );
+            assert_eq!(
+                at(cx, "sibling-below"),
+                below,
+                "a transition moved its neighbour"
+            );
+            samples.push(now);
+            previous = now;
+        }
+        assert!(
+            start.0 >= px(super::VIEW_TRAVEL - 1.),
+            "the view starts offset: {start:?}"
+        );
+        assert!(
+            samples[4].0 > px(0.) && samples[4].0 < start.0,
+            "mid-flight at 100ms: {samples:?}"
+        );
+        assert_eq!(samples[11].0, px(0.), "the view settles by 240ms");
+        assert_eq!(samples[11].1, at(cx, "sibling-above").bottom() + px(20.));
+        assert_eq!(at(cx, "floating").origin, gpui::point(px(200.), px(10.)));
+        step(cx, 500);
+        let settled = frames.get();
+        assert_eq!(step(cx, 500), 0, "a settled transition requests no frames");
+        assert_eq!(frames.get(), settled);
+    }
+
+    #[gpui::test]
+    fn choreography_staggers_rows_by_twenty_milliseconds_up_to_eight(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_, cx) = stage(cx, true);
+        cx.run_until_parked();
+        let lift = |cx: &mut gpui::VisualTestContext, index: usize| {
+            let slot = at(cx, "sibling-above").bottom() + px(40. + 20. * index as f32);
+            at(cx, row(index)).top() - slot
+        };
+        step(cx, 60);
+        assert!(lift(cx, 0) < lift(cx, 4), "the first row leads");
+        assert_eq!(lift(cx, 4), px(super::TRAVEL), "row 4 waits 80ms");
+        step(cx, 400);
+        for index in 0..10 {
+            assert_eq!(lift(cx, index), px(0.), "row {index} settles");
+        }
+    }
+
+    #[gpui::test]
+    fn choreography_reduced_motion_renders_the_settled_state_first(cx: &mut gpui::TestAppContext) {
+        let (frames, cx) = stage(cx, false);
+        cx.run_until_parked();
+        let first = frames.get();
+        assert_eq!(cx.debug_bounds("view").unwrap().left(), px(0.));
+        assert_eq!(
+            at(cx, "row-9").top(),
+            at(cx, "sibling-above").bottom() + px(220.)
+        );
+        assert_eq!(step(cx, 500), 0, "reduced motion requests no frames");
+        assert_eq!(frames.get(), first);
+    }
 
     #[gpui::test]
     fn stream_performance_clipped_running_dots_sleep_until_visible(cx: &mut gpui::TestAppContext) {

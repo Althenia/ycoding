@@ -52,7 +52,7 @@ pub(super) enum Action {
 pub(super) struct Panel {
     pub state: Companion,
     pub docked: bool,
-    reading: bool,
+    pub(super) reading: bool,
     pub focus: FocusHandle,
     toggle: FocusHandle,
     full_toggle: FocusHandle,

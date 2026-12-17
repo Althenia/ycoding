@@ -4142,12 +4142,20 @@ impl Desktop {
             )
         });
         let companion = frames[1].map(|frame| {
-            (
-                frame,
-                self.companion_panel(palette, frame.rect.width, window, cx)
+            let panel = self
+                .companion_panel(palette, frame.rect.width, window, cx)
+                .size_full();
+            let panel = if self.companion.reading && !self.companion.state.open {
+                column()
                     .size_full()
-                    .into_any_element(),
-            )
+                    .gap_0()
+                    .scene_probe("reading-changes")
+                    .child(panel)
+                    .into_any_element()
+            } else {
+                panel.into_any_element()
+            };
+            (frame, panel)
         });
         let content = self.workbench_view(
             content.into_any_element(),

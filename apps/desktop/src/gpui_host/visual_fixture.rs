@@ -126,6 +126,8 @@ const ATELIER_FIRST_ANSWER: &str = "Two boundaries drop a row: the first page wh
 const ATELIER_PROMPT: &str = "Fix the reverse-sort paging defect, run the virtual scroll test suite and confirm the bundle still tree-shakes.";
 const ATELIER_REPLY: &str = "Reverse sorting now carries the cursor through filter changes. The suite is running and the bundle check waits on one permission.";
 const ATELIER_PATCH: &str = "diff --git a/src/page.ts b/src/page.ts\n--- a/src/page.ts\n+++ b/src/page.ts\n@@ -41,7 +41,9 @@ export function nextPage(cursor: Cursor) {\n   const key = cursor.key\n-  return rows.filter((row) => row.key > key)\n+  return cursor.reverse\n+    ? rows.filter((row) => row.key < key)\n+    : rows.filter((row) => row.key > key)\n }";
+const LEDGER: &str = "/synthetic/home/.ycoding/data/tasks/ses_atelier/ledger.md";
+const LEDGER_PATCH: &str = "--- /synthetic/home/.ycoding/data/tasks/ses_atelier/ledger.md\n+++ /synthetic/home/.ycoding/data/tasks/ses_atelier/ledger.md\n@@ -1,2 +1,4 @@\n # Ledger\n-next: page\n+next: reverse\n+- cursor kept\n+- tests added";
 const ATELIER_SECOND_PATCH: &str = "diff --git a/test/page.test.ts b/test/page.test.ts\n--- a/test/page.test.ts\n+++ b/test/page.test.ts\n@@ -12,3 +12,6 @@ describe(\"nextPage\", () => {\n+  test(\"reverse order keeps the cursor across a filter change\", () => {\n+    expect(nextPage({ key: 9, reverse: true })).toHaveLength(8)\n+  })\n })";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1143,23 +1145,21 @@ fn atelier_state() -> State {
             generation: 1,
             session: SESSION_ID.into(),
         },
-        groups: vec![crate::captured_origin::Group {
-            message: "msg_atelier_reply_2".into(),
-            path: "src/page.ts".into(),
-            status: "modified".into(),
-            additions: 4,
-            deletions: 1,
-            files: vec![
-                crate::captured_origin::File {
-                    path: "src/page.ts".into(),
-                    patch: Some(ATELIER_PATCH.into()),
-                },
-                crate::captured_origin::File {
-                    path: "test/page.test.ts".into(),
-                    patch: Some(ATELIER_SECOND_PATCH.into()),
-                },
-            ],
-        }],
+        groups: crate::captured_origin::page(
+            &serde_json::json!({"data": [
+                {"placementMessageID": "msg_atelier_reply_2", "path": LEDGER,
+                 "status": "modified", "additions": 3, "deletions": 1, "files": [
+                    {"path": LEDGER, "diff": LEDGER_PATCH}
+                ]},
+                {"placementMessageID": "msg_atelier_reply_2", "path": "src/page.ts",
+                 "status": "modified", "additions": 4, "deletions": 1, "files": [
+                    {"path": "src/page.ts", "diff": ATELIER_PATCH},
+                    {"path": "test/page.test.ts", "diff": ATELIER_SECOND_PATCH}
+                ]}
+            ]}),
+            Some(DIRECTORY),
+        )
+        .expect("atelier fixture captured changes"),
         partial: false,
     }));
     state.chat.cost = Read::Ready(ui::AtRevision {

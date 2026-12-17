@@ -825,3 +825,101 @@ fn workbench_layout_and_window_survive_a_native_relaunch_and_reset_at_640x480_an
         std::fs::remove_dir_all(&output).expect("remove the journey's temporary preferences");
     }
 }
+
+#[gpui::test]
+fn team_shows_the_master_above_indented_children_in_aligned_single_line_columns(
+    cx: &mut TestAppContext,
+) {
+    let mut state = ui::State {
+        page: ui::Page::Team,
+        ..Default::default()
+    };
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 5,
+        version: "test".into(),
+        pid: 1,
+    };
+    state.chat.session = Some(ui::SessionRow {
+        id: "ses_master".into(),
+        title: "Refactor session pagination".into(),
+        directory: None,
+        parent_id: None,
+        origin: None,
+        activity: 0,
+        archived: false,
+        pinned: false,
+        ordinary: true,
+        status_known: true,
+        running: true,
+        waiting: false,
+    });
+    let child = |name: &str, status: &str, tokens| ui::TeamChild {
+        session_id: format!("ses_{name}"),
+        title: format!("Own {name} work"),
+        agent: Some(name.into()),
+        status: status.into(),
+        provider: Some("fixture-provider-with-a-long-name".into()),
+        model: Some("fixture-model-with-a-long-name".into()),
+        created: Some(1_000),
+        updated: Some(61_000),
+        tokens,
+        ..Default::default()
+    };
+    state.team = ui::Read::Ready(ui::AtRevision {
+        revision: 5,
+        value: ui::Team {
+            session_id: "ses_master".into(),
+            total: 2,
+            active: 0,
+            children: vec![
+                child("first", "completed", Some(12_400)),
+                child("second", "failed", None),
+            ],
+            ..Default::default()
+        },
+    });
+    let (_, cx) = cx.add_window_view(move |_, _| Workspace {
+        state,
+        actions: Rc::new(RefCell::new(Vec::new())),
+    });
+    cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(900.)));
+    macro_rules! bounds {
+        ($name:expr) => {{
+            let name: String = $name.into();
+            cx.debug_bounds(name.clone().leak())
+                .unwrap_or_else(|| panic!("{name} is missing"))
+        }};
+    }
+    let master = bounds!("team-master-row");
+    let header = bounds!("team-table-columns");
+    assert!(
+        master.bottom() <= header.top(),
+        "the master leads the family"
+    );
+    bounds!("team-chip-ses_master");
+    for id in ["ses_first", "ses_second"] {
+        let row = bounds!(&format!("team-child-{id}"));
+        assert!(
+            row.left() >= master.left() + gpui::px(16.),
+            "{id} hangs under the master: {row:?} vs {master:?}"
+        );
+        let chip = bounds!(&format!("team-chip-{id}"));
+        assert!(
+            chip.size.height >= gpui::px(20.) && chip.size.height <= gpui::px(26.),
+            "{id} status is a chip: {chip:?}"
+        );
+        assert!(chip.top() >= row.top() && chip.bottom() <= row.bottom());
+        for column in ["assignment", "model", "elapsed", "tokens"] {
+            let cell = bounds!(&format!("team-cell-{column}-{id}"));
+            let label = bounds!(&format!("team-col-{column}"));
+            assert!(
+                (cell.left() - label.left()).abs() <= gpui::px(1.),
+                "{id} {column} aligns with its header: {cell:?} vs {label:?}"
+            );
+            assert!(
+                cell.size.height <= gpui::px(20.),
+                "{id} {column} stays on one line: {cell:?}"
+            );
+        }
+    }
+}

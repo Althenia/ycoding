@@ -58,6 +58,7 @@ pub(crate) fn current(state: &State) -> Option<&CapturedOrigins> {
 pub(crate) async fn read(
     workspace: &Workspace,
     owner: Owner,
+    directory: Option<&str>,
 ) -> Result<CapturedOrigins, WorkspaceError> {
     let lease = workspace.lease(Some(owner.revision), false)?;
     let mut groups = Vec::new();
@@ -73,7 +74,7 @@ pub(crate) async fn read(
                 json!({ "payload": payload }),
             )
             .await?;
-        groups.extend(page(&response)?);
+        groups.extend(page(&response, directory)?);
         let Some(cursor) = response
             .pointer("/cursor/next")
             .filter(|value| !value.is_null())
@@ -100,33 +101,58 @@ pub(crate) async fn read(
     })
 }
 
-fn page(response: &Value) -> Result<Vec<Group>, WorkspaceError> {
-    array(field(response, "data")?)?
-        .iter()
-        .map(|group| {
-            let files = array(field(group, "files")?)?
-                .iter()
-                .map(|file| {
-                    Ok(File {
-                        path: text(file, "path")?.into(),
-                        patch: if file["unavailable"].as_bool() == Some(true) {
-                            None
-                        } else {
-                            Some(text(file, "diff")?.into())
-                        },
-                    })
-                })
-                .collect::<Result<_, WorkspaceError>>()?;
-            Ok(Group {
-                message: text(group, "placementMessageID")?.into(),
-                path: text(group, "path")?.into(),
-                status: text(group, "status")?.into(),
-                additions: integer(group, "additions")?,
-                deletions: integer(group, "deletions")?,
-                files,
-            })
-        })
-        .collect()
+pub(crate) fn page(
+    response: &Value,
+    directory: Option<&str>,
+) -> Result<Vec<Group>, WorkspaceError> {
+    let mut groups = Vec::new();
+    for group in array(field(response, "data")?)? {
+        let Some(path) = inside(text(group, "path")?, directory) else {
+            continue;
+        };
+        let mut files = Vec::new();
+        for file in array(field(group, "files")?)? {
+            let Some(file_path) = inside(text(file, "path")?, directory) else {
+                continue;
+            };
+            files.push(File {
+                path: file_path,
+                patch: if file["unavailable"].as_bool() == Some(true) {
+                    None
+                } else {
+                    Some(text(file, "diff")?.into())
+                },
+            });
+        }
+        groups.push(Group {
+            message: text(group, "placementMessageID")?.into(),
+            path,
+            status: text(group, "status")?.into(),
+            additions: integer(group, "additions")?,
+            deletions: integer(group, "deletions")?,
+            files,
+        });
+    }
+    Ok(groups)
+}
+
+fn inside(path: &str, directory: Option<&str>) -> Option<String> {
+    let path = std::path::Path::new(path);
+    let relative = if path.is_absolute() {
+        path.strip_prefix(directory?).ok()?
+    } else {
+        path
+    };
+    let mut depth = 0usize;
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => depth = depth.checked_sub(1)?,
+            _ => return None,
+        }
+    }
+    (depth > 0).then(|| relative.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
@@ -184,13 +210,16 @@ mod tests {
 
     #[test]
     fn captured_origin_uses_reported_counts_and_respects_unavailable_patches() {
-        let data = page(&json!({"data": [{
-            "placementMessageID":"msg_exact", "path":"src/lib.rs", "status":"modified",
-            "additions":7, "deletions":3, "files":[
-                {"path":"src/lib.rs", "diff":"+a"},
-                {"path":"src/lib.rs", "diff":"", "unavailable":true}
-            ]
-        }]}))
+        let data = page(
+            &json!({"data": [{
+                "placementMessageID":"msg_exact", "path":"src/lib.rs", "status":"modified",
+                "additions":7, "deletions":3, "files":[
+                    {"path":"src/lib.rs", "diff":"+a"},
+                    {"path":"src/lib.rs", "diff":"", "unavailable":true}
+                ]
+            }]}),
+            None,
+        )
         .unwrap();
         let group = &data[0];
         assert_eq!(group.message, "msg_exact");
@@ -198,5 +227,41 @@ mod tests {
         assert_eq!((group.additions, group.deletions), (7, 3));
         assert_eq!(group.files[0].patch.as_deref(), Some("+a"));
         assert_eq!(group.files[1].patch, None);
+    }
+
+    #[test]
+    fn captured_origin_keeps_only_changes_inside_the_session_repository() {
+        let group = |path: &str| {
+            json!({"placementMessageID":"msg_edit", "path":path, "status":"modified",
+                "additions":1, "deletions":0, "files":[{"path":path, "diff":"+a"}]})
+        };
+        let response = json!({"data": [
+            group("src/lib.rs"),
+            group("/Users/me/.ycoding/data/tasks/ses_1/ledger.md"),
+            group("/work/repo/apps/web/main.ts"),
+            group("/work/repository-copy/notes.md"),
+            group("../outside.rs"),
+            group("src/../../escape.rs"),
+        ]});
+        let paths = |directory| {
+            page(&response, directory)
+                .unwrap()
+                .into_iter()
+                .map(|group| {
+                    assert_eq!(group.files.len(), 1);
+                    assert_eq!(group.files[0].path, group.path);
+                    group.path
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            paths(Some("/work/repo")),
+            ["src/lib.rs", "apps/web/main.ts"]
+        );
+        assert_eq!(
+            paths(Some("/work/repo/")),
+            ["src/lib.rs", "apps/web/main.ts"]
+        );
+        assert_eq!(paths(None), ["src/lib.rs"]);
     }
 }

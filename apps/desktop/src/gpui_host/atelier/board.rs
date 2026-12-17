@@ -300,6 +300,7 @@ impl Desktop {
                 div()
                     .flex()
                     .min_w_0()
+                    .min_h(px(tokens::CONTROL_DENSE))
                     .items_center()
                     .gap_2()
                     .child(
@@ -310,7 +311,12 @@ impl Desktop {
                             .text_color(rgb(palette.ink))
                             .child(name),
                     )
-                    .child(kicker(outcome, palette).flex_none().text_color(rgb(ink))),
+                    .child(
+                        kicker(outcome, palette)
+                            .scene_probe(&format!("outcome-{}", attempt.part))
+                            .flex_none()
+                            .text_color(rgb(ink)),
+                    ),
             )
             .when(zoom != Zoom::Overview, |body| {
                 let detail = preview
@@ -352,7 +358,7 @@ impl Desktop {
         .track_focus(&self.atelier_sheets[&key]);
         let mut row = div()
             .flex()
-            .items_center()
+            .items_start()
             .min_w_0()
             .gap_1()
             .rounded(px(6.))
@@ -363,9 +369,10 @@ impl Desktop {
             }))
             .child(
                 shell::text_action(inspect, palette)
+                    .items_start()
                     .flex_1()
                     .min_w_0()
-                    .py_1(),
+                    .pb_1(),
             );
         if matches!(attempt.status.as_str(), "failed" | "error" | "completed") {
             let id = format!("pick-{}", attempt.part);
@@ -384,7 +391,11 @@ impl Desktop {
             } else {
                 gpui_view::disabled_button(id, "Select", "Select up to two shell runs".into())
             };
-            row = row.child(pick.flex_none().text_size(px(12.)));
+            row = row.child(
+                pick.flex_none()
+                    .min_h(px(tokens::CONTROL_DENSE + 2.))
+                    .text_size(px(12.)),
+            );
         }
         row
     }

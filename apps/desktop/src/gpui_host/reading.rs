@@ -854,14 +854,8 @@ impl Desktop {
             )
     }
 
-    pub(super) fn reading_sessions(
-        &mut self,
-        state: &State,
-        palette: ShellPalette,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Div {
-        let new = if state.connection.revision().is_some() {
+    pub(super) fn sessions_actions(&self, palette: ShellPalette) -> Div {
+        let new = if self.state.connection.revision().is_some() {
             self.icon_button(
                 "reading-new",
                 "New chat",
@@ -872,29 +866,32 @@ impl Desktop {
         } else {
             gpui_view::disabled_button("reading-new".into(), "+", "New chat".into())
         };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .child(new)
+            .child(self.icon_button(
+                "reading-close-sessions",
+                "Collapse Sessions",
+                icons::Icon::Close,
+                palette,
+                super::Action::Reading(Action::Left),
+            ))
+    }
+
+    pub(super) fn reading_sessions(
+        &mut self,
+        state: &State,
+        palette: ShellPalette,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Div {
         column()
             .track_focus(&self.sessions_focus)
             .scene_probe("reading-sessions")
-            .border_r_1()
-            .border_color(rgb(palette.divider))
             .bg(rgb(palette.recess))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap_1()
-                    .h(px(48.))
-                    .px_4()
-                    .child(new)
-                    .child(self.icon_button(
-                        "reading-close-sessions",
-                        "Collapse Sessions",
-                        icons::Icon::Close,
-                        palette,
-                        super::Action::Reading(Action::Left),
-                    )),
-            )
             .child(self.session_directory(
                 state,
                 palette,

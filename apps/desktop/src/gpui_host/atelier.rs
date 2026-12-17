@@ -275,17 +275,8 @@ impl Desktop {
         let changes = if state.project_panel {
             Some(self.reading_project(state, palette))
         } else {
-            (layout.right > 0. && !(self.atelier_view == View::Focus && self.companion.state.open))
-                .then(|| {
-                    if self.atelier_view == View::Focus {
-                        column().gap_0().scene_probe("reading-changes").child(
-                            self.companion_panel(palette, layout.right, window, cx)
-                                .size_full(),
-                        )
-                    } else {
-                        self.reading_changes(state, palette, &units, selected)
-                    }
-                })
+            (layout.right > 0. && self.atelier_view != View::Focus)
+                .then(|| self.reading_changes(state, palette, &units, selected))
         };
         let changes = changes.map(|panel| panel.track_focus(&self.reading_focus));
         let wrap = |desk: AnyElement| layout.render(desk, changes);
@@ -305,22 +296,25 @@ impl Desktop {
             .gap_2()
             .when(timeline_inset > 0., |desk| desk.pr(px(timeline_inset)));
         let animate = gpui_view::frame_motion();
-        let transition = self.tab_slide.2;
+        let (from, to, transition) = self.tab_slide;
+        let travel = match to.cmp(&from) {
+            std::cmp::Ordering::Greater => motion::VIEW_TRAVEL,
+            std::cmp::Ordering::Less => -motion::VIEW_TRAVEL,
+            std::cmp::Ordering::Equal => 0.,
+        };
         let reveal = |surface: Stateful<Div>| {
-            if !animate || units.is_empty() {
+            if units.is_empty() {
                 return surface.into_any_element();
             }
             let session = state.chat.selected_session.as_deref().unwrap_or_default();
-            surface
-                .with_animation(
-                    gpui::ElementId::NamedInteger(
-                        format!("reading-{session}").into(),
-                        transition as u64,
-                    ),
-                    gpui::Animation::new(motion::QUICK).with_easing(gpui::ease_out_quint()),
-                    |surface, delta| surface.opacity(0.65 + 0.35 * delta),
-                )
-                .into_any_element()
+            motion::slide_in(
+                surface,
+                gpui::ElementId::NamedInteger(
+                    format!("reading-{session}").into(),
+                    transition as u64,
+                ),
+                (travel, 0.),
+            )
         };
         if use_canvas {
             let width = layout.center;
@@ -1875,6 +1869,7 @@ fn sheet_body(
                             .py_2()
                             .children(files.iter().map(|file| {
                                 div()
+                                    .scene_probe(&format!("atelier-diff-file:{}", file.path))
                                     .flex()
                                     .justify_between()
                                     .gap_2()
