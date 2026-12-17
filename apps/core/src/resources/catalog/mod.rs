@@ -380,6 +380,9 @@ impl Catalog {
         cap_context_window(models, self.effective_context_window_tokens());
     }
     pub fn set_antigravity_route(&mut self, route: crate::tools::builtin::antigravity::Route) {
+        if self.antigravity_route == route {
+            return;
+        }
         self.antigravity_route = route;
         self.updated();
     }
@@ -905,7 +908,6 @@ impl Catalog {
     }
     pub fn configure(&mut self, documents: &[JsonValue]) -> Result<(), models_dev::Error> {
         let mut configured = self.clone();
-        configured.antigravity_route = crate::tools::builtin::antigravity::Route::Acp;
         configured.anthropic_route = auth::claude::Route::default();
         let context_window_tokens = configured.effective_context_window_tokens();
         for record in &mut configured.providers {
@@ -955,13 +957,6 @@ impl Catalog {
                 let provider_id = provider::Id(id.clone());
                 if provider_id.is_retired_route() {
                     continue;
-                }
-                if provider_id.0.as_str() == Some(crate::tools::builtin::antigravity::PROVIDER_ID)
-                    && let Some(route) = field(item, "route")
-                        .and_then(models_dev::text)
-                        .and_then(crate::tools::builtin::antigravity::Route::parse)
-                {
-                    configured.antigravity_route = route;
                 }
                 if provider_id.0.as_str() == Some(auth::claude::PROVIDER_ID)
                     && let Some(route) = field(item, "route")
@@ -1561,20 +1556,18 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_route_switches_between_acp_and_oauth_without_corrupting_builtin() {
+    fn antigravity_route_follows_the_connection_and_ignores_the_route_setting() {
         let mut catalog = Catalog::new(Vec::new());
         let antigravity = provider::Id(PROVIDER_ID.into());
         catalog.set_connected(PROVIDER_ID.into(), true);
 
         catalog
-            .configure(&[parse_json(r#"{"providers":{"antigravity":{"route":"acp"}}}"#).unwrap()])
+            .configure(&[parse_json(r#"{"providers":{"antigravity":{"route":"oauth"}}}"#).unwrap()])
             .unwrap();
         assert_eq!(catalog.antigravity_route(), Route::Acp);
         assert!(catalog.provider(&antigravity).is_none());
 
-        catalog
-            .configure(&[parse_json(r#"{"providers":{"antigravity":{"route":"oauth"}}}"#).unwrap()])
-            .unwrap();
+        catalog.set_antigravity_route(Route::OAuth);
         assert_eq!(catalog.antigravity_route(), Route::OAuth);
         assert!(!catalog.uses_antigravity_acp(&antigravity_ref("gemini-4-neon")));
         let info = catalog.provider(&antigravity).unwrap();
@@ -1606,9 +1599,8 @@ mod tests {
         assert!(catalog.available(&[]).is_empty());
 
         catalog.set_antigravity_route(Route::OAuth);
-        assert_eq!(catalog.antigravity_route(), Route::OAuth);
         catalog.configure(&[]).unwrap();
-        assert_eq!(catalog.antigravity_route(), Route::Acp);
+        assert_eq!(catalog.antigravity_route(), Route::OAuth);
     }
 
     #[test]

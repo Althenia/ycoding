@@ -418,6 +418,7 @@ impl Local {
                 compaction_gate::estimated_provider_input_tokens(&prefix)
             });
         Ok(context_pressure::calibrated_input_pressure(
+            context_pressure::Window::of(&input.request.model.route.id),
             estimate,
             Some(provider_input),
             estimate_before,

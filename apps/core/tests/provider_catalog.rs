@@ -191,3 +191,43 @@ async fn configured_openai_discovery_uses_the_endpoint_without_a_snapshot() {
     credentials.shutdown().await.unwrap();
     store.shutdown().unwrap();
 }
+
+#[compio::test]
+async fn antigravity_route_follows_the_connected_oauth_profile_without_configuration() {
+    use ycoding_core::tools::builtin::antigravity::Route;
+    let (store, credentials) = store();
+    let documents = vec![parse_json(r#"{"providers":{"antigravity":{"route":"oauth"}}}"#).unwrap()];
+    let mut accounts = AccountCatalog::new(Preparation::default(), BTreeMap::new()).unwrap();
+    let mut route = async |now| {
+        Catalog::compose_with_accounts(
+            Vec::new(),
+            &documents,
+            &credentials,
+            &mut accounts,
+            now,
+            false,
+        )
+        .await
+        .unwrap()
+        .catalog
+        .antigravity_route()
+    };
+    assert_eq!(route(100).await, Route::Acp);
+    let oauth = credentials
+        .create(
+            "antigravity-id".into(),
+            "antigravity".into(),
+            None,
+            secret(
+                r#"{"type":"oauth","methodID":"google","access":"fixture-access","refresh":"fixture-refresh","expires":9007199254740991}"#,
+            ),
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(route(200).await, Route::OAuth);
+    credentials.remove(oauth.id().clone(), 300).await.unwrap();
+    assert_eq!(route(400).await, Route::Acp);
+    credentials.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}

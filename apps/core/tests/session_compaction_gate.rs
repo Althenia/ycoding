@@ -2,7 +2,7 @@ use ycoding_ai::{llm, route::Route};
 use ycoding_core::session::{
     compaction_gate::{can_reduce, estimated_provider_input_tokens, target_input_tokens},
     compaction_policy::resolve,
-    context_pressure::{Usage, estimated_input_tokens},
+    context_pressure::{Usage, Window, calibrated_input_pressure, estimated_input_tokens},
 };
 use ycoding_schema::{
     DomainDecode, LosslessString, parse_json, provider, schema::DateTimeUtcFromMillis,
@@ -323,4 +323,33 @@ fn reduction_treats_completed_shell_synthetic_and_skill_messages_as_removable() 
     ];
     let running_req = request(&running_messages);
     assert!(!can_reduce(&running_req, &running_history, i64::MAX));
+}
+
+#[test]
+fn antigravity_acp_pressure_follows_the_downstream_window_not_the_retained_transcript() {
+    let transcript = 716_000;
+    let reported = 330_000;
+    let before_sample = 700_000;
+    assert_eq!(
+        calibrated_input_pressure(
+            Window::of("antigravity-acp"),
+            transcript,
+            Some(reported),
+            Some(before_sample),
+        ),
+        346_000
+    );
+    assert_eq!(
+        calibrated_input_pressure(
+            Window::of("openai-responses"),
+            transcript,
+            Some(reported),
+            Some(before_sample),
+        ),
+        transcript
+    );
+    assert_eq!(
+        calibrated_input_pressure(Window::of("antigravity-acp"), transcript, None, None),
+        transcript
+    );
 }

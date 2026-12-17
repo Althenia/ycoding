@@ -121,9 +121,8 @@ impl Draft {
             {
                 continue;
             }
-            if catalog.antigravity_route().uses_cli()
-                && record.provider.id.0.as_str()
-                    == Some(crate::tools::builtin::antigravity::PROVIDER_ID)
+            if record.provider.id.0.as_str()
+                == Some(crate::tools::builtin::antigravity::PROVIDER_ID)
             {
                 continue;
             }
@@ -144,14 +143,12 @@ impl Draft {
             self.update(id.clone(), |reference| {
                 reference.name = record.provider.name.clone()
             });
-            if record.provider.id.0.as_str() != Some("antigravity") {
-                self.method(
-                    id.clone(),
-                    integration::Method::Key(integration::KeyMethod {
-                        label: Some("API key".into()),
-                    }),
-                );
-            }
+            self.method(
+                id.clone(),
+                integration::Method::Key(integration::KeyMethod {
+                    label: Some("API key".into()),
+                }),
+            );
             if !record.environment.is_empty() {
                 self.method(
                     id,
@@ -1990,26 +1987,15 @@ mod tests {
         resources::catalog::Catalog,
         tools::builtin::antigravity::{PROVIDER_ID, Route},
     };
-    use ycoding_schema::integration;
-
     #[test]
-    fn register_endpoints_skips_antigravity_in_acp_mode_and_registers_in_oauth_mode() {
+    fn register_endpoints_leaves_antigravity_to_its_oauth_registration_on_every_route() {
         let mut catalog = Catalog::new(Vec::new());
-
-        let mut acp_draft = Draft::default();
-        acp_draft.register_endpoints(&catalog);
-        assert!(acp_draft.get(&PROVIDER_ID.into()).is_none());
-
-        catalog.set_antigravity_route(Route::OAuth);
-        let mut oauth_draft = Draft::default();
-        oauth_draft.register_endpoints(&catalog);
-        let reference = oauth_draft.get(&PROVIDER_ID.into()).unwrap();
-        assert_eq!(reference.name.as_str(), Some("Antigravity"));
-        assert!(
-            !oauth_draft
-                .methods(&PROVIDER_ID.into())
-                .iter()
-                .any(|method| matches!(method, integration::Method::Key(_)))
-        );
+        for route in [Route::Acp, Route::OAuth] {
+            catalog.set_antigravity_route(route);
+            let mut draft = Draft::default();
+            draft.register_endpoints(&catalog);
+            assert!(draft.get(&PROVIDER_ID.into()).is_none());
+            assert!(draft.methods(&PROVIDER_ID.into()).is_empty());
+        }
     }
 }

@@ -16,7 +16,7 @@ Not here: JSONC parsing itself (`ycoding-jsonc`, `apps/jsonc`), per-domain inter
 
 | Path | Responsibility |
 | --- | --- |
-| `mod.rs` | `Configuration`, `LoadOptions`, `Entry`, `Source`, `Error`, `substitute`, `decode_document`, `antigravity_route`, `anthropic_route` |
+| `mod.rs` | `Configuration`, `LoadOptions`, `Entry`, `Source`, `Error`, `substitute`, `decode_document`, `anthropic_route` |
 | `roots.rs` | `Roots::runtime`, `development`, `initialize`, prompt layout seeding and migration |
 | `validation.rs` | Field table (`Shape`, `Field`), unit-level dropping, `removed-keys` and fail-closed permission recovery |
 | `variable.rs` | `{env:NAME}` and `{file:path}` substitution |

@@ -4652,3 +4652,55 @@ async fn session_control_reads_and_changes_only_current_metadata() {
     );
     h.close().await;
 }
+
+#[compio::test]
+async fn compaction_advisor_trusts_the_observed_downstream_pressure_over_the_transcript_estimate() {
+    let h = Harness::new(TitleMode::Local, "{}").await;
+    let session_id = h.context().session_id;
+    let resolved = h
+        .models
+        .resolve(
+            &h.store.get(&session_id).unwrap().unwrap(),
+            &ycoding_schema::model::Ref::decode(
+                &parse_json(r#"{"providerID":"openai","id":"gpt-reasoning"}"#).unwrap(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut request = llm::Request::new(resolved.model);
+    request.messages = vec![llm::Message::user("transcript ".repeat(280))];
+    let estimate =
+        ycoding_core::session::compaction_gate::estimated_provider_input_tokens(&request);
+    assert!((700..950).contains(&estimate), "{estimate}");
+    let advisor = Advisor::new(
+        h.store.clone(),
+        ycoding_core::session::compaction_policy::Resolved {
+            context_safety_margin_tokens: 50,
+            advisory: ycoding_core::session::compaction_policy::Advisory::Thresholds {
+                consider_percent: 70,
+                strongly_advised_percent: 90,
+            },
+            ..Default::default()
+        },
+    );
+    let observed = advisor
+        .observe(
+            conversation_compact::Context {
+                session: &session_id,
+                agent: &"test".into(),
+                capabilities: Some(ycoding_core::session::context_pressure::Capabilities {
+                    context_window_tokens: 1_000,
+                    max_output_tokens: 0,
+                    context_safety_margin_tokens: 50,
+                }),
+                request: &request,
+                observed_input_tokens: Some(260),
+            },
+            |_, _| panic!("26% downstream pressure must not admit advisory compaction"),
+        )
+        .await
+        .unwrap();
+    assert!(observed.is_none());
+    h.close().await;
+}

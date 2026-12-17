@@ -26,21 +26,6 @@ pub enum Route {
 }
 
 impl Route {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "acp" => Some(Self::Acp),
-            "oauth" => Some(Self::OAuth),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Acp => "acp",
-            Self::OAuth => "oauth",
-        }
-    }
-
     pub fn uses_cli(self) -> bool {
         self == Self::Acp
     }
@@ -1182,12 +1167,6 @@ mod tests {
     #[test]
     fn route_selection_switches_between_acp_and_oauth() {
         assert_eq!(Route::default(), Route::Acp);
-        assert_eq!(Route::parse("acp"), Some(Route::Acp));
-        assert_eq!(Route::parse("headless"), None);
-        assert_eq!(Route::parse("oauth"), Some(Route::OAuth));
-        assert_eq!(Route::parse("other"), None);
-        assert_eq!(Route::Acp.as_str(), "acp");
-        assert_eq!(Route::OAuth.as_str(), "oauth");
         assert!(Route::Acp.uses_cli());
         assert!(!Route::OAuth.uses_cli());
         assert_eq!(Route::Acp.package(), Some(PACKAGE));

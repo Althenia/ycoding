@@ -25,7 +25,7 @@ Not here: the catalog data (`../catalog/`), credentials and sign-in (`../auth/`,
 | `quota/normalize.rs` | Provider payloads to `provider_usage::Snapshot` |
 | `quota/forecast.rs`, `pace.rs`, `pace_alerts.rs`, `alert_queue.rs`, `spend.rs` | Forecasts, pace windows and local alerts, balances |
 | `quota/app_server.rs` | The optional Codex app-server source |
-| `quota/antigravity.rs` | The Antigravity CLI `agy usage --json` source, enabled per Location by `Service::for_catalog` on the `acp` route |
+| `quota/antigravity.rs` | The Antigravity CLI `agy usage --json` source, enabled per Location by `Service::for_catalog` on the ACP route |
 
 ## Rules
 

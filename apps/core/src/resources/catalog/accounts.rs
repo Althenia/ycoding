@@ -7,6 +7,21 @@ use crate::resources::{auth, credential};
 use std::collections::BTreeMap;
 use ycoding_schema::{DomainDecode, DomainEncode, JsonValue, model, provider};
 
+fn antigravity_route(saved: &[credential::Info]) -> crate::tools::builtin::antigravity::Route {
+    let oauth = saved.iter().any(|selected| {
+        selected.integration_id().as_str() == Some(crate::tools::builtin::antigravity::PROVIDER_ID)
+            && matches!(
+                selected.secret().domain(),
+                Ok(ycoding_schema::credential::Value::OAuth(_))
+            )
+    });
+    if oauth {
+        crate::tools::builtin::antigravity::Route::OAuth
+    } else {
+        crate::tools::builtin::antigravity::Route::Acp
+    }
+}
+
 #[derive(Clone)]
 enum InventoryEntry {
     Provider(ProviderRecord),
@@ -64,6 +79,7 @@ impl AccountCatalog {
         credentials: &credential::Service,
     ) -> Result<(), models_dev::Error> {
         let saved = credentials.all().map_err(|_| models_dev::Error::Storage)?;
+        catalog.set_antigravity_route(antigravity_route(&saved));
         let anthropic_route = catalog.anthropic_route();
         for inventory in &self.accounts {
             if inventory
@@ -152,6 +168,7 @@ impl AccountCatalog {
         force: bool,
     ) -> Result<Vec<DiscoveryDiagnostic>, models_dev::Error> {
         let saved = credentials.all().map_err(|_| models_dev::Error::Storage)?;
+        catalog.set_antigravity_route(antigravity_route(&saved));
         if let Some(claude) = &self.claude {
             claude.retain_discovery_errors(&saved);
         }

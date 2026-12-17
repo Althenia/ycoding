@@ -54,7 +54,24 @@ pub fn hard_input_cap_tokens(capabilities: &Capabilities) -> i64 {
     capabilities.context_window_tokens - capabilities.context_safety_margin_tokens
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Window {
+    Request,
+    Downstream,
+}
+
+impl Window {
+    pub fn of(route_id: &str) -> Self {
+        if route_id == "antigravity-acp" {
+            Self::Downstream
+        } else {
+            Self::Request
+        }
+    }
+}
+
 pub fn calibrated_input_pressure(
+    window: Window,
     estimate: i64,
     provider_input: Option<i64>,
     estimate_before_measured: Option<i64>,
@@ -62,7 +79,11 @@ pub fn calibrated_input_pressure(
     match provider_input {
         Some(reported) if reported > 0 => {
             let added = estimate_before_measured.map_or(0, |before| (estimate - before).max(0));
-            estimate.max(reported.saturating_add(added))
+            let measured = reported.saturating_add(added);
+            match window {
+                Window::Request => estimate.max(measured),
+                Window::Downstream => measured,
+            }
         }
         _ => estimate,
     }

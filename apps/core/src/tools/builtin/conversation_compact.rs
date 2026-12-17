@@ -59,9 +59,9 @@ impl Advisor {
         if context.agent.as_str() == Some("compaction") {
             return Ok(None);
         }
-        let estimate =
-            crate::session::compaction_gate::estimated_provider_input_tokens(context.request);
-        let observed = estimate.max(context.observed_input_tokens.unwrap_or(0));
+        let observed = context.observed_input_tokens.unwrap_or_else(|| {
+            crate::session::compaction_gate::estimated_provider_input_tokens(context.request)
+        });
         let level = context
             .capabilities
             .as_ref()

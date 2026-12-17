@@ -4552,7 +4552,8 @@ mod tests {
             assert!(!frame.contains("legacy-personal"));
             assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
             let frame = render(&app, size);
-            assert!(frame.contains("Subscription (Headless CLI)"), "{frame}");
+            assert!(frame.contains("Connect Antigravity ACP"), "{frame}");
+            assert!(frame.contains("Subscription (agy CLI)"), "{frame}");
             assert!(frame.contains("API key (Google AI API key)"), "{frame}");
             let Next::Requests(requests) = key(&mut app, Key::Enter, size) else {
                 panic!("expected local catalog lookup");
@@ -4594,7 +4595,7 @@ mod tests {
                 matches!(key(&mut app, Key::Char('c'), size), Next::Copy(value) if value == install)
             );
             assert!(matches!(key(&mut app, Key::Escape, size), Next::None));
-            assert!(render(&app, size).contains("Subscription (Headless CLI)"));
+            assert!(render(&app, size).contains("Subscription (agy CLI)"));
             let Next::Requests(requests) = key(&mut app, Key::Enter, size) else {
                 panic!("expected reload")
             };
@@ -4619,7 +4620,7 @@ mod tests {
             assert!(render(&app, size).contains("agy was not found"));
             assert!(!app.models.iter().any(crate::model::is_antigravity));
             assert!(matches!(key(&mut app, Key::Escape, size), Next::None));
-            assert!(render(&app, size).contains("Subscription (Headless CLI)"));
+            assert!(render(&app, size).contains("Subscription (agy CLI)"));
             for (wire, visible) in [
                 (Some("antigravity.home_directory"), "backend home"),
                 (Some("antigravity.timeout"), "timed out"),

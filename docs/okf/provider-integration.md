@@ -66,7 +66,7 @@ A managed Claude Code account whose model carries the package `@ycoding-ai/ai/pr
 
 YCoding starts `claude-agent-acp` and `claude` from `PATH` on macOS and Linux only, and its ACP client answers a Claude Code permission request with `allow_once` only for a call on the `ycoding` server that is on the YCoding Session's authorized tool list and with `reject_once` for any other call.[^acp-contract]
 
-Antigravity over ACP is the default Antigravity route: `agy` runs its inner loop in a fresh empty mode-`0700` isolated temporary workspace with `--include-default-customizations=false` and native tools denied in session settings, the provider is suspended on each YCoding MCP tool call, and YCoding runs the tools through the private `ycoding` MCP bridge.[^arch-doc][^acp-contract]
+Antigravity ACP is the Antigravity route while no Antigravity OAuth profile is saved: `agy` runs its inner loop in a fresh empty mode-`0700` isolated temporary workspace with `--include-default-customizations=false` and native tools denied in session settings, the provider is suspended on each YCoding MCP tool call, and YCoding runs the tools through the private `ycoding` MCP bridge.[^arch-doc][^acp-contract]
 
 The settings that YCoding passes to `agy` set `agentMode` to `""`, `toolPermission` to `"strict"`, and `allowNonWorkspaceAccess` to `false`, deny `read_file(*)`, `write_file(*)`, `command(*)`, `unsandboxed(*)`, `read_url(*)`, `execute_url(*)`, `download_url(*)`, and `subagent(*)`, and ask on `mcp(*)` (text-only steps also deny `mcp(*)`).[^acp-contract]
 
@@ -78,9 +78,9 @@ Antigravity ACP inference and capacity probes use a native provider launch witho
 
 YCoding refuses the Antigravity ACP route for a standalone Session and never applies a paid API-key model fallback to a subscription primary selection (Antigravity, Claude Code OAuth/ACP, or OpenAI Codex OAuth).[^arch-doc]
 
-Antigravity with `providers.antigravity.route` set to `oauth` sends Google Interactions requests (`antigravity-interactions`, reported under `gemini-prefix-cache`), where Google performs inference while YCoding runs tools, approves them, and writes the record.[^arch-doc][^acp-contract]
+Antigravity with a saved OAuth profile sends Google Interactions requests (`antigravity-interactions`, reported under `gemini-prefix-cache`), where Google performs inference while YCoding runs tools, approves them, and writes the record.[^arch-doc][^acp-contract]
 
-Antigravity ACP reports usage per prompt. It never substitutes prompt token totals for context occupancy (unsampled multi-turn steps keep `context.total` at zero and evaluate tiered pricing against per-request `contextUsed` or the base tier). The CLI route prices reported tokens only at the selected model's exact catalog rates when required billable input and output counts are present, and the estimates are separate from subscription charges.[^runtime-doc][^efficiency-doc]
+Antigravity ACP reports usage per prompt, and its compaction pressure follows the last reported downstream context `used` plus history added since, not the retained transcript estimate. It never substitutes prompt token totals for context occupancy (unsampled multi-turn steps keep `context.total` at zero and evaluate tiered pricing against per-request `contextUsed` or the base tier). The CLI route prices reported tokens only at the selected model's exact catalog rates when required billable input and output counts are present, and the estimates are separate from subscription charges.[^runtime-doc][^efficiency-doc]
 
 Claude Code ACP merges cache-write time-to-live buckets per message before summing them across the Step. The estimate applies the one-hour rate to that bucket without counting its tokens twice.[^efficiency-doc]
 

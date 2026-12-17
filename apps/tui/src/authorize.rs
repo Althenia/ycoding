@@ -811,7 +811,10 @@ fn success(app: &mut App) {
     let Some(authorize) = current(app) else {
         return;
     };
-    let message = format!("Connected {}", crate::connect::name(&authorize.integration));
+    let message = format!(
+        "Connected {}",
+        crate::connect::connector(&authorize.integration)
+    );
     if authorize.origin == Origin::Mcp {
         let previous = std::mem::replace(&mut authorize.step, Step::Text(0, Editor::default()));
         authorize.step = Step::Refreshing(Box::new(previous), false);

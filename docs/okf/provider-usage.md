@@ -66,7 +66,7 @@ The source and stability pairs are `provider_api` as stable, `local_client_rpc` 
 
 A newer response observation takes precedence over overlapping API windows, and only recognized quota fields are observed.[^spec-v2]
 
-On the `acp` route the refresh worker reads Antigravity quota by running the signed-in official CLI as `agy usage --json`, and prepared reads never start it; the result is one unbound Antigravity snapshot with source `local_client_rpc`.[^spec-v2][^guardrail-ops]
+On the ACP route the refresh worker reads Antigravity quota by running the signed-in official CLI as `agy usage --json`, and prepared reads never start it; the result is one unbound Antigravity snapshot with source `local_client_rpc`.[^spec-v2][^guardrail-ops]
 
 Successful snapshots are cached by provider and credential identity, and no cache key contains a credential secret. After restart, recovery on an API error requires the same Location, provider and account generation and retains the last success time.[^refresh-source][^spec-v2]
 
