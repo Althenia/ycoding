@@ -118,9 +118,11 @@ impl Index {
         INDEXES.attach(client)
     }
 
-    pub(super) fn recover_durable_if_needed(client: &Client) -> Result<bool, Error> {
+    pub(super) fn recover_durable_if_needed(
+        client: &Client,
+    ) -> Result<crate::session::index::Recovery, Error> {
         let Some(projection) = INDEXES.attached(client) else {
-            return Ok(false);
+            return Ok(crate::session::index::Recovery::default());
         };
         projection.recover_durable_if_needed()
     }

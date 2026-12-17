@@ -29,6 +29,47 @@ fn valid_id(id: &str) -> bool {
     (1..=128).contains(&id.len()) && !id.chars().any(char::is_control)
 }
 
+fn valid_selection(start: &v5::VoiceStart) -> bool {
+    let voice = start.voice.as_deref().is_none_or(|voice| {
+        (1..=64).contains(&voice.len())
+            && voice
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    });
+    let locale = start.locale.as_deref().is_none_or(|locale| {
+        (2..=35).contains(&locale.len())
+            && locale.split('-').all(|part| {
+                (1..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+    });
+    let speed = start
+        .speed_percent
+        .is_none_or(|speed| (75..=130).contains(&speed) && speed % 5 == 0);
+    let persona = start
+        .persona
+        .is_none_or(|persona| v5::VoicePersona::try_from(persona).is_ok());
+    let profile = start.profile.as_deref().is_none_or(valid_id);
+    let live = match (start.live_generation.as_deref(), start.live_intent) {
+        (None, None) => true,
+        (Some(generation), Some(intent)) => {
+            intent >= 1 && start.preview != Some(true) && valid_generation(generation)
+        }
+        _ => false,
+    };
+    voice && locale && speed && persona && profile && live
+}
+
+fn valid_generation(generation: &str) -> bool {
+    generation.len() == 36
+        && generation
+            .bytes()
+            .enumerate()
+            .all(|(index, b)| match index {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_hexdigit(),
+            })
+}
+
 fn valid(packet: &VoicePacket, direction: Direction) -> bool {
     if !valid_epoch(&packet.client_epoch) || packet.sequence == 0 {
         return false;
@@ -40,6 +81,7 @@ fn valid(packet: &VoicePacket, direction: Direction) -> bool {
             initial
                 && valid_id(&start.session_id)
                 && v5::VoiceProvider::try_from(start.provider).is_ok()
+                && valid_selection(start)
         }
         (Some(Body::Ready(_)), Direction::Out) => bound && packet.sequence == 1,
         (Some(Body::Error(code)), Direction::Out) => {

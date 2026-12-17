@@ -4526,6 +4526,16 @@ message Interaction_RequestValue3 {
 message session_interaction_request_Request {
   required session_interaction_request_Request_params params = 1;
   required Interaction_Request payload = 2;
+  optional bool revealOnly = 3;
+  optional Interaction_PillAudio pillAudio = 4;
+  optional LosslessString firstSpoken = 5 [(ycoding.v5.constraints) = { utf16_max: 8192 }];
+}
+
+message Interaction_PillAudio {
+  required string phase = 1 [(ycoding.v5.constraints) = { utf8_bytes_max: 16 }];
+  required LosslessString text = 2 [(ycoding.v5.constraints) = { utf16_max: 320 }];
+  optional double level = 3;
+  optional LosslessString generation = 4;
 }
 
 message session_interaction_request_Result {
@@ -4607,8 +4617,9 @@ message session_interaction_control_Request_params {
 message Interaction_ControlRequest {
   required LosslessString generation = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.ControlRequest" }];
   required Interaction_ControlRequest_action action = 2;
-  optional LosslessString text = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.ControlRequest" utf16_min: 1 utf16_max: 4096 }];
+  optional LosslessString text = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.ControlRequest" utf16_min: 1 utf16_max: 8192 }];
   optional Interaction_ControlRequest_source source = 4;
+  optional LosslessString requestID = 5 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.ControlRequest" utf16_min: 1 utf16_max: 128 }];
 }
 
 message session_interaction_control_Request {
@@ -4645,10 +4656,21 @@ message Interaction_Destinations {
   required Interaction_Destination visual = 2;
 }
 
+message Interaction_Speech {
+  required string input = 1 [(ycoding.v5.constraints) = { utf8_bytes_min: 1 utf8_bytes_max: 16 }];
+  required string output = 2 [(ycoding.v5.constraints) = { utf8_bytes_min: 1 utf8_bytes_max: 16 }];
+  optional string language = 3 [(ycoding.v5.constraints) = { utf8_bytes_min: 1 utf8_bytes_max: 128 }];
+  optional string voice = 4 [(ycoding.v5.constraints) = { utf8_bytes_min: 1 utf8_bytes_max: 512 }];
+  optional string local_model = 5 [(ycoding.v5.constraints) = { utf8_bytes_min: 1 utf8_bytes_max: 4096 }];
+  repeated string stop_phrases = 6 [(ycoding.v5.constraints) = { utf8_bytes_min: 1 utf8_bytes_max: 512 count_max: 64 }];
+}
+
 message Interaction_Capabilities {
   required Interaction_CapabilityReport capabilities = 1;
   required Interaction_Destinations destinations = 2;
   required LosslessString machine = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.Capabilities" utf16_max: 128 }];
+  optional Interaction_Speech speech = 4;
+  optional bool pill = 5;
 }
 
 message session_interaction_capabilities_Result {

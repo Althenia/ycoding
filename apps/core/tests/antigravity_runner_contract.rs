@@ -41,6 +41,7 @@ mod runner {
     *'Current user request:'*) ;;
     *'First question'*) printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":1048576,"used":42000}}}' ;;
     *'Zero sample'*) printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":1048576,"used":0}}}' ;;
+    *'Tight sample'*) printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":20000,"used":19000}}}' ;;
     esac"#,
             )
             .replace(
@@ -56,7 +57,7 @@ mod runner {
                 r#"    case "$line" in
     *'Third question'*) usage=',"usage":{"inputTokens":-1,"cachedReadTokens":20,"outputTokens":8,"totalTokens":108}' ;;
     *'Follow-up question'*) usage='' ;;
-    *'New sample'*|*'Zero sample'*) usage='' ;;
+    *'New sample'*|*'Zero sample'*|*'Tight sample'*|*'Over budget'*) usage='' ;;
     *'First question'*) usage=',"usage":{"inputTokens":80,"cachedReadTokens":20,"outputTokens":8,"thoughtTokens":3,"totalTokens":111}' ;;
     *) exit 9 ;;
     esac
@@ -364,6 +365,38 @@ mod runner {
                 {"role":"user","content":[{"type":"text","text":"New sample"}]},
                 {"role":"assistant","content":[{"type":"text","text":"Antigravity fixture reply."}]}
             ])
+        );
+        let admitted = |store: &ycoding_store::Store| {
+            ycoding_core::session::store::Service::new(store.client())
+                .log(&id, None, 200)
+                .unwrap()
+                .events
+                .into_iter()
+                .filter(|entry| {
+                    entry.event.0.event_type.as_str() == Some("session.compaction.admitted")
+                })
+                .map(|entry| ycoding_schema::stringify_json(&entry.event.0.data.encode()))
+                .collect::<Vec<_>>()
+        };
+        assert!(admitted(&store).is_empty());
+        checkpoint::admit(&service, "ses_agy_contract", "msg_tight", "Tight sample", 9).await;
+        coordinator.run(&id).await.unwrap();
+        assert!(
+            admitted(&store).is_empty(),
+            "a continued conversation within its live window proceeds"
+        );
+        checkpoint::admit(&service, "ses_agy_contract", "msg_over", "Over budget", 10).await;
+        let outcome =
+            ycoding_core::exec::timeout(std::time::Duration::from_secs(20), coordinator.run(&id))
+                .await;
+        let admitted = admitted(&store);
+        let refused = format!("{outcome:?}");
+        assert!(
+            admitted
+                .iter()
+                .any(|payload| payload.contains(r#""safeInputTokens":15904"#))
+                || refused.contains("/15904 tokens"),
+            "the live 20,000-token window minus the 4,096 margin caps the gate: {admitted:?} {refused}"
         );
     }
 

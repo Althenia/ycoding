@@ -127,6 +127,15 @@ impl State {
                     "tools":tool_definitions(),
                     "tool_choice":"auto"
                 });
+                if config.sample.is_some() {
+                    let session = update.as_object_mut().ok_or(VoiceError::Protocol)?;
+                    session.remove("tools");
+                    session.remove("tool_choice");
+                    update["audio"]["input"]["turn_detection"] = Value::Null;
+                }
+                if let Some(speed) = config.speed_percent {
+                    update["audio"]["output"]["speed"] = json!(f64::from(speed) / 100.0);
+                }
                 if let Some(instructions) = &config.instructions {
                     update["instructions"] = json!(instructions);
                 }
@@ -141,6 +150,13 @@ impl State {
                     return Err(VoiceError::Protocol);
                 }
                 self.setup = Setup::Ready;
+                if let Some(sample) = &config.sample {
+                    actions.send(json!({"type":"conversation.item.create","item":{
+                        "type":"message","role":"user","content":[{"type":"input_text","text":sample}]
+                    }}));
+                    self.response_requested = true;
+                    actions.send(json!({"type":"response.create"}));
+                }
             }
             _ => {}
         }
@@ -590,7 +606,14 @@ impl Protocol for State {
             "response.output_audio.delta" => self.audio(message, false, actions),
             "response.output_audio.done" => self.audio(message, true, actions),
             "response.output_item.done" => self.output_item_done(message),
-            "response.done" => self.response_done(message, actions),
+            "response.done" => {
+                let answering = self.active.is_some();
+                self.response_done(message, actions)?;
+                if config.sample.is_some() && answering && self.active.is_none() {
+                    actions.emit(VoiceEvent::SampleDone);
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }

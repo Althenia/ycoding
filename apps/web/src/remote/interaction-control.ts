@@ -12,7 +12,7 @@ type Source = {
   preview: (generation: string, signal: AbortSignal) => Promise<unknown>
   stop: (generation: string) => Promise<unknown>
   resume?: (generation: string) => Promise<unknown>
-  control?: (generation: string, action: InteractionControlAction, text?: string) => Promise<unknown>
+  control?: (generation: string, action: InteractionControlAction, text?: string, requestID?: string) => Promise<unknown>
   request?: (proposal: Request) => Promise<unknown>
 }
 
@@ -339,7 +339,8 @@ export function createInteractionControl(publish: (view: InteractionView | undef
       const control = owner?.source.control
       const instruction = text.trim()
       if (!control || instruction === "" || instruction.length > steerLimit || !live(generation, ["active", "paused"])) return false
-      return mutate("steer", () => control(generation, "steer", instruction))
+      const requestID = crypto.randomUUID()
+      return mutate("steer", () => control(generation, "steer", instruction, requestID))
     },
     pause: (generation: string) => {
       const control = owner?.source.control

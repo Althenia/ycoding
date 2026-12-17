@@ -1,5 +1,5 @@
 import type { MessageInitShape } from "@bufbuild/protobuf"
-import { create, encodeStrict, VoicePacketSchema, VoiceProvider, VoiceStatus, VoiceError } from "../protocol/v5"
+import { create, encodeStrict, VoicePacketSchema, VoicePersona, VoiceProvider, VoiceStatus, VoiceError } from "../protocol/v5"
 import {
   MOQ_PUBLISH_DONE_INTERNAL_ERROR,
   MOQ_PUBLISH_DONE_TRACK_ENDED,
@@ -11,7 +11,7 @@ import {
   type MoqTrackFrame,
 } from "../protocol/v5/moq"
 import { decodeVoicePacket, voicePacketBytes } from "../protocol/v5/voice"
-import { VoiceStartError, voiceEvents, type VoiceEvent, type VoiceOptions, type VoiceStream } from "./voice"
+import { VoiceStartError, voiceEvents, voiceSelectionValid, type VoiceEvent, type VoiceOptions, type VoiceStream } from "./voice"
 
 const statuses = {
   [VoiceStatus.LISTENING]: "listening",
@@ -25,6 +25,7 @@ const errors = {
   [VoiceError.INVALID]: "invalid",
   [VoiceError.OVERLOADED]: "overloaded",
   [VoiceError.PROVIDER]: "provider",
+  [VoiceError.UNSUPPORTED]: "unsupported",
 } as const
 type Failure = VoiceStartError["code"]
 type Body = MessageInitShape<typeof VoicePacketSchema>["body"]
@@ -54,10 +55,20 @@ export function createVoiceChannel(
     const sessionId = options.sessionID
     const signal = options.signal
     if (typeof epoch !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(epoch) || !validID(sessionId) ||
-      (options.provider !== "geminiLive" && options.provider !== "openaiRealtime")) throw new VoiceStartError("invalid")
+      (options.provider !== "geminiLive" && options.provider !== "openaiRealtime") || !voiceSelectionValid(options))
+      throw new VoiceStartError("invalid")
     if (signal?.aborted) throw new VoiceStartError("unavailable")
     if (current) throw new VoiceStartError("overloaded")
     const provider = options.provider === "geminiLive" ? VoiceProvider.GEMINI_LIVE : VoiceProvider.OPEN_AI_REALTIME
+    const personas = { direct: VoicePersona.DIRECT, guide: VoicePersona.GUIDE, coach: VoicePersona.COACH }
+    const selection = {
+      voice: options.voice,
+      persona: options.persona === undefined ? undefined : personas[options.persona],
+      locale: options.locale,
+      speedPercent: options.speedPercent,
+      preview: options.preview ? true : undefined,
+      profile: options.profile,
+    }
     const prefix = `voice/v1/${epoch}/`
     const out = prefix + "out"
     const incoming = prefix + "in"
@@ -128,7 +139,7 @@ export function createVoiceChannel(
           if (event.type !== "subscribeOk") return finish("unavailable")
           accepted = true
         }
-        if (accepted && input !== undefined && sent === 0n) send({ case: "start", value: { sessionId, provider } })
+        if (accepted && input !== undefined && sent === 0n) send({ case: "start", value: { sessionId, provider, ...selection } })
       }
       function frame(frame: MoqTrackFrame) {
         if (frame.requestID !== subscription.requestID || frame.track !== out) return

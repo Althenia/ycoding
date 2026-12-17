@@ -78,9 +78,9 @@ Antigravity ACP inference and capacity probes use a native provider launch witho
 
 YCoding refuses the Antigravity ACP route for a standalone Session and never applies a paid API-key model fallback to a subscription primary selection (Antigravity, Claude Code OAuth/ACP, or OpenAI Codex OAuth).[^arch-doc]
 
-Antigravity with a saved OAuth profile sends Google Interactions requests (`antigravity-interactions`, reported under `gemini-prefix-cache`), where Google performs inference while YCoding runs tools, approves them, and writes the record.[^arch-doc][^acp-contract]
+The TUI treats Antigravity ACP as connected only when the returned provider and models carry package `antigravity-acp`; with an OAuth profile linked, the ACP row opens profile management and a late or mismatched response is rejected.[^config-doc] Antigravity with a saved OAuth profile sends Google Interactions requests (`antigravity-interactions`, reported under `gemini-prefix-cache`), where Google performs inference while YCoding runs tools, approves them, and writes the record.[^arch-doc][^acp-contract]
 
-Antigravity ACP reports usage per prompt, and its compaction pressure follows the last reported downstream context `used` plus history added since, not the retained transcript estimate. It never substitutes prompt token totals for context occupancy (unsampled multi-turn steps keep `context.total` at zero and evaluate tiered pricing against per-request `contextUsed` or the base tier). The CLI route prices reported tokens only at the selected model's exact catalog rates when required billable input and output counts are present, and the estimates are separate from subscription charges.[^runtime-doc][^efficiency-doc]
+Antigravity ACP reports usage per prompt, and its compaction pressure comes from the live ACP conversation only: a continued conversation uses its last reported context `used` (zero included) plus history it has not yet received, capped by the smaller of the effective and reported window; a fresh conversation budgets the bootstrap payload actually sent; samples recorded by other providers, routes or earlier conversations never decide it. It never substitutes prompt token totals for context occupancy (unsampled multi-turn steps keep `context.total` at zero and evaluate tiered pricing against per-request `contextUsed` or the base tier). The CLI route prices reported tokens only at the selected model's exact catalog rates when required billable input and output counts are present, and the estimates are separate from subscription charges.[^runtime-doc][^efficiency-doc]
 
 Claude Code ACP merges cache-write time-to-live buckets per message before summing them across the Step. The estimate applies the one-hour rate to that bucket without counting its tokens twice.[^efficiency-doc]
 
@@ -133,7 +133,7 @@ Operational `model_fallback` counts a committed reroute incident, not a skipped 
 
 ## Conversational Voice
 
-Gemini Live and OpenAI Realtime handle speech separately from a coding model. Neither executes tools. Reported speech counters use the `voice` agent and route rather than Step usage; a failed connection does not fall back or replay.[^runtime-doc][^config-doc]
+Gemini Live and OpenAI Realtime handle speech separately from a coding model. Neither executes tools. Reported speech counters use the `voice` agent and route rather than Step usage; a failed connection does not fall back or replay. A named API-key profile for the provider is optional, resolved exactly and never changes the active profile or coding model; opt-in Desktop Live Control speech uses the same route as output-only summary speech.[^runtime-doc][^config-doc]
 
 ## Related Concepts
 

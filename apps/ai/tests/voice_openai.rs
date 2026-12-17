@@ -921,3 +921,50 @@ async fn realtime_provider_errors_are_typed_and_do_not_echo_payload() {
     assert!(!shown.contains("private-request-test"));
     within(server).await.unwrap();
 }
+
+#[compio::test]
+async fn realtime_sample_preview_is_output_only_with_selected_voice_and_speed() {
+    let (listener, mut config) = fixture().await;
+    config.voice = Some("cedar".into());
+    config.speed_percent = Some(125);
+    config.sample = Some("Open Build Settings.".into());
+    let server = compio::runtime::spawn(async move {
+        let mut peer = peer(listener).await;
+        send(&mut peer, session("session.created")).await;
+        expect_wire(
+            &mut peer,
+            json!({"type":"session.update","session":{
+                "type":"realtime","instructions":"Answer in short sentences.","output_modalities":["audio"],
+                "audio":{
+                    "input":{"format":{"type":"audio/pcm","rate":24000},"turn_detection":null},
+                    "output":{"format":{"type":"audio/pcm","rate":24000},"voice":"cedar","speed":1.25}
+                }
+            }}),
+        )
+        .await;
+        send(&mut peer, session("session.updated")).await;
+        expect_wire(
+            &mut peer,
+            json!({"type":"conversation.item.create","item":{
+                "type":"message","role":"user","content":[{"type":"input_text","text":"Open Build Settings."}]
+            }}),
+        )
+        .await;
+        expect_wire(&mut peer, json!({"type":"response.create"})).await;
+        started(&mut peer, "sample").await;
+        audio(&mut peer, "sample", "sample_audio", 0, PCM_BASE64).await;
+        send(
+            &mut peer,
+            json!({"type":"response.output_audio.done","response_id":"sample",
+            "item_id":"sample_audio","output_index":0,"content_index":0}),
+        )
+        .await;
+        response_done(&mut peer, "sample", "completed", &[], Value::Null).await;
+        close_frame(&mut peer).await;
+    });
+    let client = connect(config).await;
+    expect_audio(&client, "sample_audio", &PCM).await;
+    assert_eq!(next(&client).await, VoiceEvent::SampleDone);
+    close_from_client(&client).await;
+    within(server).await.unwrap();
+}

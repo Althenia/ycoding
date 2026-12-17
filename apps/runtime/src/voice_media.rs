@@ -1,7 +1,8 @@
 use crate::{Boxed, Core, LocationServices};
 use std::sync::{Arc, OnceLock};
 pub use ycoding_core::ycoding_schema::voice::{
-    VoiceCommand, VoiceError, VoiceEvent, VoiceProvider, VoiceStart, VoiceStatus,
+    VoiceCommand, VoiceError, VoiceEvent, VoiceOptions, VoicePersona, VoiceProvider, VoiceStart,
+    VoiceStatus,
 };
 use ycoding_core::ycoding_schema::{session, voice::Playback};
 
@@ -207,6 +208,7 @@ fn wire_error(error: VoiceError) -> v5::VoiceError {
         VoiceError::Overloaded => v5::VoiceError::Overloaded,
         VoiceError::Provider => v5::VoiceError::Provider,
         VoiceError::Unavailable => v5::VoiceError::Unavailable,
+        VoiceError::Unsupported => v5::VoiceError::Unsupported,
     }
 }
 
@@ -245,6 +247,27 @@ async fn admit(
         v5::VoiceProvider::GeminiLive => VoiceProvider::GeminiLive,
         v5::VoiceProvider::OpenAiRealtime => VoiceProvider::OpenAIRealtime,
     };
+    let options = VoiceOptions {
+        persona: match params.persona.map(v5::VoicePersona::try_from) {
+            None => None,
+            Some(Ok(v5::VoicePersona::Direct)) => Some(VoicePersona::Direct),
+            Some(Ok(v5::VoicePersona::Guide)) => Some(VoicePersona::Guide),
+            Some(Ok(v5::VoicePersona::Coach)) => Some(VoicePersona::Coach),
+            Some(Err(_)) => return Err(VoiceError::Invalid),
+        },
+        voice: params.voice,
+        locale: params.locale,
+        speed_percent: params
+            .speed_percent
+            .map(u16::try_from)
+            .transpose()
+            .map_err(|_| VoiceError::Invalid)?,
+        preview: params.preview.unwrap_or(false),
+        profile: params.profile,
+        live_generation: params.live_generation,
+        live_intent: params.live_intent,
+    };
+    options.check(provider)?;
     let id = session::Id::new(params.session_id.as_str()).map_err(|_| VoiceError::Invalid)?;
     let (signal, moved) = async_channel::bounded(1);
     let watch = core
@@ -285,6 +308,7 @@ async fn admit(
             session_id: params.session_id,
             provider,
             client_epoch: packet.client_epoch,
+            options,
         },
         _watch: watch,
         moved,

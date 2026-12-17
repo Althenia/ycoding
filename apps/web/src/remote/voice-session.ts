@@ -1,3 +1,4 @@
+import type { VoiceOptions } from "@ycoding-ai/remote"
 import type { projectOf } from "./coordination"
 import type { SessionInfoView } from "./store"
 
@@ -8,6 +9,7 @@ export function voiceScope(session: Pick<SessionInfoView, "id" | "parentID" | "a
 }
 
 export type VoiceChoice = "geminiLive" | "openaiRealtime"
+export type VoiceSelection = Pick<VoiceOptions, "voice" | "persona" | "locale" | "speedPercent" | "profile">
 
 export type VoiceSessionState =
   | { readonly kind: "idle" | "permission" | "connecting" }
@@ -49,11 +51,12 @@ type Options = {
     readonly lost: () => void
     readonly playback: (outputID: string | undefined) => void
   }, signal: AbortSignal) => Promise<VoiceAudio>
-  readonly openStream: (input: { readonly sessionID: string; readonly provider: VoiceChoice; readonly clientEpoch: string },
+  readonly openStream: (input: VoiceSelection & { readonly sessionID: string; readonly provider: VoiceChoice; readonly clientEpoch: string },
     receive: (event: VoiceSessionEvent) => void, signal: AbortSignal) => Promise<VoiceStream>
   readonly epoch?: () => string
   readonly onState: (state: VoiceSessionState) => void
   readonly streamError?: (cause: unknown) => string | undefined
+  readonly refuse?: (provider: VoiceChoice, selection: VoiceSelection) => string | undefined
 }
 
 function audibleInput(pcm: Uint8Array): boolean {
@@ -99,8 +102,10 @@ export function createVoiceSession(options: Options) {
   }
   return {
     state: () => state,
-    async start(sessionID: string, provider: VoiceChoice) {
+    async start(sessionID: string, provider: VoiceChoice, selection: VoiceSelection = {}) {
       if (active) return
+      const refusal = options.refuse?.(provider, selection)
+      if (refusal !== undefined) { update({ kind: "error", message: refusal }); return }
       const attempt: VoiceAttempt = { abort: new AbortController(), interrupted: new Set(), speechFrames: 0 }
       active = attempt
       const signal = attempt.abort.signal
@@ -122,7 +127,7 @@ export function createVoiceSession(options: Options) {
       if (active !== attempt) { audio.close(); return }
       attempt.audio = audio
       update({ kind: "connecting" })
-      const stream = await options.openStream({ sessionID, provider, clientEpoch }, (event) => {
+      const stream = await options.openStream({ sessionID, provider, clientEpoch, ...selection }, (event) => {
         if (active !== attempt) return
         if (event.kind === "error") { failed(attempt, event.message); return }
         if (event.kind === "end") { failed(attempt, connectionLost); return }

@@ -18,6 +18,7 @@
 | `src/remote/index.ts` | Public surface and `remoteOperations`, the closed set of operations the relay proxies |
 | `src/remote/client.ts`, `wire.ts`, `transport.ts`, `endpoint.ts` | Connection creation, request and result codecs, transport adapters, relay endpoint paths |
 | `src/remote/voice.ts`, `voice-channel.ts` | Browser voice stream API and the paired MoQ tracks owned by one established transport |
+| `src/protocol/voice-catalog.json` | The browser copy of the versioned voice route catalog in `apps/schema/src/voice.rs`; `apps/schema/tests/voice_selection.rs` fails when the two differ |
 | `src/remote/http.ts`, `binary.ts`, `asset.ts`, `moq-attachment.ts` | Bulk and asset transfer, binary payloads, MoQ attachment records |
 | `src/remote/payloads.ts`, `quota.ts`, `provider-auth.ts`, `session-directory.ts`, `app-preview.ts`, `preview.ts` | Typed payload helpers and input validators |
 | `src/protocol/v5/` | Operation and constraint readers, strict and lossless codecs (`validate.ts`), framing, `moq.ts` carrier, `connection/` state machine |

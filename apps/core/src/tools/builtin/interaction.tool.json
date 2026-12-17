@@ -724,6 +724,38 @@
     "minProperties": 1,
     "additionalProperties": false
    },
+   "Interaction.Point": {
+    "type": "object",
+    "properties": {
+     "x": {
+      "type": "number",
+      "allOf": [
+       {
+        "minimum": 0
+       },
+       {
+        "maximum": 1
+       }
+      ]
+     },
+     "y": {
+      "type": "number",
+      "allOf": [
+       {
+        "minimum": 0
+       },
+       {
+        "maximum": 1
+       }
+      ]
+     }
+    },
+    "required": [
+     "x",
+     "y"
+    ],
+    "additionalProperties": false
+   },
    "Interaction.Overlay": {
     "type": "object",
     "properties": {
@@ -735,6 +767,8 @@
        "label",
        "arrow",
        "rectangle",
+       "circle",
+       "underline",
        "freehand",
        "clear"
       ]
@@ -750,6 +784,39 @@
        },
        {
         "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+       }
+      ]
+     },
+     "points": {
+      "type": "array",
+      "items": {
+       "$ref": "#/$defs/Interaction.Point"
+      },
+      "minItems": 1,
+      "maxItems": 256
+     },
+     "id": {
+      "type": "string",
+      "allOf": [
+       {
+        "minLength": 1
+       },
+       {
+        "maxLength": 64
+       },
+       {
+        "pattern": "^[A-Za-z0-9_-]+$"
+       }
+      ]
+     },
+     "expiresMs": {
+      "type": "integer",
+      "allOf": [
+       {
+        "minimum": 500
+       },
+       {
+        "maximum": 30000
        }
       ]
      }

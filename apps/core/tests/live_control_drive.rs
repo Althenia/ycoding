@@ -15,6 +15,7 @@ use ycoding_core::platform::{
     computer::Future,
     interaction::{
         Authority, Capabilities, Control, Driver, Error, Native, Operation, Options, Source,
+        planner::{Settings, Visual},
     },
 };
 
@@ -245,7 +246,12 @@ async fn an_unreachable_planner_pauses_live_control_as_planner_offline_without_i
 #[compio::test]
 async fn a_tool_perform_in_attended_mode_carries_the_capture_time_of_a_frame_after_the_last_action()
 {
-    let authority = Authority::new(Options::default());
+    let authority = Authority::new(Options {
+        destinations: Arc::new(
+            |_| json!({"planner":{"kind":"local","name":"session"},"visual":{"kind":"planner"}}),
+        ),
+        ..Options::default()
+    });
     let window = Arc::new(Window {
         revision: AtomicU64::new(7),
         performed: Mutex::new(vec![]),
@@ -274,7 +280,11 @@ async fn a_tool_perform_in_attended_mode_carries_the_capture_time_of_a_frame_aft
 #[compio::test]
 async fn the_helper_frame_the_planner_saw_stamps_the_perform_with_its_capture_time() {
     let provider = Provider::with(vec![Reply::Frames(drag(7)), Reply::Offline]);
-    let planner = Arc::new(planner(&provider, VISION, Default::default()));
+    let settings = Settings {
+        visual: Visual::Planner,
+        ..Settings::default()
+    };
+    let planner = Arc::new(planner(&provider, VISION, settings));
     let authority = Authority::new(Options {
         planner: Arc::new(move |_| {
             let planner = planner.clone();

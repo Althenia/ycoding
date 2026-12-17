@@ -88,7 +88,7 @@ pub(crate) struct Voice {
 impl Voice {
     pub(crate) fn start(&mut self, client: &Client, session: &str) {
         self.start_with(|provider| {
-            Conversation::start(client, session, provider).map(Device::Native)
+            Conversation::start(client, session, provider, Default::default()).map(Device::Native)
         });
     }
 

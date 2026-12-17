@@ -18,6 +18,8 @@ export function createWorkarea() {
       const host = element.parentElement
       if (!host) return
       observer.observe(host)
+      const scroll = host.querySelector(":scope > .workspace__scroll")
+      if (scroll) observer.observe(scroll)
       const composer = host.querySelector(".composer__body")
       if (composer) observer.observe(composer)
       window.addEventListener("resize", measure)
@@ -32,7 +34,9 @@ export function createWorkarea() {
 }
 
 export function measureWorkarea(host: HTMLElement): Workarea {
-  const box = host.getBoundingClientRect()
+  const bounds = host.getBoundingClientRect()
+  const top = host.querySelector(":scope > .interaction-control")?.getBoundingClientRect().bottom ?? bounds.top
+  const box = new DOMRect(bounds.left, top, bounds.width, Math.max(0, bounds.bottom - top))
   const composer = host.querySelector(".composer__body")?.getBoundingClientRect()
   const bottom = composer && composer.top > box.top + 160 && composer.top <= box.bottom ? composer.top - 8 : box.bottom
   return { width: box.width, height: Math.max(0, bottom - box.top), host: box }

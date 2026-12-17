@@ -15,7 +15,7 @@ import type { Message } from "@bufbuild/protobuf"
 export const file_ycoding_v5_voice: GenFile =
   /*@__PURE__*/
   fileDesc(
-    "ChZ5Y29kaW5nL3Y1L3ZvaWNlLnByb3RvEgp5Y29kaW5nLnY1IlgKClZvaWNlU3RhcnQSHQoKc2Vzc2lvbl9pZBgBIAIoCUIJwvMYBTgBQIABEisKCHByb3ZpZGVyGAIgAigOMhkueWNvZGluZy52NS5Wb2ljZVByb3ZpZGVyIjcKClZvaWNlQXVkaW8SCwoDcGNtGAEgAigMEhwKCW91dHB1dF9pZBgCIAEoCUIJwvMYBTgBQIABIkYKDlZvaWNlSW50ZXJydXB0EhwKCW91dHB1dF9pZBgBIAIoCUIJwvMYBTgBQIABEhYKDnBsYXllZF9zYW1wbGVzGAIgAigEIsMDCgtWb2ljZVBhY2tldBIeCgxjbGllbnRfZXBvY2gYASACKAlCCMLzGAQ4AUBAEhkKCHNlcXVlbmNlGAIgAigEQgfC8xgDCgExEiAKD2NvbnZlcnNhdGlvbl9pZBgDIAIoCUIHwvMYA0CAARInCgVzdGFydBgEIAEoCzIWLnljb2RpbmcudjUuVm9pY2VTdGFydEgAEiIKBXJlYWR5GAUgASgLMhEueWNvZGluZy52NS5FbXB0eUgAEicKBWF1ZGlvGAYgASgLMhYueWNvZGluZy52NS5Wb2ljZUF1ZGlvSAASDwoFbXV0ZWQYByABKAhIABIhCgRzdG9wGAggASgLMhEueWNvZGluZy52NS5FbXB0eUgAEi8KCWludGVycnVwdBgJIAEoCzIaLnljb2RpbmcudjUuVm9pY2VJbnRlcnJ1cHRIABIpCgZzdGF0dXMYCiABKA4yFy55Y29kaW5nLnY1LlZvaWNlU3RhdHVzSAASJwoFZXJyb3IYCyABKA4yFi55Y29kaW5nLnY1LlZvaWNlRXJyb3JIABIgCgNlbmQYDCABKAsyES55Y29kaW5nLnY1LkVtcHR5SABCBgoEYm9keSpUCg1Wb2ljZVByb3ZpZGVyEh4KGlZPSUNFX1BST1ZJREVSX0dFTUlOSV9MSVZFEAESIwofVk9JQ0VfUFJPVklERVJfT1BFTl9BSV9SRUFMVElNRRACKn0KC1ZvaWNlU3RhdHVzEhoKFlZPSUNFX1NUQVRVU19MSVNURU5JTkcQARIZChVWT0lDRV9TVEFUVVNfU1BFQUtJTkcQAhIZChVWT0lDRV9TVEFUVVNfVEhJTktJTkcQAxIcChhWT0lDRV9TVEFUVVNfSU5URVJSVVBURUQQBCqQAQoKVm9pY2VFcnJvchIbChdWT0lDRV9FUlJPUl9VTkFWQUlMQUJMRRABEhYKElZPSUNFX0VSUk9SX0RFTklFRBACEhcKE1ZPSUNFX0VSUk9SX0lOVkFMSUQQAxIaChZWT0lDRV9FUlJPUl9PVkVSTE9BREVEEAQSGAoUVk9JQ0VfRVJST1JfUFJPVklERVIQBQ",
+    "ChZ5Y29kaW5nL3Y1L3ZvaWNlLnByb3RvEgp5Y29kaW5nLnY1IsoCCgpWb2ljZVN0YXJ0Eh0KCnNlc3Npb25faWQYASACKAlCCcLzGAU4AUCAARIrCghwcm92aWRlchgCIAIoDjIZLnljb2RpbmcudjUuVm9pY2VQcm92aWRlchIXCgV2b2ljZRgDIAEoCUIIwvMYBDgBQEASKQoHcGVyc29uYRgEIAEoDjIYLnljb2RpbmcudjUuVm9pY2VQZXJzb25hEhgKBmxvY2FsZRgFIAEoCUIIwvMYBDgCQCMSJAoNc3BlZWRfcGVyY2VudBgGIAEoDUINwvMYCQoCNzUSAzEzMBIPCgdwcmV2aWV3GAcgASgIEhoKB3Byb2ZpbGUYCCABKAlCCcLzGAU4AUCAARIhCg9saXZlX2dlbmVyYXRpb24YCSABKAlCCMLzGAQ4JEAkEhwKC2xpdmVfaW50ZW50GAogASgEQgfC8xgDCgExIjcKClZvaWNlQXVkaW8SCwoDcGNtGAEgAigMEhwKCW91dHB1dF9pZBgCIAEoCUIJwvMYBTgBQIABIkYKDlZvaWNlSW50ZXJydXB0EhwKCW91dHB1dF9pZBgBIAIoCUIJwvMYBTgBQIABEhYKDnBsYXllZF9zYW1wbGVzGAIgAigEIsMDCgtWb2ljZVBhY2tldBIeCgxjbGllbnRfZXBvY2gYASACKAlCCMLzGAQ4AUBAEhkKCHNlcXVlbmNlGAIgAigEQgfC8xgDCgExEiAKD2NvbnZlcnNhdGlvbl9pZBgDIAIoCUIHwvMYA0CAARInCgVzdGFydBgEIAEoCzIWLnljb2RpbmcudjUuVm9pY2VTdGFydEgAEiIKBXJlYWR5GAUgASgLMhEueWNvZGluZy52NS5FbXB0eUgAEicKBWF1ZGlvGAYgASgLMhYueWNvZGluZy52NS5Wb2ljZUF1ZGlvSAASDwoFbXV0ZWQYByABKAhIABIhCgRzdG9wGAggASgLMhEueWNvZGluZy52NS5FbXB0eUgAEi8KCWludGVycnVwdBgJIAEoCzIaLnljb2RpbmcudjUuVm9pY2VJbnRlcnJ1cHRIABIpCgZzdGF0dXMYCiABKA4yFy55Y29kaW5nLnY1LlZvaWNlU3RhdHVzSAASJwoFZXJyb3IYCyABKA4yFi55Y29kaW5nLnY1LlZvaWNlRXJyb3JIABIgCgNlbmQYDCABKAsyES55Y29kaW5nLnY1LkVtcHR5SABCBgoEYm9keSpUCg1Wb2ljZVByb3ZpZGVyEh4KGlZPSUNFX1BST1ZJREVSX0dFTUlOSV9MSVZFEAESIwofVk9JQ0VfUFJPVklERVJfT1BFTl9BSV9SRUFMVElNRRACKn0KC1ZvaWNlU3RhdHVzEhoKFlZPSUNFX1NUQVRVU19MSVNURU5JTkcQARIZChVWT0lDRV9TVEFUVVNfU1BFQUtJTkcQAhIZChVWT0lDRV9TVEFUVVNfVEhJTktJTkcQAxIcChhWT0lDRV9TVEFUVVNfSU5URVJSVVBURUQQBCqtAQoKVm9pY2VFcnJvchIbChdWT0lDRV9FUlJPUl9VTkFWQUlMQUJMRRABEhYKElZPSUNFX0VSUk9SX0RFTklFRBACEhcKE1ZPSUNFX0VSUk9SX0lOVkFMSUQQAxIaChZWT0lDRV9FUlJPUl9PVkVSTE9BREVEEAQSGAoUVk9JQ0VfRVJST1JfUFJPVklERVIQBRIbChdWT0lDRV9FUlJPUl9VTlNVUFBPUlRFRBAGKloKDFZvaWNlUGVyc29uYRIYChRWT0lDRV9QRVJTT05BX0RJUkVDVBABEhcKE1ZPSUNFX1BFUlNPTkFfR1VJREUQAhIXChNWT0lDRV9QRVJTT05BX0NPQUNIEAM",
     [file_ycoding_v5_foundation, file_ycoding_v5_operations],
   )
 
@@ -32,6 +32,46 @@ export type VoiceStart = Message<"ycoding.v5.VoiceStart"> & {
    * @generated from field: required ycoding.v5.VoiceProvider provider = 2;
    */
   provider: VoiceProvider
+
+  /**
+   * @generated from field: optional string voice = 3;
+   */
+  voice: string
+
+  /**
+   * @generated from field: optional ycoding.v5.VoicePersona persona = 4;
+   */
+  persona: VoicePersona
+
+  /**
+   * @generated from field: optional string locale = 5;
+   */
+  locale: string
+
+  /**
+   * @generated from field: optional uint32 speed_percent = 6;
+   */
+  speedPercent: number
+
+  /**
+   * @generated from field: optional bool preview = 7;
+   */
+  preview: boolean
+
+  /**
+   * @generated from field: optional string profile = 8;
+   */
+  profile: string
+
+  /**
+   * @generated from field: optional string live_generation = 9;
+   */
+  liveGeneration: string
+
+  /**
+   * @generated from field: optional uint64 live_intent = 10;
+   */
+  liveIntent: bigint
 }
 
 /**
@@ -255,9 +295,39 @@ export enum VoiceError {
    * @generated from enum value: VOICE_ERROR_PROVIDER = 5;
    */
   PROVIDER = 5,
+
+  /**
+   * @generated from enum value: VOICE_ERROR_UNSUPPORTED = 6;
+   */
+  UNSUPPORTED = 6,
 }
 
 /**
  * Describes the enum ycoding.v5.VoiceError.
  */
 export const VoiceErrorSchema: GenEnum<VoiceError> = /*@__PURE__*/ enumDesc(file_ycoding_v5_voice, 2)
+
+/**
+ * @generated from enum ycoding.v5.VoicePersona
+ */
+export enum VoicePersona {
+  /**
+   * @generated from enum value: VOICE_PERSONA_DIRECT = 1;
+   */
+  DIRECT = 1,
+
+  /**
+   * @generated from enum value: VOICE_PERSONA_GUIDE = 2;
+   */
+  GUIDE = 2,
+
+  /**
+   * @generated from enum value: VOICE_PERSONA_COACH = 3;
+   */
+  COACH = 3,
+}
+
+/**
+ * Describes the enum ycoding.v5.VoicePersona.
+ */
+export const VoicePersonaSchema: GenEnum<VoicePersona> = /*@__PURE__*/ enumDesc(file_ycoding_v5_voice, 3)

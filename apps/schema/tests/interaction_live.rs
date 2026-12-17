@@ -63,6 +63,14 @@ fn steering_carries_text_and_pause_or_stop_action_carry_none() {
         r#"{{"generation":"{GENERATION}","action":"inhibit"}}"#
     ))
     .unwrap();
+    let steer = |size| {
+        format!(
+            r#"{{"generation":"{GENERATION}","action":"steer","text":"{}"}}"#,
+            "🎙".repeat(size)
+        )
+    };
+    round_trip::<ControlRequest>(&steer(4096)).unwrap();
+    assert!(round_trip::<ControlRequest>(&steer(4097)).is_err());
     for invalid in [
         format!(r#"{{"generation":"{GENERATION}","action":"steer"}}"#),
         format!(r#"{{"generation":"{GENERATION}","action":"steer","text":""}}"#),
@@ -104,4 +112,13 @@ fn the_task_anchor_names_the_admitted_prompt() {
     round_trip::<Report>(&task(r#"{"messageID":"msg_0001","agent":"build"}"#)).unwrap();
     round_trip::<Report>(&task(r#"{"messageID":"msg_0001"}"#)).unwrap();
     assert!(round_trip::<Report>(&task(r#"{"agent":"build"}"#)).is_err());
+}
+
+#[test]
+fn local_capabilities_preserve_speech_choices_without_defaulting_missing_peers() {
+    let local = r#"{"capabilities":{"accessibility":"granted","screenRecording":"missing","helperAttended":"granted","extensionAttended":"unknown"},"destinations":{"planner":{"kind":"local"},"visual":{"kind":"off"}},"machine":"Studio","speech":{"input":"local","output":"silent","language":"th-TH","local_model":"/fixture/asr","stop_phrases":["หยุด"]}}"#;
+    round_trip::<Capabilities>(local).unwrap();
+    assert!(
+        Capabilities::decode(&parse_json(&local.replace("silent", "unknown")).unwrap()).is_err()
+    );
 }

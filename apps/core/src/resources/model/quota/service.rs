@@ -81,6 +81,7 @@ struct CheckRun {
 }
 
 struct Running {
+    generation: u64,
     token: u64,
     task: crate::exec::TaskHandle<()>,
     progress: see::sync::Receiver<bool>,
@@ -98,14 +99,6 @@ impl Checks {
         self.running
             .get(owner)
             .is_some_and(|running| running.token == token)
-    }
-
-    fn retain(&mut self, keep: impl Fn(&OwnerKey) -> bool) {
-        self.running.retain(|owner, _| keep(owner));
-        for slot in self.slots.values_mut() {
-            slot.owners.retain(|owner| keep(owner));
-        }
-        self.slots.retain(|_, slot| !slot.owners.is_empty());
     }
 }
 
@@ -741,10 +734,10 @@ impl Service {
         let publications = std::mem::take(&mut state.publication_observers);
         drop(state);
         drop((changes, publications));
-        self.retire_checks(|_| false);
+        self.retire_checks(|_, _| false);
     }
 
-    fn retire_checks(&self, keep: impl Fn(&OwnerKey) -> bool) {
+    fn retire_checks(&self, keep: impl Fn(&OwnerKey, u64) -> bool) {
         let retired = {
             let mut checks = self
                 .checks
@@ -752,10 +745,14 @@ impl Service {
                 .unwrap_or_else(|error| error.into_inner());
             let before = checks.running.len();
             let running = std::mem::take(&mut checks.running);
-            let (kept, retired): (BTreeMap<_, _>, BTreeMap<_, _>) =
-                running.into_iter().partition(|(owner, _)| keep(owner));
+            let (kept, retired): (BTreeMap<_, _>, BTreeMap<_, _>) = running
+                .into_iter()
+                .partition(|(owner, run)| keep(owner, run.generation));
+            for slot in checks.slots.values_mut() {
+                slot.owners.retain(|owner| kept.contains_key(owner));
+            }
+            checks.slots.retain(|_, slot| !slot.owners.is_empty());
             checks.running = kept;
-            checks.retain(&keep);
             let idle = checks.slots.is_empty();
             (retired, idle && before > 0)
         };
@@ -806,10 +803,10 @@ impl Service {
             })
         });
         drop(state);
-        self.retire_checks(|owner| {
-            locations
-                .iter()
-                .any(|(location, _)| publication_key(location) == *owner)
+        self.retire_checks(|owner, generation| {
+            locations.iter().any(|(location, current)| {
+                publication_key(location) == *owner && *current == generation
+            })
         });
     }
 
@@ -2571,13 +2568,18 @@ impl Service {
             .checks
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let replaced = checks
+            .running
+            .get(&owner)
+            .is_some_and(|running| running.generation != generation);
         for (target, slot) in checks.slots.iter_mut() {
-            if !targets.contains(target) {
+            if replaced || !targets.contains(target) {
                 slot.owners.remove(&owner);
             }
         }
         checks.slots.retain(|_, slot| !slot.owners.is_empty());
         if let Some(running) = checks.running.get(&owner)
+            && !replaced
             && !running.task.is_finished()
         {
             return Some(running.progress.clone());
@@ -2602,7 +2604,7 @@ impl Service {
                 due.push((target, scheduled));
             }
         }
-        if due.is_empty() && !first {
+        if due.is_empty() && !first && !replaced {
             return None;
         }
         checks.next_token = checks.next_token.wrapping_add(1);
@@ -2628,6 +2630,7 @@ impl Service {
         checks.running.insert(
             owner,
             Running {
+                generation,
                 token,
                 task,
                 progress: progress.clone(),

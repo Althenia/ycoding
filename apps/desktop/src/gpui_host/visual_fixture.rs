@@ -19,6 +19,10 @@ pub(crate) use usage_journey::UsageControls;
 pub use usage_journey::usage_journey;
 mod voice_journey;
 pub use voice_journey::voice_journey;
+
+pub fn audition_check(output: PathBuf, audible: bool) -> Result<(), String> {
+    crate::appkit::audition::check(&output, audible)
+}
 mod live_journey;
 pub use live_journey::live_journey;
 mod meeting_journey;

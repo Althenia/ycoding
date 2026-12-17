@@ -1,5 +1,7 @@
 # Local wire runtime
 
+The [Interaction contract](../../specs/interaction.md) covers live steering, local speech settings and native control. The runtime checks the Session and connection before forwarding a presentation-only update to the helper. A voice audition is output-only and cannot submit work.
+
 ## Provider configuration boundary
 
 `provider.configure` registers an OpenAI-compatible custom endpoint with explicit Chat/Responses selection, configured models or an optional OpenAI model-list source. Localhost endpoints use the same boundary. Credential connection follows successful configuration reload and integration registration; secrets stay out of the configuration RPC. `plugin.list` reports active capabilities from the Location generation, including native provider plugins for Anthropic, Google, OpenAI-compatible endpoints, OpenAI, and OpenRouter.

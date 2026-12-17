@@ -44,7 +44,9 @@ impl Service {
     }
 
     pub fn recover_index_if_needed(&self) -> Result<bool, Error> {
-        self.index.recover_if_needed(&self.client)
+        self.index
+            .recover_if_needed(&self.client)
+            .map(|recovery| recovery.recovered)
     }
 
     pub fn index_is_degraded(&self) -> bool {

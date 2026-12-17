@@ -19,6 +19,16 @@ const backendManifest = "backend-manifest.json"
 const interactionAgent = `${interactionApplication.name}/Contents/Library/LaunchAgents/app.ycoding.interaction.agent.plist`
 const runtimeMode = /^-[r-][w-]x[r-]-[x-][r-]-[x-][+@.]?$/
 
+function helperPayload(app: { name: string; executable: string }, agent: boolean) {
+  return [
+    `${app.name}/`, `${app.name}/Contents/`, `${app.name}/Contents/Info.plist`,
+    `${app.name}/Contents/MacOS/`, `${app.name}/Contents/MacOS/${app.executable}`,
+    `${app.name}/Contents/Resources/`, `${app.name}/Contents/Resources/YCoding.icns`,
+    `${app.name}/Contents/_CodeSignature/`, `${app.name}/Contents/_CodeSignature/CodeResources`,
+    ...(agent ? [`${app.name}/Contents/Library/`, `${app.name}/Contents/Library/LaunchAgents/`, interactionAgent] : []),
+  ]
+}
+
 function payload(binary: string, withApplication: boolean, version: string, agent: boolean) {
   const interaction = usesInteractionLayout(version)
   const app = interaction ? interactionApplication : computerUseApplication
@@ -30,13 +40,7 @@ function payload(binary: string, withApplication: boolean, version: string, agen
     `${interactionExtensionDirectory}/`,
     ...extension.map((file) => `${interactionExtensionDirectory}/${file}`),
     ...new Set(extension.filter((file) => file.includes("/")).map((file) => `${interactionExtensionDirectory}/${file.slice(0, file.lastIndexOf("/"))}/`)),
-    ...(withApplication ? [
-      `${app.name}/`, `${app.name}/Contents/`, `${app.name}/Contents/Info.plist`,
-      `${app.name}/Contents/MacOS/`, `${app.name}/Contents/MacOS/${app.executable}`,
-      `${app.name}/Contents/Resources/`, `${app.name}/Contents/Resources/YCoding.icns`,
-      `${app.name}/Contents/_CodeSignature/`, `${app.name}/Contents/_CodeSignature/CodeResources`,
-    ] : []),
-    ...(withApplication && interaction && agent ? [`${app.name}/Contents/Library/`, `${app.name}/Contents/Library/LaunchAgents/`, interactionAgent] : []),
+    ...(withApplication ? helperPayload(app, interaction && agent) : []),
   ].sort()
 }
 
@@ -88,7 +92,10 @@ const nativeDesktopPayload = ["", "Contents/", "Contents/Info.plist", "Contents/
   "Contents/_CodeSignature/", "Contents/_CodeSignature/CodeResources"].map((entry) => `${desktopApplication}/${entry}`).sort()
 const speechLibrary = "Contents/Frameworks/libycoding_speech.dylib"
 const nativeSpeechPayload = [...nativeDesktopPayload, ...["Contents/Frameworks/", speechLibrary].map((entry) => `${desktopApplication}/${entry}`)].sort()
-const nativeLayout = (entries: string[]) => [nativeDesktopPayload, nativeSpeechPayload].some((expected) => JSON.stringify(entries) === JSON.stringify(expected))
+const helpers = `${desktopApplication}/Contents/Helpers/`
+const helperBinary = `${helpers}${interactionApplication.name}/Contents/MacOS/${interactionApplication.executable}`
+const nativeInteractionPayload = [...nativeSpeechPayload, helpers, ...helperPayload(interactionApplication, true).map(entry => `${helpers}${entry}`)].sort()
+const nativeLayout = (entries: string[]) => [nativeDesktopPayload, nativeSpeechPayload, nativeInteractionPayload].some((expected) => JSON.stringify(entries) === JSON.stringify(expected))
 
 function nativeDesktopDigest(manifest: string, plist: string, version: string) {
   const dictionary = /^(?:<\?xml version="1\.0" encoding="UTF-8"\?>\s*)?(?:<!DOCTYPE plist PUBLIC "-\/\/Apple\/\/DTD PLIST 1\.0\/\/EN" "http:\/\/www\.apple\.com\/DTDs\/PropertyList-1\.0\.dtd">\s*)?<plist version="1\.0">\s*<dict>([\s\S]*?)<\/dict>\s*<\/plist>\s*$/.exec(plist)?.[1]
@@ -212,7 +219,7 @@ async function validateDesktopPayload(app: string, version: string) {
     if (!speech?.isFile() || speech.size === 0) throw new Error("Invalid desktop release payload: speech library")
     const resources = path.join(contents, "Resources")
     const runtime = path.join(resources, backendRuntime)
-    for (const file of [path.join(contents, "MacOS", desktopExecutable), runtime])
+    for (const file of [path.join(contents, "MacOS", desktopExecutable), runtime, ...(entries.includes(helperBinary) ? [path.join(path.dirname(app), helperBinary)] : [])])
       if (((await fs.stat(file)).mode & 0o7122) !== 0o100) throw new Error("Invalid desktop release payload: executable mode")
     const digest = nativeDesktopDigest(await Bun.file(path.join(resources, backendManifest)).text(), await Bun.file(path.join(contents, "Info.plist")).text(), version)
     const hash = createHash("sha256")
@@ -243,7 +250,7 @@ async function validateDesktopArchive(file: string, version: string) {
     if (name.endsWith("/MacOS/launcher") && !mode.includes("x")) throw new Error("Invalid desktop release archive executable mode")
     if (native && !name.endsWith("/")) {
       if (!(Number(modes[index]!.split(/\s+/)[3]) > 0)) throw new Error("Invalid desktop release archive empty entry")
-      if ((name === `${zipContents}/MacOS/${desktopExecutable}` || name === zipRuntime) && !runtimeMode.test(mode))
+      if ((name === `${zipContents}/MacOS/${desktopExecutable}` || name === zipRuntime || name === helperBinary) && !runtimeMode.test(mode))
         throw new Error("Invalid desktop release archive executable mode")
     }
   }

@@ -1,9 +1,11 @@
-use super::{Error, Frame, Input, Observation, Plan, Planner, Step};
+use super::{Error, Frame, Input, MAX_TASK, Observation, Plan, Planner, Step};
 use futures_util::future::{Either, LocalBoxFuture, select};
 use std::{collections::VecDeque, pin::pin, sync::Arc};
 
 const MAX_RECENT: usize = 5;
 const MAX_STEPS: u32 = 8;
+const MAX_INSTRUCTIONS: usize = 8;
+const TRIMMED: &str = "Earlier instructions were trimmed.";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Signal {
@@ -44,10 +46,32 @@ pub enum Event {
 }
 
 struct Task {
-    text: String,
+    instructions: VecDeque<String>,
     intent: u64,
     steps: u32,
     planned: Option<u64>,
+}
+
+impl Task {
+    fn text(&self) -> String {
+        let last = self.instructions.len().saturating_sub(1);
+        let mut lines = VecDeque::new();
+        let mut used = 0;
+        for (index, instruction) in self.instructions.iter().enumerate().rev() {
+            let line = match index {
+                0 => instruction.clone(),
+                _ => format!("Correction: {instruction}"),
+            };
+            let size = line.chars().count() + 1;
+            if index != last && used + size + TRIMMED.len() > MAX_TASK {
+                lines.push_front(TRIMMED.to_owned());
+                break;
+            }
+            used += size;
+            lines.push_front(line);
+        }
+        Vec::from(lines).join("\n")
+    }
 }
 
 struct Flight {
@@ -121,17 +145,22 @@ impl Talker {
             Signal::Instruction { text, intent } => {
                 self.speaking = false;
                 self.cancel("superseded").await;
-                let text = match self.task.take() {
-                    Some(corrected) => format!("{}\nCorrection: {text}", corrected.text),
-                    None => text,
-                };
+                let mut instructions = self
+                    .task
+                    .take()
+                    .map(|task| task.instructions)
+                    .unwrap_or_default();
+                if instructions.len() == MAX_INSTRUCTIONS {
+                    instructions.pop_front();
+                }
+                instructions.push_back(text);
+                self.observation = None;
                 self.task = Some(Task {
-                    text,
+                    instructions,
                     intent,
                     steps: 0,
                     planned: None,
                 });
-                self.propose().await;
             }
             Signal::Speech => self.speaking = true,
             Signal::SpeechEnded => {
@@ -210,7 +239,7 @@ impl Talker {
         let planner = self.planner.clone();
         let events = self.events.clone();
         let (text, observation, frame, read_only) = (
-            task.text.clone(),
+            task.text(),
             observation.clone(),
             self.frame.clone(),
             self.read_only,

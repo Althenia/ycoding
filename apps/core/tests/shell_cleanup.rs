@@ -182,8 +182,7 @@ impl Fixture {
     }
 
     fn waiter(&self, id: &Id) -> ycoding_core::exec::TaskHandle<io::Result<Info>> {
-        let (shell, id) = (self.shell.clone(), id.clone());
-        ycoding_core::exec::spawn(async move { shell.wait(&id).await })
+        ycoding_core::exec::spawn(self.shell.wait(id))
     }
 }
 
@@ -474,4 +473,129 @@ async fn a_revocation_whose_termination_fails_restores_the_live_command_for_a_re
     })
     .await;
     assert!(!process::is_alive(pid(&info)).unwrap());
+}
+
+async fn deletions(
+    events: &mut async_broadcast::Receiver<ycoding_core::platform::shell::Event>,
+    id: &Id,
+    window: Duration,
+) -> usize {
+    let mut seen = 0;
+    while let Ok(event) = ycoding_core::exec::timeout(window, events.recv()).await {
+        match event.unwrap() {
+            ycoding_core::platform::shell::Event::Deleted(deleted) if &deleted == id => seen += 1,
+            ycoding_core::platform::shell::Event::Exited(_) => {
+                panic!("a revoked shell reports deletion, not an exit")
+            }
+            _ => {}
+        }
+    }
+    seen
+}
+
+#[compio::test]
+async fn a_subscribed_waiter_never_sees_killed_while_revocation_fails_and_settles_once_a_retry_confirms_exit()
+ {
+    let fixture = Fixture::new().await;
+    let mut events = fixture.shell.subscribe();
+    let info = fixture.create("exec tail -f /dev/null", None).await;
+    let waiter = fixture.waiter(&info.id);
+    fixture.system.set(UNSIGNALLABLE);
+    fixture.shell.revoke(&info.id).await.unwrap();
+
+    let failed = bounded(waiter).await.unwrap();
+    assert!(
+        failed
+            .as_ref()
+            .is_err_and(|error| error.kind() != io::ErrorKind::NotFound),
+        "a failed revocation must report its error to the waiter, got {failed:?}"
+    );
+    let running = bounded(async {
+        loop {
+            if let Ok(shell) = fixture.shell.get(&info.id).await {
+                return shell;
+            }
+            ycoding_core::exec::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(running.status, Status::Running);
+    assert!(process::is_alive(pid(&info)).unwrap());
+    assert_eq!(
+        deletions(&mut events, &info.id, Duration::from_millis(200)).await,
+        0
+    );
+
+    fixture.system.set(HEALTHY);
+    let second = fixture.waiter(&info.id);
+    fixture.shell.revoke(&info.id).await.unwrap();
+    let settled = bounded(second).await.unwrap().unwrap();
+    assert_eq!(settled.status, Status::Killed);
+    assert!(!process::is_alive(pid(&info)).unwrap());
+    assert_eq!(
+        deletions(&mut events, &info.id, Duration::from_millis(500)).await,
+        1
+    );
+    assert!(fixture.row(&info.id).is_none());
+}
+
+#[compio::test]
+async fn partial_cleanup_still_reports_one_deletion_and_a_retry_finishes_without_repeating_it() {
+    let fixture = Fixture::new().await;
+    let mut events = fixture.shell.subscribe();
+    let info = fixture.create("exec tail -f /dev/null", None).await;
+    let file = PathBuf::from(info.file.to_utf8().unwrap());
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    fs::write(file.join("blocker"), b"x").unwrap();
+    let waiter = fixture.waiter(&info.id);
+
+    fixture.shell.revoke(&info.id).await.unwrap();
+    assert_eq!(
+        bounded(waiter).await.unwrap().unwrap().status,
+        Status::Killed
+    );
+    assert_eq!(
+        deletions(&mut events, &info.id, Duration::from_millis(500)).await,
+        1
+    );
+    assert!(!process::is_alive(pid(&info)).unwrap());
+    assert!(fixture.row(&info.id).is_none());
+    assert!(file.exists());
+
+    assert!(bounded(fixture.shell.retry_cleanup()).await.is_err());
+    assert_eq!(
+        deletions(&mut events, &info.id, Duration::from_millis(200)).await,
+        0
+    );
+
+    fs::remove_dir_all(&file).unwrap();
+    bounded(async {
+        while file.exists() {
+            ycoding_core::exec::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    bounded(fixture.shell.retry_cleanup()).await.unwrap();
+    bounded(fixture.shell.retry_cleanup()).await.unwrap();
+    assert_eq!(
+        deletions(&mut events, &info.id, Duration::from_millis(200)).await,
+        0
+    );
+
+    let restarted = Shell::new(
+        &Roots::development(&fixture.root).unwrap(),
+        fixture.root.clone(),
+        "project",
+        fixture.store.client(),
+    )
+    .await
+    .unwrap();
+    let mut restarted_events = restarted.subscribe();
+    assert!(restarted.list().is_empty());
+    bounded(restarted.retry_cleanup()).await.unwrap();
+    assert_eq!(
+        deletions(&mut restarted_events, &info.id, Duration::from_millis(200)).await,
+        0
+    );
 }

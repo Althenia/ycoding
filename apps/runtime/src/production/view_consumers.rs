@@ -346,7 +346,8 @@ impl Worker {
             Lane::Workspace => workspace_view::consume(&self.client)?,
             Lane::Usage => usage_cells::consume(&self.client)?,
             Lane::Recovery => {
-                if self.session_index.recover_if_needed(&self.client)? {
+                let recovery = self.session_index.recover_if_needed(&self.client)?;
+                if recovery.recovered {
                     operations::record(
                         Metric::ProjectionWorkMicros,
                         started.elapsed().as_micros() as u64,
@@ -354,7 +355,11 @@ impl Worker {
                     );
                     tracing::info!("session index projection recovered");
                 }
-                return Ok(Next::Park);
+                return Ok(if recovery.more {
+                    Next::More
+                } else {
+                    Next::Park
+                });
             }
             Lane::Retirement => {
                 return Ok(
@@ -575,6 +580,70 @@ mod tests {
         assert_eq!(position.cursor, position.high_water);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].project_id.as_str(), Some("prj_independent"));
+    }
+
+    #[test]
+    fn recovery_lane_drains_a_backlog_larger_than_one_slice_without_another_commit() {
+        let dir = TempDir::new("recovery-backlog");
+        let file = dir.0.join("core.redb");
+        let catalog = native::catalog(native::DatabaseKind::Core);
+        let store =
+            Store::initialize(&file, Options::core(), catalog, Metadata::new([23; 16], 1)).unwrap();
+        store
+            .submit(|tx| {
+                for n in 0..400 {
+                    project::ProjectTable::insert(
+                        tx,
+                        &project::Project {
+                            id: format!("prj_backlog_{n:03}").into(),
+                            worktree: format!("/synthetic/backlog/{n:03}").into(),
+                            vcs: None,
+                            name: None,
+                            icon_url: None,
+                            icon_url_override: None,
+                            icon_color: None,
+                            time_created: 1,
+                            time_updated: 1,
+                            time_initialized: None,
+                            sandboxes: vec![],
+                            commands: None,
+                        },
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let mut consumers = ViewConsumers::start(store.client(), None);
+        let index = consumers
+            .workers
+            .iter()
+            .find(|running| matches!(running.worker.lane, super::Lane::Recovery))
+            .unwrap()
+            .worker
+            .session_index
+            .clone();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let lag = loop {
+            let lag = index.durable_lag(&store).unwrap();
+            if (lag.uningested_facts == 0 && lag.total_pending == 0) || Instant::now() > deadline {
+                break lag;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        consumers.stop();
+        drop(index);
+        store.shutdown().unwrap();
+        assert_eq!(
+            (
+                lag.uningested_facts,
+                lag.total_pending,
+                lag.partitions_needing_rebuild
+            ),
+            (0, 0, 0),
+            "recovery parked with work left after a bounded slice"
+        );
     }
 
     #[compio::test]

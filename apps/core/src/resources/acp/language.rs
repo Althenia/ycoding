@@ -19,6 +19,7 @@ use ycoding_schema::{JsonObject, JsonValue, LosslessString};
 use crate::resources::downstream;
 #[cfg(unix)]
 use crate::resources::provider_mcp::{Bridge, Proposal};
+use crate::session::context_pressure;
 
 #[cfg(unix)]
 type Prompt = Pin<Box<dyn Future<Output = agent_client_protocol::Result<PromptResponse>> + Send>>;
@@ -285,6 +286,7 @@ struct Live {
     deferred_context: bool,
     selection: Vec<(String, String)>,
     context: Option<(u64, u64)>,
+    sampled: usize,
     provider_tools: ProviderTools,
 }
 
@@ -375,6 +377,172 @@ impl Live {
         if let Ok(provider) = self.close().await {
             let _ = provider.connection.shutdown().await;
         }
+    }
+}
+
+#[cfg(unix)]
+struct Body {
+    system: String,
+    system_updates: Vec<String>,
+    tools: Vec<Value>,
+    tool_payloads: Option<serde_json::Map<String, Value>>,
+    history: Vec<Value>,
+}
+
+#[cfg(unix)]
+impl Body {
+    fn parse(body: &JsonValue) -> Result<Self, &'static str> {
+        let body: Value = serde_json::from_str(&ycoding_schema::stringify_json(body))
+            .map_err(|_| "invalid request body")?;
+        let prompt = body["prompt"].as_array().ok_or("invalid prompt format")?;
+        let tools = body["tools"].as_array().ok_or("invalid tool list")?.clone();
+        let system = prompt
+            .iter()
+            .filter(|message| message["role"] == "system")
+            .map(|message| {
+                message["content"]
+                    .as_str()
+                    .ok_or("invalid system instructions")
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .join("\n\n");
+        let system_updates = body["acpSystemUpdates"]
+            .as_array()
+            .ok_or("invalid system instructions")?
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or("invalid system instructions")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            system,
+            system_updates,
+            tools,
+            tool_payloads: body
+                .get("acpToolPayloads")
+                .and_then(Value::as_object)
+                .cloned(),
+            history: prompt
+                .iter()
+                .filter(|message| message["role"] != "system")
+                .cloned()
+                .collect(),
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Conversation {
+    pub(crate) async fn downstream(
+        &self,
+        request: &llm::Request,
+        current_input_ids: &[LosslessString],
+        selection: &Selection,
+    ) -> Option<context_pressure::Downstream> {
+        let body = Body::parse(&AcpProtocol.lower(request).ok()?).ok()?;
+        let current: Vec<usize> = request
+            .messages
+            .iter()
+            .filter(|message| message.role == llm::Role::User)
+            .enumerate()
+            .filter(|(_, message)| {
+                message
+                    .id
+                    .as_ref()
+                    .is_some_and(|id| current_input_ids.contains(id))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let slot = self.live.lock().await;
+        let previous = match slot.as_ref() {
+            Some(SessionSlot::Live(live)) => Some((
+                resume_context(live),
+                live.context.map(|context| Sample {
+                    context,
+                    covered: live.sampled,
+                }),
+            )),
+            _ => None,
+        };
+        outgoing(
+            previous
+                .as_ref()
+                .map(|(context, sample)| (context, *sample)),
+            &body,
+            selection,
+            &current,
+        )
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct Sample {
+    context: (u64, u64),
+    covered: usize,
+}
+
+#[cfg(unix)]
+fn outgoing(
+    previous: Option<(&ResumeContext<'_>, Option<Sample>)>,
+    body: &Body,
+    selection: &Selection,
+    current: &[usize],
+) -> Option<context_pressure::Downstream> {
+    let continued = previous.filter(|(context, _)| {
+        matches!(
+            resume_state(
+                context,
+                &body.system,
+                &body.system_updates,
+                &body.tools,
+                body.tool_payloads.as_ref(),
+                selection,
+                &body.history,
+                current,
+            ),
+            Ok(Resume::Turn { .. } | Resume::Tool { .. })
+        )
+    });
+    let Some((_, sample)) = continued else {
+        let prompt =
+            current_user_prompt(&body.history, current, user_prompt_text, PROMPT_TEXT_BYTES)
+                .unwrap_or_default();
+        return Some(context_pressure::Downstream::Fresh {
+            bootstrap: context_pressure::estimate(&body.system)
+                + body
+                    .system_updates
+                    .iter()
+                    .map(|update| context_pressure::estimate(update))
+                    .sum::<i64>()
+                + context_pressure::estimate(&Value::Array(body.tools.clone()).to_string())
+                + context_pressure::estimate(&prompt),
+        });
+    };
+    let Sample {
+        context: (used, size),
+        covered,
+    } = sample?;
+    let tail = Value::Array(body.history.get(covered..)?.to_vec());
+    Some(context_pressure::Downstream::Continued {
+        used: used as i64,
+        size: size as i64,
+        added: Some(context_pressure::estimate(&tail.to_string())),
+    })
+}
+
+#[cfg(not(unix))]
+impl Conversation {
+    pub(crate) async fn downstream(
+        &self,
+        _: &llm::Request,
+        _: &[LosslessString],
+        _: &Selection,
+    ) -> Option<context_pressure::Downstream> {
+        None
     }
 }
 
@@ -509,42 +677,14 @@ async fn run(
     {
         return Err(failed("Session binding did not match"));
     }
-    let body: Value = serde_json::from_str(&ycoding_schema::stringify_json(&input.body))
-        .map_err(|_| failed("invalid request body"))?;
-    let prompt = body["prompt"]
-        .as_array()
-        .ok_or_else(|| failed("invalid prompt format"))?
-        .clone();
-    let tools = body["tools"]
-        .as_array()
-        .ok_or_else(|| failed("invalid tool list"))?
-        .clone();
-    let system = prompt
-        .iter()
-        .filter(|message| message["role"] == "system")
-        .map(|message| {
-            message["content"]
-                .as_str()
-                .ok_or_else(|| failed("invalid system instructions"))
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .join("\n\n");
-    let system_updates = body["acpSystemUpdates"]
-        .as_array()
-        .ok_or_else(|| failed("invalid system instructions"))?
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| failed("invalid system instructions"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let tool_payloads = body.get("acpToolPayloads").and_then(Value::as_object);
-    let history = prompt
-        .into_iter()
-        .filter(|message| message["role"] != "system")
-        .collect::<Vec<_>>();
+    let Body {
+        system,
+        system_updates,
+        tools,
+        tool_payloads,
+        history,
+    } = Body::parse(&input.body).map_err(failed)?;
+    let tool_payloads = tool_payloads.as_ref();
     use futures_util::FutureExt;
     let cancelled = async {
         futures_util::select! {
@@ -911,6 +1051,7 @@ async fn run(
             deferred_context: false,
             selection: selection.options.clone(),
             context: None,
+            sampled: 0,
             provider_tools: ProviderTools::default(),
         }
     };
@@ -975,6 +1116,9 @@ async fn run(
                 }));
                 batch.push(id, proposal);
             }
+            if context.is_some() {
+                live.sampled = history.len();
+            }
             let context = context.or(live.context);
             live.context = context;
             live.pending = batch;
@@ -1005,6 +1149,9 @@ async fn run(
             context,
         }) if response.stop_reason == schema::StopReason::EndTurn => {
             // The ACP session stays open for the next user turn; only the settled prompt ends.
+            if context.is_some() {
+                live.sampled = history.len();
+            }
             let context = context.or(live.context);
             live.context = context;
             live.prompt = None;
@@ -1389,6 +1536,21 @@ struct ResumeContext<'a> {
 }
 
 #[cfg(unix)]
+fn resume_context(previous: &Live) -> ResumeContext<'_> {
+    ResumeContext {
+        client_closed: previous.provider.connection.client.is_closed(),
+        system: &previous.system,
+        system_updates: &previous.system_updates,
+        tools: &previous.tools,
+        selection: &previous.selection,
+        history: &previous.history,
+        pending: &previous.pending,
+        name_map: &previous.name_map,
+        deferred_context: previous.deferred_context,
+    }
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn resume(
     previous: &Live,
@@ -1401,17 +1563,7 @@ fn resume(
     current_user_inputs: &[usize],
 ) -> Result<Resume, ycoding_ai::Error> {
     resume_state(
-        &ResumeContext {
-            client_closed: previous.provider.connection.client.is_closed(),
-            system: &previous.system,
-            system_updates: &previous.system_updates,
-            tools: &previous.tools,
-            selection: &previous.selection,
-            history: &previous.history,
-            pending: &previous.pending,
-            name_map: &previous.name_map,
-            deferred_context: previous.deferred_context,
-        },
+        &resume_context(previous),
         system,
         system_updates,
         tools,

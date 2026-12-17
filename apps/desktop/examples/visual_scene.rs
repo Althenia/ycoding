@@ -77,6 +77,18 @@ fn main() -> Result<(), String> {
             output,
         );
     }
+    if scene == "--audition-check" {
+        let output = args.next().ok_or("missing output directory")?;
+        let audible = match args.next() {
+            None => false,
+            Some(flag) if flag == "--audible" => true,
+            Some(_) => return Err("unexpected argument".into()),
+        };
+        if args.next().is_some() {
+            return Err("unexpected argument".into());
+        }
+        return ycoding_desktop::gpui_host::visual_fixture::audition_check(output.into(), audible);
+    }
     if scene == "--review-journey" {
         if args.next().is_some() {
             return Err("unexpected argument".into());

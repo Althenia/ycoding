@@ -1,17 +1,37 @@
+use crate::interaction::{Command, Generation, Owner};
 use serde_json::Value;
-use std::time::{Duration, Instant};
-use ycoding_client::voice_device::LiveVoiceEvent;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use ycoding_client::voice_device::{
+    DEFAULT_STOP_PHRASES, LiveVoiceEvent, LiveVoiceSettings, SpeechInput, SpeechOutput,
+};
 
 pub const ENTRY_LABEL: &str = "Live control";
 pub const DOUBLE_ESCAPE: Duration = Duration::from_secs(1);
 pub const MAX_INSTRUCTION: usize = 4096;
 
 pub trait Listening {
+    fn say(&self, text: &str, generation: &Generation, intent: u64) -> Result<(), String>;
+    fn cut(&self);
     fn events(&self) -> async_channel::Receiver<LiveVoiceEvent>;
     fn end(&self);
 }
 
 impl Listening for crate::voice::LiveVoice {
+    fn say(&self, text: &str, generation: &Generation, intent: u64) -> Result<(), String> {
+        let generation = generation
+            .0
+            .as_str()
+            .ok_or("Live control reported an unreadable task generation.")?;
+        self.say_live(text, generation, intent)
+    }
+
+    fn cut(&self) {
+        let _ = crate::voice::LiveVoice::cut(self);
+    }
     fn events(&self) -> async_channel::Receiver<LiveVoiceEvent> {
         crate::voice::LiveVoice::events(self)
     }
@@ -165,15 +185,96 @@ pub fn live(status: &Value) -> Option<Live> {
     })
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Speech {
+    Say {
+        text: String,
+        generation: Generation,
+        intent: u64,
+    },
+    Cut,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Narrator {
+    spoken: Option<(Generation, u64, String)>,
+    queued: bool,
+}
+
+impl Narrator {
+    pub fn next(
+        &mut self,
+        generation: Option<&Generation>,
+        running: bool,
+        task: Option<&Task>,
+    ) -> Vec<Speech> {
+        let speakable = generation
+            .zip(task)
+            .filter(|_| running)
+            .and_then(|(generation, task)| {
+                (task.voice != Some(false)
+                    && task.decisions == 0
+                    && !matches!(task.outcome, Some(Phase::Offered | Phase::Dispatched)))
+                .then_some(())
+                .and(task.summary.as_ref())
+                .map(|text| (generation.clone(), task.intent, text.clone()))
+            });
+        let mut speech = Vec::new();
+        match speakable {
+            Some(summary) if self.spoken.as_ref() != Some(&summary) => {
+                if self.queued {
+                    speech.push(Speech::Cut);
+                }
+                speech.push(Speech::Say {
+                    text: summary.2.clone(),
+                    generation: summary.0.clone(),
+                    intent: summary.1,
+                });
+                self.spoken = Some(summary);
+                self.queued = true;
+            }
+            Some(_) => {}
+            None if self.queued => {
+                self.queued = false;
+                speech.push(Speech::Cut);
+            }
+            None => {}
+        }
+        speech
+    }
+
+    pub fn after(generation: Option<&Generation>, task: Option<&Task>) -> Self {
+        Self {
+            spoken: generation.zip(task).and_then(|(generation, task)| {
+                Some((generation.clone(), task.intent, task.summary.clone()?))
+            }),
+            queued: false,
+        }
+    }
+
+    pub fn cut(&mut self) {
+        self.queued = false;
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Transcript {
+    listener: u64,
     utterance: u64,
     stable: String,
     partial: String,
 }
 
 impl Transcript {
-    pub fn observe(&mut self, event: &LiveVoiceEvent) -> Option<String> {
+    pub fn observe(&mut self, listener: u64, event: &LiveVoiceEvent) -> Option<String> {
+        if listener < self.listener {
+            return None;
+        }
+        if listener > self.listener {
+            self.listener = listener;
+            self.utterance = 0;
+            self.partial.clear();
+        }
         match event {
             LiveVoiceEvent::Partial { utterance, text } if *utterance >= self.utterance => {
                 self.utterance = *utterance;
@@ -183,6 +284,9 @@ impl Transcript {
             LiveVoiceEvent::Instruction { utterance, text } if *utterance >= self.utterance => {
                 self.utterance = utterance + 1;
                 self.partial.clear();
+                if text.chars().count() > MAX_INSTRUCTION {
+                    return None;
+                }
                 let text = bounded(text, MAX_INSTRUCTION);
                 if text.is_empty() {
                     return None;
@@ -218,6 +322,217 @@ fn bounded(text: &str, limit: usize) -> String {
         out.push('…');
     }
     out
+}
+
+pub const STOPPING: &str = "Control is stopping. This was not sent.";
+pub const STOP_UNCONFIRMED: &str = "Stop was not confirmed. Check the reported status.";
+const LATCHED: usize = 16;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Urgent {
+    pub owner: Owner,
+    pub command: Command,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Stopping {
+    Sent,
+    Failed,
+    Confirmed,
+}
+
+type Settled = futures_channel::oneshot::Sender<Result<(), &'static str>>;
+
+struct Latched {
+    generation: Generation,
+    state: Stopping,
+    waiters: Vec<Settled>,
+}
+
+#[derive(Default)]
+struct Lane {
+    latched: VecDeque<Latched>,
+    stops: VecDeque<Urgent>,
+    inhibits: VecDeque<Urgent>,
+    inhibiting: VecDeque<Generation>,
+}
+
+pub struct Safety {
+    lane: Mutex<Lane>,
+    wake: async_channel::Sender<()>,
+}
+
+impl Safety {
+    pub fn new() -> (Arc<Self>, async_channel::Receiver<()>) {
+        let (wake, woken) = async_channel::bounded(1);
+        (
+            Arc::new(Self {
+                lane: Mutex::default(),
+                wake,
+            }),
+            woken,
+        )
+    }
+
+    pub fn stop(&self, owner: &Owner, generation: &Generation) {
+        let mut lane = self.lock();
+        if latch(&mut lane, generation, true) {
+            queue(&mut lane.stops, owner, Command::Stop(generation.clone()));
+            drop(lane);
+            self.wake();
+        }
+    }
+
+    pub fn settled(
+        &self,
+        owner: &Owner,
+        generation: &Generation,
+    ) -> futures_channel::oneshot::Receiver<Result<(), &'static str>> {
+        let (settled, receiver) = futures_channel::oneshot::channel();
+        let mut lane = self.lock();
+        let dispatch = latch(&mut lane, generation, false);
+        if let Some(entry) = lane
+            .latched
+            .iter_mut()
+            .find(|entry| entry.generation == *generation)
+        {
+            match entry.state {
+                Stopping::Sent => entry.waiters.push(settled),
+                Stopping::Confirmed => drop(settled.send(Ok(()))),
+                Stopping::Failed => drop(settled.send(Err(STOP_UNCONFIRMED))),
+            }
+        }
+        if dispatch {
+            queue(&mut lane.stops, owner, Command::Stop(generation.clone()));
+            drop(lane);
+            self.wake();
+        }
+        receiver
+    }
+
+    pub fn inhibit(&self, owner: &Owner, generation: &Generation) {
+        let mut lane = self.lock();
+        if lane
+            .latched
+            .iter()
+            .any(|entry| entry.generation == *generation)
+        {
+            return;
+        }
+        queue(
+            &mut lane.inhibits,
+            owner,
+            Command::Inhibit(generation.clone()),
+        );
+        drop(lane);
+        self.wake();
+    }
+
+    pub fn stopped(&self, generation: &Generation) -> bool {
+        self.lock()
+            .latched
+            .iter()
+            .any(|entry| entry.generation == *generation)
+    }
+
+    pub fn take(&self) -> Vec<Urgent> {
+        let mut guard = self.lock();
+        let lane = &mut *guard;
+        let mut ready: Vec<Urgent> = lane.stops.drain(..).collect();
+        let (waiting, inhibits): (VecDeque<Urgent>, VecDeque<Urgent>) = std::mem::take(&mut lane.inhibits)
+            .into_iter()
+            .partition(|urgent| matches!(&urgent.command, Command::Inhibit(generation) if lane.inhibiting.contains(generation)));
+        lane.inhibits = waiting;
+        for urgent in inhibits {
+            if let Command::Inhibit(generation) = &urgent.command {
+                if lane.inhibiting.len() == LATCHED {
+                    lane.inhibiting.pop_front();
+                }
+                lane.inhibiting.push_back(generation.clone());
+            }
+            ready.push(urgent);
+        }
+        ready
+    }
+
+    pub fn inhibited(&self, generation: &Generation) {
+        let mut lane = self.lock();
+        lane.inhibiting.retain(|current| current != generation);
+        let again = lane.inhibits.iter().any(
+            |urgent| matches!(&urgent.command, Command::Inhibit(current) if current == generation),
+        );
+        drop(lane);
+        if again {
+            self.wake();
+        }
+    }
+
+    pub fn settle(&self, generation: &Generation, result: Result<(), &'static str>) {
+        let mut lane = self.lock();
+        if let Some(entry) = lane
+            .latched
+            .iter_mut()
+            .find(|entry| entry.generation == *generation)
+        {
+            entry.state = if result.is_ok() {
+                Stopping::Confirmed
+            } else {
+                Stopping::Failed
+            };
+            for waiter in entry.waiters.drain(..) {
+                let _ = waiter.send(result);
+            }
+        }
+    }
+
+    fn wake(&self) {
+        let _ = self.wake.try_send(());
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Lane> {
+        self.lane
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+fn latch(lane: &mut Lane, generation: &Generation, retry: bool) -> bool {
+    lane.inhibits.retain(
+        |urgent| !matches!(&urgent.command, Command::Inhibit(current) if current == generation),
+    );
+    match lane
+        .latched
+        .iter_mut()
+        .find(|entry| entry.generation == *generation)
+    {
+        Some(entry) if retry && entry.state == Stopping::Failed => {
+            entry.state = Stopping::Sent;
+            true
+        }
+        Some(_) => false,
+        None => {
+            if lane.latched.len() == LATCHED {
+                lane.latched.pop_front();
+            }
+            lane.latched.push_back(Latched {
+                generation: generation.clone(),
+                state: Stopping::Sent,
+                waiters: Vec::new(),
+            });
+            true
+        }
+    }
+}
+
+fn queue(queue: &mut VecDeque<Urgent>, owner: &Owner, command: Command) {
+    queue.retain(|urgent| urgent.command != command);
+    if matches!(command, Command::Inhibit(_)) && queue.len() == LATCHED {
+        queue.pop_front();
+    }
+    queue.push_back(Urgent {
+        owner: owner.clone(),
+        command,
+    });
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -269,6 +584,8 @@ pub struct Report {
     pub capabilities: serde_json::Map<String, Value>,
     pub destinations: serde_json::Map<String, Value>,
     pub machine: Option<String>,
+    pub speech: Option<serde_json::Map<String, Value>>,
+    pub pill: bool,
 }
 
 impl Report {
@@ -286,7 +603,86 @@ impl Report {
                 .as_str()
                 .map(|name| bounded(&crate::view::safe_text(name), 128))
                 .filter(|name| !name.is_empty()),
+            speech: value["speech"].as_object().cloned(),
+            pill: value["pill"].as_bool().unwrap_or(false),
         }
+    }
+
+    pub fn speech_for(
+        &self,
+        prefs: &crate::voice_audio::Prefs,
+    ) -> Result<LiveVoiceSettings, String> {
+        let mut settings = self.speech()?;
+        if prefs.source == crate::voice_audio::Source::Device {
+            if settings.language.is_empty() {
+                settings.language = prefs.locale.bcp47().into();
+            }
+            if let SpeechOutput::System { voice } = &mut settings.output
+                && voice.is_none()
+                && prefs.locale.matches(&settings.language)
+            {
+                voice.clone_from(&prefs.device_voice);
+            }
+        }
+        Ok(settings)
+    }
+
+    pub fn speech(&self) -> Result<LiveVoiceSettings, String> {
+        let empty = serde_json::Map::new();
+        let speech = self.speech.as_ref().unwrap_or(&empty);
+        let text = |key: &str, limit| {
+            speech
+                .get(key)
+                .and_then(Value::as_str)
+                .map(|text| bounded(text, limit))
+                .filter(|text| !text.is_empty())
+        };
+        let choice = |key: &str| speech.get(key).and_then(Value::as_str);
+        let unsupported = |key: &str, value: &str, choices: &str| {
+            format!(
+                "live_control.speech.{key} \"{}\" is not supported by this Desktop. Choose {choices}.",
+                bounded(&crate::view::safe_text(value), 32)
+            )
+        };
+        let input = match choice("input") {
+            None | Some("system") => SpeechInput::System,
+            Some("local") => SpeechInput::Local {
+                model: text("local_model", 1024)
+                    .ok_or("Local speech input needs live_control.speech.local_model, a sherpa-onnx streaming model folder. Set it or choose system input.")?
+                    .into(),
+            },
+            Some("off") => {
+                return Err("Speech input is off (live_control.speech.input). Type corrections instead, or turn speech input on.".into());
+            }
+            Some(other) => return Err(unsupported("input", other, "system, local or off")),
+        };
+        let output = match choice("output") {
+            None | Some("system") => SpeechOutput::System {
+                voice: text("voice", 128),
+            },
+            Some("silent") => SpeechOutput::Silent,
+            Some(other) => return Err(unsupported("output", other, "system or silent")),
+        };
+        let stop_phrases = speech
+            .get("stop_phrases")
+            .and_then(Value::as_array)
+            .map(|phrases| {
+                phrases
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|phrase| bounded(phrase, 64))
+                    .filter(|phrase| !phrase.is_empty())
+                    .take(16)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|phrases| !phrases.is_empty())
+            .unwrap_or_else(|| DEFAULT_STOP_PHRASES.map(String::from).to_vec());
+        Ok(LiveVoiceSettings {
+            input,
+            output,
+            language: text("language", 35).unwrap_or_default(),
+            stop_phrases,
+        })
     }
 
     pub fn access(&self, capability: Capability) -> Access {

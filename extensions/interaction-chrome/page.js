@@ -188,52 +188,188 @@ export function pageOperation(input) {
     return { watching: true }
   }
   if (input.operation === "present") {
-    state.overlay?.remove()
-    if (input.kind === undefined) return { cleared: true }
-    const ref = state.refs.get(input.elementID)
+    if (input.kind === undefined || input.kind === "clear") {
+      if (input.id === undefined) state.overlay?.remove()
+      else state.overlay?.layers.get(input.id)?.remove()
+      return { cleared: true }
+    }
+    const ref = input.elementID === undefined ? undefined : state.refs.get(input.elementID)
     const element = ref?.element
-    if (!element || !isVisible(element) || label(element) !== ref.name) return { refusal: "stale" }
-    const host = document.createElement("ycoding-overlay")
-    host.style.cssText = "all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647"
-    const root = host.attachShadow({ mode: "closed" })
-    const box = document.createElement("div")
-    const pointer = input.kind === "pointer"
-    box.style.cssText = "position:fixed;box-sizing:border-box;border:2px solid #67D7A4;pointer-events:none;" +
-      (pointer ? "border-radius:999px;background:#67D7A4;" : "border-radius:6px;") +
-      (input.kind === "spotlight" ? "box-shadow:0 0 0 9999px rgba(36,40,47,0.28);" : "")
-    box.hidden = input.kind === "label"
-    const tag = document.createElement("div")
-    tag.style.cssText = "position:fixed;max-width:240px;padding:2px 6px;border-radius:6px;background:#24282F;color:#F2F3F5;" +
-      "font:600 12px/1.4 Geist,system-ui,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none"
-    tag.textContent = input.label ?? ""
-    tag.hidden = !input.label
-    root.append(box, tag)
-    const overlay = { host }
-    const place = () => {
-      if (!element.isConnected) {
-        overlay.remove()
-        return
+    if (input.elementID !== undefined && (!element || !isVisible(element) || label(element) !== ref.name)) return { refusal: "stale" }
+    const ink = "#ffdf8e"
+    const layerID = input.id ?? ""
+    state.overlay?.layers.get(layerID)?.remove()
+    if (state.overlay?.layers.size >= 8) state.overlay.layers.values().next().value.remove()
+    if (!state.overlay) {
+      const host = document.createElement("ycoding-overlay")
+      host.style.cssText = "all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647"
+      const root = host.attachShadow({ mode: "closed" })
+      const style = document.createElement("style")
+      style.textContent = "svg{position:fixed;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none}" +
+        "g.layer{filter:drop-shadow(0 1px 2px #1d071c99)}path,rect,circle{stroke:" + ink + ";stroke-width:3.3;stroke-linecap:round;stroke-linejoin:round;fill:none}" +
+        "path.trace{stroke-dasharray:1;stroke-dashoffset:1;animation:trace var(--speed) var(--delay) cubic-bezier(.22,.62,.4,1) forwards}" +
+        "text{fill:" + ink + ";font:700 25px Noteworthy,'Bradley Hand','Segoe Print',cursive;animation:arrive .28s .84s both}" +
+        ".still path.trace{animation:none;stroke-dashoffset:0}.still text{animation:none}" +
+        "@keyframes trace{to{stroke-dashoffset:0}}@keyframes arrive{from{opacity:0;transform:translateY(7px)}to{opacity:1;transform:none}}" +
+        "@media (prefers-reduced-motion:reduce){path.trace{animation:none;stroke-dashoffset:0}text{animation:none}}"
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg")
+      root.append(style, svg)
+      const overlay = { host, svg, layers: new Map() }
+      const place = () => { for (const layer of [...overlay.layers.values()]) layer.place() }
+      overlay.remove = () => {
+        window.removeEventListener("scroll", place, { capture: true })
+        window.removeEventListener("resize", place)
+        for (const layer of [...overlay.layers.values()]) layer.remove()
+        host.remove()
+        if (state.overlay === overlay) state.overlay = undefined
       }
-      const bounds = element.getBoundingClientRect()
-      Object.assign(box.style, pointer ?
-        { left: `${bounds.left + bounds.width / 2 - 7}px`, top: `${bounds.top + bounds.height / 2 - 7}px`, width: "14px", height: "14px" } :
-        { left: `${bounds.left - 4}px`, top: `${bounds.top - 4}px`, width: `${bounds.width + 8}px`, height: `${bounds.height + 8}px` })
-      Object.assign(tag.style, { left: `${Math.max(0, bounds.left - 4)}px`, top: `${Math.max(0, bounds.top - 30)}px` })
+      window.addEventListener("scroll", place, { capture: true, passive: true })
+      window.addEventListener("resize", place, { passive: true })
+      document.documentElement.append(host)
+      state.overlay = overlay
     }
-    const resized = new ResizeObserver(place)
-    overlay.remove = () => {
-      resized.disconnect()
-      window.removeEventListener("scroll", place, { capture: true })
-      window.removeEventListener("resize", place)
-      host.remove()
-      if (state.overlay === overlay) state.overlay = undefined
+    const overlay = state.overlay
+    const svgNS = "http://www.w3.org/2000/svg"
+    const node = (tag, attributes, parent) => {
+      const created = document.createElementNS(svgNS, tag)
+      for (const [name, value] of Object.entries(attributes)) created.setAttribute(name, String(value))
+      parent.append(created)
+      return created
     }
-    resized.observe(element)
-    window.addEventListener("scroll", place, { capture: true, passive: true })
-    window.addEventListener("resize", place, { passive: true })
-    document.documentElement.append(host)
-    state.overlay = overlay
-    place()
+    const flat = (points) => "M" + points.map((point) => point.x.toFixed(1) + " " + point.y.toFixed(1)).join("L")
+    const smooth = (points) => {
+      if (points.length < 3) return points
+      const samples = points.length > 64 ? 2 : 8
+      const out = []
+      for (let index = 0; index < points.length - 1; index++) {
+        const [p0, p1, p2, p3] = [points[Math.max(index - 1, 0)], points[index], points[index + 1], points[Math.min(index + 2, points.length - 1)]]
+        for (let step = 0; step < samples; step++) {
+          const t = step / samples
+          const axis = (key) => 0.5 * (2 * p1[key] + (p2[key] - p0[key]) * t + (2 * p0[key] - 5 * p1[key] + 4 * p2[key] - p3[key]) * t * t +
+            (3 * p1[key] - p0[key] - 3 * p2[key] + p3[key]) * t * t * t)
+          out.push({ x: axis("x"), y: axis("y") })
+        }
+      }
+      return [...out, points.at(-1)]
+    }
+    const curve = (from, controls, to, steps = 16) => Array.from({ length: steps }, (_, index) => {
+      const t = (index + 1) / steps
+      const u = 1 - t
+      const all = [from, ...controls, to]
+      const weight = controls.length === 1 ? [u * u, 2 * u * t, t * t] : [u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t]
+      return { x: all.reduce((sum, point, at) => sum + point.x * weight[at], 0), y: all.reduce((sum, point, at) => sum + point.y * weight[at], 0) }
+    })
+    const ringPoints = (rect) => {
+      const a = rect.width / 2 + 13
+      const b = rect.height / 2 + 11
+      const at = (dx, dy) => ({ x: rect.left + rect.width / 2 + dx, y: rect.top + rect.height / 2 + dy })
+      const mirror = (control, joint) => ({ x: 2 * joint.x - control.x, y: 2 * joint.y - control.y })
+      const start = at(-a * 0.56, -b + 2)
+      const first = [at(-a * 0.04, -b - 5), at(a * 0.89, -b - 3), at(a, -3)]
+      const second = [mirror(first[1], first[2]), at(a * 0.43, b + 4), at(-a * 0.16, b)]
+      const third = [at(-a * 0.75, b - 1), at(-a - 4, b * 0.57), at(-a, -2)]
+      const fourth = [mirror(third[1], third[2]), at(-a * 0.41, -b - 5), at(a * 0.34, -b + 1)]
+      return [start, ...curve(start, first.slice(0, 2), first[2]), ...curve(first[2], second.slice(0, 2), second[2]),
+        ...curve(second[2], third.slice(0, 2), third[2]), ...curve(third[2], fourth.slice(0, 2), fourth[2])]
+    }
+    const arrowPoints = (tail, tip) => {
+      const span = Math.hypot(tip.x - tail.x, tip.y - tail.y) || 1
+      const u = { x: (tip.x - tail.x) / span, y: (tip.y - tail.y) / span }
+      const at = (along, across) => ({ x: tip.x + u.x * along - u.y * across, y: tip.y + u.y * along + u.x * across })
+      const start = at(-span, 8)
+      const barb = at(-13, -10)
+      return { shaft: [start, ...curve(start, [at(-span * 0.49, -9)], tip, 12)], head: [barb, ...curve(barb, [at(-6, -3)], at(1, 0), 6), at(-13, 8)] }
+    }
+    const layer = { id: layerID, first: true }
+    layer.g = node("g", { class: "layer" }, overlay.svg)
+    const build = () => {
+      layer.g.replaceChildren()
+      layer.g.classList.toggle("still", !layer.first)
+      const width = innerWidth
+      const height = innerHeight
+      const points = input.points?.map((point) => ({ x: point.x * width, y: point.y * height }))
+      let rect
+      if (points) {
+        const xs = points.map((point) => point.x)
+        const ys = points.map((point) => point.y)
+        const w = Math.max(Math.max(...xs) - Math.min(...xs), 8)
+        const h = Math.max(Math.max(...ys) - Math.min(...ys), 8)
+        rect = { left: (Math.min(...xs) + Math.max(...xs)) / 2 - w / 2, top: (Math.min(...ys) + Math.max(...ys)) / 2 - h / 2, width: w, height: h }
+      } else {
+        const bounds = element.getBoundingClientRect()
+        rect = { left: bounds.left, top: bounds.top, width: bounds.width, height: bounds.height }
+      }
+      const stroke = (list, delay, speed) => node("path", { class: "trace", d: flat(list), pathLength: 1, style: "--delay:" + delay + "s;--speed:" + speed + "s" }, layer.g)
+      const cx = rect.left + rect.width / 2
+      const cy = rect.top + rect.height / 2
+      const guide = (halo, caption) => {
+        const textWidth = caption.length * 13 + 8
+        const box = (x, y) => ({ x, y, right: x + textWidth, bottom: y + 32 })
+        const right = box(halo.right + 44, Math.max(cy - 52, 0))
+        const left = box(halo.left - 44 - textWidth, Math.max(cy - 52, 0))
+        const above = box(Math.min(Math.max(cx - textWidth / 2, 0), width - textWidth), halo.top - 72)
+        const below = box(above.x, Math.min(halo.bottom + 40, height - 32))
+        let place = { at: right, tail: { x: right.x + Math.min(63, textWidth / 2), y: right.bottom + 4 }, tip: { x: halo.right + 8, y: cy } }
+        if (right.right > width) place = { at: left, tail: { x: left.right - Math.min(63, textWidth / 2), y: left.bottom + 4 }, tip: { x: halo.left - 8, y: cy } }
+        if (right.right > width && left.x < 0) place = { at: above, tail: { x: above.x + textWidth / 2, y: above.bottom + 4 }, tip: { x: cx, y: halo.top - 6 } }
+        if (right.right > width && left.x < 0 && above.y < 0) place = { at: below, tail: { x: below.x + textWidth / 2, y: below.y - 4 }, tip: { x: cx, y: Math.min(halo.bottom + 6, below.y - 4) } }
+        const shape = arrowPoints(place.tail, place.tip)
+        stroke(shape.shaft, 0.51, 0.47)
+        stroke(shape.head, 0.98, 0.15)
+        const text = node("text", { x: place.at.x, y: place.at.y + 24, transform: "rotate(-6 " + place.at.x + " " + (place.at.y + 16) + ")" }, layer.g)
+        text.textContent = caption
+      }
+      const caption = input.label || undefined
+      const ring = { left: rect.left - 13, top: rect.top - 11, right: rect.left + rect.width + 13, bottom: rect.top + rect.height + 11 }
+      const frame = { left: rect.left - 4, top: rect.top - 4, right: rect.left + rect.width + 4, bottom: rect.top + rect.height + 4 }
+      if (input.kind === "pointer") {
+        node("circle", { cx, cy, r: 9, style: "fill:" + ink + "59" }, layer.g)
+      } else if (input.kind === "spotlight") {
+        const hole = { x: rect.left - 6, y: rect.top - 6, w: rect.width + 12, h: rect.height + 12 }
+        node("path", { d: "M0 0H" + width + "V" + height + "H0Z M" + hole.x + " " + hole.y + "h" + hole.w + "v" + hole.h + "h" + -hole.w + "Z", "fill-rule": "evenodd",
+          style: "fill:rgba(36,40,47,.28);stroke:none" }, layer.g)
+        node("rect", { x: hole.x, y: hole.y, width: hole.w, height: hole.h, rx: 6 }, layer.g)
+      } else if (input.kind === "rectangle") {
+        const inset = points ? 0 : 4
+        node("rect", { x: rect.left - inset, y: rect.top - inset, width: rect.width + 2 * inset, height: rect.height + 2 * inset, rx: 6 }, layer.g)
+      } else if (input.kind === "label") {
+        if (points) {
+          const text = node("text", { x: points[0].x, y: points[0].y + 8, transform: "rotate(-6 " + points[0].x + " " + points[0].y + ")" }, layer.g)
+          text.textContent = caption ?? ""
+        } else if (caption) guide(frame, caption)
+      } else if (input.kind === "arrow") {
+        const shape = points ? arrowPoints(points[0], points.at(-1)) : arrowPoints({ x: rect.left - 66, y: cy - 40 }, { x: rect.left - 2, y: cy })
+        stroke(shape.shaft, 0, 0.47)
+        stroke(shape.head, 0.4, 0.15)
+      } else if (input.kind === "freehand" && points) {
+        stroke(smooth(points), 0, 0.7)
+      } else if (input.kind === "freehand" || input.kind === "circle") {
+        stroke(ringPoints(rect), 0, 0.7)
+        if (caption && input.kind === "circle") guide(ring, caption)
+      } else if (input.kind === "underline") {
+        const y = rect.top + rect.height + 7
+        const wobble = [0, 2.5, -1, 2, 0]
+        stroke(smooth(points ?? wobble.map((offset, index) => ({ x: rect.left - 4 + (rect.width + 8) * index / 4, y: y + offset }))), 0, 0.5)
+        if (caption) guide({ left: rect.left - 4, top: rect.top, right: rect.left + rect.width + 4, bottom: rect.top + rect.height + 16 }, caption)
+      }
+      layer.first = false
+    }
+    layer.place = () => {
+      if (element && !element.isConnected) layer.remove()
+      else build()
+    }
+    layer.resized = element ? new ResizeObserver(layer.place) : undefined
+    layer.remove = () => {
+      layer.resized?.disconnect()
+      clearTimeout(layer.timer)
+      layer.g.remove()
+      if (overlay.layers.get(layerID) === layer) overlay.layers.delete(layerID)
+      if (overlay.layers.size === 0) overlay.remove()
+    }
+    if (input.expiresMs !== undefined) layer.timer = setTimeout(layer.remove, input.expiresMs)
+    layer.resized?.observe(element)
+    overlay.layers.set(layerID, layer)
+    build()
     return { shown: true }
   }
   if (input.operation === "preview") {

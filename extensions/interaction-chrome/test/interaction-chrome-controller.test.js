@@ -1611,7 +1611,14 @@ test("selecting another tab in the window pauses an attended lease; a background
 })
 
 test("Show me presents an overlay on the observed control without dispatching and refuses every action and run", async () => {
-  const { kernel, commands, browser } = attendedKernel()
+  const presented = []
+  const { kernel, commands, browser } = attendedKernel({ onCommand(method, params) {
+    const input = params.arguments?.[0]?.value
+    if (method === "Runtime.callFunctionOn" && input?.operation === "present") {
+      const { operation, origin, pathname, icon, ...overlay } = input
+      presented.push(overlay.kind === undefined ? undefined : overlay)
+    }
+  } })
   const controller = createChromeController(kernel, { revoked: () => {} })
   const attached = await grantControl(controller, "show_me")
   try {
@@ -1621,11 +1628,39 @@ test("Show me presents an overlay on the observed control without dispatching an
     await rejectsWith(present({ kind: "spotlight", elementID: crypto.randomUUID() }), "stale")
     await rejectsWith(present({ kind: "spotlight", elementID }, observed.revision - 1), "stale")
     await rejectsWith(present({ kind: "spotlight", elementID, label: "x".repeat(129) }), "invalid")
-    await rejectsWith(present({ kind: "freehand", elementID }), "unsupported")
+    await rejectsWith(present({ kind: "freehand" }), "invalid")
+    await rejectsWith(present({ kind: "freehand", points: [{ x: 0.1, y: 0.2 }] }), "invalid")
+    await rejectsWith(present({ kind: "freehand", points: [{ x: 0.1, y: 0.2 }, { x: 1.1, y: 0.2 }] }), "invalid")
+    await rejectsWith(present({ kind: "freehand", points: [{ x: 0.1, y: 0.2 }, { x: -0.1, y: 0.2 }] }), "invalid")
+    await rejectsWith(present({ kind: "freehand", points: [{ x: 0.1, y: 0.2, z: 1 }, { x: 0.5, y: 0.5 }] }), "invalid")
+    await rejectsWith(present({ kind: "freehand", points: [{ x: 0.1, y: "0.2" }, { x: 0.5, y: 0.5 }] }), "invalid")
+    await rejectsWith(present({ kind: "freehand", points: Array.from({ length: 257 }, () => ({ x: 0.5, y: 0.5 })) }), "invalid")
+    await rejectsWith(present({ kind: "pointer", points: [{ x: 0.1, y: 0.2 }, { x: 0.5, y: 0.5 }] }), "invalid")
+    await rejectsWith(present({ kind: "spotlight", points: [{ x: 0.1, y: 0.2 }, { x: 0.5, y: 0.5 }] }), "invalid")
+    await rejectsWith(present({ kind: "freehand", points: [{ x: 0.1, y: 0.2 }, { x: 0.5, y: 0.5 }], expiresMs: 100 }), "invalid")
+    await rejectsWith(present({ kind: "freehand", points: [{ x: 0.1, y: 0.2 }, { x: 0.5, y: 0.5 }], id: "a b" }), "invalid")
+    await rejectsWith(present({ kind: "clear", elementID }), "invalid")
+    await rejectsWith(present({ kind: "clear", points: [{ x: 0.1, y: 0.2 }, { x: 0.5, y: 0.5 }] }), "invalid")
+    await rejectsWith(present({ kind: "freehand", elementID: crypto.randomUUID() }), "stale")
+    const two = [{ x: 0.2, y: 0.3 }, { x: 0.6, y: 0.4 }]
+    const drawn = [
+      { kind: "freehand", points: two, id: "ring-1", expiresMs: 4000 }, { kind: "freehand", elementID }, { kind: "circle", elementID, label: "Set the limit" },
+      { kind: "underline", elementID }, { kind: "arrow", elementID }, { kind: "arrow", points: two }, { kind: "rectangle", points: two },
+      { kind: "circle", points: two, label: "Set the limit" }, { kind: "underline", points: two }, { kind: "pointer", points: [{ x: 0.2, y: 0.3 }] },
+      { kind: "label", label: "Here", points: [{ x: 0.2, y: 0.3 }] }, { kind: "label", label: "Here", elementID }, { kind: "rectangle", elementID, points: two },
+    ]
+    const seen = presented.length
+    for (const overlay of drawn) expect(await present(overlay)).toEqual({ shown: true })
+    expect(presented.slice(seen)).toEqual(drawn.map((overlay) => ({ elementID: undefined, label: "", points: undefined, id: undefined, expiresMs: undefined, ...overlay })))
+    expect(await present({ kind: "clear", id: "ring-1" })).toEqual({ cleared: true })
+    expect(presented.at(-1)).toEqual({ kind: "clear", id: "ring-1" })
+    expect(await present({ kind: "clear" })).toEqual({ cleared: true })
+    expect(presented.at(-1)).toEqual({ kind: "clear" })
+    presented.length = 0
     await rejectsWith(present({ kind: "click", elementID }), "invalid")
     expect(await present({ kind: "spotlight", elementID, label: "Parallel jobs" })).toEqual({ shown: true })
     expect(await present({ kind: "clear" })).toEqual({ cleared: true })
-    expect(commands.filter((command) => command === "Runtime.callFunctionOn:present")).toHaveLength(2)
+    expect(commands.filter((command) => command === "Runtime.callFunctionOn:present")).toHaveLength(drawn.length + 4)
     const before = commands.length
     expect(await controller.perform({ ...attached, revision: observed.revision, callID: crypto.randomUUID(),
       action: { platform: "chrome", type: "click", elementID } })).toEqual({ outcome: "refused", reason: "policy" })

@@ -33,7 +33,7 @@ export async function buildInteractionMacOS(application: string, arch = process.
   await mkdir(resources)
   run(["/usr/bin/xcrun", "swiftc", "-O", "-parse-as-library", "-D", "YCODING_INTERACTION", ...(testApproval ? ["-D", "YCODING_INTERACTION_TEST_APPROVAL"] : []), "-target", `${arch === "arm64" ? "arm64" : "x86_64"}-apple-macosx14.0`,
     "-import-objc-header", path.join(computer, "CGVirtualDisplay.h"), path.join(computer, "main.swift"),
-    ...["Fence.swift", "ForegroundWatch.swift", "InteractionWindows.swift", "BackgroundInput.swift", "WindowHost.swift", "WindowChooser.swift", "Presence.swift", "Prompt.swift",
+    ...["Fence.swift", "ForegroundWatch.swift", "InteractionWindows.swift", "BackgroundInput.swift", "WindowHost.swift", "WindowChooser.swift", "Presence.swift",
       "LiveControl.swift", "LiveStream.swift", "Overlay.swift", "Visual.swift", "AttendedWatch.swift", "Service.swift", "Entry.swift"].map((name) => path.join(sources, name)),
     "-o", path.join(macOS, interactionApplication.executable)])
   run(["/usr/bin/sips", "-s", "format", "icns", icon, "--out", path.join(resources, "YCoding.icns")])

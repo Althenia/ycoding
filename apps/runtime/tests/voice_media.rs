@@ -49,6 +49,7 @@ fn start_options(epoch: &str) -> VoiceStart {
         session_id: "ses_voice".into(),
         client_epoch: epoch.into(),
         provider: VoiceProvider::GeminiLive,
+        options: Default::default(),
     }
 }
 
@@ -210,6 +211,7 @@ async fn faults(ended: &async_channel::Receiver<String>) {
                 }
                 .into(),
                 provider: v5::VoiceProvider::GeminiLive as i32,
+                ..Default::default()
             }),
         );
         let ready = packet(&mut out).await;

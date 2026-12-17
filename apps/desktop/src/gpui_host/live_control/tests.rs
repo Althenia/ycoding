@@ -48,6 +48,7 @@ fn view(status: Status, busy: Option<Mutation>, report: Option<Report>) -> View 
             unsupported: false,
         }),
         report,
+        pill_action: None,
     }
 }
 

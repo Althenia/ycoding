@@ -56,6 +56,13 @@ final class IntentGate: @unchecked Sendable {
         lock.withLock { current = max(current, revision) }
     }
 
+    func supersede() -> UInt64 {
+        lock.withLock {
+            current &+= 1
+            return current
+        }
+    }
+
     func admit(_ revision: UInt64?) throws {
         try lock.withLock {
             guard let revision, revision >= current else { throw Refusal.staleIntent }
@@ -69,7 +76,11 @@ final class InputBarrier: @unchecked Sendable {
     private var blocked = false
     private var yielded = false
 
+    private var inhibited = false
+
     func block() { lock.withLock { blocked = true } }
+
+    func inhibit(_ enabled: Bool) { lock.withLock { inhibited = enabled } }
 
     func yieldToUser() { lock.withLock { yielded = true } }
 
@@ -80,6 +91,7 @@ final class InputBarrier: @unchecked Sendable {
     func admit() throws {
         try lock.withLock {
             if blocked { throw Refusal.stopped }
+            if inhibited { throw Refusal.paused }
             if yielded { throw Refusal.userTakeover }
         }
     }
@@ -284,7 +296,7 @@ enum PresenceCopy {
         case .connecting: "Getting ready"
         case .working: mode == .showMe ? "Showing you" : "Working"
         case .stopped: "Stopped"
-        case .paused(.userTakeover): "Stepped back · ▶ resume"
+        case .paused(.userTakeover): "Paused. You have control"
         case .paused(.foregroundRequired): "Waiting for window focus"
         case .paused(.dialog): "Dialog needs you"
         case .paused(.captcha): "CAPTCHA needs you"
@@ -294,86 +306,205 @@ enum PresenceCopy {
     }
 }
 
-enum PresenceMotion: String, Sendable {
-    case gather, swirl, guide, stepBack, nudge, retire
+
+enum VisualRoute: String, Sendable {
+    case off, local, planner
+
+    init(wire: String?) {
+        self = wire.flatMap(VisualRoute.init(rawValue:)) ?? .off
+    }
 }
 
-enum PresenceTint: String, Sendable {
-    case spectrum, cool, frost, amber, dark
+struct VisualCounts: Encodable, Equatable, Sendable {
+    let captureStarts: UInt64
+    let images: UInt64
+    let imageBytes: UInt64
+    let recognitions: UInt64
 }
 
-enum OrbGlow: Equatable, Sendable {
-    case off, animated, still
-}
+final class VisualMeter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var starts: UInt64 = 0
+    private var images: UInt64 = 0
+    private var bytes: UInt64 = 0
+    private var recognitions: UInt64 = 0
 
-struct PresenceLook: Equatable, Sendable {
-    let motion: PresenceMotion
-    let tint: PresenceTint
-    let animated: Bool
+    func start(_ route: VisualRoute, scope: String) throws {
+        guard route != .off, route == .local || scope == "window" else { throw Refusal.notAuthorized }
+        lock.withLock { starts += 1 }
+    }
 
-    static func of(_ phase: PresencePhase, mode: ControlMode, reduceMotion: Bool) -> PresenceLook {
-        let (motion, tint): (PresenceMotion, PresenceTint) = switch phase {
-        case .connecting: (.gather, .spectrum)
-        case .working: mode == .showMe ? (.guide, .cool) : (.swirl, .spectrum)
-        case .paused(.userTakeover): (.stepBack, .frost)
-        case .paused: (.nudge, .amber)
-        case .stopped: (.retire, .dark)
+    func deliver(_ frame: StreamFrame?, route: VisualRoute) -> StreamFrame? {
+        guard let frame else { return nil }
+        guard route == .planner, let jpeg = frame.jpeg else { return frame.withoutImage }
+        lock.withLock {
+            images += 1
+            bytes += UInt64(jpeg.count)
         }
-        return PresenceLook(motion: motion, tint: tint, animated: !reduceMotion)
+        return frame
     }
 
-    var glow: OrbGlow {
-        if motion == .stepBack || motion == .retire { return .off }
-        return animated ? .animated : .still
+    func recognized() { lock.withLock { recognitions += 1 } }
+
+    var counts: VisualCounts {
+        lock.withLock { VisualCounts(captureStarts: starts, images: images, imageBytes: bytes, recognitions: recognitions) }
+    }
+}
+
+enum PillPhase: String, Decodable, Sendable {
+    case idle, listening, speaking, reading, acting, drawing, waiting, failed, done
+}
+
+struct PillStatus: Decodable, Equatable, Sendable {
+    static let textLimit = 160
+
+    let phase: PillPhase
+    let text: String
+    let level: Double?
+    let decision: Bool?
+
+    init(phase: PillPhase, text: String, level: Double?, decision: Bool? = nil) {
+        self.phase = phase
+        self.text = text
+        self.level = level
+        self.decision = decision
     }
 
-    var glyph: String {
-        switch motion {
-        case .gather: "ellipsis"
-        case .swirl: "play.fill"
-        case .guide: "eye.fill"
-        case .stepBack: "pause.fill"
-        case .nudge: "exclamationmark"
-        case .retire: "stop.fill"
+    var sanitized: PillStatus? {
+        let clean = OverlayShape.sanitized(text).replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+        guard clean.count <= Self.textLimit, level.map({ $0.isFinite && (0...1).contains($0) }) ?? true else { return nil }
+        return PillStatus(phase: phase, text: clean, level: level, decision: decision)
+    }
+}
+
+enum PillEdge: Equatable, Sendable {
+    case off, running, frozen, still
+}
+
+struct PillModel: Equatable, Sendable {
+    var grant: ControlMode?
+    var phase = PresencePhase.connecting
+    var status: PillStatus?
+    var listening = false
+    var draft = false
+    var focused = false
+    private(set) var open = false
+
+    var wantsOpen: Bool { grant != nil || listening || status.map { $0.phase != .idle } == true }
+
+    mutating func settle() {
+        open = wantsOpen || open && (draft || focused)
+    }
+
+    var paused: Bool { if case .paused = phase { grant != nil } else { false } }
+
+    var line: String {
+        if paused, let grant { return PresenceCopy.status(phase, mode: grant) }
+        if let status, !status.text.isEmpty { return status.text }
+        if let grant { return PresenceCopy.status(phase, mode: grant) }
+        return listening ? "Listening…" : ""
+    }
+
+    var glyph: String? {
+        if paused { return "pause.fill" }
+        switch status?.phase {
+        case .listening?, .speaking?: return nil
+        case .reading?: return "text.viewfinder"
+        case .drawing?: return "pencil.tip"
+        case .waiting?: return "hand.raised"
+        case .failed?: return "exclamationmark.triangle"
+        case .done?: return "checkmark"
+        case .acting?, .idle?, nil: return listening && status == nil ? nil : grant == .showMe ? "eye" : "cursorarrow.motionlines"
         }
     }
-}
 
-enum PresencePresentation: Equatable, Sendable {
-    case expanded, minimized, hidden
-}
-
-enum PresenceSpot {
-    static let margin: CGFloat = 16
-
-    static func clamp(_ origin: CGPoint, into visible: CGRect, size: CGSize) -> CGPoint {
-        CGPoint(x: min(max(origin.x, visible.minX), visible.maxX - size.width),
-                y: min(max(origin.y, visible.minY), visible.maxY - size.height))
+    var placeholder: String {
+        guard open else { return "Control computer" }
+        if paused { return "Type a new instruction" }
+        return listening ? "Listening…" : "Ask a follow-up"
     }
 
-    static func origin(saved offset: CGPoint?, screen: CGRect, visible: CGRect, size: CGSize) -> CGPoint {
-        guard let offset else {
-            return CGPoint(x: visible.maxX - margin - size.width, y: visible.maxY - margin - size.height)
+    func edge(reduceMotion: Bool) -> PillEdge {
+        guard open, grant != nil || listening || status != nil else { return .off }
+        if paused { return .frozen }
+        return reduceMotion ? .still : .running
+    }
+}
+
+struct PillAnchor: Codable, Equatable, Sendable {
+    let display: String
+    let x: Double
+    let y: Double
+
+    var valid: Bool { [x, y].allSatisfy { $0.isFinite && (0...1).contains($0) } && !display.isEmpty }
+}
+
+enum PillGeometry {
+    static let compact = CGSize(width: 302, height: 46)
+    static let expanded = CGSize(width: 444, height: 110)
+    static let compactRadius: CGFloat = 24
+    static let expandedRadius: CGFloat = 31
+    static let top: CGFloat = 16
+    static let side: CGFloat = 16
+    static let edge: CGFloat = 8
+    static let dragThreshold: CGFloat = 4
+    static let duration = 0.43
+    static let glow: CGFloat = 30
+
+    static func ease(_ time: Double) -> Double {
+        let (x1, y1, x2, y2) = (0.22, 0.85, 0.25, 1.0)
+        func curve(_ t: Double, _ a: Double, _ b: Double) -> Double { 3 * a * t * (1 - t) * (1 - t) + 3 * b * t * t * (1 - t) + t * t * t }
+        let time = min(max(time, 0), 1)
+        var low = 0.0
+        var high = 1.0
+        for _ in 0..<32 {
+            let mid = (low + high) / 2
+            if curve(mid, x1, x2) < time { low = mid } else { high = mid }
         }
-        return clamp(CGPoint(x: screen.minX + offset.x, y: screen.minY + offset.y), into: visible, size: size)
+        return curve((low + high) / 2, y1, y2)
+    }
+
+    static func size(open: Bool, visible: CGRect) -> CGSize {
+        let size = open ? expanded : compact
+        return CGSize(width: max(1, min(size.width, visible.width - side * 2)), height: size.height)
+    }
+
+    static func frame(anchor: PillAnchor?, open: Bool, visible: CGRect) -> CGRect {
+        let size = size(open: open, visible: visible)
+        let center = anchor.map { visible.minX + CGFloat($0.x) * visible.width } ?? visible.midX
+        let top = anchor.map { visible.maxY - CGFloat($0.y) * visible.height } ?? visible.maxY - Self.top
+        return fit(CGRect(x: center - size.width / 2, y: top - size.height, width: size.width, height: size.height), into: visible)
+    }
+
+    static func fit(_ frame: CGRect, into visible: CGRect) -> CGRect {
+        let area = visible.insetBy(dx: min(edge, max(0, (visible.width - frame.width) / 2)), dy: min(edge, max(0, (visible.height - frame.height) / 2)))
+        return CGRect(x: min(max(frame.minX, area.minX), area.maxX - frame.width),
+                      y: min(max(frame.minY, area.minY), area.maxY - frame.height), width: frame.width, height: frame.height)
+    }
+
+    static func anchor(_ frame: CGRect, display: String, visible: CGRect) -> PillAnchor {
+        PillAnchor(display: display, x: Double(min(max((frame.midX - visible.minX) / visible.width, 0), 1)),
+                   y: Double(min(max((visible.maxY - frame.maxY) / visible.height, 0), 1)))
     }
 }
 
-struct PresenceSpots {
+struct PillPlacements {
+    private static let key = "livePill.anchor.v1"
     let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
     }
 
-    func offset(display: String) -> CGPoint? {
-        guard let pair = defaults.array(forKey: key(display)) as? [Double], pair.count == 2, pair.allSatisfy(\.isFinite) else { return nil }
-        return CGPoint(x: pair[0], y: pair[1])
+    func anchor() -> PillAnchor? {
+        guard let data = defaults.data(forKey: Self.key), let anchor = try? JSONDecoder().decode(PillAnchor.self, from: data), anchor.valid else { return nil }
+        return anchor
     }
 
-    func save(_ offset: CGPoint, display: String) {
-        defaults.set([Double(offset.x), Double(offset.y)], forKey: key(display))
+    func save(_ anchor: PillAnchor) {
+        guard anchor.valid, let data = try? JSONEncoder().encode(anchor) else { return }
+        defaults.set(data, forKey: Self.key)
     }
 
-    private func key(_ display: String) -> String { "livePresence.\(display)" }
+    func reset() { defaults.removeObject(forKey: Self.key) }
 }

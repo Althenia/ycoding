@@ -97,7 +97,8 @@ fn drag() -> Step {
 fn spotlight() -> Step {
     Step::Highlight {
         element: Some(SLIDER.into()),
-        point: None,
+        kind: "spotlight".into(),
+        points: Vec::new(),
         label: "Parallel jobs shows 75%".into(),
     }
 }
@@ -118,8 +119,8 @@ async fn an_instruction_streams_begin_delta_and_ready_stamped_with_the_newest_fr
             }))
             .await;
         session.send(Signal::Frame(frame())).await;
-        session.send(Signal::Observation(observation())).await;
         session.send(instruction(TASK, 1)).await;
+        session.send(Signal::Observation(observation())).await;
         assert_eq!(
             session.next().await,
             Event::Begin {
@@ -156,14 +157,15 @@ async fn a_correction_during_a_delayed_planner_answer_cancels_it_before_ready() 
         Settings::default(),
         false,
         |session| async move {
-            session.send(Signal::Observation(observation())).await;
             session.send(instruction(TASK, 1)).await;
+            session.send(Signal::Observation(observation())).await;
             assert!(matches!(
                 session.next().await,
                 Event::Begin { proposal: 1, .. }
             ));
             started.recv().await.unwrap();
             session.send(instruction(CORRECTION, 2)).await;
+            session.send(Signal::Observation(observation())).await;
             assert_eq!(
                 session.next().await,
                 Event::Cancelled {
@@ -217,8 +219,8 @@ async fn speech_onset_holds_a_finished_proposal_until_the_user_stops_speaking() 
         Settings::default(),
         false,
         |session| async move {
-            session.send(Signal::Observation(observation())).await;
             session.send(instruction(TASK, 1)).await;
+            session.send(Signal::Observation(observation())).await;
             assert!(matches!(
                 session.next().await,
                 Event::Begin { proposal: 1, .. }
@@ -253,8 +255,8 @@ async fn a_spoken_correction_discards_the_held_proposal() {
         Settings::default(),
         false,
         |session| async move {
-            session.send(Signal::Observation(observation())).await;
             session.send(instruction(TASK, 1)).await;
+            session.send(Signal::Observation(observation())).await;
             session.next().await;
             started.recv().await.unwrap();
             session.send(Signal::Speech).await;
@@ -262,6 +264,7 @@ async fn a_spoken_correction_discards_the_held_proposal() {
             session.next().await;
             assert!(session.quiet().await);
             session.send(instruction(CORRECTION, 2)).await;
+            session.send(Signal::Observation(observation())).await;
             assert_eq!(
                 session.next().await,
                 Event::Cancelled {
@@ -319,8 +322,8 @@ async fn stop_control_cancels_the_in_flight_proposal_and_ends_the_loop() {
         Settings::default(),
         false,
         |session| async move {
-            session.send(Signal::Observation(observation())).await;
             session.send(instruction(TASK, 1)).await;
+            session.send(Signal::Observation(observation())).await;
             session.next().await;
             started.recv().await.unwrap();
             session.send(Signal::Stop).await;
@@ -352,8 +355,8 @@ async fn a_pause_cancels_the_proposal_and_resume_waits_for_a_fresh_observation()
         Settings::default(),
         false,
         |session| async move {
-            session.send(Signal::Observation(observation())).await;
             session.send(instruction(TASK, 1)).await;
+            session.send(Signal::Observation(observation())).await;
             session.next().await;
             started.recv().await.unwrap();
             session
@@ -414,8 +417,8 @@ async fn stop_action_ends_the_task_and_the_next_instruction_starts_fresh() {
         Settings::default(),
         false,
         |session| async move {
-            session.send(Signal::Observation(observation())).await;
             session.send(instruction(TASK, 1)).await;
+            session.send(Signal::Observation(observation())).await;
             session.next().await;
             started.recv().await.unwrap();
             session.send(Signal::StopAction).await;
@@ -431,6 +434,13 @@ async fn stop_action_ends_the_task_and_the_next_instruction_starts_fresh() {
             session.send(Signal::Observation(fresh)).await;
             assert!(session.quiet().await, "the stopped task plans nothing");
             session.send(instruction(CORRECTION, 2)).await;
+            session
+                .send(Signal::Observation({
+                    let mut again = observation();
+                    again.revision = 8;
+                    again
+                }))
+                .await;
             assert!(matches!(
                 session.next().await,
                 Event::Begin {
@@ -460,8 +470,8 @@ async fn the_next_step_waits_for_a_fresh_observation_and_sees_the_last_outcome()
         Settings::default(),
         false,
         |session| async move {
-            session.send(Signal::Observation(observation())).await;
             session.send(instruction(TASK, 1)).await;
+            session.send(Signal::Observation(observation())).await;
             session.next().await;
             session.next().await;
             assert_eq!(ready(&session.next().await), Some((1, 1, None, &drag())));
@@ -509,8 +519,8 @@ async fn an_unreachable_planner_cancels_with_planner_offline() {
         Settings::default(),
         false,
         |session| async move {
-            session.send(Signal::Observation(observation())).await;
             session.send(instruction(TASK, 1)).await;
+            session.send(Signal::Observation(observation())).await;
             session.next().await;
             assert_eq!(
                 session.next().await,
@@ -563,11 +573,11 @@ async fn real_local_talker_takes_a_correction_mid_proposal() {
     let started = std::time::Instant::now();
     let script = async {
         signals.send(Signal::Frame(frame())).await.unwrap();
+        signals.send(instruction(TASK, 1)).await.unwrap();
         signals
             .send(Signal::Observation(observation()))
             .await
             .unwrap();
-        signals.send(instruction(TASK, 1)).await.unwrap();
         let mut log = Vec::new();
         let mut corrected = false;
         loop {
@@ -581,6 +591,10 @@ async fn real_local_talker_takes_a_correction_mid_proposal() {
             {
                 corrected = true;
                 signals.send(instruction(CORRECTION, 2)).await.unwrap();
+                signals
+                    .send(Signal::Observation(observation()))
+                    .await
+                    .unwrap();
             }
             let done = matches!(
                 &event,
@@ -611,4 +625,42 @@ async fn real_local_talker_takes_a_correction_mid_proposal() {
         text + "\n",
     )
     .unwrap();
+}
+
+#[compio::test]
+async fn the_newest_correction_reaches_the_planner_whole_after_a_long_task() {
+    let provider = Provider::with(vec![Reply::Frames(reply("highlight", Some(2), 7))]);
+    let task = "Set parallel jobs carefully. ".repeat(70);
+    let middle = "Use the Build Settings window only.";
+    let tail = " Only show me, do not change it.";
+    let restriction = "ก".repeat(4096 - tail.chars().count()) + tail;
+    assert_eq!(restriction.chars().count(), 4096);
+    let (task_text, newest) = (task.clone(), restriction.clone());
+    run(
+        &provider,
+        Settings::default(),
+        false,
+        |session| async move {
+            session.send(instruction(&task_text, 1)).await;
+            session.send(instruction(middle, 2)).await;
+            session.send(instruction(&newest, 3)).await;
+            session.send(Signal::Observation(observation())).await;
+            assert!(matches!(
+                session.next().await,
+                Event::Begin { intent: 3, .. }
+            ));
+            session.next().await;
+            assert!(ready(&session.next().await).is_some());
+            session.send(Signal::Stop).await;
+            session.rest().await;
+        },
+    )
+    .await;
+    let body = stringify_json(&provider.bodies()[0]);
+    assert!(
+        body.contains(&restriction),
+        "the newest correction is whole"
+    );
+    assert!(body.contains(middle));
+    assert!(body.contains("Set parallel jobs carefully."));
 }

@@ -13,6 +13,7 @@ import { ModelControl } from "./model-control"
 import { SessionBoard } from "./session-board"
 import { createReadingRoom, ReaderPanels, ReaderSwitch } from "./reading-room"
 import { createAtelierView } from "./atelier-view"
+import { readInteractionStatus } from "../interaction-control"
 
 const source = (name: string) => Bun.file(new URL(name, import.meta.url)).text()
 
@@ -259,4 +260,21 @@ test("Signal Timeline identifies prompt and reply cards without changing their n
   const html = board("timeline")
   expect(html).toMatch(/event:prompt:u1[\s\S]*swimlanes__kind[\s\S]*Prompt[\s\S]*Review chart/)
   expect(html).toMatch(/event:reply:a1:0[\s\S]*swimlanes__kind[\s\S]*Reply[\s\S]*Reviewed/)
+})
+
+test("Focus shows the same live control instruction and status that Board anchors, and nothing once control ends", () => {
+  const status = readInteractionStatus({
+    state: "active", platform: "macos", generation: "cf3aa01e-85ca-42fd-af3a-dd706075cb34", label: "Selected macOS window", control: "show_me", machine: "Build Mac",
+    task: { intent: 2, step: "Highlighting Parallel jobs", outcome: "offered", anchor: { messageID: "u1", agent: "zeus" }, pendingDecisions: 0 },
+  })
+  if (!status) throw new Error("status")
+  const room = () => createReadingRoom(createAtelierView(() => false, null), () => true, () => false)
+  const live = withRemote(() => <FocusActivity room={room()} running onOutput={() => {}} onOpenSession={() => {}} />, { interaction: { status, revealed: false } })
+  expect(live).toContain('aria-labelledby="focus-live-control"')
+  expect(live).toContain("macOS control active · Selected macOS window · Show me")
+  expect(live).toContain("Controlling Build Mac")
+  expect(live).toContain("Step Highlighting Parallel jobs")
+  const stopped = readInteractionStatus({ state: "stopped", platform: "macos", generation: "cf3aa01e-85ca-42fd-af3a-dd706075cb34", reason: "stopped", cleanup: "complete" })
+  const ended = withRemote(() => <FocusActivity room={room()} running onOutput={() => {}} onOpenSession={() => {}} />, { interaction: { status: stopped!, revealed: false } })
+  expect(ended).not.toContain("focus-live-control")
 })

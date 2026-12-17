@@ -11,6 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use ycoding_schema::voice::{FRAME_BYTES, FRAME_SAMPLES, VoiceCommand, VoiceEvent, VoiceStatus};
 
 pub use ycoding_schema::voice::VoiceProvider as Provider;
+pub use ycoding_schema::voice::{VoiceOptions, VoicePersona};
 
 #[cfg(any(target_os = "macos", test))]
 mod envelope;
@@ -21,6 +22,8 @@ mod live;
 mod live_tests;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "macos", test))]
+mod neural;
 #[cfg(target_os = "macos")]
 mod speech;
 #[cfg(test)]
@@ -56,7 +59,15 @@ enum Control {
 const UNSUPPORTED: &str = "Microphone and speaker access for voice is supported on macOS.";
 
 impl Conversation {
-    pub fn start(client: &Client, session_id: &str, provider: Provider) -> Result<Self, String> {
+    pub fn start(
+        client: &Client,
+        session_id: &str,
+        provider: Provider,
+        options: VoiceOptions,
+    ) -> Result<Self, String> {
+        if options.preview {
+            return Err("A voice preview cannot start a conversation.".into());
+        }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (client, session_id, provider);
@@ -85,7 +96,7 @@ impl Conversation {
                         .map_err(|_| "Could not start the voice device worker.".to_owned())
                         .and_then(|runtime| {
                             runtime.block_on(macos::conversation(
-                                client, session, provider, input, stopped, &publisher,
+                                client, session, provider, options, input, stopped, &publisher,
                             ))
                         });
                     drop(lease);
@@ -159,6 +170,13 @@ impl Drop for Conversation {
 
 pub const DEFAULT_STOP_PHRASES: [&str; 2] = ["stop control", "stop everything"];
 
+pub struct LiveCloud {
+    pub client: Client,
+    pub session_id: String,
+    pub provider: Provider,
+    pub options: VoiceOptions,
+}
+
 pub struct LiveVoice {
     #[cfg(target_os = "macos")]
     commands: Sender<live::LiveCommand>,
@@ -192,9 +210,53 @@ impl LiveVoice {
         settings: LiveVoiceSettings,
         control: std::sync::Arc<dyn LiveControl>,
     ) -> Result<Self, String> {
+        Self::start_at_rate(settings, 100, control)
+    }
+
+    pub fn start_at_rate(
+        settings: LiveVoiceSettings,
+        rate: u16,
+        control: std::sync::Arc<dyn LiveControl>,
+    ) -> Result<Self, String> {
+        Self::start_speaking(settings, rate, None, control)
+    }
+
+    pub fn start_with_cloud(
+        settings: LiveVoiceSettings,
+        cloud: LiveCloud,
+        control: std::sync::Arc<dyn LiveControl>,
+    ) -> Result<Self, String> {
+        if settings.output == SpeechOutput::Silent {
+            return Err("Spoken output is silent (live_control.speech.output), so the cloud voice is not used. Choose spoken output or turn off cloud summaries in Voice & audio.".into());
+        }
+        if cloud.session_id.is_empty() {
+            return Err("Open a Session before starting voice.".into());
+        }
+        if cloud.options.preview
+            || cloud.options.live_generation.is_some()
+            || cloud.options.live_intent.is_some()
+        {
+            return Err("The cloud voice for Live control takes its task from the runtime, not from saved settings.".into());
+        }
+        cloud
+            .options
+            .check(cloud.provider)
+            .map_err(|error| voice_error(error).to_owned())?;
+        Self::start_speaking(settings, 100, Some(cloud), control)
+    }
+
+    fn start_speaking(
+        settings: LiveVoiceSettings,
+        rate: u16,
+        cloud: Option<LiveCloud>,
+        control: std::sync::Arc<dyn LiveControl>,
+    ) -> Result<Self, String> {
+        if !(75..=130).contains(&rate) || !rate.is_multiple_of(5) {
+            return Err("Choose a speech speed from 0.75× to 1.30× in steps of 0.05×.".into());
+        }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (settings, control);
+            let _ = (settings, cloud, control);
             Err(UNSUPPORTED.into())
         }
         #[cfg(target_os = "macos")]
@@ -210,7 +272,7 @@ impl LiveVoice {
                         .map_err(|_| "Could not start the live voice worker.".to_owned())
                         .and_then(|runtime| {
                             runtime.block_on(speech::conversation(
-                                settings, control, input, ended, &events,
+                                settings, rate, cloud, control, input, ended, &events,
                             ))
                         });
                     drop(lease);
@@ -237,6 +299,27 @@ impl LiveVoice {
             let _ = text;
             Err(UNSUPPORTED.into())
         }
+    }
+
+    pub fn say_live(&self, text: &str, generation: &str, intent: u64) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        return self.send(live::LiveCommand::Speak {
+            text: text.to_owned(),
+            generation: generation.to_owned(),
+            intent,
+        });
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (text, generation, intent);
+            Err(UNSUPPORTED.into())
+        }
+    }
+
+    pub fn cut(&self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        return self.send(live::LiveCommand::Cut);
+        #[cfg(not(target_os = "macos"))]
+        Err(UNSUPPORTED.into())
     }
 
     pub fn mute(&self, muted: bool) -> Result<(), String> {
@@ -574,7 +657,140 @@ fn voice_error(error: ycoding_schema::voice::VoiceError) -> &'static str {
         VoiceError::Provider => {
             "The selected realtime provider ended the voice conversation with an error."
         }
+        VoiceError::Unsupported => {
+            "The selected provider route cannot use these voice settings. Choose a listed voice, locale and speed for this provider."
+        }
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AuditionEvent {
+    Connecting,
+    Playing {
+        played_samples: u64,
+        received_samples: u64,
+        level: f32,
+    },
+    Ended,
+    Failed(String),
+}
+
+pub struct Audition {
+    #[cfg(target_os = "macos")]
+    cancel: Sender<()>,
+    events: Receiver<AuditionEvent>,
+}
+
+#[cfg(target_os = "macos")]
+static CURRENT_AUDITION: std::sync::Mutex<Option<Sender<()>>> = std::sync::Mutex::new(None);
+
+impl Audition {
+    pub fn start(
+        client: &Client,
+        session_id: &str,
+        provider: Provider,
+        mut options: VoiceOptions,
+    ) -> Result<Self, String> {
+        options.preview = true;
+        options
+            .check(provider)
+            .map_err(|error| voice_error(error).to_owned())?;
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (client, session_id);
+            Err(UNSUPPORTED.into())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if session_id.is_empty() {
+                return Err("Open a Session before playing a voice preview.".into());
+            }
+            let (cancel, stopped) = async_channel::bounded(1);
+            if let Some(previous) = CURRENT_AUDITION
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace(cancel.clone())
+            {
+                previous.close();
+            }
+            let (events, updates) = async_channel::bounded(32);
+            let client = client.clone();
+            let start = ycoding_schema::voice::VoiceStart {
+                session_id: session_id.to_owned(),
+                provider,
+                client_epoch: String::new(),
+                options,
+            };
+            std::thread::Builder::new()
+                .name("ycoding-voice-audition".into())
+                .spawn(move || {
+                    let _ = events.try_send(AuditionEvent::Connecting);
+                    let lease = (0..50).find_map(|_| {
+                        if stopped.is_closed() {
+                            return None;
+                        }
+                        macos::reserve().ok().or_else(|| {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            None
+                        })
+                    });
+                    let result = match lease {
+                        _ if stopped.is_closed() => Ok(()),
+                        None => Err(
+                            "Voice playback is in use. End voice before playing a preview."
+                                .to_owned(),
+                        ),
+                        Some(lease) => {
+                            let result = compio::runtime::Runtime::new()
+                                .map_err(|_| "Could not start the voice preview worker.".to_owned())
+                                .and_then(|runtime| {
+                                    runtime
+                                        .block_on(macos::audition(client, start, stopped, &events))
+                                });
+                            drop(lease);
+                            result
+                        }
+                    };
+                    let _ = events.force_send(match result {
+                        Ok(()) => AuditionEvent::Ended,
+                        Err(reason) => AuditionEvent::Failed(reason),
+                    });
+                })
+                .map_err(|_| "Could not start the voice preview worker.".to_owned())?;
+            Ok(Self {
+                cancel,
+                events: updates,
+            })
+        }
+    }
+
+    pub fn events(&self) -> Receiver<AuditionEvent> {
+        self.events.clone()
+    }
+
+    pub fn stop(&self) {
+        #[cfg(target_os = "macos")]
+        self.cancel.close();
+    }
+}
+
+impl Drop for Audition {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn envelope_level(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let energy = samples
+        .iter()
+        .map(|sample| f64::from(*sample) * f64::from(*sample))
+        .sum::<f64>()
+        / samples.len() as f64;
+    (energy.sqrt() / f64::from(i16::MAX)).min(1.0) as f32
 }
 
 #[cfg(any(target_os = "macos", test))]

@@ -131,7 +131,7 @@ impl Desktop {
         self.sheet_over_scrim(sheet, "models", Action::CloseModels, animate, palette)
     }
 
-    fn sheet_over_scrim(
+    pub(super) fn sheet_over_scrim(
         &self,
         sheet: Stateful<Div>,
         id: &'static str,

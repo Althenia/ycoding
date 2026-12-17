@@ -321,6 +321,7 @@ struct Lease {
     input: Value,
     awaiting: bool,
     intent: u64,
+    inhibited_until: u64,
 }
 struct Offer {
     session: String,
@@ -875,6 +876,12 @@ impl Driver for ChromeDriver {
                     wire["intent"] = json!(intent);
                 }
                 Fence::Block => entry.awaiting = true,
+                Fence::Inhibit { intent, until } => {
+                    if intent >= entry.intent {
+                        entry.inhibited_until = entry.inhibited_until.max(until);
+                    }
+                    return;
+                }
             }
             wire
         };
@@ -955,7 +962,7 @@ impl Driver for ChromeDriver {
                 }
                 let reply = result?;
                 let id = text(&reply, "leaseID").to_owned();
-                c.leases.lock().unwrap_or_else(|e|e.into_inner()).insert(id.clone(),Lease {input:json!({"leaseID":id,"sessionID":proof["sessionID"],"epoch":reply["epoch"],"revision":1,"pathname":target["pathname"]}),awaiting:false,intent:0});
+                c.leases.lock().unwrap_or_else(|e|e.into_inner()).insert(id.clone(),Lease {input:json!({"leaseID":id,"sessionID":proof["sessionID"],"epoch":reply["epoch"],"revision":1,"pathname":target["pathname"]}),awaiting:false,intent:0,inhibited_until:0});
                 attaching.committed = true;
                 return Ok(json!({"id":id}));
             }
@@ -1000,14 +1007,18 @@ impl Driver for ChromeDriver {
                 {
                     return Ok(refused("stale"));
                 }
-                if (op == Operation::Run || input["action"]["type"] == "navigate")
-                    && let Some(lease) = c
-                        .leases
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get_mut(id)
+                if let Some(lease) = c
+                    .leases
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(id)
                 {
-                    lease.awaiting = true;
+                    if now() < lease.inhibited_until {
+                        return Ok(refused("busy"));
+                    }
+                    if op == Operation::Run || input["action"]["type"] == "navigate" {
+                        lease.awaiting = true;
+                    }
                 }
                 for (key, value) in input.as_object().ok_or(Error("invalid"))? {
                     if key != "id" && key != "script" {

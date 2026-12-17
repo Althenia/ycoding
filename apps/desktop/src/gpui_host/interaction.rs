@@ -701,6 +701,7 @@ mod tests {
             notice: None,
             live: None,
             report: None,
+            pill_action: None,
         };
         let (control, cx) = cx.add_window_view(move |window, cx| {
             let focus = cx.focus_handle();

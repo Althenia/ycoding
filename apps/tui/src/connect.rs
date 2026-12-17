@@ -266,6 +266,12 @@ fn services(connect: &Connect) -> Vec<Service<'_>> {
     services
 }
 
+fn oauth_integration(connect: &Connect) -> Option<&Value> {
+    catalog(connect).into_iter().find(|integration| {
+        integration["id"] == "antigravity" && !credentials(integration).is_empty()
+    })
+}
+
 fn oauth_linked(services: &[Service<'_>]) -> bool {
     services.iter().any(|service| {
         matches!(service, Service::Integration(integration)
@@ -287,12 +293,14 @@ fn list_items(services: &[Service<'_>], cli_connected: bool) -> Vec<Item> {
                     } else {
                         row
                     }
-                    .footer(if cli_connected {
+                    .footer(if oauth_linked {
+                        "Manage OAuth profiles"
+                    } else if cli_connected {
                         "Linked · agy"
                     } else {
                         "Not linked"
                     })
-                    .state(Some(if cli_connected {
+                    .state(Some(if cli_connected && !oauth_linked {
                         Glyph::Connected
                     } else {
                         Glyph::Disabled
@@ -593,6 +601,12 @@ fn advance(
                     let integration = match services[index] {
                         Service::Integration(integration) => integration.clone(),
                         Service::Antigravity => {
+                            if let Some(integration) = oauth_integration(connect) {
+                                return (
+                                    Some(Stage::Manage(integration.clone(), List::default())),
+                                    Next::None,
+                                );
+                            }
                             return (
                                 Some(Stage::AntigravityMethods {
                                     services: list,
@@ -632,6 +646,12 @@ fn advance(
             match methods.key(key, &spec("Connect Antigravity ACP", &items), size) {
                 Outcome::Close => (Some(Stage::List(services)), Next::None),
                 Outcome::Submit(0) => {
+                    if let Some(integration) = oauth_integration(connect) {
+                        return (
+                            Some(Stage::Manage(integration.clone(), List::default())),
+                            Next::None,
+                        );
+                    }
                     let (catalog, request) = catalog_request(app);
                     (
                         Some(Stage::AntigravitySubscription {
@@ -687,6 +707,20 @@ fn advance(
                         catalog,
                     }),
                     Next::Requests(vec![request]),
+                );
+            }
+            if key == Key::Enter
+                && matches!(
+                    catalog,
+                    catalog::State::Settled(catalog::Result::Unavailable(
+                        catalog::Failure::OAuthRoute
+                    ))
+                )
+                && let Some(integration) = oauth_integration(connect)
+            {
+                return (
+                    Some(Stage::Manage(integration.clone(), List::default())),
+                    Next::None,
                 );
             }
             let next = match key {
@@ -955,7 +989,9 @@ pub(crate) fn panel(connect: &Connect, size: (usize, usize)) -> Panel {
             let items = antigravity_methods(connect);
             crate::listing::panel(&spec("Connect Antigravity ACP", &items), methods, size)
         }
-        Stage::AntigravitySubscription { catalog, .. } => catalog.panel(size).paged(size),
+        Stage::AntigravitySubscription { catalog, .. } => catalog
+            .panel(oauth_integration(connect).is_some(), size)
+            .paged(size),
         Stage::Methods(integration, list) => {
             let items = method_items(integration);
             let title = format!("Connect {}", connector(integration));
@@ -1101,6 +1137,14 @@ pub(crate) fn settle(app: &mut App, response: Response) {
             } else {
                 catalog::Result::RuntimeUnavailable
             };
+            let result = match result {
+                catalog::Result::Ready(_)
+                    if current(app).is_some_and(|c| oauth_integration(c).is_some()) =>
+                {
+                    catalog::Result::Unavailable(catalog::Failure::OAuthRoute)
+                }
+                result => result,
+            };
             if let catalog::Result::Ready(catalog) = result {
                 app.models
                     .retain(|model| !crate::model::is_antigravity(model));
@@ -1108,7 +1152,7 @@ pub(crate) fn settle(app: &mut App, response: Response) {
                     catalog
                         .models
                         .into_iter()
-                        .filter(crate::model::is_antigravity),
+                        .filter(crate::model::is_antigravity_cli),
                 );
                 app.providers
                     .retain(|provider| provider["id"] != "antigravity");
@@ -1116,7 +1160,7 @@ pub(crate) fn settle(app: &mut App, response: Response) {
                     catalog
                         .providers
                         .into_iter()
-                        .filter(|provider| provider["id"] == "antigravity"),
+                        .filter(is_antigravity_cli_provider),
                 );
                 connected(app, "antigravity");
                 if let Modal::Models {

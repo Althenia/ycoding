@@ -3,7 +3,7 @@ import type { createVoiceSession } from "./voice-session"
 
 const load = import("./voice-session").then((module) => module.createVoiceSession, () => undefined)
 
-async function fixture() {
+async function fixture(refuse?: (provider: "geminiLive" | "openaiRealtime", selection: { readonly profile?: string }) => string | undefined) {
   const create = await load
   expect(create).toBeFunction()
   if (!create) throw new Error("Voice session is not wired")
@@ -26,13 +26,15 @@ async function fixture() {
   let openAudio: Options["openAudio"] = () => Promise.resolve(audio)
   let openStream: Options["openStream"] = () => Promise.resolve(stream)
   let epoch = 0
+  const states: unknown[] = []
   const voice = create({
     openAudio: (...args) => { audioOpens.push(args); return openAudio(...args) },
     openStream: (...args) => { wireOpens.push(args); return openStream(...args) },
     epoch: () => `epoch_${++epoch}`,
-    onState: () => {},
+    onState: (next) => { states.push(next) },
+    ...(refuse ? { refuse } : {}),
   })
-  return { voice, audio, stream, calls, audioOpens, wireOpens,
+  return { voice, audio, stream, calls, audioOpens, wireOpens, states,
     audioOpen: (open: Options["openAudio"]) => { openAudio = open },
     wireOpen: (open: Options["openStream"]) => { openStream = open } }
 }
@@ -107,4 +109,32 @@ test("switch while permission or transport is pending rejects late ownership and
   f.audioOpens[1]![0].lost()
   expect(f.voice.state()).toEqual({ kind: "idle" })
   expect(f.calls).toEqual(["close audio", "close audio", "stop stream"])
+})
+
+test("starting voice chat carries the saved voice selection to the machine and never asks for a preview", async () => {
+  const f = await fixture()
+  await f.voice.start("ses_1", "openaiRealtime", { voice: "cedar", persona: "coach", locale: "th-TH", speedPercent: 120 })
+  expect(f.wireOpens[0]?.[0]).toEqual({ sessionID: "ses_1", provider: "openaiRealtime", clientEpoch: "epoch_1", voice: "cedar", persona: "coach", locale: "th-TH", speedPercent: 120 })
+})
+
+test("starting voice chat names the saved API-key profile and an active-profile start names none", async () => {
+  const f = await fixture()
+  await f.voice.start("ses_1", "geminiLive", { voice: "Kore", profile: "studio" })
+  expect(f.wireOpens[0]?.[0]).toMatchObject({ provider: "geminiLive", voice: "Kore", profile: "studio" })
+  f.voice.stop()
+  await f.voice.start("ses_1", "geminiLive", { voice: "Kore" })
+  expect("profile" in f.wireOpens[1]![0]).toBe(false)
+})
+
+test("a refused selection fails closed before the microphone or the machine is touched, and a later allowed start works", async () => {
+  let refused = true
+  const f = await fixture((provider, selection) => refused && selection.profile === "gone" ? `no ${provider} profile ${selection.profile}` : undefined)
+  await f.voice.start("ses_1", "openaiRealtime", { profile: "gone" })
+  expect(f.audioOpens).toHaveLength(0)
+  expect(f.wireOpens).toHaveLength(0)
+  expect(f.voice.state()).toEqual({ kind: "error", message: "no openaiRealtime profile gone" })
+  refused = false
+  await f.voice.start("ses_1", "openaiRealtime", { profile: "gone" })
+  expect(f.wireOpens).toHaveLength(1)
+  expect(f.voice.state().kind).toBe("live")
 })

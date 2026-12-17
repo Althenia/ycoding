@@ -77,6 +77,63 @@ pub(crate) async fn request(
         Some(schema::Control::Attended) => interaction::Control::Attended,
         Some(schema::Control::ShowMe) => interaction::Control::ShowMe,
     };
+    if request.reveal_only == Some(true)
+        || request.pill_audio.is_some()
+        || request.first_spoken.is_some()
+    {
+        if [
+            request.reveal_only == Some(true),
+            request.pill_audio.is_some(),
+            request.first_spoken.is_some(),
+        ]
+        .into_iter()
+        .filter(|v| *v)
+        .count()
+            != 1
+        {
+            return Err(Failure::Invalid("Choose one pill operation".into()));
+        }
+        if invocation.remote
+            || !matches!(selection.request, schema::Request::Macos)
+            || control == interaction::Control::Background
+        {
+            return Err(Failure::Forbidden(
+                "Only a local Mac can show Live control".into(),
+            ));
+        }
+        let owner = convert::readable(id.as_lossless());
+        let authority = authority(&invocation)?;
+        let utf8 = |wire: &v5::LosslessString| {
+            convert::domain(wire)?
+                .to_utf8()
+                .map_err(|_| Failure::Invalid("Invalid pill text".into()))
+        };
+        if let Some(audio) = request.pill_audio {
+            let generation = audio.generation.as_ref().map(utf8).transpose()?;
+            authority
+                .pill_audio(
+                    &owner,
+                    generation.as_deref(),
+                    &audio.phase,
+                    &utf8(&audio.text)?,
+                    audio.level,
+                )
+                .await
+                .map_err(failure)?;
+        } else if let Some(instruction) = request.first_spoken {
+            authority
+                .first_spoken(&owner, &invocation.request_id, &utf8(&instruction)?)
+                .map_err(failure)?;
+        } else {
+            authority
+                .reveal_pill(&owner, control)
+                .await
+                .map_err(failure)?;
+        }
+        return Ok(v5::SessionInteractionRequestResult {
+            data: encode(&report(&authority.status(&owner))?)?,
+        });
+    }
     let status = authority(&invocation)?
         .request_control(
             &convert::readable(id.as_lossless()),
@@ -214,7 +271,6 @@ pub(crate) async fn stop(
     request: v5::SessionInteractionStopRequest,
 ) -> Result<v5::SessionInteractionStopResult, Failure> {
     let id = invocation.session(&request.params.session_id)?;
-    require(&invocation, &id).await?;
     let fence: schema::Fence = decode(&request.payload)?;
     let generation = fence
         .generation
@@ -223,12 +279,18 @@ pub(crate) async fn stop(
         .map_err(|_| Failure::Invalid("Invalid generation".into()))?;
     let session_id = convert::readable(id.as_lossless());
     let authority = authority(&invocation)?;
-    authority.stop(&session_id, &generation);
+    let confirmed = authority.stop_confirmed(&session_id, &generation).await;
+    require(&invocation, &id).await?;
     let status = report(&authority.status(&session_id))?;
     if !matches!(&status.status,schema::Status::Stopped {generation,..}if generation==&fence.generation)
     {
         return Err(Failure::Conflict(
             "No Interaction matches this generation".into(),
+        ));
+    }
+    if !confirmed {
+        return Err(Failure::Conflict(
+            "Control was revoked, but the helper did not confirm input was blocked.".into(),
         ));
     }
     Ok(v5::SessionInteractionStopResult {
@@ -267,8 +329,10 @@ pub(crate) async fn control(
     request: v5::SessionInteractionControlRequest,
 ) -> Result<v5::SessionInteractionControlResult, Failure> {
     let id = invocation.session(&request.params.session_id)?;
-    require(&invocation, &id).await?;
     let input: schema::ControlRequest = decode(&request.payload)?;
+    if matches!(input.action, schema::ControlAction::Steer) {
+        require(&invocation, &id).await?;
+    }
     let generation = input
         .generation
         .0
@@ -291,12 +355,24 @@ pub(crate) async fn control(
                 Some(schema::InputSource::Spoken) => interaction::Source::Spoken,
                 _ => interaction::Source::Typed,
             };
-            authority
-                .steer(&session_id, &generation, &text, source)
-                .map_err(failure)?;
-            let message = admit(&id, &text).await?;
-            authority.anchor(&session_id, &generation, &message, None);
-            authority.status(&session_id)
+            let request = ycoding_core::session::prompt_cache::sha256(&match &input.request_id {
+                Some(key) => format!(
+                    "client\0{}",
+                    key.to_utf8()
+                        .map_err(|_| Failure::Invalid("Invalid steer requestID".into()))?
+                ),
+                None => format!("{}\0{}", invocation.connection_id, invocation.request_id),
+            });
+            interaction::admission::steer(
+                authority,
+                &session_id,
+                &generation,
+                &request,
+                &text,
+                source,
+            )
+            .await
+            .map_err(failure)?
         }
         schema::ControlAction::Pause => {
             authority.pause(&session_id, &generation, "user_takeover");
@@ -308,6 +384,9 @@ pub(crate) async fn control(
             authority.status(&session_id)
         }
     };
+    if !matches!(input.action, schema::ControlAction::Steer) {
+        require(&invocation, &id).await?;
+    }
     if !current(&status) {
         return Err(Failure::Conflict(
             "No live Interaction matches this generation".into(),
@@ -342,7 +421,9 @@ pub(crate) async fn capabilities(
             .filter(|state| matches!(*state, "granted" | "missing" | "unsupported"))
             .unwrap_or("unknown")
     };
-    let mut destinations = authority.destinations(&convert::readable(id.as_lossless()));
+    let mut destinations = authority
+        .resolved_destinations(&convert::readable(id.as_lossless()))
+        .await;
     for component in ["planner", "visual"] {
         if destinations[component]["kind"].as_str().is_none() {
             destinations[component] = object([("kind", "unknown".into())]);
@@ -367,38 +448,33 @@ pub(crate) async fn capabilities(
         ),
         ("machine", machine().into()),
     ]);
-    let capabilities: schema::Capabilities = interaction::to_domain(&value).map_err(failure)?;
+    let mut capabilities: schema::Capabilities = interaction::to_domain(&value).map_err(failure)?;
+    if !invocation.remote {
+        let speech = authority.speech();
+        capabilities.speech = Some(schema::Speech {
+            input: match speech.input {
+                interaction::planner::SpeechInput::Off => schema::SpeechInput::Off,
+                interaction::planner::SpeechInput::System => schema::SpeechInput::System,
+                interaction::planner::SpeechInput::Local => schema::SpeechInput::Local,
+            },
+            output: match speech.output {
+                interaction::planner::SpeechOutput::System => schema::SpeechOutput::System,
+                interaction::planner::SpeechOutput::Silent => schema::SpeechOutput::Silent,
+            },
+            language: speech.language.as_deref().map(Into::into),
+            voice: speech.voice.as_deref().map(Into::into),
+            local_model: speech.local_model.as_deref().map(Into::into),
+            stop_phrases: speech
+                .stop_phrases
+                .iter()
+                .map(|s| s.as_str().into())
+                .collect(),
+        });
+        capabilities.pill = Some(authority.has_pill());
+    }
     Ok(v5::SessionInteractionCapabilitiesResult {
         data: encode(&capabilities)?,
     })
-}
-async fn admit(id: &session::Id, text: &str) -> Result<String, Failure> {
-    use ycoding_core::ycoding_schema::{session_delivery, session_message, session_pending};
-    let event_id = crate::ids::event_id()
-        .map_err(|_| Failure::Unavailable("event ID generation failed".into()))?;
-    let message = session_message::Id::from_event(&event_id);
-    let message_id = convert::readable(message.as_lossless());
-    let request = ycoding_core::session::pending::Request {
-        id: message,
-        session_id: id.clone(),
-        input: session_pending::Message::User(session_pending::UserMessage {
-            data: session_pending::UserData {
-                text: text.into(),
-                files: None,
-                agents: None,
-                metadata: None,
-            },
-            delivery: session_delivery::Delivery::Steer,
-        }),
-        event_id,
-        created: crate::ids::now_millis(),
-    };
-    ycoding_core::session::execution::Execution::global()
-        .ok_or_else(|| Failure::Unavailable("Session execution is unavailable".into()))?
-        .prompt(request, None)
-        .await
-        .map_err(|_| Failure::Unavailable("The instruction could not be admitted".into()))?;
-    Ok(message_id)
 }
 fn object<const N: usize>(fields: [(&str, interaction::Value); N]) -> interaction::Value {
     interaction::Value::from_iter(fields)
@@ -446,6 +522,7 @@ fn failure(error: interaction::Error) -> Failure {
     match error.0 {
         "stale" | "busy" => Failure::Conflict(error.to_string()),
         "invalid" => Failure::Invalid(error.to_string()),
+        "admission_failed" => Failure::Unavailable("The instruction could not be admitted".into()),
         _ => Failure::Unavailable(error.to_string()),
     }
 }

@@ -599,18 +599,29 @@ fn interaction_application(
     frontend: Option<&str>,
 ) -> Result<Option<PathBuf>, Failure> {
     use ycoding_core::platform::interaction::macos;
-    let Some(frontend) = frontend.map(std::path::Path::new).filter(|p| {
-        platform == "darwin"
-            && p.is_absolute()
-            && p.file_name()
-                .is_some_and(|n| n == "ycoding" || n == "ycoding-node")
-    }) else {
+    let Some(frontend) = frontend
+        .map(std::path::Path::new)
+        .filter(|p| platform == "darwin" && p.is_absolute())
+    else {
         return Ok(None);
     };
-    let Some(directory) = frontend.parent() else {
+    let application = if frontend.ends_with("Contents/MacOS/ycoding-desktop")
+        && let Some(contents) = frontend.ancestors().nth(2)
+        && contents
+            .parent()
+            .and_then(std::path::Path::extension)
+            .is_some_and(|extension| extension == "app")
+    {
+        contents.join("Helpers").join(macos::APPLICATION)
+    } else if frontend
+        .file_name()
+        .is_some_and(|n| n == "ycoding" || n == "ycoding-node")
+        && let Some(directory) = frontend.parent()
+    {
+        directory.join(macos::APPLICATION)
+    } else {
         return Ok(None);
     };
-    let application = directory.join(macos::APPLICATION);
     let executable = application.join("Contents/MacOS").join(macos::EXECUTABLE);
     let metadata = match std::fs::metadata(executable) {
         Ok(metadata) => metadata,
@@ -662,6 +673,34 @@ fn interaction(
     let feed = events.clone();
     let pointer_speed = live_control.pointer_speed.as_str();
     let login_agent = live_control.login_agent;
+    let active = Arc::new(std::sync::OnceLock::<std::sync::Weak<Authority>>::new());
+    let emit = Arc::new(move |raw: &str, generation: &str, action: Option<&str>| {
+        let Ok(id) = session::Id::new(raw) else {
+            return;
+        };
+        let Ok(Some(info)) = changed.get(&id) else {
+            return;
+        };
+        if feed
+            .emit(
+                ycoding_core::event_feed::Data::InteractionChanged(Box::new(
+                    ycoding_core::event_feed::ephemeral::InteractionChanged {
+                        session_id: id,
+                        pill_action: action.map(Into::into),
+                        generation: ycoding_core::ycoding_schema::interaction::Generation(
+                            generation.into(),
+                        ),
+                    },
+                )),
+                Some(info.location),
+            )
+            .is_err()
+        {
+            tracing::warn!("Interaction state event could not be published");
+        }
+    });
+    let pill_action = emit.clone();
+    let panel = active.clone();
     let authority = Authority::new(Options {
         usable: Arc::new(move |raw| {
             session::Id::new(raw)
@@ -681,29 +720,12 @@ fn interaction(
                 .map_err(|_| Error("unavailable"))
         }),
         changed: Arc::new(move |raw, generation| {
-            let Ok(id) = session::Id::new(raw) else {
-                return;
-            };
-            let Ok(Some(info)) = changed.get(&id) else {
-                return;
-            };
-            if feed
-                .emit(
-                    ycoding_core::event_feed::Data::InteractionChanged(Box::new(
-                        ycoding_core::event_feed::ephemeral::InteractionChanged {
-                            session_id: id,
-                            generation: ycoding_core::ycoding_schema::interaction::Generation(
-                                generation.into(),
-                            ),
-                        },
-                    )),
-                    Some(info.location),
-                )
-                .is_err()
-            {
-                tracing::warn!("Interaction state event could not be published");
+            if let Some(authority) = panel.get().and_then(std::sync::Weak::upgrade) {
+                authority.update_pill(raw, generation);
             }
+            emit(raw, generation, None);
         }),
+        speech: live_control.speech.clone(),
         pointer_speed: Arc::new(move |_| pointer_speed.into()),
         planner: Arc::new(move |raw| {
             let sessions = sessions.clone();
@@ -739,6 +761,7 @@ fn interaction(
         }),
         ..Options::default()
     });
+    let _ = active.set(Arc::downgrade(&authority));
     let macos = interaction_application(
         if cfg!(target_os = "macos") {
             "darwin"
@@ -758,6 +781,11 @@ fn interaction(
             .detach();
         }
         interaction::macos::Adapter::installed(application, interaction::macos::SIGNING_SHA1)
+            .inspect(|adapter| {
+                adapter.on_pill_action(Arc::new(move |session, generation, action| {
+                    pill_action(session, generation, Some(action))
+                }));
+            })
     })
     .transpose()
     .map_err(|_| unavailable("Interaction helper"))?;
@@ -1007,6 +1035,26 @@ mod interaction_tests {
         let f = Fixture::new();
         let application = f.install(0o700);
         assert_eq!(f.resolve(), Some(application));
+    }
+    #[test]
+    fn private_desktop_discovers_its_own_embedded_interaction_helper() {
+        let f = Fixture::new();
+        let frontend =
+            f.0.join("YCoding Desktop.app/Contents/MacOS/ycoding-desktop");
+        let directory = frontend.parent().unwrap().parent().unwrap().join("Helpers");
+        let app = directory.join(macos::APPLICATION);
+        let helper = app.join("Contents/MacOS").join(macos::EXECUTABLE);
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        std::fs::write(&helper, "synthetic fixture").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            interaction_application("darwin", frontend.to_str()).unwrap(),
+            Some(app)
+        );
+        assert_eq!(
+            interaction_application("darwin", f.0.join("ycoding-desktop").to_str()).unwrap(),
+            None
+        );
     }
     #[test]
     fn missing_interaction_helper_disables_the_native_adapter() {

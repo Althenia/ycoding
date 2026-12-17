@@ -734,3 +734,57 @@ async fn sync_only_model_cannot_opt_in_to_async_tools() {
             .is_err()
     );
 }
+
+#[compio::test]
+async fn sample_preview_sends_fixed_text_without_tools_and_ends_on_turn_complete() {
+    let (listener, addr) = listener().await;
+    let server = compio::runtime::spawn(async move {
+        let mut peer = peer(&listener).await;
+        assert_eq!(
+            wire(&mut peer).await,
+            json!({"setup":{
+                "model":"models/gemini-4-live",
+                "generationConfig":{
+                    "responseModalities":["AUDIO"],
+                    "speechConfig":{
+                        "voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"Puck"}},
+                        "languageCode":"th-TH"
+                    }
+                },
+                "systemInstruction":{"parts":[{"text":"Read aloud."}]}
+            }})
+        );
+        ready(&mut peer).await;
+        assert_eq!(
+            wire(&mut peer).await,
+            json!({"clientContent":{"turns":[{"role":"user","parts":[{"text":"ลองบิลด์"}]}],"turnComplete":true}})
+        );
+        let audio = pcm(0x1234, FRAME_SAMPLES);
+        send_json(&mut peer, audio_out(&audio)).await;
+        send_json(&mut peer, json!({"serverContent":{"turnComplete":true}})).await;
+        let _ = timeout(WAIT, peer.next()).await;
+    });
+    let mut config = config(addr, MODERN);
+    config.voice = Some("Puck".into());
+    config.language = Some("th-TH".into());
+    config.instructions = Some("Read aloud.".into());
+    config.sample = Some("ลองบิลด์".into());
+    let connection = open(config).await;
+    assert!(matches!(event(&connection).await, VoiceEvent::Audio { .. }));
+    assert_eq!(event(&connection).await, VoiceEvent::SampleDone);
+    send(&connection, VoiceCommand::Close).await;
+    let _ = timeout(WAIT, server).await;
+}
+
+#[compio::test]
+async fn speed_other_than_normal_is_an_invalid_gemini_config() {
+    let (_listener, addr) = listener().await;
+    let mut config = config(addr, MODERN);
+    config.speed_percent = Some(110);
+    assert!(matches!(
+        timeout(WAIT, connect(config, Credential::value(KEY)))
+            .await
+            .unwrap(),
+        Err(VoiceError::InvalidConfig)
+    ));
+}

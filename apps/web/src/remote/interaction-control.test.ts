@@ -53,7 +53,7 @@ function harness(initial: unknown) {
     preview: async () => undefined,
     stop: (generation) => held("stop", { generation }),
     resume: (generation) => held("resume", { generation }),
-    control: (generation, action, text) => held("control", { generation, action, ...(text === undefined ? {} : { text, source: "typed" }) }),
+    control: (generation, action, text, requestID) => held("control", { generation, action, ...(text === undefined ? {} : { text, source: "typed", requestID }) }),
   })
   return { control, calls, view: () => view, setStatus: (next: unknown) => { status = next }, release: () => gates.splice(0).forEach((resolve) => resolve()) }
 }
@@ -68,13 +68,29 @@ test("a typed correction sends one steer for the shown generation and Stop contr
   live.control.pause(generation)
   live.control.stop(generation)
   expect(live.calls).toEqual([
-    { operation: "control", input: { generation, action: "steer", text: "Actually, just show me where it is", source: "typed" } },
+    { operation: "control", input: { generation, action: "steer", text: "Actually, just show me where it is", source: "typed", requestID: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/) } },
     { operation: "stop", input: { generation } },
   ])
   live.release()
   expect(await sent).toBe(true)
   await settled()
   expect(live.view()?.busy).toBeUndefined()
+})
+
+test("each correction carries its own steer key so a reconnect retry can be reconciled without a resend", async () => {
+  const live = harness(attended)
+  await settled()
+  const first = live.control.steer(generation, "Set parallel jobs to 8")
+  live.release()
+  expect(await first).toBe(true)
+  await settled()
+  const second = live.control.steer(generation, "Only show me, do not change it")
+  live.release()
+  expect(await second).toBe(true)
+  const keys = live.calls.map((call) => Reflect.get(Object(call.input), "requestID"))
+  expect(keys).toHaveLength(2)
+  expect(keys.every((key) => typeof key === "string" && key.length === 36)).toBe(true)
+  expect(new Set(keys).size).toBe(2)
 })
 
 test("Pause, Stop action and Resume apply only to the current generation and state", async () => {

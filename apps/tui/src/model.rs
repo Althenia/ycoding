@@ -178,6 +178,10 @@ pub(crate) fn is_antigravity(model: &Value) -> bool {
     model["providerID"] == "antigravity" && model["id"] != "headless"
 }
 
+pub(crate) fn is_antigravity_cli(model: &Value) -> bool {
+    is_antigravity(model) && model["package"].as_str() == Some("antigravity-acp")
+}
+
 struct Picker {
     select: crate::dialog::Select,
     options: Vec<crate::dialog::SelectOption>,

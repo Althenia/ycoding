@@ -2,7 +2,10 @@ use ycoding_ai::{llm, route::Route};
 use ycoding_core::session::{
     compaction_gate::{can_reduce, estimated_provider_input_tokens, target_input_tokens},
     compaction_policy::resolve,
-    context_pressure::{Usage, Window, calibrated_input_pressure, estimated_input_tokens},
+    context_pressure::{
+        Capabilities, Downstream, Level, Usage, Window, calibrated_input_pressure,
+        downstream_budget, estimated_input_tokens, hard_input_cap_tokens, level,
+    },
 };
 use ycoding_schema::{
     DomainDecode, LosslessString, parse_json, provider, schema::DateTimeUtcFromMillis,
@@ -352,4 +355,105 @@ fn antigravity_acp_pressure_follows_the_downstream_window_not_the_retained_trans
         calibrated_input_pressure(Window::of("antigravity-acp"), transcript, None, None),
         transcript
     );
+}
+
+fn live(window: i64) -> Capabilities {
+    Capabilities {
+        context_window_tokens: window,
+        max_output_tokens: 8_000,
+        context_safety_margin_tokens: 10_000,
+    }
+}
+
+#[test]
+fn acp_measured_zero_keeps_only_the_growth_since_the_sample() {
+    let transcript = 716_000;
+    assert_eq!(
+        calibrated_input_pressure(
+            Window::of("antigravity-acp"),
+            transcript,
+            Some(0),
+            Some(700_000)
+        ),
+        16_000
+    );
+    let (pressure, _) = downstream_budget(
+        live(1_000_000),
+        transcript,
+        Some(Downstream::Continued {
+            used: 0,
+            size: 1_000_000,
+            added: Some(16_000),
+        }),
+    );
+    assert_eq!(pressure, 16_000);
+    assert_eq!(
+        downstream_budget(live(1_000_000), transcript, None).0,
+        transcript
+    );
+}
+
+#[test]
+fn acp_sample_without_a_history_anchor_never_adds_zero_growth() {
+    assert_eq!(
+        calibrated_input_pressure(Window::of("antigravity-acp"), 716_000, Some(330_000), None),
+        716_000
+    );
+    let (pressure, _) = downstream_budget(
+        live(1_000_000),
+        716_000,
+        Some(Downstream::Continued {
+            used: 330_000,
+            size: 1_000_000,
+            added: None,
+        }),
+    );
+    assert_eq!(pressure, 716_000);
+}
+
+#[test]
+fn acp_fresh_conversation_budgets_its_bootstrap_payload_not_an_old_sample() {
+    for transcript in [40_000, 716_000] {
+        let (pressure, capabilities) = downstream_budget(
+            live(500_000),
+            transcript,
+            Some(Downstream::Fresh { bootstrap: 52_000 }),
+        );
+        assert_eq!(pressure, 52_000);
+        assert_eq!(capabilities, live(500_000));
+    }
+}
+
+#[test]
+fn acp_gate_uses_the_live_window_for_cap_and_advisory_levels() {
+    let policy = policy(r#"{"advisory":{"consider_percent":50,"strongly_advised_percent":70}}"#);
+    let sample = |size| {
+        Some(Downstream::Continued {
+            used: 330_000,
+            size,
+            added: Some(16_000),
+        })
+    };
+    let (pressure, smaller) = downstream_budget(live(500_000), 716_000, sample(350_000));
+    assert_eq!(pressure, 346_000);
+    assert_eq!(smaller.context_window_tokens, 350_000);
+    assert_eq!(hard_input_cap_tokens(&smaller), 340_000);
+    assert_eq!(level(&smaller, &policy, pressure), Level::Mandatory);
+
+    let (_, larger) = downstream_budget(live(500_000), 716_000, sample(900_000));
+    assert_eq!(larger.context_window_tokens, 500_000);
+    assert_eq!(level(&larger, &policy, pressure), Level::Consider);
+
+    let (pressure, exact) = downstream_budget(
+        live(500_000),
+        716_000,
+        Some(Downstream::Continued {
+            used: 336_000,
+            size: 346_000,
+            added: Some(0),
+        }),
+    );
+    assert_eq!(hard_input_cap_tokens(&exact), 336_000);
+    assert_eq!(level(&exact, &policy, pressure), Level::Mandatory);
+    assert_eq!(level(&exact, &policy, pressure - 1), Level::Advised);
 }

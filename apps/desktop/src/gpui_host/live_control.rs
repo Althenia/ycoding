@@ -9,6 +9,7 @@ use ycoding_client::voice_device::LiveVoiceEvent;
 pub(super) const CORRECTION: &str = "live-correction";
 const CHROME_RESERVE: f32 = 250.;
 const MIN_HEIGHT: f32 = 200.;
+const PILL_CAPTION: usize = 160;
 
 #[derive(Clone)]
 pub(super) enum Action {
@@ -36,6 +37,10 @@ pub(super) enum Voice {
 struct Active {
     owner: Owner,
     listening: Box<dyn Listening>,
+    narrator: crate::live_control::Narrator,
+    grant: Option<crate::interaction::Generation>,
+    paused: bool,
+    ready: bool,
     _reader: gpui::Task<()>,
 }
 
@@ -49,6 +54,7 @@ pub(super) struct Panel {
     active: Option<Active>,
     generation: u64,
     voice_request: Option<bool>,
+    pill_seen: Option<(Owner, u64)>,
     height: gpui::Pixels,
     pub(super) entry_focus: FocusHandle,
     pub(super) stop_focus: FocusHandle,
@@ -66,6 +72,7 @@ impl Panel {
             active: None,
             generation: 0,
             voice_request: None,
+            pill_seen: None,
             height: px(MIN_HEIGHT),
             entry_focus: cx.focus_handle().tab_stop(true),
             stop_focus: cx.focus_handle().tab_stop(true),
@@ -77,7 +84,8 @@ impl Panel {
             active.listening.end();
         }
         self.generation = self.generation.wrapping_add(1);
-        self.transcript.observe(&LiveVoiceEvent::Ended);
+        self.transcript
+            .observe(self.generation, &LiveVoiceEvent::Ended);
         if !matches!(self.voice, Voice::Failed(_)) {
             self.voice = Voice::Off;
         }
@@ -172,25 +180,15 @@ impl Desktop {
         })
     }
 
-    fn entry_mode(&self) -> Mode {
+    pub(super) fn entry_mode(&self) -> Mode {
         match self.live.mode {
             Mode::ShowMe => Mode::ShowMe,
             _ => Mode::WorkWithMe,
         }
     }
 
-    fn control_blocked(&self, view: &View, mode: Mode) -> bool {
-        let report = view.report.clone().unwrap_or_default();
-        let needs = Needs {
-            target: self.live.target,
-            mode,
-            voice: false,
-        };
-        blocks_control(&report, &gaps(&report, self.microphone(), needs))
-    }
-
     pub(super) fn live_holds_voice(&self) -> bool {
-        self.live.open || self.live_view().and_then(engaged).is_some()
+        self.live.active.is_some() || self.live.open || self.live_view().and_then(engaged).is_some()
     }
 
     fn microphone(&self) -> Access {
@@ -219,6 +217,54 @@ impl Desktop {
             self.inputs.remove(CORRECTION);
             return;
         };
+        let mut cue = None;
+        if let Some(active) = &mut self.live.active {
+            if let Some(generation) = view.controlled() {
+                if active
+                    .grant
+                    .as_ref()
+                    .is_some_and(|grant| grant != generation)
+                {
+                    self.live.end_voice();
+                } else {
+                    active.grant = Some(generation.clone());
+                    let paused = matches!(view.status, Read::Ready(Status::Paused { .. }));
+                    if paused && !active.paused {
+                        cue = Some(crate::voice_audio::CueKind::Pause);
+                    }
+                    active.paused = paused;
+                    let task = view.live.as_ref().and_then(|live| live.task.as_ref());
+                    let running = matches!(view.status, Read::Ready(Status::Active { .. }));
+                    for speech in active.narrator.next(Some(generation), running, task) {
+                        let said = match speech {
+                            crate::live_control::Speech::Cut => {
+                                active.listening.cut();
+                                Ok(())
+                            }
+                            crate::live_control::Speech::Say {
+                                text,
+                                generation,
+                                intent,
+                            } => active.listening.say(&text, &generation, intent),
+                        };
+                        if let Err(reason) = said {
+                            self.live.voice = Voice::Failed(view::safe_text(&reason));
+                        }
+                    }
+                }
+            } else if active.grant.is_some()
+                && matches!(
+                    view.status,
+                    Read::Ready(Status::Stopped { .. } | Status::Unavailable)
+                )
+            {
+                self.live.end_voice();
+                cue = Some(crate::voice_audio::CueKind::Done);
+            }
+        }
+        if let Some(cue) = cue {
+            self.cue(cue);
+        }
         let voice_request = view
             .live
             .as_ref()
@@ -226,12 +272,24 @@ impl Desktop {
             .and_then(|task| task.voice);
         if voice_request.is_some() && voice_request != self.live.voice_request {
             self.live.voice_request = voice_request;
-            if voice_request == Some(true) {
-                let _ = self
-                    .sender
-                    .try_send(HostAction::Live(Action::Listen(view.owner.clone())));
-            } else {
+            if voice_request == Some(false) {
                 self.live.end_voice();
+            }
+        }
+        if let Some((sequence, action)) = &view.pill_action
+            && self.live.pill_seen.as_ref() != Some(&(view.owner.clone(), *sequence))
+        {
+            self.live.pill_seen = Some((view.owner.clone(), *sequence));
+            let action = match action.as_str() {
+                "listen" => Some(HostAction::Live(Action::Listen(view.owner.clone()))),
+                "end_voice" => Some(HostAction::Live(Action::EndVoice)),
+                "settings" => Some(HostAction::Voice(super::voice::Action::Lab(
+                    super::voice_lab::Action::Open,
+                ))),
+                _ => None,
+            };
+            if let Some(action) = action {
+                let _ = self.sender.try_send(action);
             }
         }
         if view.controlled().is_some() {
@@ -247,7 +305,7 @@ impl Desktop {
             }
         } else {
             self.inputs.remove(CORRECTION);
-            if self.live.active.is_some() && engaged(&view).is_none() {
+            if self.live.active.is_some() && matches!(view.status, Read::Failed(_)) {
                 self.live.end_voice();
             }
         }
@@ -263,17 +321,14 @@ impl Desktop {
         match action {
             Action::Toggle
                 if !self.live.open
+                    && self.live.target == Target::MacWindow
                     && view.as_ref().is_some_and(|view| {
-                        view.can_request() && !self.control_blocked(view, self.entry_mode())
+                        view.can_request() && view.report.as_ref().is_some_and(|report| report.pill)
                     }) =>
             {
-                let mode = self.entry_mode();
-                self.live.open = true;
-                self.voice.close();
-                window.focus(&self.live.stop_focus, cx);
                 self.dispatch(Intent::Interaction(
                     view.expect("live view").owner.clone(),
-                    Command::Live(request(self.live.target), mode),
+                    Command::OpenPill(self.entry_mode()),
                 ));
             }
             Action::Toggle if view.is_some() => {
@@ -319,6 +374,10 @@ impl Desktop {
                     && let Some(generation) = view.controlled()
                     && !text.trim().is_empty()
                 {
+                    if let Some(active) = &mut self.live.active {
+                        active.listening.cut();
+                        active.narrator.cut();
+                    }
                     self.dispatch(Intent::Interaction(
                         view.owner.clone(),
                         Command::Steer {
@@ -345,7 +404,19 @@ impl Desktop {
             {
                 self.start_listening(owner, window, cx)
             }
-            Action::EndVoice => self.live.end_voice(),
+            Action::EndVoice => {
+                self.live.end_voice();
+                if let Some(view) = view {
+                    self.dispatch(Intent::Interaction(
+                        view.owner,
+                        Command::PillAudio {
+                            phase: "idle".into(),
+                            text: String::new(),
+                            level: None,
+                        },
+                    ));
+                }
+            }
             Action::Escape => {
                 if let Some(view) = view
                     && let Some(generation) = engaged(&view)
@@ -367,10 +438,43 @@ impl Desktop {
             self.live.voice = Voice::Failed("Voice needs the selected root Session.".into());
             return;
         };
-        let listening = match self.application.start_live_voice(&scope) {
+        if self
+            .live_view()
+            .and_then(|view| view.live.as_ref()?.task.as_ref()?.voice)
+            == Some(false)
+        {
+            self.live.voice = Voice::Failed(
+                "This task turned voice off. Type a correction, or start a new task to talk."
+                    .into(),
+            );
+            return;
+        }
+        self.stop_auditions();
+        if self.voice.open() {
+            let error = "End voice chat before starting Live control speech.";
+            self.live.voice = Voice::Failed(error.into());
+            self.dispatch(Intent::Interaction(
+                owner,
+                Command::PillAudio {
+                    phase: "failed".into(),
+                    text: error.into(),
+                    level: None,
+                },
+            ));
+            return;
+        }
+        let listening = match self.application.start_live_voice(&scope, &self.voice.prefs) {
             Ok(listening) => listening,
             Err(error) => {
                 self.live.voice = Voice::Failed(view::safe_text(&error));
+                self.dispatch(Intent::Interaction(
+                    owner,
+                    Command::PillAudio {
+                        phase: "failed".into(),
+                        text: view::safe_text(&error),
+                        level: None,
+                    },
+                ));
                 return;
             }
         };
@@ -378,7 +482,12 @@ impl Desktop {
         let generation = self.live.generation;
         let events = listening.events();
         let reader = cx.spawn_in(window, async move |root, cx| {
-            while let Ok(event) = events.recv().await {
+            loop {
+                let event = events.recv().await.unwrap_or_else(|_| {
+                    LiveVoiceEvent::Failed(
+                        "The voice device disconnected. Start listening again.".into(),
+                    )
+                });
                 let terminal = matches!(event, LiveVoiceEvent::Ended | LiveVoiceEvent::Failed(_));
                 let accepted = root.update_in(cx, |root, _, cx| {
                     let Some(desktop) = &mut root.0 else {
@@ -396,8 +505,22 @@ impl Desktop {
                 }
             }
         });
-        self.live.voice = Voice::Listening;
+        self.live.voice = Voice::Off;
+        let grant = self.live_view().and_then(|v| v.controlled()).cloned();
+        let narrator = self
+            .live_view()
+            .map(|v| {
+                crate::live_control::Narrator::after(
+                    v.controlled(),
+                    v.live.as_ref().and_then(|live| live.task.as_ref()),
+                )
+            })
+            .unwrap_or_default();
         self.live.active = Some(Active {
+            narrator,
+            grant,
+            paused: false,
+            ready: false,
             owner,
             listening,
             _reader: reader,
@@ -405,32 +528,94 @@ impl Desktop {
     }
 
     fn heard(&mut self, event: LiveVoiceEvent) {
-        match &event {
-            LiveVoiceEvent::Listening => self.live.voice = Voice::Listening,
-            LiveVoiceEvent::Speaking => self.live.voice = Voice::Speaking,
+        let feedback = match &event {
+            LiveVoiceEvent::Listening => {
+                if self
+                    .live
+                    .active
+                    .as_mut()
+                    .is_some_and(|a| !std::mem::replace(&mut a.ready, true))
+                {
+                    self.cue(crate::voice_audio::CueKind::Listen);
+                }
+                self.live.voice = Voice::Listening;
+                Some(("listening", String::new()))
+            }
+            LiveVoiceEvent::Speaking => {
+                self.stop_auditions();
+                self.live.voice = Voice::Speaking;
+                Some(("speaking", String::new()))
+            }
             LiveVoiceEvent::Failed(message) => {
                 self.live.voice = Voice::Failed(view::safe_text(message));
                 self.live.active = None;
+                Some(("failed", view::safe_text(message)))
+            }
+            LiveVoiceEvent::SpeechFailed(message) => {
+                self.live.voice = Voice::Failed(view::safe_text(message));
+                Some(("failed", view::safe_text(message)))
+            }
+            LiveVoiceEvent::Onset => {
+                self.stop_auditions();
+                None
+            }
+            LiveVoiceEvent::StopPhrase => {
+                self.live.end_voice();
+                Some(("idle", String::new()))
             }
             LiveVoiceEvent::Ended => {
                 self.live.voice = Voice::Off;
                 self.live.active = None;
+                Some(("idle", String::new()))
             }
-            _ => {}
-        }
-        if let Some(text) = self.live.transcript.observe(&event)
-            && let Some(view) = self.live_view().cloned()
-            && let Some(generation) = view.controlled()
-        {
+            LiveVoiceEvent::Instruction { text, .. }
+                if text.chars().count() > crate::live_control::MAX_INSTRUCTION =>
+            {
+                Some((
+                    "failed",
+                    "Instruction is too long. Give a shorter instruction or type a correction."
+                        .into(),
+                ))
+            }
+            LiveVoiceEvent::Partial { text, .. } => Some(("listening", text.clone())),
+            LiveVoiceEvent::Level(_) => match self.live.voice {
+                Voice::Listening => Some(("listening", self.live.transcript.partial().to_owned())),
+                Voice::Speaking => Some(("speaking", String::new())),
+                _ => None,
+            },
+            _ => None,
+        };
+        let heard = self.live.transcript.observe(self.live.generation, &event);
+        let Some(view) = self.live_view().cloned() else {
+            return;
+        };
+        if let Some((phase, text)) = feedback {
             self.dispatch(Intent::Interaction(
                 view.owner.clone(),
-                Command::Steer {
-                    generation: generation.clone(),
-                    text,
-                    spoken: true,
+                Command::PillAudio {
+                    phase: phase.into(),
+                    text: text.chars().take(PILL_CAPTION).collect(),
+                    level: if let LiveVoiceEvent::Level(value) = &event {
+                        Some(f64::from(*value) / 255.0)
+                    } else {
+                        None
+                    },
                 },
             ));
         }
+        let Some(text) = heard else {
+            return;
+        };
+        let command = match view.controlled() {
+            Some(generation) => Command::Steer {
+                generation: generation.clone(),
+                text,
+                spoken: true,
+            },
+            None if view.can_request() => Command::FirstSpoken(text),
+            None => return,
+        };
+        self.dispatch(Intent::Interaction(view.owner.clone(), command));
     }
 
     pub(super) fn live_entry(

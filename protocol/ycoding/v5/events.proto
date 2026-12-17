@@ -1963,6 +1963,7 @@ message PublicEvent_session_interaction_changed_metadataEntry {
 }
 
 message PublicEvent_session_interaction_changed_data {
+  optional LosslessString pillAction = 3 [(ycoding.v5.constraints) = { utf16_max: 16 }];
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/event-manifest.ts#ServerDefinitions" }];
   required LosslessString generation = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/event-manifest.ts#ServerDefinitions" }];
 }

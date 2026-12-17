@@ -489,7 +489,7 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
   if (name === "usage-quotas") return {
       ...common,
       view: "usage",
-      expectedText: ["Provider quotas", "OpenRouter\nPay as you go", "Balance", "$38.42", "Claude", "Current session", "Provider distribution", "Breakdown"],
+      expectedText: ["Provider limits", "OpenRouter\nPay as you go", "Balance", "$38.42", "Claude", "Current session", "Provider distribution", "Breakdown"],
     }
   if (name === "empty-backend") return {
       ...common,

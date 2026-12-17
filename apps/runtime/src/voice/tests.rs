@@ -79,6 +79,155 @@ fn speech_not_text_or_provider_call_id_defines_new_intent() {
     assert_eq!(turns.completed, Some(2));
 }
 
+const LIVE_GENERATION: &str = "10000000-0000-4000-8000-000000000001";
+
+fn live_status(text: &str) -> Value {
+    text.replace("GEN", LIVE_GENERATION).parse().unwrap()
+}
+
+fn live_view(task: &str) -> Value {
+    live_status(&format!(
+        r#"{{"state":"active","platform":"macos","generation":"GEN","label":"Build Settings","control":"attended","task":{task}}}"#
+    ))
+}
+
+#[test]
+fn live_summary_speaks_only_the_current_active_speakable_task() {
+    for (task, spoken) in [
+        (
+            r#"{"intent":3,"pendingDecisions":0,"summary":"Opened Build Settings"}"#,
+            "Opened Build Settings",
+        ),
+        (
+            r#"{"intent":3,"pendingDecisions":0,"step":"Set jobs","outcome":"verified","summary":"Set jobs verified","voice":"requested"}"#,
+            "Set jobs verified",
+        ),
+    ] {
+        assert_eq!(
+            live_summary(&live_view(task), LIVE_GENERATION, 3).as_deref(),
+            Ok(spoken)
+        );
+    }
+    let active =
+        live_view(r#"{"intent":3,"pendingDecisions":0,"summary":"Opened Build Settings"}"#);
+    for (status, generation, intent) in [
+        (active.clone(), LIVE_GENERATION, 2),
+        (active.clone(), "10000000-0000-4000-8000-000000000002", 3),
+        (
+            live_status(
+                r#"{"state":"paused","platform":"macos","generation":"GEN","control":"attended","task":{"intent":3,"pendingDecisions":0,"summary":"Opened Build Settings"}}"#,
+            ),
+            LIVE_GENERATION,
+            3,
+        ),
+        (
+            live_status(
+                r#"{"state":"stopped","platform":"macos","generation":"GEN","reason":"user","cleanup":"complete","control":"attended","task":{"intent":3,"pendingDecisions":0,"summary":"Opened Build Settings"}}"#,
+            ),
+            LIVE_GENERATION,
+            3,
+        ),
+        (
+            live_status(r#"{"state":"pending","platform":"macos","generation":"GEN"}"#),
+            LIVE_GENERATION,
+            3,
+        ),
+        (
+            live_status(r#"{"state":"unavailable"}"#),
+            LIVE_GENERATION,
+            3,
+        ),
+        (
+            live_view(r#"{"intent":3,"pendingDecisions":1,"summary":"Approve the change"}"#),
+            LIVE_GENERATION,
+            3,
+        ),
+        (
+            live_view(
+                r#"{"intent":3,"pendingDecisions":0,"step":"Set jobs","outcome":"offered","summary":"Set jobs offered"}"#,
+            ),
+            LIVE_GENERATION,
+            3,
+        ),
+        (
+            live_view(
+                r#"{"intent":3,"pendingDecisions":0,"step":"Set jobs","outcome":"dispatched","summary":"Set jobs dispatched"}"#,
+            ),
+            LIVE_GENERATION,
+            3,
+        ),
+        (
+            live_view(
+                r#"{"intent":3,"pendingDecisions":0,"summary":"Opened Build Settings","voice":"off"}"#,
+            ),
+            LIVE_GENERATION,
+            3,
+        ),
+        (
+            live_view(
+                r#"{"intent":3,"pendingDecisions":0,"summary":"Opened Build Settings","voice":false}"#,
+            ),
+            LIVE_GENERATION,
+            3,
+        ),
+        (
+            live_view(r#"{"intent":3,"pendingDecisions":0,"summary":"  "}"#),
+            LIVE_GENERATION,
+            3,
+        ),
+        (
+            live_view(r#"{"intent":3,"pendingDecisions":0}"#),
+            LIVE_GENERATION,
+            3,
+        ),
+    ] {
+        assert_eq!(
+            live_summary(&status, generation, intent),
+            Err(VoiceError::Denied),
+            "{status}"
+        );
+    }
+}
+
+#[test]
+fn stop_pause_correction_owner_or_summary_change_retires_the_spoken_summary() {
+    let initial =
+        live_view(r#"{"intent":3,"pendingDecisions":0,"summary":"Opened Build Settings"}"#);
+    assert!(same_task(&initial, &initial));
+    assert!(same_task(
+        &live_view(
+            r#"{"intent":3,"pendingDecisions":0,"summary":"Opened Build Settings","voice":"requested"}"#
+        ),
+        &initial
+    ));
+    for changed in [
+        live_status(
+            r#"{"state":"stopped","platform":"macos","generation":"GEN","reason":"user","cleanup":"complete","control":"attended","task":{"intent":3,"pendingDecisions":0,"summary":"Opened Build Settings"}}"#,
+        ),
+        live_status(
+            r#"{"state":"paused","platform":"macos","generation":"GEN","control":"attended","task":{"intent":3,"pendingDecisions":0,"summary":"Opened Build Settings"}}"#,
+        ),
+        live_view(r#"{"intent":4,"pendingDecisions":0,"summary":"Opened Build Settings"}"#),
+        live_view(r#"{"intent":3,"pendingDecisions":0,"summary":"Set jobs verified"}"#),
+        live_view(r#"{"intent":3,"pendingDecisions":1,"summary":"Opened Build Settings"}"#),
+        live_view(
+            r#"{"intent":3,"pendingDecisions":0,"outcome":"dispatched","summary":"Opened Build Settings"}"#,
+        ),
+        live_view(
+            r#"{"intent":3,"pendingDecisions":0,"summary":"Opened Build Settings","voice":"off"}"#,
+        ),
+        live_status(
+            r#"{"state":"active","platform":"macos","generation":"GEN","label":"Build Settings","control":"show_me","task":{"intent":3,"pendingDecisions":0,"summary":"Opened Build Settings"}}"#,
+        ),
+        live_status(
+            r#"{"state":"active","platform":"macos","generation":"10000000-0000-4000-8000-000000000002","control":"attended","task":{"intent":3,"pendingDecisions":0,"summary":"Opened Build Settings"}}"#,
+        ),
+        live_status(r#"{"state":"unavailable"}"#),
+    ] {
+        assert!(!same_task(&changed, &initial), "{changed}");
+    }
+}
+
 #[test]
 fn absent_key_does_not_switch_providers_or_repurpose_oauth() {
     let settings = Coordinator::new(&[("OPENAI_API_KEY".into(), "fixture".into())].into());
@@ -426,6 +575,7 @@ async fn exercise(
             "epoch_google"
         }
         .into(),
+        options: Default::default(),
     };
     let mut competing = start.clone();
     competing.client_epoch.push_str("_other");
@@ -708,10 +858,18 @@ async fn exercise(
         ));
     } else {
         stream.stop().unwrap();
+        let after = peer.next().await;
+        let kind = match &after {
+            None => "end of stream",
+            Some(Err(_)) => "transport error",
+            Some(Ok(event)) if event.is_close() => "close",
+            Some(Ok(event)) if event.is_text() => "text frame",
+            Some(Ok(event)) if event.is_binary() => "binary frame",
+            Some(Ok(_)) => "control frame",
+        };
         assert!(
-            peer.next()
-                .await
-                .is_none_or(|response| response.is_ok_and(|event| event.is_close()))
+            matches!(kind, "end of stream" | "close"),
+            "Gemini peer received a {kind} after stop"
         );
     }
     id.to_owned()
@@ -811,6 +969,7 @@ async fn master_conversation(
         session_id: target.into(),
         provider: VoiceProvider::GeminiLive,
         client_epoch: epoch.into(),
+        options: Default::default(),
     };
     for (target, epoch) in [(MASTER, "inactive"), (MEMBER, "member")] {
         let denied = client.start_voice(start(target, epoch)).await.unwrap();
@@ -954,6 +1113,421 @@ async fn master_conversation(
     stream.stop().unwrap();
 }
 
+async fn audition_previews(client: &Client, speech: &TcpListener, global: &Path) {
+    use ycoding_core::ycoding_schema::voice::{VoiceOptions, VoicePersona};
+    let start = |provider, epoch: &str, options| VoiceStart {
+        session_id: SESSION.into(),
+        provider,
+        client_epoch: epoch.into(),
+        options,
+    };
+    let refused = client
+        .start_voice(start(
+            VoiceProvider::OpenAIRealtime,
+            "audition_unsupported",
+            VoiceOptions {
+                voice: Some("Kore".into()),
+                preview: true,
+                ..Default::default()
+            },
+        ))
+        .await;
+    assert!(
+        matches!(&refused, Err(error) if error.to_string().contains("not supported by this provider route")),
+        "{:?}",
+        refused.err()
+    );
+    let selected = VoiceOptions {
+        voice: Some("cedar".into()),
+        persona: Some(VoicePersona::Coach),
+        locale: Some("th-TH".into()),
+        speed_percent: Some(125),
+        preview: true,
+        ..Default::default()
+    };
+    let (stream, mut peer) = futures_util::join!(
+        async {
+            client
+                .start_voice(start(
+                    VoiceProvider::OpenAIRealtime,
+                    "audition_openai",
+                    selected,
+                ))
+                .await
+                .unwrap()
+        },
+        async {
+            let (tcp, _) = speech.accept().await.unwrap();
+            let mut peer = accept_hdr_async(tcp, Headers { openai: true })
+                .await
+                .unwrap();
+            send(
+                &mut peer,
+                r#"{"type":"session.created","session":{"id":"preview","type":"realtime"}}"#,
+            )
+            .await;
+            let setup = wire(&mut peer).await;
+            assert!(!setup.contains("tools") && !setup.contains(INSTRUCTIONS));
+            let session = field(&parse_json(&setup).unwrap(), "session").clone();
+            let output = field(field(&session, "audio"), "output");
+            assert_eq!(text(output, "voice"), "cedar");
+            assert_eq!(stringify_json(field(output, "speed")), "1.25");
+            assert_eq!(
+                field(field(field(&session, "audio"), "input"), "turn_detection"),
+                &JsonValue::Null
+            );
+            assert!(text(&session, "instructions").contains("RESPOND IN THAI"));
+            send(
+                &mut peer,
+                r#"{"type":"session.updated","session":{"id":"preview","type":"realtime"}}"#,
+            )
+            .await;
+            peer
+        }
+    );
+    let item = wire(&mut peer).await;
+    assert!(item.contains("conversation.item.create"));
+    assert!(
+        item.contains(ycoding_core::ycoding_schema::voice::preview_sample(
+            Some(VoicePersona::Coach),
+            Some("th-TH")
+        ))
+    );
+    assert!(!item.contains("Report synthetic progress"));
+    assert_eq!(
+        text(&parse_json(&wire(&mut peer).await).unwrap(), "type"),
+        "response.create"
+    );
+    send(&mut peer, r#"{"type":"response.created","response":{"id":"sample","status":"in_progress","output":[]}}"#).await;
+    send(&mut peer, r#"{"type":"response.output_audio.delta","response_id":"sample","item_id":"sample_audio","output_index":0,"content_index":0,"delta":"NBLM7Q=="}"#).await;
+    send(&mut peer, r#"{"type":"response.output_audio.done","response_id":"sample","item_id":"sample_audio","output_index":0,"content_index":0}"#).await;
+    send(&mut peer, r#"{"type":"response.done","response":{"id":"sample","status":"completed","output":[],"usage":null}}"#).await;
+    assert!(matches!(
+        stream.recv().await,
+        Some(VoiceEvent::Status(VoiceStatus::Speaking))
+    ));
+    assert!(matches!(
+        stream.recv().await,
+        Some(VoiceEvent::Audio { output_id, pcm }) if output_id == "sample_audio" && pcm == [0x34, 0x12, 0xcc, 0xed]
+    ));
+    assert!(matches!(stream.recv().await, Some(VoiceEvent::End)));
+    let guide = VoiceOptions {
+        voice: Some("Puck".into()),
+        persona: Some(VoicePersona::Guide),
+        locale: Some("en-US".into()),
+        preview: true,
+        ..Default::default()
+    };
+    let (stream, mut peer) = futures_util::join!(
+        async {
+            client
+                .start_voice(start(VoiceProvider::GeminiLive, "audition_google", guide))
+                .await
+                .unwrap()
+        },
+        async {
+            let (tcp, _) = speech.accept().await.unwrap();
+            let mut peer = accept_hdr_async(tcp, Headers { openai: false })
+                .await
+                .unwrap();
+            let setup = parse_json(&wire(&mut peer).await).unwrap();
+            let setup = field(&setup, "setup");
+            assert!(!stringify_json(setup).contains("functionDeclarations"));
+            let speech_config = field(field(setup, "generationConfig"), "speechConfig");
+            assert_eq!(text(speech_config, "languageCode"), "en-US");
+            assert!(stringify_json(speech_config).contains("Puck"));
+            send(&mut peer, r#"{"setupComplete":{}}"#).await;
+            peer
+        }
+    );
+    let content = wire(&mut peer).await;
+    assert!(
+        content.contains(ycoding_core::ycoding_schema::voice::preview_sample(
+            Some(VoicePersona::Guide),
+            Some("en-US")
+        ))
+    );
+    stream.send_audio(&[0, 0]).unwrap();
+    assert!(matches!(
+        stream.recv().await,
+        Some(VoiceEvent::Error(VoiceError::Invalid))
+    ));
+    let file = global.join("ycoding.json");
+    assert!(!file.exists());
+    for (index, content) in [
+        r#"{"live_control":{"local_only":true}}"#,
+        r#"{"live_control":{"local_only":"yes"}}"#,
+        r#"{"live_control":"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        std::fs::write(&file, content).unwrap();
+        let denied = client
+            .start_voice(start(
+                VoiceProvider::OpenAIRealtime,
+                &format!("audition_local_only_{index}"),
+                VoiceOptions {
+                    preview: true,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                denied.recv().await,
+                Some(VoiceEvent::Error(VoiceError::Denied))
+            ),
+            "global config case {index} did not deny the preview"
+        );
+        assert!(
+            exec::timeout(Duration::from_millis(200), speech.accept())
+                .await
+                .is_err(),
+            "global config case {index} reached the provider"
+        );
+    }
+    std::fs::remove_file(file).unwrap();
+}
+
+async fn profiles_and_live_summary(
+    core: &Core,
+    client: &Client,
+    speech: &TcpListener,
+    global: &Path,
+) {
+    use ycoding_core::{ycoding_schema::voice::VoiceOptions, ycoding_store::resources::Secret};
+    let openai: ycoding_core::ycoding_schema::LosslessString = "openai".into();
+    for (id, label, secret) in [
+        (
+            "credential_voice_key",
+            "voice-key",
+            r#"{"type":"key","key":"synthetic-openai"}"#,
+        ),
+        (
+            "credential_voice_oauth",
+            "voice-oauth",
+            r#"{"type":"oauth","methodID":"chatgpt-browser","access":"synthetic-access","refresh":"synthetic-refresh","expires":9007199254740000,"metadata":{"accountID":"synthetic-account"}}"#,
+        ),
+    ] {
+        core.credentials
+            .create(
+                id.into(),
+                "openai".into(),
+                Some(label.into()),
+                Secret::new(parse_json(secret).unwrap()).unwrap(),
+                1,
+            )
+            .await
+            .unwrap();
+    }
+    let active = |core: &Core| {
+        core.credentials
+            .active(&openai)
+            .unwrap()
+            .unwrap()
+            .label()
+            .clone()
+    };
+    assert_eq!(active(core).as_str(), Some("voice-oauth"));
+    let start = |epoch: &str, options| VoiceStart {
+        session_id: SESSION.into(),
+        provider: VoiceProvider::OpenAIRealtime,
+        client_epoch: epoch.into(),
+        options,
+    };
+    let preview = |profile: Option<&str>| VoiceOptions {
+        preview: true,
+        profile: profile.map(str::to_owned),
+        ..Default::default()
+    };
+    let (stream, mut peer) = futures_util::join!(
+        async {
+            client
+                .start_voice(start("profile_selected", preview(Some("voice-key"))))
+                .await
+                .unwrap()
+        },
+        async {
+            let (tcp, _) = speech.accept().await.unwrap();
+            let mut peer = accept_hdr_async(tcp, Headers { openai: true })
+                .await
+                .unwrap();
+            send(
+                &mut peer,
+                r#"{"type":"session.created","session":{"id":"profile","type":"realtime"}}"#,
+            )
+            .await;
+            let setup = wire(&mut peer).await;
+            assert!(!setup.contains("tools") && !setup.contains("voice-key"));
+            send(
+                &mut peer,
+                r#"{"type":"session.updated","session":{"id":"profile","type":"realtime"}}"#,
+            )
+            .await;
+            peer
+        }
+    );
+    assert!(wire(&mut peer).await.contains("conversation.item.create"));
+    assert!(wire(&mut peer).await.contains("response.create"));
+    send(&mut peer, r#"{"type":"response.created","response":{"id":"profile_sample","status":"in_progress","output":[]}}"#).await;
+    send(&mut peer, r#"{"type":"response.done","response":{"id":"profile_sample","status":"completed","output":[],"usage":null}}"#).await;
+    assert!(matches!(stream.recv().await, Some(VoiceEvent::End)));
+    assert_eq!(active(core).as_str(), Some("voice-oauth"));
+    for (index, options) in [
+        preview(Some("Voice-Key")),
+        preview(Some("voice-oauth")),
+        preview(None),
+        VoiceOptions {
+            live_generation: Some(LIVE_GENERATION.into()),
+            live_intent: Some(1),
+            profile: Some("voice-key".into()),
+            ..Default::default()
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let expected = if options.live() {
+            VoiceError::Denied
+        } else {
+            VoiceError::Unavailable
+        };
+        let refused = client
+            .start_voice(start(&format!("profile_refused_{index}"), options))
+            .await
+            .unwrap();
+        assert!(
+            matches!(refused.recv().await, Some(VoiceEvent::Error(error)) if error == expected),
+            "profile case {index} was not refused"
+        );
+        assert!(
+            exec::timeout(Duration::from_millis(200), speech.accept())
+                .await
+                .is_err(),
+            "profile case {index} reached the provider"
+        );
+    }
+    let file = global.join("ycoding.json");
+    for (index, content) in [
+        r#"{"live_control":{"local_only":true}}"#,
+        r#"{"live_control":{"speech":{"output":"silent"}}}"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        std::fs::write(&file, content).unwrap();
+        let refused = client
+            .start_voice(start(
+                &format!("live_refused_{index}"),
+                VoiceOptions {
+                    live_generation: Some(LIVE_GENERATION.into()),
+                    live_intent: Some(1),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                refused.recv().await,
+                Some(VoiceEvent::Error(VoiceError::Denied))
+            ),
+            "live config case {index} was not refused"
+        );
+    }
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(active(core).as_str(), Some("voice-oauth"));
+}
+
+async fn live_summary_reaches_the_provider_and_is_cut(
+    client: &Client,
+    speech: &TcpListener,
+    status: &Path,
+) {
+    use ycoding_core::ycoding_schema::voice::VoiceOptions;
+    let task = |intent: u64| {
+        format!(
+            r#"{{"state":"active","platform":"macos","generation":"{LIVE_GENERATION}","label":"Build Settings","control":"attended","task":{{"intent":{intent},"pendingDecisions":0,"summary":"Opened Build Settings"}}}}"#
+        )
+    };
+    std::fs::write(status, task(3)).unwrap();
+    let options = VoiceOptions {
+        live_generation: Some(LIVE_GENERATION.into()),
+        live_intent: Some(3),
+        profile: Some("voice-key".into()),
+        voice: Some("cedar".into()),
+        ..Default::default()
+    };
+    let (stream, mut peer) = futures_util::join!(
+        async {
+            client
+                .start_voice(VoiceStart {
+                    session_id: SESSION.into(),
+                    provider: VoiceProvider::OpenAIRealtime,
+                    client_epoch: "live_summary".into(),
+                    options,
+                })
+                .await
+                .unwrap()
+        },
+        async {
+            let (tcp, _) = speech.accept().await.unwrap();
+            let mut peer = accept_hdr_async(tcp, Headers { openai: true })
+                .await
+                .unwrap();
+            send(
+                &mut peer,
+                r#"{"type":"session.created","session":{"id":"live","type":"realtime"}}"#,
+            )
+            .await;
+            let setup = wire(&mut peer).await;
+            assert!(!setup.contains("tools") && !setup.contains(INSTRUCTIONS));
+            assert!(!setup.contains("voice-key") && !setup.contains(LIVE_GENERATION));
+            let session = field(&parse_json(&setup).unwrap(), "session").clone();
+            assert_eq!(
+                text(field(field(&session, "audio"), "output"), "voice"),
+                "cedar"
+            );
+            assert_eq!(
+                field(field(field(&session, "audio"), "input"), "turn_detection"),
+                &JsonValue::Null
+            );
+            send(
+                &mut peer,
+                r#"{"type":"session.updated","session":{"id":"live","type":"realtime"}}"#,
+            )
+            .await;
+            peer
+        }
+    );
+    let item = wire(&mut peer).await;
+    assert!(item.contains("conversation.item.create") && item.contains("Opened Build Settings"));
+    assert_eq!(
+        text(&parse_json(&wire(&mut peer).await).unwrap(), "type"),
+        "response.create"
+    );
+    send(&mut peer, r#"{"type":"response.created","response":{"id":"live_sample","status":"in_progress","output":[]}}"#).await;
+    send(&mut peer, r#"{"type":"response.output_audio.delta","response_id":"live_sample","item_id":"live_audio","output_index":0,"content_index":0,"delta":"NBLM7Q=="}"#).await;
+    send(&mut peer, r#"{"type":"response.output_audio.done","response_id":"live_sample","item_id":"live_audio","output_index":0,"content_index":0}"#).await;
+    assert!(matches!(
+        stream.recv().await,
+        Some(VoiceEvent::Status(VoiceStatus::Speaking))
+    ));
+    assert!(matches!(
+        stream.recv().await,
+        Some(VoiceEvent::Audio { output_id, .. }) if output_id == "live_audio"
+    ));
+    std::fs::write(status, task(4)).unwrap();
+    assert!(matches!(
+        stream.recv().await,
+        Some(VoiceEvent::Status(VoiceStatus::Interrupted))
+    ));
+    assert!(matches!(stream.recv().await, Some(VoiceEvent::End)));
+    std::fs::remove_file(status).unwrap();
+}
+
 async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let speech = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1089,6 +1663,10 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
                         "YCODING_VOICE_TEST_PEER".into(),
                         speech.local_addr().unwrap().to_string(),
                     ),
+                    (
+                        "YCODING_VOICE_TEST_LIVE_STATUS".into(),
+                        root.join("live-status.json").to_str().unwrap().into(),
+                    ),
                 ]),
             },
             catalog: models_dev::Options {
@@ -1140,6 +1718,10 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
         .await
         .unwrap();
     master_conversation(&core, store, &client, &speech, &requests).await;
+    audition_previews(&client, &speech, &roots.config).await;
+    profiles_and_live_summary(&core, &client, &speech, &roots.config).await;
+    live_summary_reaches_the_provider_and_is_cut(&client, &speech, &root.join("live-status.json"))
+        .await;
     client.shutdown().await.unwrap();
     let data = store.client();
     exec::spawn_blocking(move || {

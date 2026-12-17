@@ -75,9 +75,14 @@ enum Launcher {
     Bundle,
     Executable,
 }
+type PillAction = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
+
 pub struct Adapter {
+    pill_action: std::sync::OnceLock<PillAction>,
     options: Options,
     launcher: Launcher,
+    pill: Mutex<Option<IdlePill>>,
+    admit: super::admission::Submit,
     native: Mutex<Option<Native>>,
     offers: Mutex<HashMap<String, Offer>>,
     claims: Mutex<HashMap<String, Arc<Claim>>>,
@@ -88,7 +93,309 @@ pub struct Adapter {
     cancel: watch::Sender<bool>,
     capabilities: Mutex<Option<Capabilities>>,
 }
+struct IdlePill {
+    session: String,
+    control: super::Control,
+    link: Arc<Link>,
+    first: Option<Value>,
+}
+
+impl Authority {
+    fn mac_adapter(&self) -> Option<Arc<Adapter>> {
+        self.platforms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()?
+            .macos
+            .clone()
+    }
+
+    pub fn update_pill(&self, session: &str, generation: &str) {
+        let Some(adapter) = self.mac_adapter() else {
+            return;
+        };
+        let (lease, view) = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = state
+                .entries
+                .get(session)
+                .filter(|entry| entry.current(generation) && entry.key == "macos")
+            else {
+                return;
+            };
+            let Some(lease) = entry.lease.clone() else {
+                return;
+            };
+            (lease, entry.view())
+        };
+        let Some(claim) = adapter
+            .claims
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&lease)
+            .cloned()
+        else {
+            return;
+        };
+        if !claim.link.live.load(Ordering::Acquire) {
+            return;
+        }
+        let task = &view["task"];
+        let decision = task["pendingDecisions"].as_u64().unwrap_or_default() > 0;
+        let (phase, message) = if decision {
+            ("waiting", "Review the confirmation to continue")
+        } else if view["state"] == "paused" {
+            (
+                "waiting",
+                match text(&view, "reason") {
+                    "planner_offline" => "Planner offline. Reconnect and resume.",
+                    "permission" => "Check access in System Settings.",
+                    _ => "Paused. Resume when ready.",
+                },
+            )
+        } else if let Some(summary) = task["summary"].as_str().filter(|s| !s.is_empty()) {
+            (
+                if task["outcome"] == "verified" {
+                    "done"
+                } else if task["outcome"] == "unverified" {
+                    "failed"
+                } else {
+                    "reading"
+                },
+                summary,
+            )
+        } else if let Some(step) = task["step"].as_str() {
+            ("acting", step)
+        } else {
+            return;
+        };
+        let status = json!({"phase":phase,"text":message.chars().filter(|c| !c.is_control()).take(160).collect::<String>(),"decision":decision});
+        if claim
+            .update
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(status)
+            .is_some()
+        {
+            return;
+        }
+        crate::exec::spawn(async move {
+            loop {
+                let Some(status) = claim
+                    .update
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                else {
+                    return;
+                };
+                let result = claim
+                    .link
+                    .request(
+                        "status",
+                        json!({"lease":lease,"status":status}),
+                        super::signal(),
+                    )
+                    .await;
+                let mut update = claim.update.lock().unwrap_or_else(|e| e.into_inner());
+                if result.is_err() || update.as_ref() == Some(&status) {
+                    *update = None;
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn first_spoken(
+        self: &Arc<Self>,
+        session: &str,
+        request: &str,
+        instruction: &str,
+    ) -> Result<(), Error> {
+        if !matches!(instruction.chars().count(), 1..=4096)
+            || instruction.trim().is_empty()
+            || instruction.chars().any(char::is_control)
+            || self.speech().input == super::planner::SpeechInput::Off
+        {
+            return Err(Error("invalid"));
+        }
+        self.first_instruction(
+            session,
+            None,
+            json!({"requestID":request,"instruction":instruction,"spoken":true}),
+        )
+    }
+    fn first_instruction(
+        self: &Arc<Self>,
+        session: &str,
+        connection: Option<&str>,
+        event: Value,
+    ) -> Result<(), Error> {
+        let adapter = self.mac_adapter().ok_or(Error("unsupported"))?;
+        let mut idle = adapter.pill.lock().unwrap_or_else(|e| e.into_inner());
+        let pill = idle
+            .as_mut()
+            .filter(|p| {
+                p.session == session
+                    && p.first.is_none()
+                    && !*p.link.cancel.borrow()
+                    && connection.is_none_or(|g| p.link.generation == g)
+            })
+            .ok_or(Error("stale"))?;
+        if !matches!(
+            text(&self.status(session), "state"),
+            "unavailable" | "stopped"
+        ) {
+            return Err(Error("busy"));
+        }
+        let status = self.request_control(session, json!({"platform":"macos"}), pill.control)?;
+        if status["state"] != "pending" {
+            return Err(Error("busy"));
+        }
+        pill.first = Some(event);
+        Ok(())
+    }
+    pub async fn pill_audio(
+        &self,
+        session: &str,
+        generation: Option<&str>,
+        phase: &str,
+        caption: &str,
+        level: Option<f64>,
+    ) -> Result<(), Error> {
+        let phase = if phase == "preparing" {
+            "waiting"
+        } else {
+            phase
+        };
+        if !matches!(
+            phase,
+            "waiting" | "listening" | "speaking" | "idle" | "failed"
+        ) || caption.chars().count() > 160
+            || caption.chars().any(char::is_control)
+            || level.is_some_and(|v| !(0.0..=1.0).contains(&v))
+        {
+            return Err(Error("invalid"));
+        }
+        let adapter = self.mac_adapter().ok_or(Error("unsupported"))?;
+        let mut body = json!({"status":{"phase":phase,"text":caption,"level":level}});
+        let link = if let Some(generation) = generation {
+            let lease = {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = state
+                    .entries
+                    .get(session)
+                    .filter(|e| {
+                        e.key == "macos"
+                            && e.current(generation)
+                            && e.control != super::Control::Background
+                    })
+                    .ok_or(Error("stale"))?;
+                if entry.pending_decisions() > 0 || entry.status["state"] == "paused" {
+                    return Err(Error("busy"));
+                }
+                entry.lease.clone().ok_or(Error("stale"))?
+            };
+            body["lease"] = json!(lease);
+            adapter
+                .claims
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&lease)
+                .map(|c| c.link.clone())
+        } else {
+            adapter
+                .pill
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|p| p.session == session && p.first.is_none())
+                .map(|p| p.link.clone())
+        }
+        .ok_or(Error("stale"))?;
+        link.request("status", body, adapter.cancel.subscribe())
+            .await
+            .map_err(|_| Error("unavailable"))?;
+        Ok(())
+    }
+    pub fn close_idle_pill(&self, session: &str) {
+        if let Some(adapter) = self.mac_adapter()
+            && let Some(idle) = adapter
+                .pill
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_if(|p| p.session == session)
+        {
+            idle.link.close();
+        }
+    }
+    pub fn has_pill(&self) -> bool {
+        self.mac_adapter().is_some_and(|adapter| {
+            adapter
+                .capabilities
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|c| c.attended || c.show_me)
+        })
+    }
+
+    pub async fn reveal_pill(&self, session: &str, control: super::Control) -> Result<(), Error> {
+        let adapter = self.mac_adapter().ok_or(Error("unsupported"))?;
+        if !matches!(control, super::Control::Attended | super::Control::ShowMe)
+            || !adapter
+                .claims
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        {
+            return Err(Error("busy"));
+        }
+        let cached = adapter
+            .pill
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let link = adapter
+            .take_or_start(
+                cached.and_then(|p| {
+                    if p.session == session && p.first.is_none() {
+                        Some(p.link)
+                    } else {
+                        p.link.close();
+                        None
+                    }
+                }),
+                adapter.cancel.subscribe(),
+            )
+            .await?;
+        if !link.live.load(Ordering::Acquire)
+            || link
+                .request("reveal", json!({}), adapter.cancel.subscribe())
+                .await
+                .is_err()
+        {
+            link.close();
+            return Err(Error("unsupported"));
+        }
+        let mut pill = adapter.pill.lock().unwrap_or_else(|e| e.into_inner());
+        if *adapter.cancel.borrow() || pill.is_some() {
+            link.close();
+            return Err(Error("busy"));
+        }
+        *pill = Some(IdlePill {
+            session: session.into(),
+            control,
+            link,
+            first: None,
+        });
+        Ok(())
+    }
+}
+
 struct Offer {
+    first: Option<Value>,
     request: Value,
     windows: HashMap<String, (Value, Value)>,
     link: Option<Arc<Link>>,
@@ -108,6 +415,7 @@ struct Claim {
     link: Arc<Link>,
     state: Mutex<ClaimState>,
     streaming: AtomicBool,
+    update: Mutex<Option<Value>>,
 }
 #[derive(Default)]
 struct ClaimState {
@@ -228,6 +536,9 @@ impl Adapter {
         Arc::new(Self {
             options,
             launcher,
+            pill_action: std::sync::OnceLock::new(),
+            pill: Mutex::new(None),
+            admit: super::admission::submit,
             native: Mutex::new(None),
             offers: Mutex::new(HashMap::new()),
             claims: Mutex::new(HashMap::new()),
@@ -390,7 +701,60 @@ impl Adapter {
         *self.capabilities.lock().unwrap_or_else(|e| e.into_inner()) = Some(capabilities);
         Ok(link)
     }
+    pub fn on_pill_action(&self, action: PillAction) {
+        let _ = self.pill_action.set(action);
+    }
     fn event(&self, event: Value) {
+        let state = text(&event, "state");
+        if matches!(state, "voice" | "settings" | "request") {
+            let Some(native) = self
+                .native
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            else {
+                return;
+            };
+            let lease = text(&event, "lease").to_ascii_lowercase();
+            let owner = if lease.is_empty() {
+                let pill = self.pill.lock().unwrap_or_else(|e| e.into_inner());
+                pill.as_ref()
+                    .filter(|p| {
+                        p.link
+                            .generation
+                            .eq_ignore_ascii_case(text(&event, "generation"))
+                            && !*p.link.cancel.borrow()
+                    })
+                    .map(|p| (p.session.clone(), p.link.generation.clone()))
+            } else {
+                native.owner(&lease).map(|(_, s, g)| (s, g))
+            };
+            let Some((session, generation)) = owner else {
+                return;
+            };
+            if state == "request" {
+                if let Some(authority) = native.authority.upgrade() {
+                    let _ = authority.first_instruction(&session, Some(&generation), event);
+                }
+                return;
+            }
+            if let Some(emit) = self.pill_action.get() {
+                emit(
+                    &session,
+                    &generation,
+                    if state == "settings" {
+                        "settings"
+                    } else if event["enabled"] == true {
+                        "listen"
+                    } else {
+                        "end_voice"
+                    },
+                );
+            }
+            if lease.is_empty() || state == "settings" {
+                return;
+            }
+        }
         if event["state"] == "shortcut" {
             if let Some(native) = self
                 .native
@@ -434,6 +798,7 @@ impl Adapter {
             "paused" => {
                 let reason = text(&event, "reason");
                 if validation::pause_reason(reason) {
+                    claim.streaming.store(false, Ordering::Release);
                     let mut state = claim.state.lock().unwrap_or_else(|e| e.into_inner());
                     state.paused = Some(reason.into());
                     state.revision = None;
@@ -446,16 +811,13 @@ impl Adapter {
                 claim.state.lock().unwrap_or_else(|e| e.into_inner()).paused = None;
                 native.resume(&lease);
             }
-            "steer" => {
+            "steer" => self.steer(&native, &claim, event),
+            "stopAction" => {
                 if let Some((authority, session, generation)) = native.owner(&lease) {
-                    let _ = authority.steer(
-                        &session,
-                        &generation,
-                        text(&event, "instruction"),
-                        Source::Typed,
-                    );
+                    authority.stop_action(&session, &generation);
                 }
             }
+            "pen" | "drawingCleared" | "inhibited" => {}
             "voice" => {
                 native.voice(&lease, event["enabled"] == true);
             }
@@ -481,6 +843,40 @@ impl Adapter {
                 claim.link.close();
             }
         }
+    }
+    fn steer(&self, native: &Native, claim: &Arc<Claim>, event: Value) {
+        let Some((authority, session, generation)) = native.owner(&claim.lease) else {
+            return;
+        };
+        let Ok(id) = event["requestID"]
+            .as_str()
+            .map(|id| Ok(id.to_lowercase()))
+            .unwrap_or_else(uuid)
+        else {
+            return;
+        };
+        let instruction = text(&event, "instruction");
+        let submit = self.admit;
+        let link = claim.link.clone();
+        let lease = claim.lease.clone();
+        let pending = super::admission::begin(
+            &authority,
+            &session,
+            &generation,
+            &id,
+            instruction,
+            if event["spoken"] == true {
+                Source::Spoken
+            } else {
+                Source::Typed
+            },
+            submit,
+        );
+        crate::exec::spawn(async move {
+            if pending.await.is_err() && authority.status(&session)["generation"] == generation {
+                let _ = link.request("status", json!({"lease":lease,"status":{"phase":"failed","text":"Instruction not confirmed. Check the Session before trying again."}}), super::signal()).await;
+            }
+        }).detach();
     }
     pub async fn available(self: &Arc<Self>, cancel: watch::Receiver<bool>) -> bool {
         let result = self.start(cancel).await;
@@ -832,6 +1228,7 @@ impl Adapter {
                 link: link.clone(),
                 state: Mutex::new(ClaimState::default()),
                 streaming: AtomicBool::new(false),
+                update: Mutex::new(None),
             });
             self.prepared
                 .lock()
@@ -847,6 +1244,23 @@ impl Adapter {
                 link.join().await?;
             }
             if accepted && !*link.cancel.borrow() {
+                let first = self
+                    .offers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(candidate)
+                    .and_then(|o| o.first.take());
+                if let Some(event) = first {
+                    let claim = self
+                        .claims
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&lease)
+                        .cloned();
+                    if let Some(claim) = claim {
+                        self.steer(&native, &claim, event);
+                    }
+                }
                 Ok(())
             } else {
                 Err(Error("authority_declined").into())
@@ -864,6 +1278,7 @@ impl Adapter {
         if op == Operation::Inventory {
             let mut windows = HashMap::new();
             let mut cached = None;
+            let mut first = None;
             if input["purpose"] == "confirm" {
                 if let Some(claim) = self
                     .claims
@@ -879,7 +1294,25 @@ impl Adapter {
                     );
                 }
             } else if input["selection"]["platform"] == "macos" {
-                let link = self.start(cancel.clone()).await?;
+                let idle = {
+                    let mut pill = self.pill.lock().unwrap_or_else(|e| e.into_inner());
+                    if pill.as_ref().is_some_and(|p| {
+                        p.session == input["sessionID"] && input["control"] == p.control.as_str()
+                    }) {
+                        pill.take()
+                    } else {
+                        None
+                    }
+                };
+                let link = if let Some(pill) = idle {
+                    if *pill.link.cancel.borrow() {
+                        return Err(Error("stopped"));
+                    }
+                    first = pill.first;
+                    pill.link
+                } else {
+                    self.start(cancel.clone()).await?
+                };
                 let result = match link.request("inventory", json!({}), cancel.clone()).await {
                     Ok(reply) => reply,
                     Err(error) => {
@@ -960,6 +1393,7 @@ impl Adapter {
                 if let Some(mut replaced) = offers.insert(
                     candidate,
                     Offer {
+                        first,
                         request: input,
                         windows,
                         link,
@@ -1213,15 +1647,16 @@ impl Adapter {
         if !claim.link.live.load(Ordering::Acquire) {
             return Err(Error("unsupported"));
         }
-        if !claim.streaming.swap(true, Ordering::AcqRel) {
+        if !claim.streaming.load(Ordering::Acquire) {
             claim
                 .link
                 .request(
                     "stream",
-                    json!({"lease":id,"scope":"window"}),
+                    json!({"lease":id,"scope":"window","visual":"planner"}),
                     cancel.clone(),
                 )
                 .await?;
+            claim.streaming.store(true, Ordering::Release);
         }
         let mut request = json!({"lease":id});
         if let Some(after) = input.get("after") {
@@ -1265,8 +1700,10 @@ impl Adapter {
         if let Some(control) = control {
             wire["controlID"] = json!(control);
         }
-        if let Some(text) = overlay.get("label") {
-            wire["label"] = text.clone();
+        for key in ["label", "points", "id", "expiresMs"] {
+            if let Some(value) = overlay.get(key) {
+                wire[key] = value.clone();
+            }
         }
         let reply = claim
             .link
@@ -1280,6 +1717,11 @@ impl Adapter {
     }
     pub async fn shutdown(&self) -> Result<(), Error> {
         let _ = self.cancel.send_replace(true);
+        let idle = self.pill.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(pill) = idle {
+            pill.link.close();
+            pill.link.join().await?;
+        }
         if let Some(native) = self.native.lock().unwrap_or_else(|e| e.into_inner()).take() {
             native.disconnect();
         }
@@ -1379,6 +1821,9 @@ impl Driver for MacDriver {
                     })
             })
     }
+    fn needs_block_receipt(&self) -> bool {
+        true
+    }
     fn fence(&self, lease: &str, fence: Fence) {
         let Some(claim) = self.0.upgrade().and_then(|adapter| {
             adapter
@@ -1395,15 +1840,23 @@ impl Driver for MacDriver {
         }
         match fence {
             Fence::Intent(intent) => {
-                claim
+                if !claim
                     .link
-                    .notify("fence", json!({"lease":lease,"intent":intent}));
+                    .notify("fence", json!({"lease":lease,"intent":intent}))
+                {
+                    claim.link.close();
+                }
             }
             Fence::Block => {
                 if !claim
                     .link
                     .notify("block", json!({"lease":lease,"stoppedAt":uptime_nanos()}))
                 {
+                    claim.link.close();
+                }
+            }
+            Fence::Inhibit { intent, until } => {
+                if !claim.link.notify("inhibit",json!({"lease":lease,"enabled":true,"intent":intent,"until":until,"stoppedAt":uptime_nanos()})) {
                     claim.link.close();
                 }
             }
@@ -1479,6 +1932,7 @@ impl Drop for Approval<'_> {
     }
 }
 struct Link {
+    generation: String,
     pid: u32,
     live: AtomicBool,
     requests: async_channel::Sender<WireRequest>,
@@ -1628,6 +2082,7 @@ impl Link {
         let (notices, noticed) = async_channel::bounded::<(String, Value)>(16);
         let (cancel, mut cancelled) = watch::channel(false);
         let task = {
+            let generation = generation.clone();
             let ended = cancel.clone();
             crate::exec::spawn_local(async move {
                 use compio::{BufResult, io::AsyncWriteExt};
@@ -1671,6 +2126,7 @@ impl Link {
                 let mut next = 0u32;
                 let mut waiting = HashMap::new();
                 let mut lease = String::new();
+                let mut stop_stamp = None;
                 loop {
                     enum LoopEvent {
                         Cancelled,
@@ -1708,6 +2164,9 @@ impl Link {
                             body["id"] = json!(next);
                             body["generation"] = json!(generation);
                             body["operation"] = json!(operation);
+                            if operation == "block" {
+                                stop_stamp = body["stoppedAt"].as_u64();
+                            }
                             if input
                                 .write_all(format!("{body}\n").into_bytes())
                                 .await
@@ -1763,6 +2222,21 @@ impl Link {
                                 let reported = text(&reply, "lease").to_ascii_lowercase();
                                 let instruction = text(&reply, "instruction");
                                 if state == "shortcut"
+                                    || state == "settings"
+                                    || (state == "request"
+                                        && lease.is_empty()
+                                        && (1..=4096).contains(&instruction.chars().count())
+                                        && !instruction.chars().any(char::is_control))
+                                    || (state == "voice"
+                                        && lease.is_empty()
+                                        && reported.is_empty()
+                                        && reply["enabled"].is_boolean())
+                                    || (reported == lease
+                                        && validation::id(&reported)
+                                        && matches!(
+                                            state,
+                                            "stopAction" | "drawingCleared" | "pen" | "inhibited"
+                                        ))
                                     || (validation::id(&reported)
                                         && (matches!(state, "stopped" | "resumed")
                                             || (state == "paused"
@@ -1780,8 +2254,12 @@ impl Link {
                                                 && reply["enabled"].is_boolean())
                                             || (state == "blocked"
                                                 && reported == lease
-                                                && reply["stoppedAt"].is_u64()
-                                                && reply["blockedAt"].is_u64())
+                                                && stop_stamp.is_some_and(|at| {
+                                                    reply["stoppedAt"] == at
+                                                        && reply["blockedAt"]
+                                                            .as_u64()
+                                                            .is_some_and(|end| end >= at)
+                                                }))
                                             || (state == "userInput"
                                                 && reported == lease
                                                 && reply["at"].as_u64().is_some_and(|at| {
@@ -1860,6 +2338,7 @@ impl Link {
             })
         };
         Ok(Arc::new(Self {
+            generation,
             pid,
             live: AtomicBool::new(false),
             requests,
@@ -2536,6 +3015,112 @@ done"#,
         assert_eq!(operations.iter().filter(|op| *op == "authorize").count(), 1);
         assert_eq!(operations.iter().filter(|op| *op == "perform").count(), 0);
     }
+    #[compio::test]
+    async fn an_idle_pill_presents_audio_without_authority_then_one_spoken_request_enters_consent()
+    {
+        let log = std::env::temp_dir().join(format!("ycoding-idle-{}", uuid().unwrap()));
+        let executable = live_helper(4, &log);
+        let adapter = Adapter::new(Options {
+            application: PathBuf::from("/synthetic/YCoding Interaction.app"),
+            executable: executable.clone(),
+            verify: Arc::new(|_, _| Box::pin(async { true })),
+        });
+        let authority = Authority::new(Default::default());
+        let native = authority
+            .register("macos", Arc::new(MacDriver(Arc::downgrade(&adapter))))
+            .unwrap();
+        *adapter.native.lock().unwrap() = Some(native.clone());
+        *authority.platforms.lock().unwrap() = Some(super::super::Platforms {
+            macos: Some(adapter.clone()),
+            macos_probe: None,
+            profiles: Default::default(),
+            chrome: None,
+        });
+        authority
+            .reveal_pill("ses_live", super::super::Control::ShowMe)
+            .await
+            .unwrap();
+        assert!(authority.has_pill());
+        authority
+            .pill_audio("ses_live", None, "speaking", "Synthetic preview", Some(0.2))
+            .await
+            .unwrap();
+        assert!(
+            authority
+                .pill_audio("ses_other", None, "idle", "", None)
+                .await
+                .is_err()
+        );
+        assert!(
+            authority
+                .pill_audio("ses_live", None, "listening", "", Some(1.01))
+                .await
+                .is_err()
+        );
+        assert!(
+            authority
+                .first_spoken("ses_other", "first", "Show me")
+                .is_err()
+        );
+        assert!(native.pending().is_empty());
+        assert_eq!(
+            wire(&log)
+                .iter()
+                .map(|v| text(v, "operation"))
+                .collect::<Vec<_>>(),
+            ["hello", "reveal", "status"]
+        );
+        authority
+            .first_spoken("ses_live", "first", "Where can I change parallel jobs?")
+            .unwrap();
+        assert!(
+            authority
+                .first_spoken("ses_live", "first", "Where can I change parallel jobs?")
+                .is_err()
+        );
+        assert_eq!(native.pending().len(), 1);
+        assert_eq!(native.pending()[0]["control"], "show_me");
+        assert_eq!(authority.status("ses_live")["state"], "pending");
+        authority.revoke("ses_live");
+        authority.shutdown().await.unwrap();
+        std::fs::remove_file(executable).unwrap();
+        std::fs::remove_file(log).unwrap();
+    }
+    #[compio::test]
+    async fn a_missing_block_receipt_cannot_confirm_stop_or_restore_dispatch() {
+        let (authority, adapter, native, log, executable, status) =
+            live_fixture(4, super::super::Control::Attended, Default::default()).await;
+        let script = std::fs::read_to_string(&executable)
+            .unwrap()
+            .replace("block)\n", "block) continue;;\nunused)\n");
+        std::fs::write(&executable, script).unwrap();
+        let generation = text(&status, "generation");
+        let request = native.pending()[0].clone();
+        let candidate = text(&request, "candidateID");
+        let targets = native.inventory(candidate).await;
+        adapter
+            .approve(candidate, text(&targets[0], "id"), super::super::signal())
+            .await
+            .unwrap();
+        assert!(
+            !authority.stop_confirmed("ses_live", generation).await,
+            "Stop needs a controller receipt"
+        );
+        assert_eq!(authority.status("ses_live")["state"], "stopped");
+        assert!(authority.observe("ses_live", generation).await.is_err());
+        authority.drain().await.unwrap();
+        assert_eq!(
+            wire(&log)
+                .iter()
+                .filter(|m| m["operation"] == "block")
+                .count(),
+            1
+        );
+        authority.shutdown().await.unwrap();
+        adapter.shutdown().await.unwrap();
+        std::fs::remove_file(executable).unwrap();
+        std::fs::remove_file(log).unwrap();
+    }
     fn live_helper(version: u32, log: &Path) -> PathBuf {
         live_helper_holding(version, log, false)
     }
@@ -2556,7 +3141,7 @@ operation=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"operation":"\([^"]*\)".*
 printf '%s\n' "$line" >> '{log}'
 fields=''
 case "$operation" in
-fence) continue;;
+fence|inhibit) continue;;
 block)
   lease=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"lease":"\([^"]*\)".*/\1/p')
   stopped=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"stoppedAt":\([0-9]*\).*/\1/p')
@@ -2613,11 +3198,17 @@ done"#,
         let log =
             std::env::temp_dir().join(format!("ycoding-interaction-live-{}", uuid().unwrap()));
         let executable = live_helper(version, &log);
-        let adapter = Adapter::new(Options {
+        let mut adapter = Adapter::new(Options {
             application: PathBuf::from("/synthetic/YCoding Interaction.app"),
             executable: executable.clone(),
             verify: Arc::new(|_, _| Box::pin(async { true })),
         });
+        Arc::get_mut(&mut adapter).unwrap().admit = |input| {
+            Box::pin(async move {
+                assert_eq!(input.session_id.as_lossless().as_str(), Some("ses_live"));
+                Ok(())
+            })
+        };
         let authority = Authority::new(options);
         let native = authority
             .register("macos", Arc::new(MacDriver(Arc::downgrade(&adapter))))
@@ -2640,6 +3231,7 @@ done"#,
             4,
             super::super::Control::Attended,
             super::super::Options {
+                destinations: Arc::new(|_| json!({"planner":{"kind":"remote","name":"fixture"},"visual":{"kind":"remote","name":"fixture"}})),
                 shortcut: Arc::new(move || *pressed.lock().unwrap() += 1),
                 command_result: Arc::new(move |_, result| reported.lock().unwrap().push(result)),
                 ..Default::default()
@@ -2707,6 +3299,7 @@ done"#,
         assert_eq!(operations, ["stream", "frame", "perform"]);
         let stream = wire.iter().find(|m| m["operation"] == "stream").unwrap();
         assert_eq!(stream["scope"], "window");
+        assert_eq!(stream["visual"], "planner");
         let perform = wire.iter().find(|m| m["operation"] == "perform").unwrap();
         assert_eq!(perform["capturedAt"], 777000);
         crate::exec::timeout(Duration::from_secs(2), async {
@@ -2774,7 +3367,7 @@ done"#,
                     "ses_live",
                     &generation,
                     revision,
-                    json!({"kind":"spotlight","elementID":element,"label":"Parallel jobs"})
+                    json!({"kind":"spotlight","elementID":element,"label":"Parallel jobs","id":"jobs","expiresMs":3000})
                 )
                 .await,
             json!({"outcome":"shown"})
@@ -2797,7 +3390,7 @@ done"#,
             .unwrap();
         assert_eq!(
             present["overlay"],
-            json!({"kind":"spotlight","controlID":"0.1","label":"Parallel jobs"})
+            json!({"kind":"spotlight","controlID":"0.1","label":"Parallel jobs","id":"jobs","expiresMs":3000})
         );
         assert_eq!(present["revision"].as_str().unwrap().len(), 64);
         authority
@@ -2820,7 +3413,7 @@ done"#,
             now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
         };
         let before_stop = uptime();
-        assert!(authority.stop("ses_live", &generation));
+        assert!(authority.stop_confirmed("ses_live", &generation).await);
         let after_stop = uptime();
         authority.drain().await.unwrap();
         let stopped_at = wire(&log)

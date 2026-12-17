@@ -262,7 +262,11 @@ async fn a_vision_point_off_the_window_or_on_a_stale_frame_never_acts() {
         highlighted.step,
         Step::Highlight {
             element: None,
-            point: Some(Point { x: 20.0, y: 560.0 }),
+            kind: "pointer".into(),
+            points: vec![Point {
+                x: 10.0 / 400.0,
+                y: 280.0 / 300.0
+            }],
             label: "Parallel jobs shows 75%".into(),
         }
     );
@@ -312,7 +316,8 @@ async fn show_me_offers_only_highlights() {
         plan.step,
         Step::Highlight {
             element: Some(SLIDER.into()),
-            point: None,
+            kind: "spotlight".into(),
+            points: Vec::new(),
             label: "Parallel jobs shows 75%".into(),
         }
     );
@@ -380,7 +385,8 @@ fn plans_become_interaction_tool_inputs_that_pass_the_tool_contract() {
     let highlight = Plan {
         step: Step::Highlight {
             element: Some(SLIDER.into()),
-            point: None,
+            kind: "spotlight".into(),
+            points: Vec::new(),
             label: "Parallel jobs".into(),
         },
         ..act.clone()
@@ -397,21 +403,230 @@ fn plans_become_interaction_tool_inputs_that_pass_the_tool_contract() {
     );
     assert_eq!(decode_input(&shown), Ok(()));
 
-    for step in [
-        Step::Highlight {
+    let pointed = Plan {
+        step: Step::Highlight {
             element: None,
-            point: Some(Point { x: 20.0, y: 560.0 }),
+            kind: "pointer".into(),
+            points: vec![Point { x: 0.25, y: 0.5 }],
             label: "Here".into(),
         },
-        Step::Guidance {
+        ..act.clone()
+    };
+    assert_eq!(
+        pointed.tool_input(GENERATION, 3).unwrap()["overlay"],
+        json!({"kind": "pointer", "label": "Here", "points": [{"x": 0.25, "y": 0.5}]})
+    );
+    let guided = Plan {
+        step: Step::Guidance {
             text: "Drag the slider".into(),
         },
+        ..act.clone()
+    };
+    assert_eq!(guided.tool_input(GENERATION, 3), None);
+}
+
+#[compio::test]
+async fn show_me_draws_the_requested_overlay_around_a_named_control() {
+    let observation = observation();
+    let mut ring = proposal("highlight", Some(2), None);
+    ring["overlay"] = json!("circle");
+    let provider = Provider::with(vec![Reply::Frames(tool(ring))]);
+    let plan = plan(
+        &planner(&provider, TOOLS, Settings::default()),
+        &observation,
+        true,
+    )
+    .await;
+    assert_eq!(
+        plan.step,
+        Step::Highlight {
+            element: Some(SLIDER.into()),
+            kind: "circle".into(),
+            points: Vec::new(),
+            label: "Parallel jobs shows 75%".into(),
+        }
+    );
+    let shown = plan
+        .tool_input("3d4e5f60-7182-4c9d-be0f-2a3b4c5d6e7f", 1)
+        .unwrap();
+    assert_eq!(shown["overlay"]["kind"], "circle");
+    assert_eq!(decode_input(&shown), Ok(()));
+}
+
+#[compio::test]
+async fn a_stroke_on_the_current_frame_becomes_normalized_points_and_a_stale_stroke_never_draws() {
+    let observation = observation();
+    let stroke = |frame: &str| {
+        let mut value = proposal("highlight", None, None);
+        value["overlay"] = json!("arrow");
+        value["points"] =
+            json!({"frame": frame, "path": [{"x": 40, "y": 30}, {"x": 200, "y": 150}]});
+        value
+    };
+    let provider = Provider::with(vec![Reply::Frames(text(&stroke("frame-7").to_string()))]);
+    let drawn = plan(&planner(&provider, VISION, visual()), &observation, true).await;
+    assert_eq!(
+        drawn.step,
+        Step::Highlight {
+            element: None,
+            kind: "arrow".into(),
+            points: vec![Point { x: 0.1, y: 0.1 }, Point { x: 0.5, y: 0.5 }],
+            label: "Parallel jobs shows 75%".into(),
+        }
+    );
+    let stale = Provider::with(vec![
+        Reply::Frames(text(&stroke("frame-6").to_string())),
+        Reply::Frames(text(&stroke("frame-6").to_string())),
+    ]);
+    let refused = plan(&planner(&stale, VISION, visual()), &observation, true).await;
+    assert!(matches!(refused.step, Step::Guidance { .. }));
+    assert_eq!(
+        refused.rejections,
+        ["stale frame; the current frame is frame-7"; 2]
+    );
+}
+
+#[compio::test]
+async fn overlays_belong_to_highlights_and_points_need_a_shared_frame() {
+    let observation = observation();
+    let mut drag = proposal("drag", Some(2), None);
+    drag["overlay"] = json!("circle");
+    let provider = Provider::with(vec![
+        Reply::Frames(text(&drag.to_string())),
+        Reply::Frames(text(&proposal("drag", Some(2), None).to_string())),
+    ]);
+    let corrected = plan(
+        &planner(&provider, TEXT, Settings::default()),
+        &observation,
+        false,
+    )
+    .await;
+    assert_eq!(corrected.rejections, ["only highlight takes an overlay"]);
+    assert_eq!(acted(&corrected), Some(&expected_drag()));
+    let schema = stringify_json(&provider.bodies()[0]);
+    assert!(schema.contains("\"overlay\""));
+    assert!(!schema.contains("\"points\""));
+}
+
+fn proposal_schema(body: &JsonValue) -> serde_json::Value {
+    fn find(value: &serde_json::Value) -> Option<serde_json::Value> {
+        if value["properties"]["expected"].is_object() {
+            return Some(value.clone());
+        }
+        match value {
+            serde_json::Value::Object(map) => map.values().find_map(find),
+            serde_json::Value::Array(items) => items.iter().find_map(find),
+            _ => None,
+        }
+    }
+    find(&serde_json::from_str(&stringify_json(body)).unwrap())
+        .expect("the request offers the proposal schema")
+}
+
+const WRITE_FIELDS: [&str; 4] = ["text", "key", "positionPercent", "deltaY"];
+
+fn offers(schema: &serde_json::Value, key: &str) -> bool {
+    schema["properties"].get(key).is_some()
+}
+
+fn may_leave_out(schema: &serde_json::Value, key: &str) -> bool {
+    schema["properties"][key].to_string().contains("\"null\"")
+        || !schema["required"].as_array().unwrap().contains(&json!(key))
+}
+
+#[compio::test]
+async fn show_me_offers_plain_text_expected_and_no_write_fields_while_keeping_point_highlights() {
+    let observation = observation();
+    for (capabilities, settings, points) in [
+        (TOOLS, Settings::default(), false),
+        (TEXT, Settings::default(), false),
+        (VISION, visual(), true),
     ] {
-        let plan = Plan {
-            step,
-            ..act.clone()
-        };
-        assert_eq!(plan.tool_input(GENERATION, 3), None);
+        let highlight = proposal("highlight", Some(2), None);
+        let provider = Provider::with(vec![Reply::Frames(if capabilities.tools {
+            tool(highlight)
+        } else {
+            text(&highlight.to_string())
+        })]);
+        let shown = plan(
+            &planner(&provider, capabilities, settings),
+            &observation,
+            true,
+        )
+        .await;
+        assert!(
+            matches!(shown.step, Step::Highlight { .. }),
+            "{:?}",
+            shown.step
+        );
+        assert!(shown.rejections.is_empty());
+        let schema = proposal_schema(&provider.bodies()[0]);
+        let expected = schema["properties"]["expected"].to_string();
+        assert!(expected.contains("\"string\""), "{expected}");
+        assert!(
+            !expected.contains("\"value\""),
+            "Show me offers an exact value: {expected}"
+        );
+        assert_eq!(
+            schema["properties"]["step"]["enum"],
+            json!(["highlight", "guidance"])
+        );
+        for write in WRITE_FIELDS {
+            assert!(
+                schema["properties"].get(write).is_none(),
+                "Show me offers {write}"
+            );
+            assert!(
+                !schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(write))
+            );
+        }
+        for kept in ["revision", "step", "control", "overlay", "expected"] {
+            assert!(offers(&schema, kept), "Show me drops {kept}");
+        }
+        for optional in ["control", "overlay", "point", "points"] {
+            assert!(
+                may_leave_out(&schema, optional),
+                "Show me forces {optional}"
+            );
+        }
+        assert_eq!(offers(&schema, "point"), points);
+        assert_eq!(offers(&schema, "points"), points);
+    }
+}
+
+#[compio::test]
+async fn action_routes_keep_exact_values_and_write_fields_and_never_force_an_overlay() {
+    let observation = observation();
+    let provider = Provider::with(vec![Reply::Frames(tool(proposal("drag", Some(2), None)))]);
+    let acted_plan = plan(
+        &planner(&provider, TOOLS, Settings::default()),
+        &observation,
+        false,
+    )
+    .await;
+    assert_eq!(acted(&acted_plan), Some(&expected_drag()));
+    let schema = proposal_schema(&provider.bodies()[0]);
+    let expected = schema["properties"]["expected"].to_string();
+    assert!(expected.contains("\"required\":[\"value\"]"), "{expected}");
+    assert!(expected.contains("\"string\""), "{expected}");
+    for write in WRITE_FIELDS {
+        assert!(offers(&schema, write), "an action drops {write}");
+    }
+    for optional in [
+        "control",
+        "overlay",
+        "text",
+        "key",
+        "positionPercent",
+        "deltaY",
+    ] {
+        assert!(
+            may_leave_out(&schema, optional),
+            "an action forces {optional}: {schema}"
+        );
     }
 }
 
@@ -732,4 +947,23 @@ async fn the_live_control_planner_resolves_from_the_location_models_and_honours_
             .await
             .is_none()
     );
+}
+
+#[compio::test]
+async fn a_slider_proposal_keeps_the_expected_display_value_distinct_from_its_position() {
+    let mut drag = proposal("drag", Some(2), None);
+    drag["expected"] = json!({"value":"8"});
+    let provider = Provider::with(vec![Reply::Frames(tool(drag))]);
+    let plan = plan(
+        &planner(&provider, TOOLS, Settings::default()),
+        &observation(),
+        false,
+    )
+    .await;
+    let input = plan
+        .tool_input("3d4e5f60-7182-4c9d-be0f-2a3b4c5d6e7f", 2)
+        .unwrap();
+    assert_eq!(input["expect"], json!({"elementID": SLIDER, "value":"8"}));
+    assert_eq!(input["action"]["positionPercent"], 75);
+    assert!(decode_input(&input).is_ok());
 }

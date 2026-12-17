@@ -12,46 +12,96 @@ export type MeshState =
 const MAX_BYTES = 4 * 1024 * 1024
 const MAX_TRIANGLES = 200_000
 const CHUNK = 1024 * 1024
+const SESSION_BUDGET = 32 * 1024 * 1024
+const PROCESS_BUDGET = 64 * 1024 * 1024
+
+type Load = { readonly controller: AbortController }
 
 const [source, setSource] = createSignal<MeshSource>()
 const [states, setStates] = createStore<Record<string, MeshState | undefined>>({})
-const started = new Set<string>()
+const loads = new Map<string, Load>()
+const sizes = new Map<string, number>()
+const holders = new Map<object, ReadonlySet<string>>()
+
+const prefix = (current: MeshSource) => `${current.deviceID}/${current.sessionID}/`
+
+function drop(key: string) {
+  loads.get(key)?.controller.abort()
+  loads.delete(key)
+  sizes.delete(key)
+  if (states[key]) setStates(key, undefined)
+}
 
 export function setMeshSource(next: MeshSource | undefined) {
   const current = source()
   if (current?.deviceID === next?.deviceID && current?.sessionID === next?.sessionID) return
-  started.clear()
-  setStates(Object.fromEntries(Object.keys(states).map(key => [key, undefined])))
+  new Set([...loads.keys(), ...sizes.keys(), ...Object.keys(states)]).forEach(drop)
   setSource(next)
+}
+
+export function holdMeshes(holder: object, artifacts: Iterable<string>) {
+  const next = new Set(artifacts)
+  const before = holders.get(holder) ?? new Set<string>()
+  if (next.size === 0) holders.delete(holder)
+  else holders.set(holder, next)
+  const current = source()
+  if (!current) return
+  const wanted = new Set([...holders.values()].flatMap(set => [...set]))
+  before.forEach(artifact => { if (!wanted.has(artifact)) drop(`${prefix(current)}${artifact}`) })
+}
+
+export const releaseMeshes = (holder: object) => holdMeshes(holder, [])
+
+export function meshUsage() {
+  const current = source()
+  const total = [...sizes.values()].reduce((sum, size) => sum + size, 0)
+  const session = current ? [...sizes].filter(([key]) => key.startsWith(prefix(current))).reduce((sum, [, size]) => sum + size, 0) : 0
+  return { session, process: total }
 }
 
 export function meshState(artifact: string): MeshState | undefined {
   const current = source()
   if (!current) return undefined
-  const key = `${current.deviceID}/${current.sessionID}/${artifact}`
+  const key = `${prefix(current)}${artifact}`
   const known = states[key]
   if (known) return known
-  if (!started.has(key)) {
-    started.add(key)
+  if (!loads.has(key)) {
+    const started: Load = { controller: new AbortController() }
+    loads.set(key, started)
+    const finish = (state: MeshState) => {
+      if (loads.get(key) !== started) return
+      loads.delete(key)
+      const used = meshUsage()
+      if (state.status !== "ready") return setStates(key, state)
+      if (used.session + state.positions.byteLength > SESSION_BUDGET || used.process + state.positions.byteLength > PROCESS_BUDGET) {
+        return setStates(key, { status: "failed", message: "the decoded meshes of this session already fill the memory budget" })
+      }
+      sizes.set(key, state.positions.byteLength)
+      setStates(key, state)
+    }
     queueMicrotask(() => {
+      if (loads.get(key) !== started) return
       setStates(key, { status: "loading" })
-      void load(current, artifact).then(state => setStates(key, state), (error: unknown) => setStates(key, { status: "failed", message: error instanceof Error ? error.message : String(error) }))
+      void load(current, artifact, started.controller.signal).then(finish, (error: unknown) => finish({ status: "failed", message: error instanceof Error ? error.message : String(error) }))
     })
   }
   return { status: "loading" }
 }
 
-async function load(current: MeshSource, artifact: string): Promise<MeshState> {
-  const signal = new AbortController().signal
+async function load(current: MeshSource, artifact: string, signal: AbortSignal): Promise<MeshState> {
   const artifactID = `mesh:${artifact}`
   const resolved = await current.resolve({ deviceID: current.deviceID, sessionID: current.sessionID, artifactID }, signal)
   if (resolved.size > MAX_BYTES) return { status: "failed", message: `it is ${resolved.size} bytes and meshes are limited to ${MAX_BYTES} bytes` }
-  const chunks = await Promise.all(Array.from({ length: Math.ceil(resolved.size / CHUNK) }, (_, index) => current.read({
-    deviceID: current.deviceID, sessionID: current.sessionID, path: artifact, artifactID, expectedRevision: resolved.revision,
-    offset: index * CHUNK, length: Math.min(CHUNK, resolved.size - index * CHUNK),
-  }, signal)))
   const bytes = new Uint8Array(resolved.size)
-  chunks.forEach((chunk, index) => bytes.set(chunk.data, index * CHUNK))
+  for (let offset = 0; offset < resolved.size; offset += CHUNK) {
+    signal.throwIfAborted()
+    const chunk = await current.read({
+      deviceID: current.deviceID, sessionID: current.sessionID, path: artifact, artifactID, expectedRevision: resolved.revision,
+      offset, length: Math.min(CHUNK, resolved.size - offset),
+    }, signal)
+    bytes.set(chunk.data, offset)
+  }
+  signal.throwIfAborted()
   return parseStl(bytes, `${artifact}@${resolved.revision}`)
 }
 

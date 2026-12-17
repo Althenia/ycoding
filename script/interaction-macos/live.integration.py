@@ -124,7 +124,7 @@ def stream_cycle(application, root, pid):
     helper, target, lease = bind(application, root, pid, "attended")
     try:
         started_at = uptime_ns()
-        started = helper.call("stream", lease=lease, scope="window", fps=10)
+        started = helper.call("stream", lease=lease, scope="window", fps=10, visual="planner")
         assert started["state"] == "ok", started
         frames, after, deadline = [], None, time.monotonic() + 2.5
         while time.monotonic() < deadline:
@@ -181,7 +181,7 @@ def shortcut_cycle(application, root):
         assert helper.call("hello", version=3, maxVersion=4, ownerPID=os.getpid())["state"] == "ok"
         subprocess.run(["osascript", "-l", "JavaScript", "-e",
                         "ObjC.import('Foundation'); $.NSDistributedNotificationCenter.defaultCenter"
-                        ".postNotificationNameObjectUserInfoDeliverImmediately('app.ycoding.interaction.shortcut', $(), $(), true)"],
+                        ".postNotificationNameObjectUserInfoDeliverImmediately('app.ycoding.interaction.shortcut.test-approval', $(), $(), true)"],
                        check=True, capture_output=True)
         assert helper.notice("shortcut", seconds=3)["state"] == "shortcut"
     finally:

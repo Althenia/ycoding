@@ -61,6 +61,7 @@ pub mod usage;
 mod view;
 #[cfg(target_os = "macos")]
 pub mod voice;
+pub mod voice_audio;
 pub mod workbench;
 #[cfg(test)]
 mod workbench_tests;

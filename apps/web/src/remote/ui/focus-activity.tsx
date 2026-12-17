@@ -2,6 +2,7 @@ import { For, Show, createMemo, createSignal, createUniqueId, onCleanup, onMount
 import { Collapsible } from "../../ui/collapsible"
 import { Icon } from "../../ui/icon"
 import { useRemote } from "../context"
+import { boardLive } from "../live-control"
 import type { ReadingRoom } from "./reading-room"
 import { appendTeamShellOutput, isActiveSubagent, taskStateLabel, type TeamShell, type TeamShellOutput } from "./team-model"
 
@@ -57,6 +58,11 @@ export function FocusActivity(props: { readonly onOpenSession: (sessionID: strin
   const shells = createMemo(() => team()?.shells.filter(shell => !props.running || shell.status === "running") ?? [])
   const history = () => props.room.events().filter(node => node.kind === "tool" || node.kind === "fork" || node.kind === "merge")
   const totals = () => [team()?.activeTotal === undefined ? undefined : `${team()?.activeTotal} active`, team()?.total === undefined ? undefined : `${team()?.total} reported`].filter(Boolean).join(" · ")
+  const live = createMemo(() => {
+    const status = remote.state().interaction?.status
+    const device = remote.state().devices.find((entry) => entry.id === remote.state().activeDeviceID)
+    return status === undefined || typeof status === "string" ? undefined : boardLive(status, device === undefined ? undefined : remote.deviceName(device))
+  })
   const [refreshing, setRefreshing] = createSignal(false)
   const refresh = async () => {
     if (refreshing()) return
@@ -88,6 +94,12 @@ export function FocusActivity(props: { readonly onOpenSession: (sessionID: strin
     <div class="focus-row focus-heading"><h3>{props.running ? "Live work" : "History"}</h3>
       <button type="button" disabled={refreshing() || remote.state().connection.kind !== "connected"} onClick={() => void refresh()}>{refreshing() ? "Refreshing…" : "Refresh"}</button>
     </div>
+    <Show when={live()}>{(current) => <section class="focus-row" aria-labelledby="focus-live-control" data-live-state={current().state}>
+      <h3 id="focus-live-control">Live control</h3>
+      <p role="status">{current().label}</p>
+      <Show when={current().machine}><p class="focus-meta">{current().machine}</p></Show>
+      <Show when={current().detail}><p class="focus-meta">{current().detail}</p></Show>
+    </section>}</Show>
     <Show when={!team() || team()?.status === "loading"}><p class="focus-row" role="status">{props.running ? "Reading running work…" : "Reading activity…"}</p></Show>
     <Show when={team()?.status === "error"}><p class="focus-row" role="alert">Failed to read subagents.</p></Show>
     <Show when={team()?.status === "unsupported"}><p class="focus-row">Subagents unavailable on this machine.</p></Show>

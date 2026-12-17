@@ -263,7 +263,7 @@ async fn native_device_pcm_and_controls_cross_the_real_client_transport_for_both
             futures_util::join!(
                 async {
                     let client = Client::from_carrier(local, url::Url::parse("http://127.0.0.1/").unwrap(), "device-test-source".into(), "device-test".into(), 42).await.unwrap();
-                    let mut link = Transport(client.start_voice(VoiceStart { session_id: "ses_voice_device".into(), provider, client_epoch: epoch.into() }).await.unwrap());
+                    let mut link = Transport(client.start_voice(VoiceStart { session_id: "ses_voice_device".into(), provider, client_epoch: epoch.into(), options: Default::default() }).await.unwrap());
                     let mut device = ManualAudio::default();
                     let mut live = Live::default();
                     device.pcm.push_back([-902; FRAME_SAMPLES]);
@@ -327,4 +327,14 @@ async fn native_device_pcm_and_controls_cross_the_real_client_transport_for_both
 
 async fn link_event(link: &mut Transport) -> VoiceEvent {
     link.recv().await.unwrap().unwrap()
+}
+
+#[test]
+fn voice_device_preview_level_follows_the_played_samples() {
+    assert_eq!(super::envelope_level(&[]), 0.0);
+    assert_eq!(super::envelope_level(&[0; 480]), 0.0);
+    let full = super::envelope_level(&[i16::MAX; 480]);
+    let half = super::envelope_level(&[i16::MAX / 2, -(i16::MAX / 2)].repeat(240));
+    assert!((full - 1.0).abs() < 1e-3);
+    assert!((half - 0.5).abs() < 1e-3);
 }

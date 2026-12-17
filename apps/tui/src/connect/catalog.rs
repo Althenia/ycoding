@@ -38,6 +38,7 @@ pub(crate) enum Failure {
     CliDiagnostics,
     AuthenticationRequired,
     SubscriptionRequired,
+    OAuthRoute,
     Unknown,
 }
 
@@ -54,6 +55,9 @@ impl Failure {
             Self::SubscriptionRequired => {
                 "Antigravity requires an active subscription. Check your subscription in agy, then retry."
             }
+            Self::OAuthRoute => {
+                "Antigravity OAuth owns this connection. Manage OAuth profiles, or disconnect the last one to use agy."
+            }
             Self::Unknown => "The backend could not verify Antigravity for this Location.",
         }
     }
@@ -68,7 +72,7 @@ impl State {
         }
     }
 
-    pub fn panel(&self, size: (usize, usize)) -> crate::dialog::Panel {
+    pub fn panel(&self, manage: bool, size: (usize, usize)) -> crate::dialog::Panel {
         let retry = &[("r", "retry")][..];
         let (message, actions): (&str, &[(&str, &str)]) = match self {
             Self::Loading(_) => ("Loading local models…", &[]),
@@ -83,6 +87,10 @@ impl State {
             Self::Settled(Result::Unavailable(Failure::AuthenticationRequired)) => (
                 "Sign in with agy in this terminal. YCoding checks the connection when sign-in finishes.",
                 &[("enter", "sign in"), ("c", "copy command"), ("r", "retry")],
+            ),
+            Self::Settled(Result::Unavailable(Failure::OAuthRoute)) if manage => (
+                Failure::OAuthRoute.message(),
+                &[("enter", "manage profiles"), ("r", "retry")],
             ),
             Self::Settled(Result::Unavailable(reason)) => (reason.message(), retry),
             Self::Settled(Result::Empty | Result::Ready(_)) => (
@@ -117,13 +125,15 @@ pub(crate) async fn read(client: &Client, location: &Location) -> Result {
     )
     .await;
     match checked {
-        Ok(Ok(_)) => match crate::model::refresh_provider_catalog(client, location).await {
-            Ok(catalog) if catalog.models.iter().any(crate::model::is_antigravity) => {
-                Result::Ready(catalog)
+        Ok(Ok(provider)) => {
+            let Ok(provider) = crate::wire::decode(provider) else {
+                return Result::RuntimeUnavailable;
+            };
+            match crate::model::refresh_provider_catalog(client, location).await {
+                Ok(catalog) => accept(&provider["data"], catalog),
+                Err(_) => Result::RuntimeUnavailable,
             }
-            Ok(_) => Result::Empty,
-            Err(_) => Result::RuntimeUnavailable,
-        },
+        }
         Ok(Err(ycoding_client::Error::Server { type_name, payload }))
             if type_name == "ycoding.v5.ServiceUnavailableError" =>
         {
@@ -135,6 +145,34 @@ pub(crate) async fn read(client: &Client, location: &Location) -> Result {
         Ok(Err(ycoding_client::Error::Server { .. })) => Result::Unavailable(Failure::Unknown),
         Ok(Err(_)) => Result::RuntimeUnavailable,
         Err(_) => Result::Unavailable(Failure::Timeout),
+    }
+}
+
+pub(crate) fn accept(
+    provider: &serde_json::Value,
+    catalog: crate::model::ProviderCatalog,
+) -> Result {
+    let mut listed = catalog
+        .providers
+        .iter()
+        .filter(|listed| listed["id"] == "antigravity");
+    let acp_only = crate::connect::is_antigravity_cli_provider(provider)
+        && listed
+            .next()
+            .is_some_and(crate::connect::is_antigravity_cli_provider)
+        && listed.next().is_none()
+        && catalog
+            .models
+            .iter()
+            .filter(|model| crate::model::is_antigravity(model))
+            .all(crate::model::is_antigravity_cli);
+    if !acp_only {
+        return Result::Unavailable(Failure::OAuthRoute);
+    }
+    if catalog.models.iter().any(crate::model::is_antigravity) {
+        Result::Ready(catalog)
+    } else {
+        Result::Empty
     }
 }
 
@@ -181,8 +219,8 @@ mod tests {
 
     #[test]
     fn subscription_required_is_actionable_and_not_linked() {
-        let panel =
-            State::Settled(failure(Some("antigravity.subscription_required"))).panel((120, 30));
+        let panel = State::Settled(failure(Some("antigravity.subscription_required")))
+            .panel(false, (120, 30));
         assert!(
             panel
                 .lines
@@ -190,5 +228,99 @@ mod tests {
                 .any(|line| line.text.contains("requires an active subscription"))
         );
         assert!(!panel.lines.iter().any(|line| line.text.contains(LOGIN)));
+    }
+
+    fn listing(
+        provider: serde_json::Value,
+        models: Vec<serde_json::Value>,
+    ) -> (serde_json::Value, crate::model::ProviderCatalog) {
+        (
+            provider.clone(),
+            crate::model::ProviderCatalog {
+                models,
+                providers: vec![provider],
+            },
+        )
+    }
+
+    fn acp() -> serde_json::Value {
+        serde_json::json!({"id":"antigravity","package":"antigravity-acp"})
+    }
+
+    fn oauth() -> serde_json::Value {
+        serde_json::json!({"id":"antigravity","package":"@ai-sdk/google"})
+    }
+
+    fn model(package: Option<&str>) -> serde_json::Value {
+        serde_json::json!({"providerID":"antigravity","id":"fixture","enabled":true,"package":package})
+    }
+
+    #[test]
+    fn only_acp_packages_make_the_subscription_ready() {
+        let outcome = |provider: serde_json::Value,
+                       listed: serde_json::Value,
+                       models: Vec<serde_json::Value>| {
+            let (_, mut catalog) = listing(listed, models);
+            catalog
+                .models
+                .push(serde_json::json!({"providerID":"openai","id":"gpt","enabled":true}));
+            accept(&provider, catalog)
+        };
+        assert!(matches!(
+            outcome(acp(), acp(), vec![model(Some("antigravity-acp"))]),
+            Result::Ready(_)
+        ));
+        for (provider, listed, models) in [
+            (oauth(), oauth(), vec![model(None)]),
+            (oauth(), acp(), vec![model(Some("antigravity-acp"))]),
+            (acp(), oauth(), vec![model(Some("antigravity-acp"))]),
+            (acp(), acp(), vec![model(None)]),
+            (acp(), acp(), vec![model(Some("@ai-sdk/google"))]),
+        ] {
+            assert!(matches!(
+                outcome(provider, listed, models),
+                Result::Unavailable(Failure::OAuthRoute)
+            ));
+        }
+        let (_, mut mixed) = listing(
+            acp(),
+            vec![
+                model(Some("antigravity-acp")),
+                model(Some("@ai-sdk/google")),
+            ],
+        );
+        mixed.models.push(model(None));
+        assert!(matches!(
+            accept(&acp(), mixed),
+            Result::Unavailable(Failure::OAuthRoute)
+        ));
+        let (_, mut unlisted) = listing(acp(), vec![model(Some("antigravity-acp"))]);
+        unlisted.providers.clear();
+        assert!(matches!(
+            accept(&acp(), unlisted),
+            Result::Unavailable(Failure::OAuthRoute)
+        ));
+        let headless = serde_json::json!({"providerID":"antigravity","id":"headless","package":"antigravity-acp"});
+        assert!(matches!(
+            outcome(acp(), acp(), vec![headless]),
+            Result::Empty
+        ));
+        assert!(matches!(outcome(acp(), acp(), Vec::new()), Result::Empty));
+    }
+
+    #[test]
+    fn oauth_route_panel_offers_profile_management_only_when_linked() {
+        let state = State::Settled(Result::Unavailable(Failure::OAuthRoute));
+        let text = |manage: bool| {
+            state
+                .panel(manage, (120, 30))
+                .lines
+                .iter()
+                .map(|line| line.text.clone())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(text(true).contains("manage profiles") && text(true).contains("OAuth owns"));
+        assert!(!text(false).contains("manage profiles") && text(false).contains("retry"));
     }
 }

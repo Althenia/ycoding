@@ -1,5 +1,8 @@
 use super::{Action as HostAction, *};
-use crate::voice::{Conversation, Provider, Scope, State as VoiceState};
+use crate::voice::{Conversation, Scope, State as VoiceState};
+use crate::voice_audio::Prefs;
+
+const SAVED_SHOWN: Duration = Duration::from_secs(6);
 
 fn entry_label(active: bool) -> &'static str {
     if active {
@@ -17,18 +20,11 @@ fn mute_label(muted: bool) -> &'static str {
     }
 }
 
-pub(super) fn provider_label(provider: Provider) -> &'static str {
-    match provider {
-        Provider::GeminiLive => "Gemini Live",
-        Provider::OpenAIRealtime => "OpenAI Realtime",
-    }
-}
-
 #[derive(Clone)]
 pub(super) enum Action {
     Toggle(Scope),
     Close,
-    Choose(Provider),
+    Lab(super::voice_lab::Action),
     Mute(u64, bool),
     Interrupt(u64),
 }
@@ -40,7 +36,14 @@ struct Active {
 
 pub(super) struct Voice {
     scope: Option<Scope>,
-    pub(super) choice: Provider,
+    preview_scope: Option<Scope>,
+    pub(super) cue: Option<crate::appkit::audition::Player>,
+    pub(super) cued: Vec<crate::voice_audio::CueKind>,
+    silent: bool,
+    pub(super) prefs: Prefs,
+    pub(super) lab: Option<super::voice_lab::LabHost>,
+    pub(super) tryout: Option<super::voice_lab::Tryout>,
+    pub(super) saved: Option<(String, gpui::Task<()>)>,
     state: Option<VoiceState>,
     generation: u64,
     active: Option<Active>,
@@ -50,10 +53,17 @@ pub(super) struct Voice {
 }
 
 impl Voice {
-    pub(super) fn new(choice: Provider, cx: &App) -> Self {
+    pub(super) fn new(prefs: Prefs, cx: &App) -> Self {
         Self {
             scope: None,
-            choice,
+            preview_scope: None,
+            cue: None,
+            cued: Vec::new(),
+            silent: offscreen_fixture(cx),
+            prefs,
+            lab: None,
+            tryout: None,
+            saved: None,
             state: None,
             generation: 0,
             active: None,
@@ -147,7 +157,33 @@ fn display_failure(message: &str) -> String {
 }
 
 impl Desktop {
-    fn voice_scope(&self) -> Option<Scope> {
+    pub(super) fn cue(&mut self, kind: crate::voice_audio::CueKind) {
+        use crate::voice_audio::{self, Cue};
+        let cue = self.voice.prefs.cue;
+        if cue == Cue::Off
+            || self.voice.lab.is_some()
+            || self.voice.tryout.is_some()
+            || self.voice.cue.as_ref().is_some_and(|p| p.playing())
+        {
+            return;
+        }
+        if self.voice.cued.len() == 64 {
+            self.voice.cued.remove(0);
+        }
+        self.voice.cued.push(kind);
+        if self.voice.silent {
+            return;
+        }
+        let samples = voice_audio::cue_samples(cue, kind);
+        self.voice.cue = crate::appkit::audition::Player::play(
+            &voice_audio::wav(&samples, voice_audio::CUE_RATE),
+            1.,
+            0.5,
+        )
+        .ok();
+    }
+
+    pub(super) fn voice_scope(&self) -> Option<Scope> {
         if self.meeting.is_some()
             || self.opening_session.is_some()
             || self.tools.is_some()
@@ -160,7 +196,12 @@ impl Desktop {
     }
 
     pub(super) fn sync_voice_scope(&mut self) {
-        if self.voice.open() && self.voice.scope != self.voice_scope() {
+        let scope = self.voice_scope();
+        if self.voice.preview_scope != scope {
+            self.stop_auditions();
+            self.voice.preview_scope = scope.clone();
+        }
+        if self.voice.open() && self.voice.scope != scope {
             self.voice.close();
         }
     }
@@ -193,20 +234,7 @@ impl Desktop {
                 self.voice.close();
                 window.focus(&self.voice.entry_focus, cx);
             }
-            Action::Choose(choice) => {
-                self.voice.choice = choice;
-                if preferences::save_voice_provider(
-                    &self.layout_path.with_file_name("voice.json"),
-                    choice,
-                )
-                .is_err()
-                {
-                    self.notice = Some(
-                        "The voice provider could not be saved. It applies only to this window."
-                            .into(),
-                    );
-                }
-            }
+            Action::Lab(action) => self.voice_lab_action(action, window, cx),
             Action::Mute(generation, muted)
                 if self.voice.accepts(generation)
                     && self.voice.can_mute()
@@ -239,10 +267,12 @@ impl Desktop {
         }) else {
             return;
         };
-        let choice = self.voice.choice;
+        self.voice.saved = None;
+        self.stop_auditions();
+        let selection = self.voice.prefs.selection();
         self.voice.generation = self.voice.generation.wrapping_add(1);
         let generation = self.voice.generation;
-        let conversation = match self.application.start_voice(&scope, choice) {
+        let conversation = match self.application.start_voice(&scope, &selection) {
             Ok(conversation) => conversation,
             Err(error) => {
                 self.set_voice_state(VoiceState::Failed(error), cx);
@@ -286,6 +316,21 @@ impl Desktop {
         if self.voice.stopping && !terminal {
             return;
         }
+        use crate::voice_audio::CueKind;
+        match (&self.voice.state, &state) {
+            (Some(VoiceState::Connecting | VoiceState::Muted), VoiceState::Listening) => {
+                self.cue(CueKind::Listen)
+            }
+            (Some(VoiceState::Listening | VoiceState::Speaking), VoiceState::Muted) => {
+                self.cue(CueKind::Pause)
+            }
+            (
+                Some(VoiceState::Listening | VoiceState::Speaking | VoiceState::Muted),
+                VoiceState::Ended,
+            ) => self.cue(CueKind::Done),
+            (_, VoiceState::Speaking | VoiceState::Failed(_)) => self.voice.cue = None,
+            _ => {}
+        }
         if let VoiceState::Failed(message) = &mut state {
             *message = display_failure(message);
         }
@@ -293,6 +338,7 @@ impl Desktop {
             self.voice.stop();
         }
         if matches!(state, VoiceState::Ended) {
+            self.voice.saved = None;
             self.voice.state = Some(state);
             self.announce_voice(cx);
             self.voice.close();
@@ -307,10 +353,32 @@ impl Desktop {
         let announce = !matches!(state, VoiceState::Speaking)
             && !(matches!(state, VoiceState::Listening)
                 && matches!(self.voice.state, Some(VoiceState::Speaking)));
+        self.voice.saved = None;
         self.voice.state = Some(state);
         if announce && self.voice.status() != prior_report {
             self.announce_voice(cx);
         }
+    }
+
+    pub(super) fn show_saved(
+        &mut self,
+        message: String,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
+        if !offscreen_fixture(cx) {
+            appkit::announce(self.composer.native_window(), &message, false);
+        }
+        let clear = cx.spawn_in(window, async move |root, cx| {
+            cx.background_executor().timer(SAVED_SHOWN).await;
+            let _ = root.update(cx, |root, cx| {
+                if let Some(desktop) = &mut root.0 {
+                    desktop.voice.saved = None;
+                    cx.notify();
+                }
+            });
+        });
+        self.voice.saved = Some((message, clear));
     }
 
     fn announce_voice(&self, cx: &App) {
@@ -340,6 +408,7 @@ impl Desktop {
             palette.success_graphic
         };
         let sender = self.sender.clone();
+        let settings = self.sender.clone();
         Some(
             gpui_view::action_button_with_body(
                 "voice-entry".into(),
@@ -366,13 +435,25 @@ impl Desktop {
             .when(self.live_holds_voice(), |entry| {
                 entry.aria_label(format!("{label}, unavailable during live control"))
             })
+            .on_mouse_down(gpui::MouseButton::Right, move |_, _, cx| {
+                let _ = settings.try_send(HostAction::Voice(Action::Lab(
+                    super::voice_lab::Action::Open,
+                )));
+                cx.stop_propagation();
+            })
             .track_focus(&self.voice.entry_focus)
             .tooltip(super::icons::hint(label, palette)),
         )
     }
 
     pub(super) fn voice_strip(&self, palette: presentation::ShellPalette) -> Option<Div> {
-        if !self.voice.open() || self.voice.state.is_none() {
+        let saved = self
+            .voice
+            .saved
+            .as_ref()
+            .map(|(message, _)| message.as_str());
+        let open = self.voice.open() && self.voice.state.is_some();
+        if !open && saved.is_none() {
             return None;
         }
         let generation = self.voice.generation;
@@ -412,14 +493,14 @@ impl Desktop {
                         .text_ellipsis()
                         .whitespace_nowrap()
                         .text_size(px(13.))
-                        .text_color(rgb(if self.voice.failed() {
+                        .text_color(rgb(if saved.is_none() && self.voice.failed() {
                             palette.danger_ink
                         } else {
                             palette.secondary_ink
                         }))
-                        .child(self.voice.status().to_owned()),
+                        .child(saved.unwrap_or(self.voice.status()).to_owned()),
                 )
-                .when(self.voice.can_mute(), |strip| {
+                .when(open && self.voice.can_mute(), |strip| {
                     strip.child(control(
                         "voice-mute",
                         mute_label(muted),
@@ -428,7 +509,8 @@ impl Desktop {
                     ))
                 })
                 .when(
-                    matches!(self.voice.state, Some(VoiceState::Speaking)) && !self.voice.stopping,
+                    open && matches!(self.voice.state, Some(VoiceState::Speaking))
+                        && !self.voice.stopping,
                     |strip| {
                         strip.child(control(
                             "voice-interrupt",

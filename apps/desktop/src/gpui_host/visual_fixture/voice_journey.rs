@@ -42,9 +42,43 @@ struct VoiceFixture {
     calls: Rc<RefCell<Vec<Call>>>,
     events: RefCell<Option<async_channel::Sender<VoiceState>>>,
     session_actions: RefCell<Vec<Intent>>,
+    integration_reads: RefCell<Vec<(u64, ui::ModelSource)>>,
+    connected_key: std::cell::Cell<bool>,
+}
+
+fn synthetic_integrations(connected_key: bool) -> Vec<serde_json::Value> {
+    let key = |label: &str, active: bool| serde_json::json!({"type":"credential","id":format!("crd_{label}"),"label":label,"active":active,"kind":"key","status":"connected"});
+    let mut google = vec![
+        key("studio-key", false),
+        serde_json::json!({"type":"credential","id":"crd_google_oauth","label":"Workspace sign-in","active":true,"kind":"oauth","status":"connected"}),
+    ];
+    google.extend(connected_key.then(|| key("new-key", false)));
+    vec![
+        serde_json::json!({"id":"google","name":"Google","methods":[],"connections":google}),
+        serde_json::json!({"id":"openai","name":"OpenAI","methods":[],"connections":[key("team", true)]}),
+    ]
 }
 
 impl VoiceFixture {
+    fn set_revision(&self, next: u64) -> Result<(), String> {
+        let mut snapshot = self.state.borrow_mut();
+        match &mut Arc::make_mut(&mut snapshot).connection.phase {
+            ui::ConnectionPhase::Ready { revision, .. } => {
+                *revision = next;
+                Ok(())
+            }
+            _ => Err("Synthetic connection is not ready".into()),
+        }
+    }
+
+    fn set_integrations(&self, revision: u64, source: ui::ModelSource) {
+        let mut snapshot = self.state.borrow_mut();
+        Arc::make_mut(&mut snapshot).voice_integrations = Read::Ready(ui::AtRevision {
+            revision,
+            value: (source, synthetic_integrations(self.connected_key.get())),
+        });
+    }
+
     fn emit(&self, value: VoiceState) -> Result<(), String> {
         self.events
             .borrow()
@@ -81,6 +115,18 @@ impl Application for VoiceFixture {
                 session.title = "Another synthetic Session".into();
             }
             Intent::Send(_) | Intent::Stop { .. } => self.session_actions.borrow_mut().push(intent),
+            Intent::LoadVoiceIntegrations(source) => {
+                let revision = self
+                    .state
+                    .borrow()
+                    .connection
+                    .revision()
+                    .ok_or("Synthetic connection is not ready")?;
+                self.integration_reads
+                    .borrow_mut()
+                    .push((revision, source.clone()));
+                self.set_integrations(revision, source.clone());
+            }
             _ => {}
         }
         Ok(())
@@ -97,12 +143,12 @@ impl Application for VoiceFixture {
     fn start_voice(
         &self,
         scope: &Scope,
-        provider: Provider,
+        selection: &crate::voice::Selection,
     ) -> Result<Box<dyn Conversation>, String> {
         if Scope::current(&self.state.borrow()).as_ref() != Some(scope) {
             return Err("Start was not scoped to the selected synthetic Session".into());
         }
-        let label = match provider {
+        let label = match selection.provider {
             Provider::GeminiLive => "Gemini Live",
             Provider::OpenAIRealtime => "OpenAI Realtime",
         };
@@ -268,16 +314,581 @@ impl Journey {
     }
 
     fn choose(&self, cx: &mut gpui::AsyncApp, choice: Provider, saved: &str) -> Result<(), String> {
-        self.update(cx, |desktop, window, cx| {
-            desktop.handle(Action::Voice(voice::Action::Choose(choice)), window, cx)
-        })?;
+        let source = match choice {
+            Provider::GeminiLive => crate::voice_audio::Source::GeminiLive,
+            Provider::OpenAIRealtime => crate::voice_audio::Source::OpenaiRealtime,
+        };
+        for action in [
+            super::voice_lab::Action::Open,
+            super::voice_lab::Action::Source(source),
+            super::voice_lab::Action::Save,
+        ] {
+            self.update(cx, |desktop, window, cx| {
+                desktop.handle(Action::Voice(voice::Action::Lab(action)), window, cx)
+            })?;
+        }
         let file = fs::read_to_string(self.output.join("voice.json"))
             .map_err(|error| error.to_string())?;
         check(
-            self.update(cx, |desktop, _, _| desktop.voice.choice == choice)?
-                && file.contains(saved),
+            self.update(cx, |desktop, _, _| {
+                desktop.voice.prefs.selection().provider == choice && !desktop.lab_open()
+            })? && file.contains(saved),
             || format!("Voice provider was not saved as {saved}: {file}"),
         )
+    }
+
+    fn lab<T>(
+        &self,
+        cx: &mut gpui::AsyncApp,
+        read: impl FnOnce(&crate::voice_audio::Lab) -> T,
+    ) -> Result<T, String> {
+        self.update(cx, |desktop, _, _| {
+            desktop.voice.lab.as_ref().map(|host| read(&host.lab))
+        })?
+        .ok_or_else(|| "Voice & audio is not open".into())
+    }
+
+    async fn lab_until(
+        &self,
+        cx: &mut gpui::AsyncApp,
+        label: &str,
+        condition: impl Fn(&crate::voice_audio::Lab) -> bool,
+    ) -> Result<(), String> {
+        self.until(cx, label, |desktop, _| {
+            desktop
+                .voice
+                .lab
+                .as_ref()
+                .is_some_and(|host| condition(&host.lab))
+        })
+        .await
+    }
+
+    fn lab_viewport() -> Result<(f32, f32, [f32; 4]), String> {
+        let header = probe("voice-lab-header").ok_or("Voice & audio header missing")?;
+        let footer = probe("voice-lab-footer").ok_or("Voice & audio footer missing")?;
+        let sheet = probe("voice-lab").ok_or("Voice & audio sheet missing")?;
+        Ok((header[1] + header[3], footer[1], sheet))
+    }
+
+    fn lab_shows(id: &str) -> Result<bool, String> {
+        let (top, bottom, sheet) = Self::lab_viewport()?;
+        Ok(probe(id).is_some_and(|[x, y, width, height]| {
+            y >= top - 0.5
+                && y + height <= bottom + 0.5
+                && x >= sheet[0] - 0.5
+                && x + width <= sheet[0] + sheet[2] + 0.5
+        }))
+    }
+
+    fn scroll_lab(&self, cx: &mut gpui::AsyncApp, delta: f32) -> Result<(), String> {
+        draw_scene(self.window.into(), cx)?;
+        let (top, bottom, sheet) = Self::lab_viewport()?;
+        let position = gpui::point(px(sheet[0] + 8.), px((top + bottom) / 2.));
+        cx.update_window(self.window.into(), |_, window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                    position,
+                    delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta))),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+        .map_err(|error| error.to_string())?;
+        draw_scene(self.window.into(), cx)
+    }
+
+    fn reveal_key_controls(&self, cx: &mut gpui::AsyncApp, name: &str) -> Result<(), String> {
+        draw_scene(self.window.into(), cx)?;
+        for _ in 0..16 {
+            if Self::lab_shows("voice-lab-profile")? && Self::lab_shows("voice-lab-live-cloud")? {
+                return Ok(());
+            }
+            self.scroll_lab(cx, -60.)?;
+        }
+        Err(format!(
+            "{name}: scrolling the Voice & audio body did not bring the API key menu and the Live control switch fully into view"
+        ))
+    }
+
+    async fn open_key_menu(&self, cx: &mut gpui::AsyncApp, name: &str) -> Result<(), String> {
+        self.reveal_key_controls(cx, name)?;
+        self.click(cx, "voice-lab-profile")?;
+        self.until(cx, "API key menu", |_, _| {
+            probe("voice-lab-profile-menu").is_some()
+        })
+        .await
+        .or_else(|_| {
+            draw_scene(self.window.into(), cx)?;
+            check(probe("voice-lab-profile-menu").is_some(), || {
+                format!("{name}: the API key menu did not open")
+            })
+        })?;
+        draw_scene(self.window.into(), cx)?;
+        let (top, bottom, _) = Self::lab_viewport()?;
+        let (width, height) = self.update(cx, |_, window, _| {
+            let size = window.viewport_size();
+            (f32::from(size.width), f32::from(size.height))
+        })?;
+        let menu = probe("voice-lab-profile-menu")
+            .ok_or_else(|| format!("{name}: the API key menu did not open"))?;
+        check(
+            menu[0] >= 0.
+                && menu[0] + menu[2] <= width
+                && menu[1] >= top.max(0.) - 0.5
+                && menu[1] + menu[3] <= bottom.min(height) + 0.5,
+            || {
+                format!(
+                    "{name}: the API key menu {menu:?} is outside the window or under the header or footer ({top}–{bottom})"
+                )
+            },
+        )?;
+        let inside = |id: &str| {
+            probe(id).is_some_and(|[x, y, w, h]| {
+                x >= menu[0]
+                    && y >= menu[1]
+                    && x + w <= menu[0] + menu[2]
+                    && y + h <= menu[1] + menu[3]
+            })
+        };
+        check(
+            inside("voice-lab-profile-active") && inside("voice-lab-profile-0"),
+            || format!("{name}: the API key menu items are not visible inside the menu"),
+        )?;
+        self.capture(cx, name, None).map(|_| ())
+    }
+
+    fn scroll_lab_to_rest(&self, cx: &mut gpui::AsyncApp, rest: [f32; 4]) -> Result<(), String> {
+        self.scroll_lab(cx, 4000.)?;
+        check(probe("voice-lab-preview") == Some(rest), || {
+            format!(
+                "Scrolling back did not restore the preview card {rest:?}: {:?}",
+                probe("voice-lab-preview")
+            )
+        })
+    }
+
+    fn lab_frame(&self, cx: &mut gpui::AsyncApp, name: &str) -> Result<(), String> {
+        let geometry = self.capture(cx, name, None)?;
+        let sheet = geometry
+            .get("voice-lab")
+            .ok_or("Voice & audio sheet missing")?;
+        let hero = geometry
+            .get("voice-lab-preview")
+            .ok_or("Voice preview card missing")?;
+        let (width, height) = self.update(cx, |_, window, _| {
+            let size = window.viewport_size();
+            (f32::from(size.width), f32::from(size.height))
+        })?;
+        let expected = (width - if width < 610. { 18. } else { 28. }).min(676.);
+        check(
+            (sheet[2] - expected).abs() <= 2.
+                && (sheet[0] + sheet[2] / 2. - width / 2.).abs() < 1.
+                && sheet[1] >= 0.
+                && sheet[1] + sheet[3] <= height,
+            || {
+                format!(
+                    "{name}: sheet {sheet:?} is not a centered {expected}pt panel in {width}x{height}"
+                )
+            },
+        )?;
+        check(hero[3] >= 104. && hero[2] <= sheet[2] - 2. * 13., || {
+            format!("{name}: preview card {hero:?}")
+        })?;
+        if let Some(list) = geometry.get("voice-lab-voices") {
+            let body = geometry
+                .get("voice-lab-body")
+                .ok_or("Voice & audio body missing")?;
+            let selected = self.update(cx, |desktop, _, _| {
+                desktop
+                    .voice
+                    .lab
+                    .as_ref()
+                    .and_then(|host| host.selected_row())
+            })?;
+            if let Some(index) = selected {
+                let row = geometry
+                    .get(&format!("voice-lab-voice-{index}"))
+                    .ok_or_else(|| format!("{name}: selected voice row {index} was not drawn"))?;
+                let top = list[1].max(body[1]);
+                let bottom = (list[1] + list[3]).min(body[1] + body[3]);
+                check(
+                    row[1] >= top - 0.5 && row[1] + row[3] <= bottom + 0.5,
+                    || {
+                        format!(
+                            "{name}: selected voice row {index} {row:?} is outside the visible list {list:?} in body {body:?}"
+                        )
+                    },
+                )?;
+            }
+        }
+        use crate::voice_audio::Tab;
+        let tab = self.lab(cx, |lab| lab.tab)?;
+        let outer = |id: String| {
+            geometry
+                .get(&id)
+                .map(|[x, y, w, h]| [x - 1., y - 1., w + 2., h + 2.])
+        };
+        let rows: Vec<[f32; 4]> = match tab {
+            Tab::Voice => (0..3)
+                .filter_map(|index| outer(format!("voice-lab-voice-{index}")))
+                .collect(),
+            Tab::Persona => ["direct", "guide", "coach"]
+                .into_iter()
+                .filter_map(|id| outer(format!("voice-lab-persona-{id}")))
+                .collect(),
+            Tab::Sounds => ["glass", "felt", "off"]
+                .into_iter()
+                .filter_map(|id| outer(format!("voice-lab-cue-{id}")))
+                .collect(),
+        };
+        if width >= 610. {
+            let (top, card) = (sheet[1] - 1., hero[1] - 1.);
+            let (reference, row_height, first_row, last_row) = match tab {
+                Tab::Voice => (624., 57., None, None),
+                Tab::Persona => (655., 71., Some(284.), Some(509.)),
+                Tab::Sounds => (627., 58., Some(284.), Some(469.)),
+            };
+            let tall = (height - 38.).min(reference);
+            let near = |actual: f32, expected: f32| (actual - expected).abs() <= 1.;
+            check(
+                (if tab == Tab::Voice {
+                    !rows.is_empty()
+                } else {
+                    rows.len() == 3
+                }) && rows.iter().all(|row| near(row[3], row_height))
+                    && first_row.is_none_or(|offset| near(rows[0][1] - top, offset))
+                    && last_row.is_none_or(|offset| near(rows[2][1] + rows[2][3] - top, offset))
+                    && (tab != Tab::Voice
+                        || rows
+                            .windows(2)
+                            .all(|pair| near(pair[1][1] - pair[0][1], 64.))),
+                || {
+                    format!(
+                        "{name}: {tab:?} rows {rows:?} differ from the reference ({row_height}pt rows, first {first_row:?} and last bottom {last_row:?} below the sheet top {top})"
+                    )
+                },
+            )?;
+            let list = geometry
+                .get("voice-lab-voices")
+                .filter(|_| {
+                    !geometry.contains_key("voice-lab-disclosure")
+                        && !geometry.contains_key("voice-lab-error")
+                })
+                .map(|list| list[1] - card);
+            check(
+                (sheet[3] + 2. - tall).abs() <= 1.
+                    && (card - top - 64.).abs() <= 1.
+                    && list.is_none_or(|offset| (offset - 229.).abs() <= 1.),
+                || {
+                    format!(
+                        "{name}: sheet {sheet:?}, card {hero:?}, list offset {list:?} differ from the {tall}pt reference"
+                    )
+                },
+            )?;
+        }
+        fs::write(
+            self.output.join(format!("{name}.json")),
+            serde_json::json!({
+                "tab": format!("{tab:?}"),
+                "sheet": sheet,
+                "preview": hero,
+                "bars": geometry.get("voice-lab-bars"),
+                "speed": geometry.get("voice-lab-speed"),
+                "rows": rows,
+            })
+            .to_string(),
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    async fn voice_lab(&self, cx: &mut gpui::AsyncApp) -> Result<(), String> {
+        use super::voice_lab::Action as Lab;
+        use crate::voice_audio::{Cue, Persona, Playback, Source, Tab};
+        let calls = self.fixture.calls.borrow().len();
+        let send = |action: Lab, cx: &mut gpui::AsyncApp| {
+            self.update(cx, |desktop, window, cx| {
+                desktop.handle(Action::Voice(voice::Action::Lab(action)), window, cx)
+            })
+        };
+        {
+            let mut snapshot = self.fixture.state.borrow_mut();
+            Arc::make_mut(&mut snapshot).models = Read::Unavailable;
+        }
+        let reads = self.fixture.integration_reads.borrow().len();
+        send(Lab::Open, cx)?;
+        self.update(cx, |desktop, window, cx| desktop.refresh(window, cx))?;
+        check(
+            self.lab(cx, |lab| lab.draft == lab.saved && lab.tab == Tab::Voice)?,
+            || "Voice & audio did not open on the saved choice".into(),
+        )?;
+        self.lab_frame(cx, "08-lab-voice")?;
+        self.click(cx, "voice-lab-voice-1")?;
+        self.until(cx, "cloud disclosure", |_, _| {
+            probe("voice-lab-disclosure").is_some()
+        })
+        .await
+        .or_else(|_| {
+            draw_scene(self.window.into(), cx)?;
+            check(probe("voice-lab-disclosure").is_some(), || {
+                "Cloud preview played without disclosure".into()
+            })
+        })?;
+        check(
+            self.lab(cx, |lab| {
+                lab.draft.voice() == Some("Puck") && lab.playing().is_none()
+            })?,
+            || "Choosing a cloud voice started audio before consent".into(),
+        )?;
+        self.lab_frame(cx, "09-lab-cloud-disclosure")?;
+        check(
+            probe("voice-lab-key").is_some()
+                && probe("voice-lab-live-cloud").is_some()
+                && self.lab(cx, |lab| {
+                    !lab.draft.live_cloud && lab.draft.profile().is_none()
+                })?,
+            || "Cloud source did not offer the key profile and an off Live control opt-in".into(),
+        )?;
+        let owner = ui::ModelSource::Session(OTHER.into());
+        let read_count = || self.fixture.integration_reads.borrow().len();
+        let last_read = || self.fixture.integration_reads.borrow().last().cloned();
+        check(
+            read_count() == reads + 1
+                && last_read() == Some((1, owner.clone()))
+                && self.update(cx, |desktop, _, _| {
+                    matches!(desktop.state.models, Read::Unavailable)
+                        && desktop.voice_integrations().is_some()
+                })?,
+            || {
+                format!(
+                    "Opening Voice & audio did not read Integrations once for the selected Session without coding models: {:?}",
+                    self.fixture.integration_reads.borrow()
+                )
+            },
+        )?;
+        draw_scene(self.window.into(), cx)?;
+        draw_scene(self.window.into(), cx)?;
+        check(read_count() == reads + 1, || {
+            "Integrations were read again without an open, connection or owner change".into()
+        })?;
+        draw_scene(self.window.into(), cx)?;
+        let rest = probe("voice-lab-preview").ok_or("Voice preview card missing")?;
+        self.reveal_key_controls(cx, "09a-lab-key-profile")?;
+        self.click(cx, "voice-lab-live-cloud")?;
+        self.lab_until(cx, "Live control opt-in", |lab| lab.draft.live_cloud)
+            .await?;
+        self.open_key_menu(cx, "09a-lab-key-profile").await?;
+        check(
+            probe("voice-lab-profile-1").is_none()
+                && self.lab(cx, |lab| lab.draft.live_cloud && !lab.saved.live_cloud)?,
+            || {
+                "The key menu must list Active profile and studio-key only, never the OAuth sign-in"
+                    .into()
+            },
+        )?;
+        self.click(cx, "voice-lab-profile-0")?;
+        self.lab_until(cx, "studio-key chosen", |lab| {
+            lab.draft.profile() == Some("studio-key")
+        })
+        .await?;
+        self.scroll_lab_to_rest(cx, rest)?;
+        {
+            let mut snapshot = self.fixture.state.borrow_mut();
+            Arc::make_mut(&mut snapshot).voice_integrations = Read::Loading;
+        }
+        self.fixture.set_revision(2)?;
+        self.update(cx, |desktop, window, cx| desktop.refresh(window, cx))?;
+        draw_scene(self.window.into(), cx)?;
+        self.until(cx, "Integrations reread after reconnect", |_, _| {
+            last_read() == Some((2, owner.clone()))
+        })
+        .await?;
+        self.update(cx, |desktop, window, cx| desktop.refresh(window, cx))?;
+        draw_scene(self.window.into(), cx)?;
+        check(
+            read_count() == reads + 2
+                && self.update(cx, |desktop, _, _| desktop.voice_integrations().is_some())?
+                && self.lab(cx, |lab| lab.draft.profile() == Some("studio-key"))?,
+            || {
+                format!(
+                    "A stale Loading read was not replaced once after the reconnect: {:?}",
+                    self.fixture.integration_reads.borrow()
+                )
+            },
+        )?;
+        self.fixture
+            .set_integrations(2, ui::ModelSource::Session("ses_previous_owner".into()));
+        self.update(cx, |desktop, window, cx| desktop.refresh(window, cx))?;
+        draw_scene(self.window.into(), cx)?;
+        draw_scene(self.window.into(), cx)?;
+        check(
+            self.update(cx, |desktop, _, _| desktop.voice_integrations().is_none())?
+                && read_count() == reads + 2
+                && self.lab(cx, |lab| lab.draft.profile() == Some("studio-key"))?,
+            || {
+                "Another owner's directory was shown, retried every frame, or replaced the chosen key".into()
+            },
+        )?;
+        send(Lab::Profile(None), cx)?;
+        self.fixture.set_revision(1)?;
+        self.update(cx, |desktop, window, cx| desktop.refresh(window, cx))?;
+        draw_scene(self.window.into(), cx)?;
+        self.until(
+            cx,
+            "Integrations reread for the restored connection",
+            |_, _| last_read() == Some((1, owner.clone())),
+        )
+        .await?;
+        self.update(cx, |desktop, window, cx| desktop.refresh(window, cx))?;
+        self.click(cx, "voice-lab-source")?;
+        self.until(cx, "source menu", |_, _| {
+            probe("voice-lab-source-menu").is_some()
+        })
+        .await
+        .or_else(|_| {
+            draw_scene(self.window.into(), cx)?;
+            check(probe("voice-lab-source-menu").is_some(), || {
+                "Voice source menu did not open".into()
+            })
+        })?;
+        self.lab_frame(cx, "09b-lab-source-menu")?;
+        self.click(cx, "voice-lab-source-device")?;
+        self.until(cx, "device source", |desktop, _| {
+            desktop.voice.lab.as_ref().is_some_and(|host| {
+                let lab = &host.lab;
+                lab.draft.source == Source::Device
+            })
+        })
+        .await?;
+        draw_scene(self.window.into(), cx)?;
+        check(
+            self.lab(cx, |lab| !lab.draft.live_cloud)? && probe("voice-lab-live-cloud").is_none(),
+            || "Switching source kept the cloud Live control opt-in".into(),
+        )?;
+        self.click(cx, "voice-lab-voice-0")?;
+        self.until(cx, "device preview", |desktop, _| {
+            desktop
+                .voice
+                .lab
+                .as_ref()
+                .is_some_and(|host| matches!(host.lab.playback, Playback::Playing { .. }))
+        })
+        .await?;
+        self.update(cx, |desktop, _, _| {
+            if let Some(host) = desktop.voice.lab.as_mut()
+                && let Playback::Playing {
+                    generation,
+                    duration,
+                    ..
+                } = host.lab.playback
+            {
+                host.lab.advanced(generation, duration * 0.4);
+            }
+        })?;
+        check(self.lab(cx, |lab| lab.played_bars() == 38)?, || {
+            "Playhead did not follow playback position".into()
+        })?;
+        self.lab_frame(cx, "10-lab-preview-playing")?;
+        self.click(cx, "voice-lab-voice-0")?;
+        self.lab_until(cx, "the playing voice stops when chosen again", |lab| {
+            lab.playing().is_none()
+        })
+        .await?;
+        self.click(cx, "voice-lab-faster")?;
+        self.lab_until(cx, "speed 1.05×", |lab| lab.draft.speed.label() == "1.05×")
+            .await?;
+        self.click(cx, "voice-lab-faster")?;
+        self.lab_until(cx, "speed 1.10×", |lab| lab.draft.speed.label() == "1.10×")
+            .await?;
+        self.click(cx, "voice-lab-tab-persona")?;
+        self.lab_until(cx, "persona tab", |lab| lab.tab == Tab::Persona)
+            .await?;
+        self.click(cx, "voice-lab-persona-coach")?;
+        self.lab_until(cx, "persona audition", |lab| {
+            lab.draft.persona == Persona::Coach && lab.playing().is_some()
+        })
+        .await?;
+        self.lab_frame(cx, "11-lab-persona")?;
+        self.click(cx, "voice-lab-tab-sounds")?;
+        self.until(cx, "sounds tab", |desktop, _| {
+            desktop.voice.lab.as_ref().is_some_and(|host| {
+                let lab = &host.lab;
+                lab.tab == Tab::Sounds
+            })
+        })
+        .await?;
+        self.click(cx, "voice-lab-cue-felt")?;
+        self.until(cx, "felt cue audition", |desktop, _| {
+            desktop.voice.lab.as_ref().is_some_and(|host| {
+                let lab = &host.lab;
+                lab.draft.cue == Cue::Felt && lab.playing().is_some()
+            })
+        })
+        .await?;
+        self.lab_frame(cx, "12-lab-sounds")?;
+        self.press(cx, "escape")?;
+        self.until(cx, "cancel discards the draft", |desktop, window| {
+            desktop.voice.lab.is_none()
+                && desktop.voice.prefs.source == Source::GeminiLive
+                && desktop.voice.prefs.cue == Cue::Glass
+                && desktop.voice.entry_focus.is_focused(window)
+        })
+        .await?;
+        send(Lab::Open, cx)?;
+        send(Lab::Source(Source::Device), cx)?;
+        send(Lab::Voice("fixture.voice.en.daniel".into()), cx)?;
+        send(Lab::Persona(Persona::Guide), cx)?;
+        send(Lab::Save, cx)?;
+        let file = fs::read_to_string(self.output.join("voice.json"))
+            .map_err(|error| error.to_string())?;
+        check(
+            file.contains("\"source\":\"device\"")
+                && file.contains("fixture.voice.en.daniel")
+                && file.contains("\"persona\":\"guide\""),
+            || format!("Saved voice settings were not persisted: {file}"),
+        )?;
+        self.capture(cx, "13-lab-saved", None)?;
+        send(Lab::Open, cx)?;
+        check(
+            self.lab(cx, |lab| {
+                lab.draft.speech_voice() == Some("fixture.voice.en.daniel")
+                    && lab.draft.persona == Persona::Guide
+                    && !lab.dirty()
+            })?,
+            || "Reopened Voice & audio lost the saved selection".into(),
+        )?;
+        self.lab_frame(cx, "14-lab-reopened")?;
+        check(
+            read_count() == reads + 5 && last_read() == Some((1, owner.clone())),
+            || "Reopening Voice & audio did not read Integrations again".into(),
+        )?;
+        send(Lab::Cancel, cx)?;
+        self.fixture.connected_key.set(true);
+        send(Lab::Open, cx)?;
+        send(Lab::Source(Source::GeminiLive), cx)?;
+        self.update(cx, |desktop, window, cx| desktop.refresh(window, cx))?;
+        self.lab_frame(cx, "14b-lab-new-key")?;
+        self.open_key_menu(cx, "14c-lab-new-key-menu").await?;
+        check(
+            read_count() == reads + 6
+                && probe("voice-lab-profile-1").is_some_and(|[_, y, _, h]| {
+                    probe("voice-lab-profile-menu")
+                        .is_some_and(|menu| y >= menu[1] && y + h <= menu[1] + menu[3])
+                }),
+            || {
+                "A key connected in Integrations did not appear after reopening Voice & audio"
+                    .into()
+            },
+        )?;
+        send(Lab::Cancel, cx)?;
+        send(Lab::Cancel, cx)?;
+        check(self.fixture.calls.borrow().len() == calls, || {
+            "Voice & audio started a voice conversation".into()
+        })?;
+        check(self.fixture.session_actions.borrow().is_empty(), || {
+            "Voice & audio sent Session input".into()
+        })
     }
 
     fn strip_shown(&self, cx: &mut gpui::AsyncApp) -> Result<bool, String> {
@@ -411,6 +1022,7 @@ impl Journey {
         })
         .await?;
         self.capture(cx, "07-keyboard-dismissal", None)?;
+        self.voice_lab(cx).await?;
         self.toggle(cx, 12).await?;
         self.status(cx, "Connecting…").await?;
         self.update(cx, |_, window, _| window.remove_window())?;
@@ -456,6 +1068,8 @@ pub fn voice_journey(output: PathBuf, viewport: Option<&str>) -> Result<(), Stri
         calls: Rc::default(),
         events: RefCell::default(),
         session_actions: RefCell::default(),
+        integration_reads: RefCell::default(),
+        connected_key: std::cell::Cell::new(false),
     });
     let outcome = Rc::new(RefCell::new(Err("Voice journey exited early".into())));
     let result = outcome.clone();

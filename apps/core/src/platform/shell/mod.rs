@@ -108,6 +108,8 @@ struct Active {
     control: OnceLock<Control>,
     done: Mutex<watch::Sender<Option<Settlement>>>,
     removing: AtomicBool,
+    deleted: AtomicBool,
+    retrying: AtomicBool,
     task: maitake_sync::Mutex<Option<TaskHandle<io::Result<()>>>>,
     lifetime: Mutex<Vec<Box<dyn Send>>>,
 }
@@ -121,6 +123,8 @@ impl Active {
             control: OnceLock::new(),
             done: Mutex::new(watch::channel(None).0),
             removing: AtomicBool::new(false),
+            deleted: AtomicBool::new(false),
+            retrying: AtomicBool::new(false),
             task: maitake_sync::Mutex::new(None),
             lifetime: Mutex::new(Vec::new()),
         })
@@ -156,6 +160,10 @@ impl Active {
         *done = watch::channel(None).0;
     }
 }
+const CLEANUP_RETRY_FIRST: Duration = Duration::from_secs(1);
+const CLEANUP_RETRY_LAST: Duration = Duration::from_secs(60);
+const CLEANUP_RETRIES: usize = 8;
+const CLEANUP_PARKED: usize = 256;
 const TERMINATION: KillOptions = KillOptions {
     signal: KillSignal::Term,
     force_kill_after: Some(Duration::from_secs(3)),
@@ -163,6 +171,7 @@ const TERMINATION: KillOptions = KillOptions {
 struct State {
     sessions: HashMap<Id, Arc<Active>>,
     exited: VecDeque<Id>,
+    undeleted: HashMap<Id, Arc<Active>>,
 }
 type Settlement = Result<Info, (io::ErrorKind, String)>;
 pub struct Shell {
@@ -224,6 +233,7 @@ impl Shell {
             state: Arc::new(Mutex::new(State {
                 sessions: HashMap::new(),
                 exited: VecDeque::new(),
+                undeleted: HashMap::new(),
             })),
             events,
             _events_inactive,
@@ -414,6 +424,7 @@ impl Shell {
     }
     pub async fn create(&self, prepared: &mut Prepared) -> io::Result<Info> {
         let state = self.take(prepared)?;
+        let _ = self.retry_cleanup().await;
         let id_text = super::identifier("sh_")?;
         let id =
             Id::decode(&JsonValue::String(id_text.clone().into())).map_err(io::Error::other)?;
@@ -523,8 +534,9 @@ impl Shell {
         }
         Ok(false)
     }
-    pub async fn wait(&self, id: &Id) -> io::Result<Info> {
-        wait(self.require(id)?.as_ref()).await
+    pub fn wait(&self, id: &Id) -> impl Future<Output = io::Result<Info>> + Send + 'static + use<> {
+        let waiting = self.require(id).map(|session| wait(&session));
+        async move { waiting?.await }
     }
     pub async fn get(&self, id: &Id) -> io::Result<Info> {
         let session = self.require(id)?;
@@ -577,14 +589,6 @@ impl Shell {
                 return Err(error);
             }
         };
-        let killed = {
-            let mut info = session.info.lock().map_err(poison)?;
-            info.status = Status::Killed;
-            info.exit = None;
-            info.time.completed = Some(Finite::new(super::now()).map_err(io::Error::other)?);
-            info.clone()
-        };
-        session.settle(Ok(killed));
         self.state.lock().map_err(poison)?.sessions.remove(id);
         let (parts, state, id) = (self.parts(), self.state.clone(), id.clone());
         crate::exec::spawn_local(async move {
@@ -594,24 +598,15 @@ impl Shell {
             }
             .await
             {
-                if let Ok(mut info) = session.info.lock() {
-                    info.status = Status::Running;
-                    info.time.completed = None;
+                if let Ok(mut state) = state.lock() {
+                    state.sessions.insert(id, session.clone());
                 }
                 session.removing.store(false, Ordering::Release);
                 session.fail(&error);
-                if let Ok(mut state) = state.lock() {
-                    state.sessions.insert(id, session);
-                }
                 return;
             }
-            if let Ok(mut lifetime) = session.lifetime.lock() {
-                lifetime.clear();
-            }
-            if parts.ledger.release(&id).await.is_ok()
-                && crate::exec::fs::remove_file(&session.file).await.is_ok()
-            {
-                let _ = parts.deleted(&id);
+            if settle_killed(&session).is_ok() {
+                let _ = finish_removal(&parts, &id, &session).await;
             }
         })
         .detach();
@@ -627,18 +622,7 @@ impl Shell {
                 return Err(error);
             }
             join(&session).await?;
-            let killed = {
-                let mut info = session.info.lock().map_err(poison)?;
-                if info.status == Status::Running {
-                    info.status = Status::Killed;
-                    info.exit = None;
-                    info.time.completed =
-                        Some(Finite::new(super::now()).map_err(io::Error::other)?);
-                }
-                session.lifetime.lock().map_err(poison)?.clear();
-                info.clone()
-            };
-            session.settle(Ok(killed));
+            settle_killed(&session)?;
         } else {
             join(&session).await?;
         }
@@ -649,15 +633,24 @@ impl Shell {
             }
             state.exited.retain(|exited| exited != id);
         }
-        self.ledger.release(id).await.map_err(io::Error::other)?;
-        crate::exec::fs::remove_file(&session.file).await?;
-        self.event_source
-            .emit(crate::event_feed::Data::ShellDeleted(Box::new(
-                ycoding_schema::shell::DeletedData { id: id.clone() },
-            )))
-            .map_err(io::Error::other)?;
-        let _ = self.events.try_broadcast(Event::Deleted(id.clone()));
-        Ok(())
+        finish_removal(&self.parts(), id, &session).await
+    }
+    pub async fn retry_cleanup(&self) -> io::Result<()> {
+        let parked = self
+            .state
+            .lock()
+            .map_err(poison)?
+            .undeleted
+            .iter()
+            .map(|(id, session)| (id.clone(), session.clone()))
+            .collect::<Vec<_>>();
+        let mut failure = None;
+        for (id, session) in parked {
+            if let Err(error) = finish_removal(&self.parts(), &id, &session).await {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
     }
     pub async fn shutdown(&self) -> io::Result<()> {
         let sessions = self
@@ -691,7 +684,7 @@ impl Shell {
             return Err(error);
         }
         self.state.lock().map_err(poison)?.sessions.clear();
-        Ok(())
+        self.retry_cleanup().await
     }
     pub async fn notice_owed(
         &self,
@@ -738,17 +731,79 @@ impl Drop for Shell {
         }
     }
 }
-async fn wait(session: &Active) -> io::Result<Info> {
-    let mut done = session.done().subscribe();
-    loop {
-        if let Some(result) = done.borrow_and_update().clone() {
-            return result.map_err(|(kind, message)| io::Error::new(kind, message));
+fn settle_killed(session: &Active) -> io::Result<()> {
+    let killed = {
+        let mut info = session.info.lock().map_err(poison)?;
+        if info.status == Status::Running {
+            info.status = Status::Killed;
+            info.exit = None;
+            info.time.completed = Some(Finite::new(super::now()).map_err(io::Error::other)?);
         }
-        if let Err(error) = done.changed().await {
+        session.lifetime.lock().map_err(poison)?.clear();
+        info.clone()
+    };
+    session.settle(Ok(killed));
+    Ok(())
+}
+async fn finish_removal(parts: &Parts, id: &Id, session: &Arc<Active>) -> io::Result<()> {
+    let result = clean_up(parts, id, session).await;
+    if result.is_err() && !session.retrying.swap(true, Ordering::AcqRel) {
+        let (parts, id, session) = (parts.clone(), id.clone(), session.clone());
+        crate::exec::spawn_local(async move {
+            let mut delay = CLEANUP_RETRY_FIRST;
+            for _ in 0..CLEANUP_RETRIES {
+                crate::exec::sleep(delay).await;
+                if parts.state.strong_count() == 0 || clean_up(&parts, &id, &session).await.is_ok()
+                {
+                    break;
+                }
+                delay = (delay * 2).min(CLEANUP_RETRY_LAST);
+            }
+            session.retrying.store(false, Ordering::Release);
+        })
+        .detach();
+    }
+    result
+}
+async fn clean_up(parts: &Parts, id: &Id, session: &Arc<Active>) -> io::Result<()> {
+    let ledger = parts.ledger.release(id).await.map_err(io::Error::other);
+    let file = match crate::exec::fs::remove_file(&session.file).await {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    };
+    let deleted = if session.deleted.swap(true, Ordering::AcqRel) {
+        Ok(())
+    } else {
+        parts
+            .deleted(id)
+            .inspect_err(|_| session.deleted.store(false, Ordering::Release))
+    };
+    let result = ledger.and(file).and(deleted);
+    if let Some(state) = parts.state.upgrade() {
+        let mut state = state.lock().map_err(poison)?;
+        if result.is_err()
+            && (state.undeleted.contains_key(id) || state.undeleted.len() < CLEANUP_PARKED)
+        {
+            state.undeleted.insert(id.clone(), session.clone());
+        } else if result.is_ok() {
+            state.undeleted.remove(id);
+        }
+    }
+    result
+}
+fn wait(session: &Active) -> impl Future<Output = io::Result<Info>> + Send + 'static + use<> {
+    let mut done = session.done().subscribe();
+    async move {
+        loop {
             if let Some(result) = done.borrow_and_update().clone() {
                 return result.map_err(|(kind, message)| io::Error::new(kind, message));
             }
-            return Err(io::Error::other(error));
+            if let Err(error) = done.changed().await {
+                if let Some(result) = done.borrow_and_update().clone() {
+                    return result.map_err(|(kind, message)| io::Error::new(kind, message));
+                }
+                return Err(io::Error::other(error));
+            }
         }
     }
 }
@@ -995,9 +1050,7 @@ async fn settle_session(
             };
             if let Some(evicted) = evicted {
                 let id = evicted.info.lock().map_err(poison)?.id.clone();
-                parts.ledger.release(&id).await.map_err(io::Error::other)?;
-                crate::exec::fs::remove_file(&evicted.file).await?;
-                parts.deleted(&id)?;
+                let _ = finish_removal(parts, &id, &evicted).await;
             }
             Ok(())
         }

@@ -22,6 +22,86 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.3.6",
+    date: "2026-12-17",
+    title: "Live Control pill, Voice & audio and compaction fixes",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "Live Control on macOS is one floating pill anchored at the top of the screen, replacing the orb, with live progress and Pause, Stop and correction controls.",
+      },
+      {
+        tag: "Added",
+        text: "Show me draws on the real screen to point at the control, and the pill collapses when the drawing ends.",
+      },
+      {
+        tag: "Added",
+        text: "Live Control can speak its summaries in a neural OpenAI or Gemini voice that you choose independently of your coding model, so you can code with Claude and hear an OpenAI or Gemini voice. It is opt-in and only for Live Control summaries, not for every reply.",
+      },
+      {
+        tag: "Added",
+        text: "Settings → Voice & audio on Desktop and Web lets you choose a voice, persona, language, speaking speed and interface sounds, and hear a sample before you save. Cancel discards the draft.",
+      },
+      {
+        tag: "Added",
+        text: "On Web, Voice & audio lists the connected machine's API key profiles by name for Gemini Live and OpenAI Realtime, remembers one choice per provider and sends it with samples and voice chat. A saved profile the machine no longer offers is marked unavailable and is never replaced by the active one.",
+      },
+      {
+        tag: "Changed",
+        text: "Voice & audio states the cloud destination and possible cost before the first sample and next to Save, including on short screens.",
+      },
+      {
+        tag: "Changed",
+        text: "The Web Voice & audio sheet stays the same size when you switch tabs, works with the keyboard and reduced motion, and closes with Escape.",
+      },
+      {
+        tag: "Changed",
+        text: "Antigravity uses your saved OAuth profile when one exists and the connected ACP agent otherwise.",
+      },
+      {
+        tag: "Fixed",
+        text: "Saying Stop ends a live task promptly even when the machine is saturated.",
+      },
+      {
+        tag: "Fixed",
+        text: "A newer correction is never replaced by an older one.",
+      },
+      {
+        tag: "Fixed",
+        text: "Steering sent while a task runs is recorded before it takes effect, so it is not lost or applied twice.",
+      },
+      {
+        tag: "Fixed",
+        text: "Show me highlights are visible on the first request.",
+      },
+      {
+        tag: "Fixed",
+        text: "Interactive 3D answers on Web no longer show a stale scene after you switch Sessions, and they use bounded memory.",
+      },
+      {
+        tag: "Fixed",
+        text: "Stopping a shell command reports that the stop was accepted separately from the process exiting.",
+      },
+      {
+        tag: "Fixed",
+        text: "Usage and quota for separate workspaces update independently of each other.",
+      },
+      {
+        tag: "Fixed",
+        text: "The terminal connection screen no longer reports Antigravity ACP as ready when the models come from OAuth.",
+      },
+      {
+        tag: "Fixed",
+        text: "Automatic compaction for ACP sessions uses only usage from the current provider conversation and the smaller of the configured and live context windows, and a measured zero stays zero.",
+      },
+      {
+        tag: "Fixed",
+        text: "Large Session index updates no longer interrupt active chats while recovery is making progress.",
+      },
+    ],
+  },
+  {
     version: "0.3.5",
     date: "2026-12-17",
     title: "Desktop and Web parity for replies, composer and pages",

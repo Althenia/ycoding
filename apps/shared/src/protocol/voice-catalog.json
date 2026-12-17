@@ -1,0 +1,184 @@
+{
+  "geminiLive": {
+    "model": "gemini-4-live",
+    "defaultVoice": "Kore",
+    "voices": [
+      {
+        "id": "Zephyr",
+        "description": "Bright"
+      },
+      {
+        "id": "Puck",
+        "description": "Upbeat"
+      },
+      {
+        "id": "Charon",
+        "description": "Informative"
+      },
+      {
+        "id": "Kore",
+        "description": "Firm"
+      },
+      {
+        "id": "Fenrir",
+        "description": "Excitable"
+      },
+      {
+        "id": "Leda",
+        "description": "Youthful"
+      },
+      {
+        "id": "Orus",
+        "description": "Firm"
+      },
+      {
+        "id": "Aoede",
+        "description": "Breezy"
+      },
+      {
+        "id": "Callirrhoe",
+        "description": "Easy-going"
+      },
+      {
+        "id": "Autonoe",
+        "description": "Bright"
+      },
+      {
+        "id": "Enceladus",
+        "description": "Breathy"
+      },
+      {
+        "id": "Iapetus",
+        "description": "Clear"
+      },
+      {
+        "id": "Umbriel",
+        "description": "Easy-going"
+      },
+      {
+        "id": "Algieba",
+        "description": "Smooth"
+      },
+      {
+        "id": "Despina",
+        "description": "Smooth"
+      },
+      {
+        "id": "Erinome",
+        "description": "Clear"
+      },
+      {
+        "id": "Algenib",
+        "description": "Gravelly"
+      },
+      {
+        "id": "Rasalgethi",
+        "description": "Informative"
+      },
+      {
+        "id": "Laomedeia",
+        "description": "Upbeat"
+      },
+      {
+        "id": "Achernar",
+        "description": "Soft"
+      },
+      {
+        "id": "Alnilam",
+        "description": "Firm"
+      },
+      {
+        "id": "Schedar",
+        "description": "Even"
+      },
+      {
+        "id": "Gacrux",
+        "description": "Mature"
+      },
+      {
+        "id": "Pulcherrima",
+        "description": "Forward"
+      },
+      {
+        "id": "Achird",
+        "description": "Friendly"
+      },
+      {
+        "id": "Zubenelgenubi",
+        "description": "Casual"
+      },
+      {
+        "id": "Vindemiatrix",
+        "description": "Gentle"
+      },
+      {
+        "id": "Sadachbia",
+        "description": "Lively"
+      },
+      {
+        "id": "Sadaltager",
+        "description": "Knowledgeable"
+      },
+      {
+        "id": "Sulafat",
+        "description": "Warm"
+      }
+    ],
+    "locales": [
+      "en-US",
+      "th-TH"
+    ],
+    "speed": false
+  },
+  "openAiRealtime": {
+    "model": "gpt-realtime-2.1",
+    "defaultVoice": "marin",
+    "voices": [
+      {
+        "id": "marin",
+        "description": "Natural and clear"
+      },
+      {
+        "id": "cedar",
+        "description": "Natural and warm"
+      },
+      {
+        "id": "alloy",
+        "description": "Neutral and balanced"
+      },
+      {
+        "id": "ash",
+        "description": "Clear and precise"
+      },
+      {
+        "id": "ballad",
+        "description": "Melodic and smooth"
+      },
+      {
+        "id": "coral",
+        "description": "Warm and friendly"
+      },
+      {
+        "id": "echo",
+        "description": "Resonant and deep"
+      },
+      {
+        "id": "sage",
+        "description": "Calm and thoughtful"
+      },
+      {
+        "id": "shimmer",
+        "description": "Bright and energetic"
+      },
+      {
+        "id": "verse",
+        "description": "Versatile and expressive"
+      }
+    ],
+    "locales": [
+      "en-US",
+      "th-TH"
+    ],
+    "speed": true
+  }
+}

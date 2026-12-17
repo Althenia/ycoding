@@ -13,7 +13,8 @@ import { useTheme } from "../../theme/theme-store"
 import { normalizeSchemePreference, type ThemePreference } from "../../theme/theme"
 import { SCHEMES, SCHEME_IDS } from "../../theme/schemes"
 import { useRemote } from "../context"
-import { chooseVoiceProvider, voiceProvider, voiceProviders } from "../voice-preference"
+import { setVoiceSettingsOpen, voicePreferences } from "../voice-preference"
+import { voiceSummary } from "./voice-audio-settings"
 import { filterSummary, pushFilterWire, readFilter } from "../coordination"
 import { createRemoteQuery } from "../query"
 import { keepAwakeBatteryCaution, keepAwakeView } from "../keep-awake"
@@ -867,20 +868,24 @@ export function OfficeSettings(props: { readonly office: OfficeSettingsStore }):
 }
 
 export function VoiceSettings(): JSX.Element {
-  const [saveFailed, setSaveFailed] = createSignal(false)
   return (
     <Section
       id="voice-settings"
       category="Voice"
       title="Voice"
-      hint="The composer microphone starts voice chat with this provider and ends it on the next click. The choice is stored in this browser. Your speech provider may charge separately."
+      hint="The composer microphone starts voice chat and ends it on the next click. Right-click the microphone to open Voice & audio. Choices are stored in this browser. Your speech provider may charge separately."
     >
       <div class="list">
-        <ChoiceRow id="voice-provider" label="Voice provider" detail="Applies the next time you start voice chat." options={voiceProviders} value={voiceProvider()} onChange={(provider) => setSaveFailed(!chooseVoiceProvider(provider))} />
+        <div class="list__row">
+          <span class="list__label">
+            <span id="voice-audio-label">Voice &amp; audio</span>
+            <span class="list__detail" id="voice-audio-detail">{voiceSummary(voicePreferences())}</span>
+          </span>
+          <span class="list__control">
+            <button type="button" class="button button--secondary button--small" aria-describedby="voice-audio-detail" aria-haspopup="dialog" onClick={() => setVoiceSettingsOpen(true)}>Voice &amp; audio</button>
+          </span>
+        </div>
       </div>
-      <Show when={saveFailed()}>
-        <p class="settings__hint" role="status">This browser blocked saving; the provider applies until this tab closes.</p>
-      </Show>
     </Section>
   )
 }

@@ -395,7 +395,7 @@ impl DomainEncode for Preview {
         }
     }
 }
-crate::schema::record_type!(ChangedData {session_id:crate::session_id::SessionId=>"sessionID",generation:Generation=>"generation"} {});
+crate::schema::record_type!(ChangedData {session_id:crate::session_id::SessionId=>"sessionID",generation:Generation=>"generation"} {pill_action:LosslessString=>"pillAction"});
 pub struct Changed;
 impl crate::event::EventType for Changed {
     const TYPE: &'static str = "session.interaction.changed";
@@ -1187,21 +1187,53 @@ pub struct ControlRequest {
     pub action: ControlAction,
     pub text: Option<LosslessString>,
     pub source: Option<InputSource>,
+    pub request_id: Option<LosslessString>,
 }
 impl DomainDecode for ControlRequest {
     fn decode_at(value: &JsonValue, path: &JsonPath) -> Result<Self, DecodeError> {
         let object = ObjectDecoder::new(value, path)?;
         let action: ControlAction = object.field("action")?;
+        let request_id = object
+            .optional::<JsonValue>("requestID")?
+            .map(|value| {
+                let key = path.key("requestID");
+                let id = text(&value, &key, 128)?;
+                if !id
+                    .to_utf8()
+                    .is_ok_and(|id| !id.is_empty() && !id.chars().any(char::is_control))
+                {
+                    return Err(invalid(
+                        &key,
+                        "1 to 128 characters without control characters",
+                    ));
+                }
+                Ok(id)
+            })
+            .transpose()?;
         let text = object
             .optional::<JsonValue>("text")?
-            .map(|value| text(&value, &path.key("text"), 4096))
+            .map(|value| {
+                let key = path.key("text");
+                let message = text(&value, &key, 8192)?;
+                if !message.to_utf8().is_ok_and(|text| {
+                    text.chars().count() <= 4096 && !text.chars().any(char::is_control)
+                }) {
+                    return Err(invalid(
+                        &key,
+                        "at most 4096 Unicode characters without control characters",
+                    ));
+                }
+                Ok(message)
+            })
             .transpose()?;
         let source = object.optional("source")?;
         let steer = action == ControlAction::Steer;
-        if steer != text.as_ref().is_some_and(|t| !t.is_empty()) || (!steer && source.is_some()) {
+        if steer != text.as_ref().is_some_and(|t| !t.is_empty())
+            || (!steer && (source.is_some() || request_id.is_some()))
+        {
             return Err(invalid(
                 path,
-                "steer text, or no text for pause, stop_action and inhibit",
+                "steer text, or no text, source or requestID for pause, stop_action and inhibit",
             ));
         }
         Ok(Self {
@@ -1209,6 +1241,7 @@ impl DomainDecode for ControlRequest {
             action,
             text,
             source,
+            request_id,
         })
     }
 }
@@ -1219,6 +1252,7 @@ impl DomainEncode for ControlRequest {
             .field("action", &self.action)
             .optional("text", &self.text)
             .optional("source", &self.source)
+            .optional("requestID", &self.request_id)
             .finish()
     }
 }
@@ -1250,17 +1284,79 @@ impl DomainEncode for Destination {
 }
 crate::schema::record_type!(CapabilityReport {accessibility: CapabilityState => "accessibility", screen_recording: CapabilityState => "screenRecording", helper_attended: CapabilityState => "helperAttended", extension_attended: CapabilityState => "extensionAttended"} {});
 crate::schema::record_type!(Destinations {planner: Destination => "planner", visual: Destination => "visual"} {});
+crate::schema::literal_enum_type!(SpeechInput, { System => "system", Local => "local", Off => "off" });
+crate::schema::literal_enum_type!(SpeechOutput, { System => "system", Silent => "silent" });
+#[derive(Clone, Debug, PartialEq)]
+pub struct Speech {
+    pub input: SpeechInput,
+    pub output: SpeechOutput,
+    pub language: Option<LosslessString>,
+    pub voice: Option<LosslessString>,
+    pub local_model: Option<LosslessString>,
+    pub stop_phrases: Vec<LosslessString>,
+}
+impl DomainDecode for Speech {
+    fn decode_at(value: &JsonValue, path: &JsonPath) -> Result<Self, DecodeError> {
+        let object = ObjectDecoder::new(value, path)?;
+        let bounded = |key: &str, max| {
+            object
+                .optional::<JsonValue>(key)?
+                .map(|value| text(&value, &path.key(key), max))
+                .transpose()
+        };
+        let stop_phrases = object
+            .optional::<Vec<LosslessString>>("stop_phrases")?
+            .unwrap_or_default();
+        if stop_phrases.len() > 64
+            || stop_phrases.iter().any(|phrase| {
+                !phrase.to_utf8().is_ok_and(|s| {
+                    !s.trim().is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
+                })
+            })
+        {
+            return Err(invalid(
+                path,
+                "up to 64 nonblank Stop phrases of at most 512 bytes",
+            ));
+        }
+        Ok(Self {
+            input: object.field("input")?,
+            output: object.field("output")?,
+            language: bounded("language", 128)?,
+            voice: bounded("voice", 512)?,
+            local_model: bounded("local_model", 4096)?,
+            stop_phrases,
+        })
+    }
+}
+impl DomainEncode for Speech {
+    fn encode(&self) -> JsonValue {
+        ObjectEncoder::new()
+            .field("input", &self.input)
+            .field("output", &self.output)
+            .optional("language", &self.language)
+            .optional("voice", &self.voice)
+            .optional("local_model", &self.local_model)
+            .field("stop_phrases", &self.stop_phrases)
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Capabilities {
     pub capabilities: CapabilityReport,
     pub destinations: Destinations,
     pub machine: LosslessString,
+    pub speech: Option<Speech>,
+    pub pill: Option<bool>,
 }
 impl DomainDecode for Capabilities {
     fn decode_at(value: &JsonValue, path: &JsonPath) -> Result<Self, DecodeError> {
         let object = ObjectDecoder::new(value, path)?;
         Ok(Self {
             capabilities: object.field("capabilities")?,
+            speech: object.optional("speech")?,
+            pill: object.optional("pill")?,
             destinations: object.field("destinations")?,
             machine: text(&object.field("machine")?, &path.key("machine"), 128)?,
         })
@@ -1272,6 +1368,8 @@ impl DomainEncode for Capabilities {
             .field("capabilities", &self.capabilities)
             .field("destinations", &self.destinations)
             .field("machine", &self.machine)
+            .optional("speech", &self.speech)
+            .optional("pill", &self.pill)
             .finish()
     }
 }

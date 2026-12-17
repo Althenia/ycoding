@@ -115,3 +115,47 @@ fn envelope_adapts_to_a_raised_noise_floor_after_one_onset() {
     run(&mut settled, &audio);
     assert!(run(&mut settled, &tail).is_empty());
 }
+
+fn hiss(noise: &mut Noise, history: &mut [f64; 3]) -> f64 {
+    let white = noise.sample();
+    let high = white - 3.0 * history[0] + 3.0 * history[1] - history[2];
+    *history = [white, history[0], history[1]];
+    high
+}
+
+#[test]
+fn envelope_detects_an_unvoiced_fricative_onset_over_noise_within_three_frames() {
+    let mut noise = Noise(11);
+    let mut fricative = Noise(12);
+    let mut history = [0.0; 3];
+    let audio = frames(200, |at| {
+        let s = hiss(&mut fricative, &mut history) * 3000.0;
+        let frame = at / FRAME_SAMPLES;
+        noise.sample() * 100.0 + if (100..115).contains(&frame) { s } else { 0.0 }
+    });
+    let changes = run(&mut SpeechEnvelope::new(), &audio);
+    assert_eq!(
+        changes.first().map(|change| change.1),
+        Some(Envelope::Onset),
+        "{changes:?}"
+    );
+    assert!((100..=102).contains(&changes[0].0), "{changes:?}");
+}
+
+#[test]
+fn envelope_never_fires_on_short_high_frequency_clicks() {
+    let mut noise = Noise(13);
+    let mut click = Noise(14);
+    let mut history = [0.0; 3];
+    let audio = frames(400, |at| {
+        let s = hiss(&mut click, &mut history) * 4000.0;
+        let frame = at / FRAME_SAMPLES;
+        noise.sample() * 300.0
+            + if frame >= 50 && frame % 20 < 2 {
+                s
+            } else {
+                0.0
+            }
+    });
+    assert!(run(&mut SpeechEnvelope::new(), &audio).is_empty());
+}

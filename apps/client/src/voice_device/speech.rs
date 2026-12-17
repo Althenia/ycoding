@@ -40,6 +40,7 @@ unsafe extern "C" {
         error: *mut c_char,
         length: usize,
     ) -> *mut c_void;
+    fn yc_tts_rate(handle: *mut c_void, rate: f32);
     fn yc_tts_speak(handle: *mut c_void, text: *const c_char) -> bool;
     fn yc_tts_read(handle: *mut c_void, samples: *mut i16) -> i32;
     fn yc_tts_cancel(handle: *mut c_void);
@@ -357,15 +358,71 @@ pub(super) fn install(language: &str) -> Result<(), String> {
     apple_status(language, true)
 }
 
+enum Output {
+    System(SystemVoice),
+    Cloud(Box<super::neural::Neural<super::neural::Cloud>>),
+}
+
+impl Synth for Output {
+    fn speak(&mut self, text: &str) -> Result<(), String> {
+        match self {
+            Self::System(voice) => voice.speak(text),
+            Self::Cloud(voice) => voice.speak(text),
+        }
+    }
+
+    fn speak_live(&mut self, text: &str, generation: &str, intent: u64) -> Result<(), String> {
+        match self {
+            Self::System(voice) => voice.speak_live(text, generation, intent),
+            Self::Cloud(voice) => voice.speak_live(text, generation, intent),
+        }
+    }
+
+    fn read(&mut self, frame: &mut [i16; FRAME_SAMPLES]) -> Rendered {
+        match self {
+            Self::System(voice) => voice.read(frame),
+            Self::Cloud(voice) => voice.read(frame),
+        }
+    }
+
+    fn cancel(&mut self) {
+        match self {
+            Self::System(voice) => voice.cancel(),
+            Self::Cloud(voice) => voice.cancel(),
+        }
+    }
+}
+
 pub(super) async fn conversation(
     settings: LiveVoiceSettings,
+    rate: u16,
+    cloud: Option<super::LiveCloud>,
     control: Arc<dyn LiveControl>,
     commands: Receiver<LiveCommand>,
     ended: Receiver<()>,
     events: &async_channel::Sender<LiveVoiceEvent>,
 ) -> Result<(), String> {
     let mut recognizer = Engine::open(&settings.input, &settings.language)?;
-    let mut voice = SystemVoice::open(&settings.output, &settings.language)?;
+    let mut voice = match cloud {
+        Some(cloud) => Some(Output::Cloud(Box::new(super::neural::Neural::new(
+            super::neural::Cloud {
+                client: cloud.client,
+                start: ycoding_schema::voice::VoiceStart {
+                    session_id: cloud.session_id,
+                    provider: cloud.provider,
+                    client_epoch: String::new(),
+                    options: cloud.options,
+                },
+            },
+        )))),
+        None => {
+            let voice = SystemVoice::open(&settings.output, &settings.language)?;
+            if let Some(synth) = &voice {
+                unsafe { yc_tts_rate(synth.0.as_ptr(), f32::from(rate) / 100.) };
+            }
+            voice.map(Output::System)
+        }
+    };
     if !macos::permission(&ended).await? {
         return Ok(());
     }

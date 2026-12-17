@@ -3328,6 +3328,8 @@ cargo test --locked --manifest-path Cargo.toml -p ycoding-core \
 
 ## Location-scoped platform effects
 
+Live Control uses `platform/interaction/admission.rs` to fence superseded intent before durable prompt admission. Native and protocol steering share the same Session, generation and request identity. See [Session Interaction](../../specs/interaction.md).
+
 `platform::filesystem::Location` binds reads and direct-child listings to an
 explicit directory and its canonical root. Lexical and existing-symlink escapes
 are rejected before reading. `read` returns unchanged bytes and a MIME type;

@@ -1360,6 +1360,7 @@ async fn voice_client_rejects_invalid_epoch_before_opening_tracks() {
             session_id: SESSION.into(),
             provider: VoiceProvider::GeminiLive,
             client_epoch: "a/b".into(),
+            options: Default::default(),
         })
         .await;
     assert!(matches!(result, Err(Error::Domain(_))));
@@ -1371,6 +1372,7 @@ fn voice_start(epoch: &str) -> crate::voice::VoiceStart {
         session_id: SESSION.into(),
         provider: crate::voice::VoiceProvider::OpenAIRealtime,
         client_epoch: epoch.into(),
+        options: Default::default(),
     }
 }
 

@@ -97,7 +97,9 @@ YCoding's canonical identity is the `YCoding` product name, the `ycoding` execut
 
 ## Conversational Voice
 
-For voice, use the runtime’s saved Google or OpenAI API key, or `GOOGLE_GENERATIVE_AI_API_KEY` or `OPENAI_API_KEY` without a saved credential. OAuth does not substitute. Only a same-origin Remote document can request browser microphone access, after explicit Start and subject to browser and upstream restrictions.[^config-doc]
+Settings → Voice & audio keeps speaker, persona, rate and transition cues separate from coding model selection. Desktop and Remote retain their own preferences. Live Control recognizes and speaks locally through trusted global `live_control.speech` unless a Desktop user opts in to cloud-voice progress speech; opening the floating control grants no input authority.[^config-doc]
+
+For voice, use the runtime’s saved Google or OpenAI API key, or `GOOGLE_GENERATIVE_AI_API_KEY` or `OPENAI_API_KEY` without a saved credential. OAuth does not substitute. Voice & audio can name one API-key profile per provider from Integrations; the name is looked up exactly and never falls back to the active profile, another provider or a coding model. Desktop can opt in, per selected cloud source and off by default, to speaking Live Control task summaries with that cloud voice; it is output-only, refuses `local_only` and silent output, and stops with Stop, Pause or a correction. Only a same-origin Remote document can request browser microphone access, after explicit Start and subject to browser and upstream restrictions.[^config-doc]
 
 ## Related Concepts
 

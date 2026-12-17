@@ -152,6 +152,7 @@ void yc_sherpa_close(void *handle) {
 
 @interface YCSynth : NSObject {
 @public
+    float speed;
     AVSpeechSynthesizer *synthesizer;
     AVSpeechSynthesisVoice *voice;
     AVAudioFormat *wire;
@@ -205,7 +206,7 @@ static void synth_finish(YCSynth *synth, uint64_t generation) {
 
 void *yc_tts_open(const char *identifier, const char *language, char *error, size_t length) {
     @autoreleasepool {
-        AVSpeechSynthesisVoice *voice = identifier ? [AVSpeechSynthesisVoice voiceWithIdentifier:@(identifier)] : [AVSpeechSynthesisVoice voiceWithLanguage:@(language)];
+        AVSpeechSynthesisVoice *voice = identifier ? [AVSpeechSynthesisVoice voiceWithIdentifier:@(identifier)] : [AVSpeechSynthesisVoice voiceWithLanguage:(language[0] ? @(language) : nil)];
         if (!voice) {
             copy_message(error, length, "No installed system voice matches the live-control voice or language. Install one in System Settings > Accessibility > Spoken Content, or choose silent output.");
             return NULL;
@@ -213,6 +214,7 @@ void *yc_tts_open(const char *identifier, const char *language, char *error, siz
         YCSynth *synth = [YCSynth new];
         synth->synthesizer = [AVSpeechSynthesizer new];
         synth->voice = voice;
+        synth->speed = 1;
         synth->wire = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatInt16 sampleRate:SpeechSampleRate channels:1 interleaved:NO];
         synth->lock = OS_UNFAIR_LOCK_INIT;
         synth->generation = 1;
@@ -221,11 +223,17 @@ void *yc_tts_open(const char *identifier, const char *language, char *error, siz
     }
 }
 
+void yc_tts_rate(void *handle, float rate) {
+    YCSynth *synth = (__bridge YCSynth *)handle;
+    synth->speed = rate;
+}
+
 bool yc_tts_speak(void *handle, const char *text) {
     @autoreleasepool {
         YCSynth *synth = (__bridge YCSynth *)handle;
         AVSpeechUtterance *utterance = [AVSpeechUtterance speechUtteranceWithString:@(text)];
         utterance.voice = synth->voice;
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * synth->speed;
         os_unfair_lock_lock(&synth->lock);
         uint64_t generation = ++synth->generation;
         synth->requested = CFAbsoluteTimeGetCurrent();

@@ -835,3 +835,259 @@ mod native {
         assert_eq!(instruction(&events), None);
     }
 }
+
+#[compio::test]
+async fn live_cut_clears_queued_speech_and_keeps_listening() {
+    let (commands, input) = async_channel::bounded(8);
+    let (end, ended) = async_channel::bounded::<()>(1);
+    let (events, updates) = async_channel::bounded(64);
+    let authority = Authority::default();
+    let mut device = Speaker::default();
+    let mut script = Script::default();
+    let mut voice = Some(Voice::default());
+    let (result, ()) = futures_util::join!(
+        run(
+            &mut device,
+            &mut script,
+            &mut voice,
+            &authority,
+            &[],
+            input,
+            &ended,
+            &events
+        ),
+        async {
+            assert_eq!(updates.recv().await.unwrap(), LiveVoiceEvent::Listening);
+            commands
+                .send(LiveCommand::Say("Working on it.".into()))
+                .await
+                .unwrap();
+            assert_eq!(updates.recv().await.unwrap(), LiveVoiceEvent::Speaking);
+            commands.send(LiveCommand::Cut).await.unwrap();
+            assert_eq!(updates.recv().await.unwrap(), LiveVoiceEvent::AudioClear);
+            assert_eq!(updates.recv().await.unwrap(), LiveVoiceEvent::Listening);
+            end.close();
+        }
+    );
+    assert_eq!(result, Ok(()));
+    assert_eq!(voice.unwrap().cancelled, 2);
+    assert_eq!(device.interrupted, 1);
+    assert_eq!(authority.counts(), (0, 0));
+}
+
+mod neural {
+    use super::super::neural::{Chunk, Neural, Opener, Stream};
+    use super::*;
+    use std::{cell::RefCell, rc::Rc};
+
+    type Opened = (
+        String,
+        u64,
+        async_channel::Sender<Chunk>,
+        async_channel::Receiver<()>,
+        async_channel::Sender<()>,
+    );
+
+    #[derive(Clone, Default)]
+    struct Network(Rc<RefCell<Vec<Opened>>>);
+
+    impl Opener for Network {
+        fn open(&mut self, generation: &str, intent: u64) -> Stream {
+            let (chunk, chunks) = async_channel::bounded(8);
+            let (cancel, cancelled) = async_channel::bounded(1);
+            let (interrupt, interrupted) = async_channel::bounded(1);
+            self.0
+                .borrow_mut()
+                .push((generation.to_owned(), intent, chunk, cancelled, interrupt));
+            Stream {
+                chunks,
+                cancel,
+                interrupted,
+            }
+        }
+    }
+
+    struct Cloud {
+        network: Network,
+        device: Speaker,
+        script: Script,
+        voice: Option<Neural<Network>>,
+        listener: Listener,
+        events: Vec<LiveVoiceEvent>,
+    }
+
+    impl Cloud {
+        fn new() -> Self {
+            let network = Network::default();
+            Self {
+                voice: Some(Neural::new(network.clone())),
+                network,
+                device: Speaker::default(),
+                script: Script::default(),
+                listener: Listener::new(&[]),
+                events: Vec::new(),
+            }
+        }
+
+        fn tick(&mut self) {
+            let events = &mut self.events;
+            self.listener
+                .tick(
+                    &mut self.device,
+                    &mut self.script,
+                    &mut self.voice,
+                    &Authority::default(),
+                    &mut |event| {
+                        events.push(event);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        }
+
+        fn speak(&mut self, generation: &str, intent: u64) {
+            self.listener
+                .say_live(
+                    &mut self.voice,
+                    "Set the limit to eight",
+                    generation,
+                    intent,
+                )
+                .unwrap();
+            self.tick();
+        }
+
+        fn send(&self, stream: usize, chunk: Chunk) -> bool {
+            self.network.0.borrow()[stream].2.try_send(chunk).is_ok()
+        }
+
+        fn interrupt(&self, stream: usize) {
+            let _ = self.network.0.borrow()[stream].4.try_send(());
+        }
+
+        fn cancelled(&self, stream: usize) -> bool {
+            self.network.0.borrow()[stream].3.is_closed()
+        }
+    }
+
+    #[test]
+    fn live_cloud_summary_plays_through_the_listener_device_only_for_its_task() {
+        let mut cloud = Cloud::new();
+        cloud.speak("gen_live", 3);
+        let opened: Vec<_> = cloud
+            .network
+            .0
+            .borrow()
+            .iter()
+            .map(|(generation, intent, ..)| (generation.clone(), *intent))
+            .collect();
+        assert_eq!(opened, [("gen_live".to_owned(), 3)]);
+        assert!(cloud.send(0, Chunk::Pcm(vec![900; FRAME_SAMPLES * 2])));
+        cloud.tick();
+        assert_eq!(cloud.device.output.len(), FRAME_SAMPLES * 2);
+        assert!(cloud.events.contains(&LiveVoiceEvent::Speaking));
+        assert!(cloud.send(0, Chunk::Pcm(vec![900; FRAME_SAMPLES / 2])));
+        assert!(cloud.send(0, Chunk::End));
+        cloud.tick();
+        assert_eq!(cloud.device.output.len(), FRAME_SAMPLES * 3);
+        cloud.device.played = (FRAME_SAMPLES * 3) as u64;
+        cloud.tick();
+        assert_eq!(cloud.events.last(), Some(&LiveVoiceEvent::Listening));
+        assert!(
+            cloud
+                .voice
+                .as_mut()
+                .unwrap()
+                .speak("Read this aloud")
+                .is_err(),
+            "cloud speech never reads arbitrary text"
+        );
+    }
+
+    #[test]
+    fn live_cloud_cut_and_a_newer_task_cancel_the_stream_and_drop_late_audio() {
+        let mut cloud = Cloud::new();
+        cloud.speak("gen_live", 3);
+        assert!(cloud.send(0, Chunk::Pcm(vec![900; FRAME_SAMPLES])));
+        cloud.tick();
+        cloud.speak("gen_live", 4);
+        assert!(
+            cloud.cancelled(0),
+            "a newer summary cancels the older stream"
+        );
+        assert!(!cloud.send(0, Chunk::Pcm(vec![900; FRAME_SAMPLES])));
+        assert!(cloud.send(1, Chunk::Pcm(vec![700; FRAME_SAMPLES * 4])));
+        assert!(cloud.listener.cut(&mut cloud.device, &mut cloud.voice));
+        assert!(cloud.cancelled(1), "a cut cancels the network request");
+        let played = cloud.device.output.len();
+        cloud.tick();
+        assert_eq!(
+            cloud.device.output.len(),
+            played,
+            "no buffered audio after a cut"
+        );
+        assert_eq!(cloud.device.interrupted, 1);
+    }
+
+    #[test]
+    fn live_cloud_failure_is_reported_and_listening_continues() {
+        let mut cloud = Cloud::new();
+        cloud.speak("gen_live", 3);
+        assert!(cloud.send(0, Chunk::Failed("The voice service is busy.".into())));
+        cloud.tick();
+        assert!(
+            cloud.events.contains(&LiveVoiceEvent::SpeechFailed(
+                "The voice service is busy.".into()
+            )),
+            "{:?}",
+            cloud.events
+        );
+        assert_eq!(cloud.events.last(), Some(&LiveVoiceEvent::Listening));
+        cloud.speak("gen_live", 4);
+        drop(cloud.network.0.borrow_mut().remove(1));
+        cloud.tick();
+        assert!(
+            cloud.events.iter().any(|event| matches!(event, LiveVoiceEvent::SpeechFailed(reason) if reason.contains("before it finished"))),
+            "{:?}",
+            cloud.events
+        );
+    }
+
+    #[test]
+    fn live_cloud_interruption_cuts_the_device_ahead_of_queued_audio_and_keeps_listening() {
+        let mut cloud = Cloud::new();
+        cloud.speak("gen_live", 3);
+        for _ in 0..6 {
+            assert!(cloud.send(0, Chunk::Pcm(vec![900; FRAME_SAMPLES * 4])));
+        }
+        cloud.tick();
+        let played = cloud.device.output.len();
+        assert_eq!(played, FRAME_SAMPLES * super::super::DEVICE_BUFFERS);
+        cloud.interrupt(0);
+        cloud.tick();
+        assert_eq!(cloud.device.interrupted, 1, "the device is cut at once");
+        assert_eq!(
+            cloud.device.output.len(),
+            played,
+            "no queued audio plays after it"
+        );
+        assert!(cloud.cancelled(0));
+        assert!(cloud.events.contains(&LiveVoiceEvent::AudioClear));
+        assert_eq!(cloud.events.last(), Some(&LiveVoiceEvent::Listening));
+        cloud.tick();
+        assert_eq!(cloud.device.output.len(), played);
+    }
+
+    #[test]
+    fn live_cloud_interruption_from_an_older_stream_never_cuts_a_newer_one() {
+        let mut cloud = Cloud::new();
+        cloud.speak("gen_live", 3);
+        cloud.speak("gen_live", 4);
+        assert!(cloud.send(1, Chunk::Pcm(vec![900; FRAME_SAMPLES * 2])));
+        cloud.interrupt(0);
+        cloud.tick();
+        assert_eq!(cloud.device.interrupted, 0);
+        assert_eq!(cloud.device.output.len(), FRAME_SAMPLES * 2);
+        assert!(!cloud.cancelled(1));
+    }
+}

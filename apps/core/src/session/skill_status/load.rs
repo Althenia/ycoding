@@ -28,9 +28,11 @@ pub(in crate::session) struct Prepared {
 
 static INDEXES: projection::Registry<Index> = projection::Registry::new();
 
-pub(in crate::session) fn recover_durable_if_needed(client: &Client) -> Result<bool, Error> {
+pub(in crate::session) fn recover_durable_if_needed(
+    client: &Client,
+) -> Result<crate::session::index::Recovery, Error> {
     let Some(projection) = INDEXES.attached(client) else {
-        return Ok(false);
+        return Ok(crate::session::index::Recovery::default());
     };
     projection.recover_durable_if_needed()
 }

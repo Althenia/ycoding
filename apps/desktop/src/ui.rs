@@ -21,13 +21,23 @@ pub trait Application {
     fn start_voice(
         &self,
         _scope: &crate::voice::Scope,
-        _provider: crate::voice::Provider,
+        _selection: &crate::voice::Selection,
     ) -> Result<Box<dyn crate::voice::Conversation>, String> {
+        Err("Voice is unavailable for this connection.".into())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn preview_voice(
+        &self,
+        _scope: &crate::voice::Scope,
+        _selection: &crate::voice::Selection,
+    ) -> Result<ycoding_client::voice_device::Audition, String> {
         Err("Voice is unavailable for this connection.".into())
     }
     fn start_live_voice(
         &self,
         _scope: &crate::voice::Scope,
+        _prefs: &crate::voice_audio::Prefs,
     ) -> Result<Box<dyn crate::live_control::Listening>, String> {
         Err("Live control voice needs the main Desktop window.".into())
     }
@@ -171,6 +181,7 @@ pub struct State {
     pub project_board: Option<ProjectBoardRead>,
     pub project_home: crate::project_home::Home,
     pub system: Read<AtRevision<SystemView>>,
+    pub voice_integrations: Read<AtRevision<(ModelSource, Vec<serde_json::Value>)>>,
     pub system_busy: bool,
     pub service_attempt: Option<ServiceAttempt>,
     pub service_notice: Option<String>,
@@ -2058,6 +2069,7 @@ pub enum Intent {
     WatchEditor(Option<crate::editor_context::Owner>),
     ToggleEditor(crate::editor_context::Owner),
     ReadCompanion(crate::companion::Request),
+    LoadVoiceIntegrations(ModelSource),
     CloseCompanion(crate::companion::Owner),
     Interaction(crate::interaction::Owner, crate::interaction::Command),
     SessionTool(crate::session_tools::Request),

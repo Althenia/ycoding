@@ -1361,6 +1361,24 @@ EOF
   if grep -Fqx "$speech_library" "$temporary/zip-names"; then
     printf '%s\n' "$desktop_name/Contents/Frameworks/" "$speech_library" >> "$temporary/zip-required"
   fi
+  helper="$desktop_name/Contents/Helpers/YCoding Interaction.app"
+  if grep -Fqx "$helper/" "$temporary/zip-names"; then
+    cat >> "$temporary/zip-required" <<EOF
+$desktop_name/Contents/Helpers/
+$helper/
+$helper/Contents/
+$helper/Contents/Info.plist
+$helper/Contents/MacOS/
+$helper/Contents/MacOS/ycoding-interaction
+$helper/Contents/Resources/
+$helper/Contents/Resources/YCoding.icns
+$helper/Contents/_CodeSignature/
+$helper/Contents/_CodeSignature/CodeResources
+$helper/Contents/Library/
+$helper/Contents/Library/LaunchAgents/
+$helper/Contents/Library/LaunchAgents/app.ycoding.interaction.agent.plist
+EOF
+  fi
   LC_ALL=C awk '
     FILENAME == ARGV[1] { required[$0] = 1; count++; next }
     FILENAME == ARGV[2] {
@@ -1372,7 +1390,7 @@ EOF
       if ($4 !~ /^[0-9]+$/ || (total += $4) > 536870912) exit 1
       if (name ~ /\/$/) { if ($1 !~ /^d/ || $4 != 0) exit 1; next }
       if ($1 !~ /^-/ || $4 == 0) exit 1
-      if (name ~ /\/ycoding-(desktop|runtime)$/ && $1 !~ /^-[r-][w-]x[r-]-[x-][r-]-[x-]([+@.]?)$/) exit 1
+      if (name ~ /\/ycoding-(desktop|runtime|interaction)$/ && $1 !~ /^-[r-][w-]x[r-]-[x-][r-]-[x-]([+@.]?)$/) exit 1
     }
     END { if (n != count || i != count) exit 1 }
   ' "$temporary/zip-required" "$temporary/zip-names" "$temporary/zip-details" || fail "Invalid Desktop archive inventory, file types or sizes"
@@ -1389,6 +1407,9 @@ EOF
   contents="$desktop_stage/$desktop_name/Contents"
   desktop_runtime="$contents/Resources/backend/ycoding-runtime"
   chmod 755 "$contents/MacOS/ycoding-desktop" "$desktop_runtime" || fail "Failed to prepare Desktop executables"
+  if [ -d "$desktop_stage/$helper" ]; then
+    chmod 755 "$desktop_stage/$helper/Contents/MacOS/ycoding-interaction" || fail "Failed to prepare the Interaction helper"
+  fi
   verify_desktop "$desktop_stage/$desktop_name"
   plist="$contents/Info.plist"
   backend_manifest="$contents/Resources/backend-manifest.json"

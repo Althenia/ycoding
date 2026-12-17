@@ -914,8 +914,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         const result = await owner.request("session.interaction.resume", { sessionID, input: { generation } })
         if (result.status !== "ok") throw new Error("Interaction Resume was not confirmed")
       },
-      control: async (generation, action, text) => {
-        const input = text === undefined ? { generation, action } : { generation, action, text, source: "typed" }
+      control: async (generation, action, text, requestID) => {
+        const input = text === undefined ? { generation, action } : { generation, action, text, source: "typed", requestID }
         const result = await owner.request("session.interaction.control", { sessionID, input })
         if (result.status !== "ok") throw new Error("Interaction control was not confirmed")
       },

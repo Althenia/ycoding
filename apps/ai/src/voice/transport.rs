@@ -158,17 +158,17 @@ pub(super) async fn connect(
     compio::runtime::spawn(async move {
         let started = Instant::now();
         let conversation = async {
-            let opened = open(&config, credential, &mut *protocol).await;
+            let opened = futures_util::select_biased! {
+                _ = abandon_rx.recv().fuse() => return Ok(VoiceClose::Client),
+                opened = open(&config, credential, &mut *protocol).fuse() => opened,
+            };
             let setup_result = opened.as_ref().map(|_| ()).map_err(|&error| error);
             if ready.send(setup_result).is_err() {
                 return Ok(VoiceClose::Client);
             }
             run(opened?, &config, &mut *protocol, &request_rx, &event_queue, &wake_tx).await
         };
-        let result = futures_util::select_biased! {
-            _ = abandon_rx.recv().fuse() => Ok(VoiceClose::Client),
-            result = conversation.fuse() => result,
-        };
+        let result = conversation.await;
         request_rx.close();
         while request_rx.try_recv().is_ok() {}
         if let Ok(mut queue) = event_queue.lock() {
@@ -243,6 +243,22 @@ async fn upgrade(config: &VoiceConfig, credential: Credential) -> Result<Socket,
             .voice
             .as_ref()
             .is_some_and(|value| !super::wire::valid_id(value))
+        || config.language.as_ref().is_some_and(|value| {
+            !(2..=35).contains(&value.len())
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        || config
+            .sample
+            .as_ref()
+            .is_some_and(|value| value.is_empty() || value.len() > 2048 || value.contains('\0'))
+        || config
+            .speed_percent
+            .is_some_and(|speed| match config.provider {
+                Provider::GeminiLive => speed != 100,
+                Provider::OpenAIRealtime => !(25..=150).contains(&speed),
+            })
     {
         return Err(VoiceError::InvalidConfig);
     }
@@ -424,7 +440,10 @@ async fn run(
                 }
                 reply = Some(request.reply);
             }
-            Source::Request(Err(_)) => return Ok(VoiceClose::Client),
+            Source::Request(Err(_)) => {
+                let _ = close(&mut socket).await;
+                return Ok(VoiceClose::Client);
+            }
             Source::Provider(frame) => {
                 match handle_frame(&mut socket, config.provider, frame).await? {
                     Incoming::Json(message) => protocol.receive(config, &message, &mut actions)?,

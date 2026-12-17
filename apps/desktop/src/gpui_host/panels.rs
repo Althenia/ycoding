@@ -488,44 +488,44 @@ impl Desktop {
             settings_section("settings-attention", "Attention", palette, attention_panel),
         ));
 
-        let mut providers = div()
-            .id("voice-provider")
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .role(Role::Group)
-            .aria_label("Voice provider");
-        for (id, provider) in [
-            ("voice-provider-gemini", crate::voice::Provider::GeminiLive),
-            (
-                "voice-provider-openai",
-                crate::voice::Provider::OpenAIRealtime,
-            ),
-        ] {
-            let selected = self.voice.choice == provider;
-            providers = providers.child(choice(
-                self.button(
-                    id,
-                    voice::provider_label(provider),
-                    Some(selected),
-                    Action::Voice(voice::Action::Choose(provider)),
-                ),
-                selected,
-                palette,
-            ));
-        }
+        let saved = &self.voice.prefs;
         page = page.child(link(
             "settings-voice",
-            "Voice",
+            "Voice & audio",
             settings_section(
                 "settings-voice",
-                "Voice",
+                "Voice & audio",
                 palette,
                 column()
                     .gap(px(4.))
-                    .child(providers)
+                    .child(
+                        div()
+                            .scene_probe("settings-voice-summary")
+                            .text_color(rgb(palette.ink))
+                            .child(format!(
+                                "{} · {} · {} · {} · Sounds: {}",
+                                saved.source.label(),
+                                saved.voice().unwrap_or("No voice chosen"),
+                                saved.persona.label(),
+                                saved.speed.label(),
+                                saved.cue.label()
+                            )),
+                    )
+                    .child(
+                        self.button(
+                            "voice-lab-open",
+                            "Voice & audio…",
+                            None,
+                            Action::Voice(voice::Action::Lab(super::voice_lab::Action::Open)),
+                        )
+                        .hover(move |style| style.bg(rgb(palette.hover))),
+                    )
                     .child(hint(
-                        "The composer microphone starts voice chat with this provider and ends it on the next click. Your speech provider may charge separately.",
+                        format!(
+                            "Session voice chat uses {} with {}. Previews play on this Mac; cloud previews ask first and send only a fixed sample line.",
+                            saved.chat.label(),
+                            saved.chat_voice()
+                        ),
                         palette,
                     )),
             ),

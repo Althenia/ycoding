@@ -20,10 +20,24 @@ enum VoiceError {
   VOICE_ERROR_INVALID = 3;
   VOICE_ERROR_OVERLOADED = 4;
   VOICE_ERROR_PROVIDER = 5;
+  VOICE_ERROR_UNSUPPORTED = 6;
+}
+enum VoicePersona {
+  VOICE_PERSONA_DIRECT = 1;
+  VOICE_PERSONA_GUIDE = 2;
+  VOICE_PERSONA_COACH = 3;
 }
 message VoiceStart {
   required string session_id = 1 [(ycoding.v5.constraints) = { utf8_bytes_min: 1 utf8_bytes_max: 128 }];
   required VoiceProvider provider = 2;
+  optional string voice = 3 [(ycoding.v5.constraints) = { utf8_bytes_min: 1 utf8_bytes_max: 64 }];
+  optional VoicePersona persona = 4;
+  optional string locale = 5 [(ycoding.v5.constraints) = { utf8_bytes_min: 2 utf8_bytes_max: 35 }];
+  optional uint32 speed_percent = 6 [(ycoding.v5.constraints) = { integer_min: "75" integer_max: "130" }];
+  optional bool preview = 7;
+  optional string profile = 8 [(ycoding.v5.constraints) = { utf8_bytes_min: 1 utf8_bytes_max: 128 }];
+  optional string live_generation = 9 [(ycoding.v5.constraints) = { utf8_bytes_min: 36 utf8_bytes_max: 36 }];
+  optional uint64 live_intent = 10 [(ycoding.v5.constraints) = { integer_min: "1" }];
 }
 message VoiceAudio {
   required bytes pcm = 1;

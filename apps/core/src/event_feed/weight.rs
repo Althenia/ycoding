@@ -109,7 +109,7 @@ records! {
     ephemeral::ToolFragment { session_id, assistant_message_id, call_id, delta }
     ephemeral::ToolProgress { session_id, assistant_message_id, call_id, structured, content }
     ephemeral::CompactionFragment { session_id, text }
-    ephemeral::InteractionChanged { session_id, generation }
+    ephemeral::InteractionChanged { session_id, generation, pill_action }
     interaction::Generation { 0 }
     llm::ToolTextContent { text }
     llm::ToolFileContent { uri, mime, name }

@@ -219,52 +219,73 @@ struct LiveControlTests {
         check(PresenceCopy.status(.connecting, mode: .attended) == "Getting ready", "Connecting copy")
         check(PresenceCopy.status(.working, mode: .attended) == "Working", "Working copy")
         check(PresenceCopy.status(.working, mode: .showMe) == "Showing you", "Show me copy")
-        check(PresenceCopy.status(.paused(.userTakeover), mode: .attended) == "Stepped back · ▶ resume", "Takeover copy")
+        check(PresenceCopy.status(.paused(.userTakeover), mode: .attended) == "Paused. You have control", "Takeover copy")
         check(PresenceCopy.status(.paused(.protected), mode: .attended) == "Protected app needs you", "Protected copy")
         check(PresenceCopy.status(.stopped, mode: .background) == "Stopped", "Stopped copy")
-        check(PromptPill.steerText("  move it to 8\u{0}\u{202E} jobs \n") == "move it to 8 jobs", "Steer text not sanitized")
-        check(PromptPill.steerText(" \n ") == nil && PromptPill.steerText(String(repeating: "a", count: 4097)) == nil, "Empty or long steer text accepted")
+        check(LivePill.steerText("  move it to 8\u{0}\u{202E} jobs \n") == "move it to 8 jobs", "Steer text not sanitized")
+        check(LivePill.steerText(" \n ") == nil && LivePill.steerText(String(repeating: "a", count: 4097)) == nil, "Empty or long steer text accepted")
+        check(PillStatus(phase: .reading, text: "Reading\u{202E} Build settings\n", level: nil).sanitized?.text == "Reading Build settings",
+              "Status text not sanitized")
+        check(PillStatus(phase: .speaking, text: String(repeating: "a", count: 161), level: nil).sanitized == nil
+              && PillStatus(phase: .speaking, text: "a", level: .nan).sanitized == nil && PillStatus(phase: .speaking, text: "a", level: 1.5).sanitized == nil,
+              "Unbounded status accepted")
+
+        var model = PillModel()
+        model.settle()
+        check(!model.open && model.edge(reduceMotion: false) == .off && model.line.isEmpty, "Idle model is not the compact silhouette")
+        model.draft = true
+        model.settle()
+        check(!model.open, "A draft expanded the idle pill")
+        model.grant = .attended
+        model.settle()
+        check(model.open && model.edge(reduceMotion: false) == .running && model.line == "Getting ready", "A grant did not open: \(model)")
+        model.phase = .paused(.userTakeover)
+        check(model.edge(reduceMotion: false) == .frozen && model.glyph == "pause.fill" && model.placeholder == "Type a new instruction", "Pause look")
+        model.grant = nil
+        model.status = nil
+        model.settle()
+        check(model.open, "A draft collapsed under the user")
+        model.draft = false
+        model.settle()
+        check(!model.open && model.edge(reduceMotion: false) == .off, "Pill stayed open with nothing pending")
+        model.status = PillStatus(phase: .waiting, text: "Approve 4 → 8", level: nil, decision: true)
+        model.settle()
+        check(model.open && model.line == "Approve 4 → 8" && model.edge(reduceMotion: true) == .still, "A decision was not kept visible")
 
         _ = NSApplication.shared.setActivationPolicy(.accessory)
         let frontBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier
         var stopped = 0
         var steered: [String] = []
-        let presence = await MainActor.run {
-            ControlPanel(mode: .attended, stop: { stopped += 1 })
+        let suite = "app.ycoding.live-control-tests.\(UUID().uuidString)"
+        let pill = await MainActor.run {
+            LivePill(placements: PillPlacements(defaults: UserDefaults(suiteName: suite)!), actions: LivePill.Actions(
+                stop: { stopped += 1 }, pause: {}, resume: {}, stopAction: {}, takeOver: {}, voice: { _ in }, submit: { steered.append($0) },
+                draw: { _ in }, undo: {}, clearDrawing: {}, settings: {}))
         }
-        check(presence != nil, "Presence could not be created")
-        if let presence {
-            _ = await presence.show()
-            let prompt = await MainActor.run { PromptPill(submit: { steered.append($0) }, voice: { _ in }) }
-            await MainActor.run {
-                prompt?.show()
-                presence.acting(true)
-                presence.pause(.userTakeover)
-                presence.resume()
-            }
-            check(await MainActor.run(body: { presence.panels.filter(\.isVisible).count == 3 && presence.presentation == .expanded }),
-                  "Presence orb, pill and Stop not ordered in")
-            let panels = await MainActor.run { presence.panels + (prompt?.panels ?? []) }
-            for panel in await MainActor.run(body: { panels }) {
-                let facts = await MainActor.run {
-                    (panel.styleMask.contains(.nonactivatingPanel), panel.canBecomeMain, panel.isKeyWindow, panel.ignoresMouseEvents,
-                     panel.becomesKeyOnlyIfNeeded, panel.canBecomeKey, panel.title)
-                }
-                check(facts.0 && !facts.1 && !facts.2, "Panel \(facts.6) can activate or took key")
-                check(facts.3 || facts.4 || !facts.5, "Panel \(facts.6) takes clicks without needing them")
-            }
-            let clickable = await MainActor.run { presence.panels.filter { !$0.ignoresMouseEvents }.map(\.frame.size) }
-            check(clickable.count == 3 && clickable.allSatisfy { $0.width <= 124 && $0.height <= 52 },
-                  "Only the Stop, orb handle and dot hit areas may take clicks: \(clickable)")
-            let texts = await MainActor.run { presence.texts }
-            check(!texts.contains { $0.contains("Window") || $0.contains("·") && !$0.hasPrefix("Paused") }, "Presence shows a window ID or title: \(texts)")
-            check(texts.contains("Working"), "Presence lacks the status: \(texts)")
-            await MainActor.run { presence.hide(); prompt?.hide() }
+        _ = await pill.show()
+        await MainActor.run {
+            pill.bind(.attended)
+            pill.acting(true)
+            pill.pause(.userTakeover)
+            pill.resume()
         }
+        for panel in await MainActor.run(body: { pill.panels }) {
+            let facts = await MainActor.run {
+                (panel.styleMask.contains(.nonactivatingPanel), panel.canBecomeMain, panel.isKeyWindow, panel.ignoresMouseEvents,
+                 panel.becomesKeyOnlyIfNeeded, panel.canBecomeKey, panel.title)
+            }
+            check(facts.0 && !facts.1 && !facts.2, "Panel \(facts.6) can activate or took key")
+            check(facts.3 || facts.4 || !facts.5, "Panel \(facts.6) takes clicks without needing them")
+        }
+        let texts = await MainActor.run { pill.texts }
+        check(!texts.contains { $0.contains("Window") }, "Pill shows a window ID or title: \(texts)")
+        check(texts.contains("Working"), "Pill lacks the status: \(texts)")
+        await MainActor.run { pill.close() }
+        UserDefaults.standard.removePersistentDomain(forName: suite)
         check(!NSApplication.shared.isActive, "The helper activated itself")
         check(NSWorkspace.shared.frontmostApplication?.processIdentifier != getpid() && frontBefore != getpid(),
               "The helper became the frontmost app")
-        check(stopped == 0 && steered.isEmpty, "Showing the presence acted")
+        check(stopped == 0 && steered.isEmpty, "Showing the pill acted")
 
         if failures > 0 {
             print("\(failures) live control check(s) failed")

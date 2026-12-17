@@ -81,3 +81,8 @@ bun script/release-archive.ts create darwin-arm64 "$RELEASE_VERSION" "$bin" "$ar
 bun script/release-archive.ts create-desktop "$RELEASE_VERSION" "$desktop/YCoding Desktop.app" "$archives"
 bun script/release-archive.ts finalize "$RELEASE_VERSION" "$archives" "$release"
 ```
+
+
+### Interaction inside native Desktop
+
+`script/build-desktop-release.sh` builds the signed Interaction application under `Contents/Helpers` before signing Desktop. It uses `script/build-interaction-macos.ts` without test approval. The Desktop archive verifier and installer accept the complete nested application with its launch agent, or a historical layout without the helper. Partial nested applications are invalid. The backend manifest still covers only the runtime.

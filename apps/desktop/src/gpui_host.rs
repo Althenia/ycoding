@@ -46,6 +46,7 @@ pub(crate) mod shell;
 #[cfg(feature = "visual-fixture")]
 pub mod visual_fixture;
 mod voice;
+mod voice_lab;
 mod workbench;
 
 pub fn run(application: Box<dyn Application>, layout_path: PathBuf) -> Result<(), String> {
@@ -525,6 +526,7 @@ impl Desktop {
             meeting.is_none().then_some(Box::new(move |action| {
                 let action = match action {
                     MenuAction::NewMeeting => Action::OpenMeeting,
+                    MenuAction::LiveControl => Action::Live(live_control::Action::Toggle),
                     MenuAction::Find => Action::Find(None),
                     MenuAction::Settings => Action::Intent(Intent::Show(Page::Settings)),
                     MenuAction::NewChat => Action::Intent(Intent::NewChat),
@@ -675,10 +677,10 @@ impl Desktop {
                 Ok(value) => (value, None),
                 Err(error) => (preferences::Attention::default(), Some(error.to_owned())),
             };
-        let (voice_provider, voice_notice) =
-            match preferences::load_voice_provider(&layout_path.with_file_name("voice.json")) {
-                Ok(provider) => (provider, None),
-                Err(error) => (crate::voice::Provider::GeminiLive, Some(error.to_owned())),
+        let (voice_prefs, voice_notice) =
+            match crate::voice_audio::Prefs::load(&layout_path.with_file_name("voice.json")) {
+                Ok(prefs) => (prefs, None),
+                Err(error) => (crate::voice_audio::Prefs::default(), Some(error.to_owned())),
             };
         let settings_path = layout_path.with_file_name("settings.json");
         let (appearance, presentation_notice) = settings::load_presentation(&settings_path);
@@ -819,7 +821,7 @@ impl Desktop {
             companion,
             companion_window: None,
             workbench,
-            voice: voice::Voice::new(voice_provider, cx),
+            voice: voice::Voice::new(voice_prefs, cx),
             live: live_control::Panel::new(cx),
             attention_output: AttentionOutput::new(attention, wake),
             attention: Default::default(),
@@ -4203,6 +4205,8 @@ impl Desktop {
             Some(Action::WorkbenchMenu(None))
         } else if self.chrome_proposal.is_some() {
             Some(Action::Interaction(interaction::Action::Cancel))
+        } else if self.lab_open() {
+            Some(Action::Voice(voice::Action::Lab(voice_lab::Action::Cancel)))
         } else if self.palette.is_open() {
             Some(Action::PaletteKey(InputCommand::Escape))
         } else if self
@@ -4266,6 +4270,7 @@ impl Desktop {
             .then(|| self.palette_overlay(palette, animate, window, cx));
         let models = (state.page == Page::Chat && self.pane == Pane::Models)
             .then(|| self.models_overlay(palette, animate, window, cx));
+        let voice_lab = self.voice_lab_sheet(palette, animate, window);
         div()
             .size_full()
             .relative()
@@ -4351,6 +4356,7 @@ impl Desktop {
             .children(switcher)
             .children(models)
             .children(commands)
+            .children(voice_lab)
             .when_some(self.appearance_dialog.as_ref(), |root, dialog| {
                 root.child(div().absolute().inset_0().child(panels::appearance_panel(
                     dialog,

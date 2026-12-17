@@ -22,7 +22,9 @@ use ycoding_protocol::{
     },
 };
 use ycoding_schema::voice::Playback;
-pub use ycoding_schema::voice::{VoiceError, VoiceEvent, VoiceProvider, VoiceStart, VoiceStatus};
+pub use ycoding_schema::voice::{
+    VoiceError, VoiceEvent, VoiceOptions, VoicePersona, VoiceProvider, VoiceStart, VoiceStatus,
+};
 
 const QUEUE: usize = 16;
 
@@ -73,6 +75,7 @@ impl State {
 pub(crate) struct Open {
     epoch: String,
     start: Vec<u8>,
+    selected: bool,
     ready: oneshot::Sender<Result<Ready, Error>>,
     output: Sender<()>,
 }
@@ -83,6 +86,8 @@ impl Client {
             return Err(Error::Transport(crate::TRACK_NOT_SUPPORTED));
         }
         let client_epoch = start.client_epoch;
+        let options = start.options;
+        let selected = options != VoiceOptions::default();
         let provider = match start.provider {
             VoiceProvider::GeminiLive => v5::VoiceProvider::GeminiLive,
             VoiceProvider::OpenAIRealtime => v5::VoiceProvider::OpenAiRealtime,
@@ -95,6 +100,20 @@ impl Client {
                 body: Some(Body::Start(v5::VoiceStart {
                     session_id: start.session_id,
                     provider: provider as i32,
+                    voice: options.voice,
+                    persona: options.persona.map(|persona| {
+                        (match persona {
+                            VoicePersona::Direct => v5::VoicePersona::Direct,
+                            VoicePersona::Guide => v5::VoicePersona::Guide,
+                            VoicePersona::Coach => v5::VoicePersona::Coach,
+                        }) as i32
+                    }),
+                    locale: options.locale,
+                    speed_percent: options.speed_percent.map(u32::from),
+                    preview: options.preview.then_some(true),
+                    profile: options.profile,
+                    live_generation: options.live_generation,
+                    live_intent: options.live_intent,
                 })),
             },
             In,
@@ -105,6 +124,7 @@ impl Client {
         self.owner.open_voice(Open {
             epoch: client_epoch.clone(),
             start,
+            selected,
             ready,
             output: send,
         })?;
@@ -295,12 +315,13 @@ impl Open {
         let Self {
             epoch,
             start,
+            selected,
             ready,
             output,
         } = self;
         let handshake = timeout(
             Duration::from_millis(limits::DELIVERY_TIMEOUT_MS),
-            negotiate(&mut receiver, &requests, &epoch, start),
+            negotiate(&mut receiver, &requests, &epoch, start, selected),
         );
         let result = select_biased! {
             _ = output.closed().fuse() => return,
@@ -374,6 +395,7 @@ async fn negotiate(
     requests: &Receiver<TrackRequest>,
     epoch: &str,
     start: Vec<u8>,
+    selected: bool,
 ) -> Result<(TrackPublisher, String), Error> {
     let accepted = receiver.take_accepted().ok_or(Error::StreamInterrupted)?;
     if accepted.await.is_err() {
@@ -414,6 +436,12 @@ async fn negotiate(
             Some(Body::Error(code)) if packet.conversation_id.is_empty() => {
                 Err(Error::Transport(match v5::VoiceError::try_from(code) {
                     Ok(v5::VoiceError::Denied) => "voice denied",
+                    Ok(v5::VoiceError::Unsupported) => {
+                        "the selected voice settings are not supported by this provider route"
+                    }
+                    Ok(v5::VoiceError::Invalid) if selected => {
+                        "the voice service rejected the selected voice settings; it may predate voice selection"
+                    }
                     Ok(v5::VoiceError::Invalid) => "invalid voice request",
                     Ok(v5::VoiceError::Overloaded) => "voice overloaded",
                     Ok(v5::VoiceError::Provider) => "voice provider failed",
@@ -462,6 +490,7 @@ fn event(body: Option<Body>) -> Option<VoiceEvent> {
             v5::VoiceError::Invalid => VoiceError::Invalid,
             v5::VoiceError::Overloaded => VoiceError::Overloaded,
             v5::VoiceError::Provider => VoiceError::Provider,
+            v5::VoiceError::Unsupported => VoiceError::Unsupported,
         }),
         Body::End(_) => VoiceEvent::End,
         _ => return None,

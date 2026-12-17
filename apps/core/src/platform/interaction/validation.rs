@@ -1,6 +1,9 @@
 use super::{Error, text};
 use serde_json::Value;
-use std::{collections::HashMap, sync::LazyLock};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::LazyLock,
+};
 use url::Url;
 
 pub fn valid(name: &str, value: &Value) -> bool {
@@ -280,4 +283,82 @@ pub(super) fn redact(text: &str) -> String {
                 .expect("redaction completes");
             String::from_utf16_lossy(&output)
         })
+}
+
+const OVERLAY_EXPIRY_MS: std::ops::RangeInclusive<u64> = 500..=30_000;
+
+pub(super) fn valid_overlay(overlay: &Value, elements: &HashSet<String>) -> bool {
+    let Some(fields) = overlay.as_object() else {
+        return false;
+    };
+    let kind = text(overlay, "kind");
+    let points = fields.get("points");
+    let known = matches!(
+        kind,
+        "pointer"
+            | "spotlight"
+            | "label"
+            | "arrow"
+            | "rectangle"
+            | "circle"
+            | "underline"
+            | "freehand"
+            | "clear"
+    );
+    known
+        && fields.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "kind" | "elementID" | "label" | "points" | "id" | "expiresMs"
+            )
+        })
+        && fields.get("label").is_none_or(|l| {
+            l.as_str()
+                .is_some_and(|s| s.chars().count() <= 128 && !s.chars().any(char::is_control))
+        })
+        && fields.get("id").is_none_or(|id| {
+            id.as_str().is_some_and(|s| {
+                (1..=64).contains(&s.len())
+                    && s.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+            })
+        })
+        && fields.get("expiresMs").is_none_or(|ms| {
+            ms.as_u64()
+                .is_some_and(|ms| OVERLAY_EXPIRY_MS.contains(&ms))
+        })
+        && fields
+            .get("elementID")
+            .is_none_or(|id| id.as_str().is_some_and(|id| elements.contains(id)))
+        && points.is_none_or(|p| valid_points(kind, p))
+        && match kind {
+            "clear" => {
+                !fields.contains_key("elementID")
+                    && !fields.contains_key("label")
+                    && !fields.contains_key("expiresMs")
+            }
+            _ => fields.contains_key("elementID") || points.is_some(),
+        }
+}
+
+fn valid_points(kind: &str, points: &Value) -> bool {
+    let counts = match kind {
+        "pointer" | "label" => 1..=1,
+        "freehand" | "arrow" | "rectangle" | "circle" | "underline" => 2..=256,
+        _ => return false,
+    };
+    points.as_array().is_some_and(|points| {
+        counts.contains(&points.len())
+            && points.iter().all(|point| {
+                point.as_object().is_some_and(|point| {
+                    point.len() == 2
+                        && ["x", "y"].iter().all(|axis| {
+                            point
+                                .get(*axis)
+                                .and_then(Value::as_f64)
+                                .is_some_and(|v| (0.0..=1.0).contains(&v))
+                        })
+                })
+            })
+    })
 }

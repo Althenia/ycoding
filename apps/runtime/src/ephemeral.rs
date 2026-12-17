@@ -88,6 +88,7 @@ pub(crate) fn record(event: &Ephemeral, epoch: &LosslessString) -> R<v5::EventRe
             v5::PublicEventSessionInteractionChangedData {
                 session_id: convert::wire(data.session_id.as_lossless()),
                 generation: convert::wire(&data.generation.0),
+                pill_action: data.pill_action.as_ref().map(convert::wire),
             }
         ),
         Data::SessionDiagnosticsUpdated(data) => envelope!(

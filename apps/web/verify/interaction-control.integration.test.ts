@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
+import { mkdirSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
 import { createServer, type ViteDevServer } from "vite"
 import { decodeString, launchBrowser, type Page } from "./cdp"
 
@@ -42,6 +44,13 @@ function click(page: Page, selector: string) {
 }
 
 const stopReachable = `(() => { const stop = document.querySelector(${JSON.stringify(stop)}); const box = stop.getBoundingClientRect(); return box.height >= 24 && document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2).closest('button') === stop; })()`
+
+async function capture(page: Page, name: string) {
+  const directory = process.env.YCODING_WEB_CAPTURE_DIR
+  if (!directory) return
+  mkdirSync(directory, { recursive: true })
+  writeFileSync(join(directory, `${name}.png`), Buffer.from(await page.screenshot(), "base64"))
+}
 
 async function open(width: number) {
   const page = await browser!.openPage()
@@ -332,6 +341,38 @@ test("Live control names the controlled machine, mode, step and verified outcome
   } finally { await page.close() }
 }, 30_000)
 
+test("Live control stays inside the viewport, free of animation and reachable by keyboard at 200% and 300% zoom", async () => {
+  for (const [width, height] of [[720, 450], [480, 300]] as const) {
+    const page = await browser!.openPage()
+    try {
+      await page.setReducedMotion(true)
+      await page.setViewport(width, height)
+      await page.navigate(`${origin}/verify/remote.html?interaction=1`)
+      await wait(page, `requestLog.some(call => call.operation === 'session.interaction.status')`)
+      await page.evaluate(`interactionFixture.change(${JSON.stringify(attended("active"))})`)
+      await wait(page, text(status, "macOS control active"))
+      const box = await page.evaluate(`(() => { const box = document.querySelector(${JSON.stringify(status)}).getBoundingClientRect(); return [box.left, box.right, document.documentElement.scrollWidth, innerWidth, document.querySelector(${JSON.stringify(status)}).getAnimations({ subtree: true }).length] })()`) as number[]
+      expect(box[0]).toBeGreaterThanOrEqual(0)
+      expect(box[1]).toBeLessThanOrEqual(box[3]!)
+      expect(box[2]).toBeLessThanOrEqual(box[3]!)
+      expect(box[4]).toBe(0)
+      const names = await page.evaluate(`Array.from(document.querySelector(${JSON.stringify(status)}).querySelectorAll('button:not(:disabled)'), button => button.getAttribute('aria-label'))`) as string[]
+      expect(names).toContain("Stop control")
+      const reached = new Set<string>()
+      await page.evaluate(`document.querySelector(${JSON.stringify(status)}).querySelector('button').focus()`)
+      for (let step = 0; step < names.length + 4; step++) {
+        const state = await page.evaluate(`(() => { const element = document.activeElement; element.scrollIntoView({ block: 'nearest', inline: 'nearest' }); const rect = element.getBoundingClientRect(); const top = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2); if (!document.querySelector(${JSON.stringify(status)}).contains(element)) return null; return { label: element.getAttribute('aria-label') ?? element.tagName, inView: rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight, uncovered: top === element || element.contains(top) } })()`) as { label: string; inView: boolean; uncovered: boolean } | null
+        if (state === null) break
+        expect(state).toMatchObject({ inView: true, uncovered: true })
+        reached.add(state.label)
+        await page.pressKey("Tab", "Tab", 9)
+      }
+      expect(names.filter((name) => !reached.has(name))).toEqual([])
+      await capture(page, `live-control-zoom-${width}x${height}`)
+    } finally { await page.close() }
+  }
+}, 60_000)
+
 test("Live control sends a typed correction once and keeps Stop control reachable while it is sent", async () => {
   const page = await open(390)
   try {
@@ -342,7 +383,7 @@ test("Live control sends a typed correction once and keeps Stop control reachabl
     await page.pressKey("Enter", "Enter", 13, "\r")
     await page.pressKey("Enter", "Enter", 13, "\r")
     await wait(page, `${controlCalls}.length === 1`)
-    expect(await page.evaluate(controlCalls)).toEqual([{ generation: first, action: "steer", text: "Actually, just show me where it is", source: "typed" }])
+    expect(await page.evaluate(controlCalls)).toEqual([{ generation: first, action: "steer", text: "Actually, just show me where it is", source: "typed", requestID: expect.stringMatching(/^[0-9a-f-]{36}$/) }])
     expect(await page.evaluate(stopReachable)).toBe(true)
     expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
     await page.evaluate(`interactionFixture.releaseControl()`)
@@ -384,10 +425,13 @@ test("Board, Focus and Timeline share one live task and its facts without anothe
     await click(page, "#atelier-tab-board")
     await wait(page, `${text('.board-sheet[data-kind="live"]', "macOS control active · Selected macOS window · Work with me")} && ${text('.board-sheet[data-kind="live"]', "Controlling Build Mac")}`)
     expect(await page.evaluate(`document.querySelectorAll('.board-sheet[data-kind="live"]').length`)).toBe(1)
+    await capture(page, "board-live-1440x900")
     await click(page, "#atelier-tab-focus")
     await wait(page, `${text(".transcript-notice--live", "Live control · Typed correction")} && ${text(".transcript-notice--live", "Show me where it is")}`)
+    await capture(page, "focus-live-1440x900")
     await click(page, "#atelier-tab-timeline")
     await wait(page, text('.swimlanes__card[data-kind="control"]', "Live control · Typed correction"))
+    await capture(page, "timeline-live-1440x900")
     expect(await page.evaluate(stopReachable)).toBe(true)
     expect(await page.evaluate(interactionCalls)).toEqual(before)
     expect(await page.evaluate(`${composer}.value`)).toBe("Keep this draft")

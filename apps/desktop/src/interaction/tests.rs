@@ -647,6 +647,21 @@ async fn live_control_calls_use_the_contract_operations_and_payloads() {
             .unwrap();
         assert_eq!(op.diagnostic_name, format!("session.interaction.{name}"));
         expected["params"] = json!({"sessionID":SESSION});
+        if expected["payload"]["action"] == "steer" {
+            let sent: Value = serde_json::from_str(&ycoding_schema::stringify_json(
+                &ycoding_client::to_json(
+                    domain_json::decode(&op.request_type, &call.payload).unwrap(),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+            let key = sent["payload"]["requestID"].as_str().unwrap();
+            assert!(
+                key.starts_with("steer_") && key.len() == 42,
+                "each correction names itself"
+            );
+            expected["payload"]["requestID"] = json!(key);
+        }
         let expected_payload =
             domain_json::encode(&op.request_type, &domain(expected), 1024 * 1024).unwrap();
         assert_eq!(call.payload, expected_payload, "{name} request payload");
@@ -672,4 +687,75 @@ fn speech_onset_inhibits_the_controlled_target_without_holding_back_its_correcti
     assert!(
         matches!(flow.next(), Some(Call::Mutation(Command::Steer { text, .. })) if text == "Actually, the second one")
     );
+}
+
+#[test]
+fn a_local_session_discovers_pill_support_before_an_explicit_reveal_without_capture() {
+    let mut flow = ready(Status::Unavailable);
+    assert!(matches!(flow.next(), Some(Call::Capabilities)));
+    flow.finish(
+        Call::Capabilities,
+        Output::Capabilities(Some(crate::live_control::Report::parse(
+            &json!({"pill":true}),
+        ))),
+    );
+    assert!(flow.next().is_none());
+    flow.command(Command::OpenPill(crate::live_control::Mode::ShowMe));
+    assert!(matches!(
+        flow.next(),
+        Some(Call::Mutation(Command::OpenPill(
+            crate::live_control::Mode::ShowMe
+        )))
+    ));
+    assert!(flow.view.revealed.is_none());
+}
+
+#[test]
+fn native_audio_updates_coalesce_without_grant_and_never_cross_remote_connections() {
+    let mut flow = ready(Status::Unavailable);
+    flow.finish(
+        Call::Capabilities,
+        Output::Capabilities(Some(crate::live_control::Report::parse(
+            &json!({"pill":true}),
+        ))),
+    );
+    for text in ["First", "Last"] {
+        flow.command(Command::PillAudio {
+            phase: "speaking".into(),
+            text: text.into(),
+            level: Some(0.3),
+        });
+    }
+    assert!(
+        matches!(flow.next(),Some(Call::Mutation(Command::PillAudio {text,..})) if text == "Last")
+    );
+    assert!(flow.view.revealed.is_none());
+    assert!(flow.view.busy.is_none());
+    let mut remote = Flow::new(owner(), false);
+    let call = assert_status(remote.next());
+    remote.finish(call, Output::Status(Ok((Status::Unavailable, None))));
+    remote.command(Command::FirstSpoken("Show me".into()));
+    remote.command(Command::PillAudio {
+        phase: "listening".into(),
+        text: "Hello".into(),
+        level: None,
+    });
+    assert!(remote.next().is_none());
+}
+
+#[test]
+fn a_local_active_pill_accepts_only_current_actions_and_stale_status_cannot_start_listening() {
+    let mut flow = ready(active(Generation(GENERATION.into())));
+    flow.finish(
+        Call::Capabilities,
+        Output::Capabilities(Some(crate::live_control::Report::parse(
+            &json!({"pill":true}),
+        ))),
+    );
+    flow.pill_event(&Generation(OTHER.into()), "listen");
+    flow.pill_event(&Generation(GENERATION.into()), "steer");
+    assert_eq!(flow.view.pill_action, None);
+    flow.pill_event(&Generation(GENERATION.into()), "settings");
+    assert_eq!(flow.view.pill_action, Some((1, "settings".to_owned())));
+    assert!(flow.next().is_none());
 }

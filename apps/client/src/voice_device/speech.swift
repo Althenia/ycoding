@@ -31,8 +31,8 @@ private func prepare(_ identifier: String, install: Bool) async -> Prepared {
     guard SpeechTranscriber.isAvailable else {
         return .failed("On-device SpeechTranscriber is not available on this Mac. Choose the sherpa-onnx speech route.")
     }
-    guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: identifier)) else {
-        return .failed("On-device transcription does not support the language \(identifier). Choose another language or the sherpa-onnx speech route.")
+    guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: identifier.isEmpty ? Locale.current : Locale(identifier: identifier)) else {
+        return .failed("On-device transcription does not support the language \(identifier.isEmpty ? Locale.current.identifier : identifier). Choose another language or the sherpa-onnx speech route.")
     }
     let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults], attributeOptions: [])
     if install {

@@ -90,6 +90,8 @@ runtime_bytes=$(jq -er '.binary.bytes' "$receipt") || fail "Invalid runtime rece
 actual_version=$(unset YCODING_VERSION; "$runtime" --version) || fail "Could not read the runtime version"
 [ "$actual_version" = "ycoding-runtime $version" ] || fail "Runtime version does not match $version"
 
+mkdir "$contents/Helpers"
+bun "$here/build-interaction-macos.ts" "$contents/Helpers/YCoding Interaction.app" || fail "Interaction helper build failed"
 mkdir "$contents/MacOS"
 cp "$executable" "$launcher"
 chmod 0755 "$launcher"

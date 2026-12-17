@@ -70,6 +70,14 @@ pub enum Command {
     Hide(Generation),
     Stop(Generation),
     Resume(Generation),
+    OpenPill(crate::live_control::Mode),
+    FirstSpoken(String),
+    ActiveAudio(Generation, String, String, Option<f64>),
+    PillAudio {
+        phase: String,
+        text: String,
+        level: Option<f64>,
+    },
     Live(Request, crate::live_control::Mode),
     Steer {
         generation: Generation,
@@ -98,6 +106,7 @@ pub struct View {
     pub notice: Option<&'static str>,
     pub live: Option<crate::live_control::Live>,
     pub report: Option<crate::live_control::Report>,
+    pub pill_action: Option<(u64, String)>,
 }
 
 impl View {
@@ -156,6 +165,7 @@ pub(crate) struct Flow {
     refresh: bool,
     capabilities: bool,
     mutation: Option<Command>,
+    audio: Option<Command>,
     inhibit: Option<Generation>,
 }
 
@@ -172,11 +182,13 @@ impl Flow {
                 notice: None,
                 live: None,
                 report: None,
+                pill_action: None,
             },
             flight: None,
             refresh: true,
             capabilities: false,
             mutation: None,
+            audio: None,
             inhibit: None,
         }
     }
@@ -199,6 +211,25 @@ impl Flow {
             self.view.status = Read::Loading;
         }
         self.refresh = true;
+    }
+
+    pub fn pill_event(&mut self, generation: &Generation, action: &str) {
+        if !self.view.local
+            || !self.view.report.as_ref().is_some_and(|r| r.pill)
+            || !matches!(action, "settings" | "listen" | "end_voice")
+            || self
+                .view
+                .engaged()
+                .is_some_and(|active| active != generation)
+        {
+            return;
+        }
+        let sequence = self
+            .view
+            .pill_action
+            .as_ref()
+            .map_or(1, |(seq, _)| seq.wrapping_add(1));
+        self.view.pill_action = Some((sequence, action.to_owned()));
     }
 
     pub fn command(&mut self, command: Command) {
@@ -233,6 +264,30 @@ impl Flow {
             {
                 self.mutate(command, Mutation::Resume)
             }
+            Command::PillAudio { .. }
+                if self.view.local
+                    && self.view.report.as_ref().is_some_and(|r| r.pill)
+                    && self.view.busy != Some(Mutation::Stop) =>
+            {
+                self.audio = Some(match (self.view.controlled(), command) {
+                    (Some(generation), Command::PillAudio { phase, text, level }) => {
+                        Command::ActiveAudio(generation.clone(), phase, text, level)
+                    }
+                    (_, command) => command,
+                });
+            }
+            Command::FirstSpoken(text)
+                if self.view.can_request()
+                    && !text.trim().is_empty()
+                    && self.view.report.as_ref().is_some_and(|r| r.pill) =>
+            {
+                self.mutate(command, Mutation::Request)
+            }
+            Command::OpenPill(_)
+                if self.view.can_request() && self.view.report.as_ref().is_some_and(|r| r.pill) =>
+            {
+                self.mutate(command, Mutation::Request)
+            }
             Command::Live(request, _) if self.view.can_request() && valid_request(request) => {
                 self.mutate(command, Mutation::Request)
             }
@@ -266,6 +321,15 @@ impl Flow {
 
     fn mutate(&mut self, command: Command, mutation: Mutation) {
         self.clear_preview();
+        if matches!(
+            mutation,
+            Mutation::Stop | Mutation::Pause | Mutation::StopAction
+        ) {
+            self.audio = None;
+        }
+        if mutation == Mutation::Request {
+            self.capabilities = false;
+        }
         if matches!(mutation, Mutation::Stop | Mutation::StopAction)
             && let Some((_, call, job)) = self.flight.take()
             && !matches!(call, Call::Mutation(_))
@@ -294,6 +358,9 @@ impl Flow {
         if self.view.busy.is_none() && std::mem::take(&mut self.capabilities) {
             return Some(Call::Capabilities);
         }
+        if let Some(audio) = self.audio.take() {
+            return Some(Call::Mutation(audio));
+        }
         if self.view.busy.is_none()
             && matches!(self.view.preview, Read::Unavailable)
             && let Some(generation) = self
@@ -318,12 +385,25 @@ impl Flow {
                         None,
                     ),
                 };
+                if self.view.local
+                    && self.view.report.is_none()
+                    && matches!(
+                        &status,
+                        Read::Ready(Status::Unavailable | Status::Stopped { .. })
+                    )
+                {
+                    self.capabilities = true;
+                }
                 self.view.status = status;
                 self.view.live = live;
                 if self.view.revealed.as_ref() != self.view.active() {
                     self.view.revealed = None;
                 }
             }
+            (
+                Call::Mutation(Command::PillAudio { .. } | Command::ActiveAudio(..)),
+                Output::Mutation(_),
+            ) => {}
             (Call::Mutation(_), Output::Mutation(result)) if self.mutation.is_none() => {
                 self.view.busy = None;
                 self.view.status = Read::Loading;
@@ -331,6 +411,7 @@ impl Flow {
                 self.refresh = true;
             }
             (Call::Capabilities, Output::Capabilities(report)) => {
+                self.capabilities = false;
                 self.view.report = report;
             }
             (Call::Preview(generation), Output::Preview(result))
@@ -486,6 +567,46 @@ pub(crate) async fn execute(workspace: &Workspace, owner: &Owner, call: Call) ->
             Output::Preview(frame)
         }
         Call::Mutation(command) => {
+            if matches!(
+                command,
+                Command::FirstSpoken(_) | Command::PillAudio { .. } | Command::ActiveAudio(..)
+            ) {
+                if !owner.local(workspace) {
+                    return Output::Mutation(Err("Open Live control on this Mac."));
+                }
+                let mut request = json!({"payload":{"platform":"macos","control":"attended"}});
+                match &command {
+                    Command::FirstSpoken(text) => request["firstSpoken"] = json!(text),
+                    Command::PillAudio { phase, text, level }
+                    | Command::ActiveAudio(_, phase, text, level) => {
+                        let mut audio = json!({"phase":phase,"text":text.chars().filter(|c|!c.is_control()).take(160).collect::<String>()});
+                        if let Some(level) = level {
+                            audio["level"] = json!(level);
+                        }
+                        if let Command::ActiveAudio(generation, ..) = &command {
+                            audio["generation"] = json!(generation.0.as_str());
+                        }
+                        request["pillAudio"] = audio;
+                    }
+                    _ => unreachable!(),
+                }
+                return Output::Mutation(
+                    response("session.interaction.request", request, true)
+                        .await
+                        .map(|_| ())
+                        .map_err(|_| "Live control is no longer available. Reopen the control."),
+                );
+            }
+            if let Command::OpenPill(mode) = &command {
+                if !owner.local(workspace) {
+                    return Output::Mutation(Err("Open Live control on this Mac."));
+                }
+                return Output::Mutation(response(
+                    "session.interaction.request",
+                    json!({"payload":{"platform":"macos","control":mode.control()},"revealOnly":true}),
+                    true,
+                ).await.map(|_| ()).map_err(|_| "The native control could not open. Check the local helper."));
+            }
             let (name, payload) = match &command {
                 Command::Request(proposal) if owner.local(workspace) && valid_request(proposal) => {
                     (
@@ -517,10 +638,17 @@ pub(crate) async fn execute(workspace: &Workspace, owner: &Owner, call: Call) ->
                     generation,
                     text,
                     spoken,
-                } => (
-                    "session.interaction.control",
-                    json!({"generation":generation.0.as_str(),"action":"steer","text":text,"source":if *spoken { "spoken" } else { "typed" }}),
-                ),
+                } => {
+                    let Ok(key) = crate::application::new_id("steer_") else {
+                        return Output::Mutation(Err(
+                            "The correction was not sent. Check the reported status.",
+                        ));
+                    };
+                    (
+                        "session.interaction.control",
+                        json!({"generation":generation.0.as_str(),"action":"steer","text":text,"source":if *spoken { "spoken" } else { "typed" },"requestID":key}),
+                    )
+                }
                 Command::Pause(generation) => (
                     "session.interaction.control",
                     json!({"generation":generation.0.as_str(),"action":"pause"}),

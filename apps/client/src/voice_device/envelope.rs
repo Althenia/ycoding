@@ -3,10 +3,12 @@ use super::FRAME_SAMPLES;
 const FFT_SIZE: usize = 512;
 const PRE_EMPHASIS: f32 = 0.97;
 const SPEECH_BINS: std::ops::RangeInclusive<usize> = 4..=37;
+const FRICATIVE_BINS: std::ops::RangeInclusive<usize> = 43..=107;
 const FULL_SCALE_POWER: f32 = 14_400.0;
 const SILENT_DBFS: f32 = -160.0;
 const SPEECH_DBFS: f32 = -55.0;
 const ONSET_DB: f32 = 10.0;
+const FRICATIVE_ONSET_DB: f32 = 26.0;
 const HOLD_DB: f32 = 6.0;
 const QUIET_RISE_DB: f32 = 0.3;
 const SPEECH_RISE_DB: f32 = 0.05;
@@ -25,7 +27,7 @@ pub(super) enum Envelope {
 pub(super) struct SpeechEnvelope {
     window: [f32; FRAME_SAMPLES],
     twiddles: Vec<(f32, f32)>,
-    floor: f32,
+    floor: [f32; 2],
     seen: u16,
     above: u8,
     below: u16,
@@ -45,7 +47,7 @@ impl SpeechEnvelope {
                     (angle.cos(), angle.sin())
                 })
                 .collect(),
-            floor: SILENT_DBFS,
+            floor: [SILENT_DBFS; 2],
             seen: 0,
             above: 0,
             below: 0,
@@ -53,7 +55,7 @@ impl SpeechEnvelope {
         }
     }
 
-    pub(super) fn band_dbfs(&self, pcm: &[i16; FRAME_SAMPLES]) -> f32 {
+    pub(super) fn levels(&self, pcm: &[i16; FRAME_SAMPLES]) -> [f32; 2] {
         let mut re = [0_f32; FFT_SIZE];
         let mut im = [0_f32; FFT_SIZE];
         let mut previous = f32::from(pcm[0]);
@@ -86,19 +88,19 @@ impl SpeechEnvelope {
             }
             span *= 2;
         }
-        let power: f32 = SPEECH_BINS
-            .map(|bin| re[bin] * re[bin] + im[bin] * im[bin])
-            .sum();
-        (10.0 * (power / FULL_SCALE_POWER).log10()).max(SILENT_DBFS)
+        [SPEECH_BINS, FRICATIVE_BINS].map(|bins| {
+            let power: f32 = bins.map(|bin| re[bin] * re[bin] + im[bin] * im[bin]).sum();
+            (10.0 * (power / FULL_SCALE_POWER).log10()).max(SILENT_DBFS)
+        })
     }
 
     pub(super) fn frame(&mut self, pcm: &[i16; FRAME_SAMPLES], gate_dbfs: f32) -> Envelope {
-        let level = self.band_dbfs(pcm);
+        let levels = self.levels(pcm);
         if self.seen < WARM_UP_FRAMES {
             self.floor = if self.seen == 0 {
-                level
+                levels
             } else {
-                self.floor.min(level)
+                [0, 1].map(|band| self.floor[band].min(levels[band]))
             };
             self.seen += 1;
             return Envelope::Silence;
@@ -109,14 +111,22 @@ impl SpeechEnvelope {
             QUIET_RISE_DB
         };
         let previous = self.floor;
-        self.floor = if level < previous {
-            previous + (level - previous) * 0.5
-        } else {
-            previous + (level - previous).min(rise)
+        self.floor = [0, 1].map(|band| {
+            let (level, previous) = (levels[band], previous[band]);
+            if level < previous {
+                previous + (level - previous) * 0.5
+            } else {
+                previous + (level - previous).min(rise)
+            }
+        });
+        let rising = |margins: [f32; 2]| {
+            (0..2).any(|band| {
+                levels[band] > SPEECH_DBFS.max(gate_dbfs)
+                    && levels[band] > previous[band] + margins[band]
+            })
         };
-        let audible = level > SPEECH_DBFS.max(gate_dbfs);
         if self.speaking {
-            if audible && level > previous + HOLD_DB {
+            if rising([HOLD_DB; 2]) {
                 self.below = 0;
                 return Envelope::Speech;
             }
@@ -128,7 +138,7 @@ impl SpeechEnvelope {
             self.below = 0;
             return Envelope::Release;
         }
-        if !(audible && level > previous + ONSET_DB) {
+        if !rising([ONSET_DB, FRICATIVE_ONSET_DB]) {
             self.above = 0;
             return Envelope::Silence;
         }

@@ -483,7 +483,9 @@ impl Protocol for Session {
                             .map(i16::from_le_bytes),
                     );
                 }
-                VoiceEvent::ToolCall(_) | VoiceEvent::ToolCancelled { .. } => {
+                VoiceEvent::ToolCall(_)
+                | VoiceEvent::ToolCancelled { .. }
+                | VoiceEvent::SampleDone => {
                     return Err(VoiceError::Protocol);
                 }
                 VoiceEvent::Closed(_) | VoiceEvent::Error(_) => return Err(VoiceError::Closed),

@@ -71,6 +71,7 @@ type NativeCommand = (Option<connection::Selection>, Arc<Lifecycle>);
 struct ControllerWorker {
     runtime: CompioHandle,
     controller: TaskHandle<()>,
+    _guard: CompioHandle,
 }
 
 #[derive(Clone)]
@@ -107,6 +108,7 @@ impl Application for MeetingWindow {
 struct WindowInput {
     snapshot: Snapshot,
     commands: async_channel::Receiver<Intent>,
+    safety: Arc<crate::live_control::Safety>,
 }
 
 pub struct DesktopApplication {
@@ -115,6 +117,7 @@ pub struct DesktopApplication {
     snapshot: Snapshot,
     #[cfg(target_os = "macos")]
     workspace: Workspace,
+    safety: Arc<crate::live_control::Safety>,
     worker: Mutex<Option<ControllerWorker>>,
 }
 
@@ -154,6 +157,12 @@ impl DesktopApplication {
         };
         let runtime = CompioHandle::new("ycoding-desktop-controller")
             .map_err(|_| ApplicationError::Worker)?;
+        let guard =
+            CompioHandle::new("ycoding-desktop-safety").map_err(|_| ApplicationError::Worker)?;
+        let (safety, woken) = crate::live_control::Safety::new();
+        guard
+            .spawn(serve_safety(workspace.clone(), safety.clone(), woken))
+            .detach();
         #[cfg(target_os = "macos")]
         let voice_workspace = workspace.clone();
         let controller = runtime.spawn(run(
@@ -165,10 +174,12 @@ impl DesktopApplication {
             WindowInput {
                 snapshot: snapshot.clone(),
                 commands: receiver,
+                safety: safety.clone(),
             },
             WindowInput {
                 snapshot: meeting.snapshot.clone(),
                 commands: meeting_rx,
+                safety: safety.clone(),
             },
         ));
         Ok(Self {
@@ -177,9 +188,11 @@ impl DesktopApplication {
             snapshot,
             #[cfg(target_os = "macos")]
             workspace: voice_workspace,
+            safety,
             worker: Mutex::new(Some(ControllerWorker {
                 runtime,
                 controller,
+                _guard: guard,
             })),
         })
     }
@@ -195,6 +208,20 @@ impl Application for DesktopApplication {
         let commands = commands.as_ref().ok_or("Desktop is closing.")?;
         let rejected = "Desktop could not accept the action. Try again.";
         match &intent {
+            Intent::Interaction(
+                owner,
+                command @ (interaction::Command::Stop(generation)
+                | interaction::Command::Inhibit(generation)),
+            ) => {
+                if interaction::Owner::current(&lock(&self.snapshot)).as_ref() == Some(owner) {
+                    if matches!(command, interaction::Command::Stop(_)) {
+                        self.safety.stop(owner, generation);
+                    } else {
+                        self.safety.inhibit(owner, generation);
+                    }
+                }
+                let _ = commands.try_send(intent);
+            }
             Intent::SwitchModel {
                 revision,
                 session_id,
@@ -304,7 +331,7 @@ impl Application for DesktopApplication {
     fn start_voice(
         &self,
         scope: &crate::voice::Scope,
-        provider: crate::voice::Provider,
+        selection: &crate::voice::Selection,
     ) -> Result<Box<dyn crate::voice::Conversation>, String> {
         const CHANGED: &str =
             "The active Session or connection changed. Reopen Voice to try again.";
@@ -318,7 +345,30 @@ impl Application for DesktopApplication {
             .map_err(|_| CHANGED)?;
         self.workspace
             .while_current(&lease, || {
-                lease.client.start_voice(&scope.session, provider)
+                lease.client.start_voice(&scope.session, selection)
+            })
+            .map_err(|_| CHANGED)?
+    }
+
+    #[cfg(target_os = "macos")]
+    fn preview_voice(
+        &self,
+        scope: &crate::voice::Scope,
+        selection: &crate::voice::Selection,
+    ) -> Result<ycoding_client::voice_device::Audition, String> {
+        const CHANGED: &str =
+            "The active Session or connection changed. Reopen Voice to try again.";
+        let snapshot = lock(&self.snapshot);
+        if crate::voice::Scope::current(&snapshot).as_ref() != Some(scope) {
+            return Err(CHANGED.into());
+        }
+        let lease = self
+            .workspace
+            .lease(Some(scope.revision), true)
+            .map_err(|_| CHANGED)?;
+        self.workspace
+            .while_current(&lease, || {
+                lease.client.preview_voice(&scope.session, selection)
             })
             .map_err(|_| CHANGED)?
     }
@@ -326,26 +376,67 @@ impl Application for DesktopApplication {
     fn start_live_voice(
         &self,
         scope: &crate::voice::Scope,
+        prefs: &crate::voice_audio::Prefs,
     ) -> Result<Box<dyn crate::live_control::Listening>, String> {
-        if crate::voice::Scope::current(&lock(&self.snapshot)).as_ref() != Some(scope) {
-            return Err("The active Session changed. Start listening again.".into());
-        }
+        let (settings, grant) = {
+            let state = lock(&self.snapshot);
+            if crate::voice::Scope::current(&state).as_ref() != Some(scope) {
+                return Err("The active Session changed. Start listening again.".into());
+            }
+            let settings = state
+                .interaction
+                .as_ref()
+                .and_then(|view| view.report.as_ref())
+                .ok_or("Live control has not reported its speech settings yet. Reopen Live control and try again.")?
+                .speech_for(prefs)?;
+            (
+                settings,
+                state
+                    .interaction
+                    .as_ref()
+                    .and_then(interaction::View::engaged)
+                    .cloned(),
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let cloud = match prefs.live_selection() {
+            Some(selection) if settings.output != crate::voice::SpeechOutput::Silent => {
+                const CHANGED: &str =
+                    "The active Session or connection changed. Start listening again.";
+                let lease = self
+                    .workspace
+                    .lease(Some(scope.revision), true)
+                    .map_err(|_| CHANGED)?;
+                Some(
+                    self.workspace
+                        .while_current(&lease, || {
+                            lease.client.live_cloud(&scope.session, &selection)
+                        })
+                        .map_err(|_| CHANGED)?
+                        .ok_or("This connection cannot speak Live control summaries with a cloud voice. Turn off cloud summaries in Voice & audio, or connect to the local runtime.")?,
+                )
+            }
+            _ => None,
+        };
+        #[cfg(not(target_os = "macos"))]
+        let cloud: Option<ycoding_client::voice_device::LiveCloud> = None;
         let commands = lock(&self.commands).clone().ok_or("Desktop is closing.")?;
-        let voice = crate::voice::LiveVoice::start(
-            crate::voice::LiveVoiceSettings {
-                input: crate::voice::SpeechInput::System,
-                output: crate::voice::SpeechOutput::Silent,
-                language: "en-US".into(),
-                stop_phrases: crate::voice::DEFAULT_STOP_PHRASES
-                    .map(String::from)
-                    .to_vec(),
-            },
-            Arc::new(LiveSessionControl {
-                scope: scope.clone(),
-                snapshot: self.snapshot.clone(),
-                commands,
-            }),
-        )?;
+        let rate = if prefs.source == crate::voice_audio::Source::Device {
+            prefs.speed.hundredths()
+        } else {
+            100
+        };
+        let control = Arc::new(LiveSessionControl {
+            grant: Mutex::new(grant),
+            scope: scope.clone(),
+            snapshot: self.snapshot.clone(),
+            commands,
+            safety: self.safety.clone(),
+        });
+        let voice = match cloud {
+            Some(cloud) => crate::voice::LiveVoice::start_with_cloud(settings, cloud, control)?,
+            None => crate::voice::LiveVoice::start_at_rate(settings, rate, control)?,
+        };
         Ok(Box::new(voice))
     }
 
@@ -373,45 +464,118 @@ impl Drop for DesktopApplication {
 }
 
 struct LiveSessionControl {
+    grant: Mutex<Option<interaction::Generation>>,
     scope: crate::voice::Scope,
     snapshot: Snapshot,
     commands: async_channel::Sender<Intent>,
+    safety: Arc<crate::live_control::Safety>,
 }
 
 impl LiveSessionControl {
-    fn send(
+    fn target(
         &self,
-        command: impl FnOnce(&crate::interaction::View) -> Option<crate::interaction::Command>,
-    ) {
+        pick: impl FnOnce(&interaction::View) -> Option<&interaction::Generation>,
+    ) -> Option<(interaction::Owner, interaction::Generation)> {
         let state = lock(&self.snapshot).clone();
         if crate::voice::Scope::current(&state).as_ref() != Some(&self.scope) {
-            return;
+            return None;
         }
-        if let Some(view) = &state.interaction
-            && let Some(command) = command(view)
-        {
-            let _ = self
-                .commands
-                .try_send(Intent::Interaction(view.owner.clone(), command));
+        let view = state.interaction.as_ref()?;
+        let current = pick(view)?;
+        let mut grant = lock(&self.grant);
+        if grant.get_or_insert_with(|| current.clone()) != current {
+            return None;
         }
+        Some((view.owner.clone(), current.clone()))
     }
 }
 
 impl crate::voice::LiveControl for LiveSessionControl {
     fn inhibit(&self) {
-        self.send(|view| {
-            view.controlled()
-                .cloned()
-                .map(crate::interaction::Command::Inhibit)
-        });
+        if let Some((owner, generation)) = self.target(interaction::View::controlled) {
+            self.safety.inhibit(&owner, &generation);
+        }
     }
 
     fn stop_control(&self) {
-        self.send(|view| {
-            view.engaged()
-                .cloned()
-                .map(crate::interaction::Command::Stop)
-        });
+        if let Some((owner, generation)) = self.target(interaction::View::engaged) {
+            self.safety.stop(&owner, &generation);
+            let _ = self.commands.try_send(Intent::Interaction(
+                owner,
+                interaction::Command::Stop(generation),
+            ));
+        }
+    }
+}
+
+async fn serve_safety(
+    workspace: Workspace,
+    safety: Arc<crate::live_control::Safety>,
+    woken: async_channel::Receiver<()>,
+) {
+    while woken.recv().await.is_ok() {
+        for crate::live_control::Urgent { owner, command } in safety.take() {
+            let (workspace, safety) = (workspace.clone(), safety.clone());
+            crate::runtime::spawn(async move {
+                match command {
+                    interaction::Command::Stop(generation) => {
+                        let output = interaction::execute(
+                            &workspace,
+                            &owner,
+                            interaction::Call::Mutation(interaction::Command::Stop(
+                                generation.clone(),
+                            )),
+                        )
+                        .await;
+                        safety.settle(
+                            &generation,
+                            match output {
+                                interaction::Output::Mutation(result) => result,
+                                _ => Err(crate::live_control::STOP_UNCONFIRMED),
+                            },
+                        );
+                    }
+                    interaction::Command::Inhibit(generation) => {
+                        interaction::execute(
+                            &workspace,
+                            &owner,
+                            interaction::Call::Inhibit(generation.clone()),
+                        )
+                        .await;
+                        safety.inhibited(&generation);
+                    }
+                    _ => {}
+                }
+            })
+            .detach();
+        }
+    }
+}
+
+fn release(
+    flow: &mut interaction::Flow,
+    safety: &crate::live_control::Safety,
+) -> Option<interaction::Call> {
+    loop {
+        let call = flow.next()?;
+        let latched = match &call {
+            interaction::Call::Mutation(
+                interaction::Command::Steer { generation, .. }
+                | interaction::Command::Pause(generation)
+                | interaction::Command::Resume(generation)
+                | interaction::Command::StopAction(generation)
+                | interaction::Command::Inhibit(generation),
+            )
+            | interaction::Call::Inhibit(generation) => safety.stopped(generation),
+            _ => false,
+        };
+        if !latched {
+            return Some(call);
+        }
+        flow.finish(
+            call,
+            interaction::Output::Mutation(Err(crate::live_control::STOPPING)),
+        );
     }
 }
 
@@ -501,6 +665,7 @@ struct View {
     composer_request: u64,
     file_request: u64,
     system_request: u64,
+    voice_integrations_request: u64,
     project_board_request: u64,
     project_source: Option<(url::Url, String)>,
     backend_settings_request: u64,
@@ -637,6 +802,11 @@ struct RemoteWrite {
 
 enum Job {
     Meeting(Box<crate::meeting::Reply>),
+    VoiceIntegrations {
+        token: u64,
+        revision: u64,
+        outcome: Result<AtRevision<(ui::ModelSource, Vec<Value>)>, WorkspaceError>,
+    },
     Companion(u64, companion::Request, companion::Output),
     Inspector(u64),
     Interaction(u64, interaction::Output),
@@ -967,7 +1137,11 @@ async fn window_loop(
     lifecycle: Arc<Lifecycle>,
     notices: async_channel::Receiver<WindowNotice>,
 ) {
-    let WindowInput { snapshot, commands } = input;
+    let WindowInput {
+        snapshot,
+        commands,
+        safety,
+    } = input;
     let mut visible = !workspace.meeting_window;
     #[cfg(all(
         target_os = "macos",
@@ -1139,6 +1313,30 @@ async fn window_loop(
                                 *request,
                             );
                         }
+                    }
+                    Intent::LoadVoiceIntegrations(source) => {
+                        let Some(revision) = workspace.revision() else {
+                            update(&snapshot, |state| {
+                                state.voice_integrations = ui::Read::Failed(
+                                    "Connect to a runtime to list provider key profiles.".into(),
+                                )
+                            });
+                            continue;
+                        };
+                        view.voice_integrations_request =
+                            view.voice_integrations_request.wrapping_add(1);
+                        let token = view.voice_integrations_request;
+                        update(&snapshot, |state| {
+                            state.voice_integrations = ui::Read::Loading
+                        });
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            Job::VoiceIntegrations {
+                                token,
+                                revision,
+                                outcome: read_voice_integrations(&workspace, source).await,
+                            }
+                        });
                     }
                     Intent::ReadCompanion(request) => {
                         start_companion(&workspace, &snapshot, &mut view, &mut jobs, request);
@@ -3398,7 +3596,16 @@ async fn window_loop(
                                     && let Some(generation) =
                                         flow.view.owner.changed(value.as_ref())
                                 {
-                                    flow.changed(generation.as_ref());
+                                    if let (Some(generation), Some(action)) = (
+                                        generation.as_ref(),
+                                        value
+                                            .as_ref()
+                                            .and_then(|v| v["data"]["pillAction"].as_str()),
+                                    ) {
+                                        flow.pill_event(generation, action);
+                                    } else {
+                                        flow.changed(generation.as_ref());
+                                    }
                                 }
                                 let mut reads =
                                     invalidation(value.as_ref(), view.selected.as_deref());
@@ -4031,6 +4238,17 @@ async fn window_loop(
                             enabled,
                         );
                     }
+                }
+                Some(Ok(Job::VoiceIntegrations {
+                    token,
+                    revision,
+                    outcome,
+                })) => {
+                    let current = token == view.voice_integrations_request
+                        && workspace.revision() == Some(revision);
+                    update(&snapshot, |state| {
+                        settle_voice_integrations(state, current, revision, outcome)
+                    });
                 }
                 Some(Ok(Job::System {
                     token,
@@ -4721,7 +4939,7 @@ async fn window_loop(
             }
             update(&snapshot, |state| state.editor_context = None);
         }
-        sync_interaction(&workspace, &snapshot, &mut view, &mut jobs);
+        sync_interaction(&workspace, &snapshot, &mut view, &mut jobs, &safety);
         let lost_companion = {
             let state = lock(&snapshot);
             state.companion.as_ref().is_some_and(|data| {
@@ -5192,6 +5410,7 @@ fn sync_interaction(
     snapshot: &Snapshot,
     view: &mut View,
     jobs: &mut JoinSet<Job>,
+    safety: &crate::live_control::Safety,
 ) {
     let owner = interaction::Owner::current(&lock(snapshot))
         .filter(|owner| workspace.revision() == Some(owner.revision));
@@ -5205,14 +5424,29 @@ fn sync_interaction(
         });
     }
     if let Some(flow) = &mut view.interaction
-        && let Some(call) = flow.next()
+        && let Some(call) = release(flow, safety)
     {
         view.interaction_sequence = view.interaction_sequence.wrapping_add(1);
         let token = view.interaction_sequence;
         let (workspace, owner, work) = (workspace.clone(), flow.view.owner.clone(), call.clone());
-        let job = jobs.spawn(async move {
-            Job::Interaction(token, interaction::execute(&workspace, &owner, work).await)
-        });
+        let job = match &call {
+            interaction::Call::Mutation(interaction::Command::Stop(generation)) => {
+                let settled = safety.settled(&owner, generation);
+                jobs.spawn(async move {
+                    Job::Interaction(
+                        token,
+                        interaction::Output::Mutation(
+                            settled
+                                .await
+                                .unwrap_or(Err(crate::live_control::STOP_UNCONFIRMED)),
+                        ),
+                    )
+                })
+            }
+            _ => jobs.spawn(async move {
+                Job::Interaction(token, interaction::execute(&workspace, &owner, work).await)
+            }),
+        };
         flow.flight = Some((token, call, job));
     }
     let next = view.interaction.as_ref().map(|flow| &flow.view);
@@ -7052,6 +7286,41 @@ async fn change_service(
             read_service(workspace, revision, source, service).await,
         )),
     }
+}
+
+async fn read_voice_integrations(
+    workspace: &Workspace,
+    source: ui::ModelSource,
+) -> Result<AtRevision<(ui::ModelSource, Vec<Value>)>, WorkspaceError> {
+    let read = workspace
+        .integrations(native_source(source.clone()))
+        .await?;
+    Ok(AtRevision {
+        revision: read.revision,
+        value: (source, read.value.items),
+    })
+}
+
+fn settle_voice_integrations(
+    state: &mut ui::State,
+    current: bool,
+    revision: u64,
+    outcome: Result<AtRevision<(ui::ModelSource, Vec<Value>)>, WorkspaceError>,
+) {
+    if !current {
+        return;
+    }
+    state.voice_integrations = match outcome {
+        Ok(read) if read.revision == revision => ui::Read::Ready(ui::AtRevision {
+            revision: read.revision,
+            value: read.value,
+        }),
+        Ok(_) => ui::Read::Failed(
+            "The connection changed while provider key profiles were loading. Open Voice & audio again."
+                .into(),
+        ),
+        Err(error) => ui::Read::Failed(error.to_string()),
+    };
 }
 
 async fn read_service(
@@ -11437,6 +11706,7 @@ mod workspace_page_tests {
             snapshot: Snapshot::default(),
             #[cfg(target_os = "macos")]
             workspace: Workspace::default(),
+            safety: crate::live_control::Safety::new().0,
             worker: Mutex::new(None),
         };
         let (wake, changes) = async_channel::bounded(1);
@@ -12131,6 +12401,7 @@ mod workspace_page_tests {
             snapshot,
             #[cfg(target_os = "macos")]
             workspace: Workspace::default(),
+            safety: crate::live_control::Safety::new().0,
             worker: Mutex::new(None),
         };
         let (connection, events) = app.drain_attention();
@@ -13092,7 +13363,7 @@ mod workspace_page_tests {
         assert!(read.await.unwrap().is_err());
     }
 
-    mod workspace_support {
+    pub(super) mod workspace_support {
         use crate as ycoding_desktop;
         include!("../tests/workspace_support/mod.rs");
     }
@@ -13649,6 +13920,69 @@ mod workspace_page_tests {
             names,
             ["integration.list", "mcp.list", "mcp.resource.catalog"]
         );
+    }
+
+    #[compio::test]
+    async fn voice_integrations_load_sanitized_provider_profiles_and_ignore_stale_reads() {
+        use workspace_support::success;
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                let location = json!({"directory":"/synthetic","project":{"id":"global","directory":"/synthetic"}});
+                Ok(success(
+                    request,
+                    json!({"location":location,"data":[
+                        {"id":"google","name":"Google","methods":[{"type":"key","label":"API key"}],"connections":[
+                            {"type":"credential","id":"crd_work","label":"work","active":true,"kind":"key","status":"expired","message":"never shown"},
+                            {"type":"credential","id":"crd_oauth","label":"Browser sign-in","active":false,"kind":"oauth"},
+                            {"type":"env","name":"GEMINI_API_KEY"}
+                        ]},
+                        {"id":"anthropic","name":"Anthropic","methods":[],"connections":[
+                            {"type":"credential","id":"crd_team","label":"team","active":true,"kind":"key"}
+                        ]}
+                    ]}),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let source = ui::ModelSource::Directory(Some("/synthetic".into()));
+        let mut state = ui::State::default();
+        assert!(matches!(state.voice_integrations, ui::Read::Unavailable));
+        let outcome = read_voice_integrations(&workspace, source.clone()).await;
+        settle_voice_integrations(&mut state, false, 2, outcome);
+        assert!(
+            matches!(state.voice_integrations, ui::Read::Unavailable),
+            "a superseded read changes nothing"
+        );
+        let outcome = read_voice_integrations(&workspace, source.clone()).await;
+        settle_voice_integrations(&mut state, true, 2, outcome);
+        let ui::Read::Ready(read) = &state.voice_integrations else {
+            panic!("{:?}", state.voice_integrations)
+        };
+        assert_eq!(read.revision, 2);
+        assert_eq!(read.value.0, source);
+        let text = serde_json::to_string(&read.value.1).unwrap();
+        assert!(!text.contains("never shown"), "{text}");
+        use crate::voice_audio::{Cloud, KeyProfile, key_profiles};
+        assert_eq!(
+            key_profiles(Cloud::GeminiLive, &read.value.1),
+            [KeyProfile {
+                name: "work".into(),
+                active: true,
+                status: Some("expired".into()),
+            }]
+        );
+        assert_eq!(
+            key_profiles(Cloud::OpenaiRealtime, &read.value.1),
+            Vec::<KeyProfile>::new()
+        );
+        let outcome = read_voice_integrations(&workspace, source.clone()).await;
+        settle_voice_integrations(&mut state, true, 3, outcome);
+        assert!(matches!(state.voice_integrations, ui::Read::Failed(_)));
+        workspace.disconnect();
+        let outcome = read_voice_integrations(&workspace, source).await;
+        settle_voice_integrations(&mut state, true, 2, outcome);
+        assert!(matches!(state.voice_integrations, ui::Read::Failed(_)));
     }
 
     #[compio::test]
@@ -22522,6 +22856,8 @@ mod live_voice_tests {
     use crate::interaction::{Command, Generation, Owner, Platform, Status, View};
     use crate::voice::LiveControl;
 
+    const LIVE: &str = "6f1d3c2a-8b4e-4f7a-9c1d-2e3f4a5b6c7d";
+
     fn controlled(session: &str) -> (Snapshot, Owner) {
         let mut state = crate::ui_state_tests::open_session(4, session);
         state.chat.selected_session = Some(session.into());
@@ -22541,7 +22877,7 @@ mod live_voice_tests {
             local: true,
             status: ui::Read::Ready(Status::Active {
                 platform: Platform::Macos,
-                generation: Generation("gen_live".into()),
+                generation: Generation(LIVE.into()),
                 label: "Selected macOS window".into(),
             }),
             revealed: None,
@@ -22550,10 +22886,155 @@ mod live_voice_tests {
             notice: None,
             live: None,
             report: None,
+            pill_action: None,
         });
         let snapshot = Snapshot::default();
         *lock(&snapshot) = Arc::new(state);
         (snapshot, owner)
+    }
+
+    use super::workspace_page_tests::workspace_support;
+
+    fn backend() -> (Workspace, Arc<workspace_support::Script>) {
+        use workspace_support::{operation, success};
+        let script = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                let data = match operation(&request).diagnostic_name.as_str() {
+                    "session.interaction.stop" => {
+                        json!({"state":"stopped","platform":"macos","generation":LIVE,"reason":"stopped","cleanup":"complete"})
+                    }
+                    "session.interaction.control" => {
+                        json!({"state":"active","platform":"macos","generation":LIVE,"label":"Synthetic window"})
+                    }
+                    "session.interaction.status" => {
+                        json!({"state":"active","platform":"macos","generation":LIVE,"label":"Synthetic window"})
+                    }
+                    other => panic!("unexpected {other}"),
+                };
+                Ok(success(request, json!({"data":data})))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(4, script.clone()).unwrap();
+        (workspace, script)
+    }
+
+    fn sent(script: &workspace_support::Script) -> Vec<String> {
+        script
+            .calls()
+            .iter()
+            .map(|call| {
+                let name = workspace_support::operation(call).diagnostic_name.clone();
+                let data = workspace_support::request_data(call);
+                format!("{name} {data:?}")
+            })
+            .collect()
+    }
+
+    fn steer(text: &str) -> Command {
+        Command::Steer {
+            generation: Generation(LIVE.into()),
+            text: text.into(),
+            spoken: true,
+        }
+    }
+
+    #[compio::test]
+    async fn spoken_stop_reaches_the_backend_past_a_full_stalled_command_queue() {
+        let (snapshot, owner) = controlled("ses_live");
+        let scope = crate::voice::Scope::current(&lock(&snapshot)).unwrap();
+        let (workspace, script) = backend();
+        let (commands, stalled) = async_channel::bounded(64);
+        for n in 0..64 {
+            commands
+                .try_send(Intent::Interaction(
+                    owner.clone(),
+                    steer(&format!("step {n}")),
+                ))
+                .unwrap();
+        }
+        assert!(commands.is_full());
+        let (safety, woken) = crate::live_control::Safety::new();
+        crate::runtime::spawn(serve_safety(workspace.clone(), safety.clone(), woken)).detach();
+        let control = LiveSessionControl {
+            grant: Mutex::new(Some(Generation(LIVE.into()))),
+            scope,
+            snapshot: snapshot.clone(),
+            commands,
+            safety: safety.clone(),
+        };
+        control.stop_control();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !sent(&script)
+            .iter()
+            .any(|call| call.starts_with("session.interaction.stop"))
+            && Instant::now() < deadline
+        {
+            crate::runtime::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            sent(&script)
+                .iter()
+                .filter(|call| call.starts_with("session.interaction.stop"))
+                .count(),
+            1,
+            "Stop must reach the backend while the ordinary queue is full and unread"
+        );
+        let generation = Generation(LIVE.into());
+        assert_eq!(
+            safety.settled(&owner, &generation).await,
+            Ok(Ok(())),
+            "the backend confirmed the matching generation"
+        );
+        let mut flow = interaction::Flow::new(owner.clone(), true);
+        let status = release(&mut flow, &safety).unwrap();
+        flow.finish(
+            status,
+            interaction::Output::Status(Ok((
+                Status::Active {
+                    platform: Platform::Macos,
+                    generation: generation.clone(),
+                    label: "Synthetic window".into(),
+                },
+                None,
+            ))),
+        );
+        while let Ok(Intent::Interaction(_, command)) = stalled.try_recv() {
+            flow.command(command);
+        }
+        let mut released = vec![];
+        while let Some(call) = release(&mut flow, &safety) {
+            assert!(released.len() < 8, "{released:?}");
+            released.push(format!("{:?}", std::mem::discriminant(&call)));
+            let output = match &call {
+                interaction::Call::Status => interaction::Output::Status(Ok((
+                    Status::Stopped {
+                        platform: Platform::Macos,
+                        generation: generation.clone(),
+                        reason: crate::interaction::StopReason::Stopped,
+                        cleanup: crate::interaction::Cleanup::Complete,
+                    },
+                    None,
+                ))),
+                interaction::Call::Capabilities => interaction::Output::Capabilities(None),
+                interaction::Call::Preview(_) => interaction::Output::Preview(None),
+                interaction::Call::Mutation(command) => {
+                    panic!("released {command:?} after Stop")
+                }
+                interaction::Call::Inhibit(generation) => {
+                    panic!("released inhibit for {generation:?} after Stop")
+                }
+            };
+            flow.finish(call, output);
+        }
+        assert_eq!(
+            sent(&script)
+                .iter()
+                .filter(|call| !call.starts_with("session.interaction.stop"))
+                .count(),
+            0,
+            "no queued correction reached the backend after Stop"
+        );
     }
 
     #[test]
@@ -22561,29 +23042,157 @@ mod live_voice_tests {
         let (snapshot, owner) = controlled("ses_live");
         let scope = crate::voice::Scope::current(&lock(&snapshot)).unwrap();
         let (commands, sent) = async_channel::unbounded();
+        let (safety, _woken) = crate::live_control::Safety::new();
         let control = LiveSessionControl {
+            grant: Mutex::new(Some(Generation(LIVE.into()))),
             scope,
             snapshot: snapshot.clone(),
             commands,
+            safety: safety.clone(),
         };
-        let generation = Generation("gen_live".into());
+        let generation = Generation(LIVE.into());
         control.inhibit();
+        assert_eq!(
+            safety.take(),
+            [crate::live_control::Urgent {
+                owner: owner.clone(),
+                command: Command::Inhibit(generation.clone())
+            }]
+        );
         control.stop_control();
+        assert_eq!(
+            safety.take(),
+            [crate::live_control::Urgent {
+                owner: owner.clone(),
+                command: Command::Stop(generation.clone())
+            }]
+        );
         let received: Vec<_> = std::iter::from_fn(|| sent.try_recv().ok()).collect();
         assert!(
             matches!(
                 received.as_slice(),
-                [
-                    Intent::Interaction(first, Command::Inhibit(inhibited)),
-                    Intent::Interaction(second, Command::Stop(stopped)),
-                ] if *first == owner && *second == owner && *inhibited == generation && *stopped == generation
+                [Intent::Interaction(first, Command::Stop(stopped))]
+                    if *first == owner && *stopped == generation
             ),
             "{received:?}"
+        );
+        let mut replacement = lock(&snapshot).clone();
+        Arc::make_mut(&mut replacement)
+            .interaction
+            .as_mut()
+            .unwrap()
+            .status = ui::Read::Ready(Status::Active {
+            platform: Platform::Macos,
+            generation: Generation("61c4ea38-867b-4241-b897-b43f384130ce".into()),
+            label: "Replacement".into(),
+        });
+        *lock(&snapshot) = replacement;
+        control.stop_control();
+        control.inhibit();
+        assert!(sent.try_recv().is_err());
+        assert!(
+            safety.take().is_empty(),
+            "old listener cannot stop a replacement"
         );
         let (other, _) = controlled("ses_other");
         *lock(&snapshot) = lock(&other).clone();
         control.inhibit();
         control.stop_control();
         assert!(sent.try_recv().is_err(), "another Session is never steered");
+        assert!(safety.take().is_empty(), "another Session is never stopped");
+    }
+
+    #[compio::test]
+    async fn a_disconnected_or_closed_route_keeps_control_stopped_without_resending() {
+        let (snapshot, owner) = controlled("ses_live");
+        let scope = crate::voice::Scope::current(&lock(&snapshot)).unwrap();
+        let generation = Generation(LIVE.into());
+        let disconnected = Workspace::default();
+        let (safety, woken) = crate::live_control::Safety::new();
+        crate::runtime::spawn(serve_safety(disconnected, safety.clone(), woken)).detach();
+        let (commands, closed) = async_channel::bounded(64);
+        drop(closed);
+        let control = LiveSessionControl {
+            grant: Mutex::new(Some(generation.clone())),
+            scope,
+            snapshot,
+            commands,
+            safety: safety.clone(),
+        };
+        control.stop_control();
+        assert_eq!(
+            crate::runtime::timeout(Duration::from_secs(2), safety.settled(&owner, &generation))
+                .await
+                .unwrap(),
+            Ok(Err(crate::live_control::STOP_UNCONFIRMED)),
+            "an unreachable backend reports an unconfirmed Stop"
+        );
+        assert!(
+            safety.stopped(&generation),
+            "the latch survives the failure"
+        );
+        let mut flow = interaction::Flow::new(owner.clone(), true);
+        let status = release(&mut flow, &safety).unwrap();
+        flow.finish(
+            status,
+            interaction::Output::Status(Ok((
+                Status::Active {
+                    platform: Platform::Macos,
+                    generation: generation.clone(),
+                    label: "Synthetic window".into(),
+                },
+                None,
+            ))),
+        );
+        flow.command(Command::Steer {
+            generation: generation.clone(),
+            text: "continue".into(),
+            spoken: true,
+        });
+        assert!(
+            !matches!(
+                release(&mut flow, &safety),
+                Some(interaction::Call::Mutation(Command::Steer { .. }))
+            ),
+            "steering never resumes after an unconfirmed Stop"
+        );
+        assert!(safety.take().is_empty(), "no automatic retry");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn opted_in_cloud_summaries_refuse_a_connection_without_cloud_voice_before_any_audio() {
+        let (snapshot, _) = controlled("ses_live");
+        update(&snapshot, |state| {
+            if let Some(view) = &mut state.interaction {
+                view.report = Some(crate::live_control::Report::parse(&json!({
+                    "speech": {"input": "system", "output": "system", "stop_phrases": []}
+                })));
+            }
+        });
+        let scope = crate::voice::Scope::current(&lock(&snapshot)).unwrap();
+        let script = workspace_support::Script::new(|_| panic!("no request expected"));
+        let workspace = Workspace::default();
+        workspace.connect(4, script.clone()).unwrap();
+        let app = DesktopApplication {
+            meeting: None,
+            commands: Mutex::new(None),
+            snapshot,
+            workspace,
+            safety: crate::live_control::Safety::new().0,
+            worker: Mutex::new(None),
+        };
+        let prefs = crate::voice_audio::Prefs {
+            source: crate::voice_audio::Source::GeminiLive,
+            live_cloud: true,
+            ..Default::default()
+        };
+        assert!(prefs.live_selection().is_some());
+        let refused = match app.start_live_voice(&scope, &prefs) {
+            Ok(_) => panic!("cloud summaries started without a cloud-capable connection"),
+            Err(reason) => reason,
+        };
+        assert!(refused.contains("Voice & audio"), "{refused}");
+        assert!(script.calls().is_empty());
     }
 }

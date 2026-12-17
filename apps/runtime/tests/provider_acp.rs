@@ -1255,8 +1255,20 @@ async fn antigravity_catalog_is_shared_across_backend_locations_and_sessions() {
     assert!(runtime.wait().success());
 }
 
+include!(concat!(env!("OUT_DIR"), "/antigravity_identity.rs"));
+
 #[compio::test]
-async fn antigravity_runs_acp_until_an_oauth_profile_connects_regardless_of_route_setting() {
+async fn antigravity_switches_between_acp_and_oauth_profiles_in_every_location_for_the_built_identity()
+ {
+    let identity = ANTIGRAVITY_IDENTITY
+        .iter()
+        .all(|(_, value)| value.is_some());
+    assert!(
+        identity
+            || ANTIGRAVITY_IDENTITY
+                .iter()
+                .all(|(_, value)| value.is_none())
+    );
     let directory = launcher::Directory::new();
     let configured = directory.0.join("configured");
     std::fs::create_dir(&configured).unwrap();
@@ -1265,46 +1277,182 @@ async fn antigravity_runs_acp_until_an_oauth_profile_connects_regardless_of_rout
         r#"{"providers":{"antigravity":{"route":"oauth"}}}"#,
     )
     .unwrap();
-    let (mut runtime, _, client, default_scope) = spawn_server(&directory, None, true).await;
     let configured_scope = Scope::Location(Location {
         directory: configured.to_str().unwrap().into(),
         workspace_id: None,
     });
-    let query = r#"{"query":{}}"#;
-    for scope in [default_scope, configured_scope] {
-        let integrations = call(&client, "integration.list", scope.clone(), query).await;
+    let (mut runtime, _, client, default_scope) = spawn_server(&directory, None, true).await;
+    let scopes = [default_scope, configured_scope];
+    expect_antigravity_route(&client, &scopes, identity, ACP_PACKAGE).await;
+    client.shutdown().await.unwrap();
+    drop(runtime.child.stdin.take());
+    assert!(runtime.wait().success());
+
+    let store = ycoding_core::ycoding_store::Store::open(
+        directory.0.join("data/ycoding/ycoding-dev.redb"),
+        ycoding_core::ycoding_store::Options::core(),
+        ycoding_core::ycoding_store::native::catalog(
+            ycoding_core::ycoding_store::native::DatabaseKind::Core,
+        ),
+    )
+    .unwrap();
+    let credentials = ycoding_core::resources::credential::Service::new(store.client());
+    for label in ["first", "second"] {
+        credentials
+            .create(
+                format!("crd_antigravity_{label}").into(),
+                "antigravity".into(),
+                Some(label.into()),
+                ycoding_core::ycoding_store::resources::Secret::new(parse_json(&format!(r#"{{"type":"oauth","methodID":"google","access":"synthetic-access-{label}","refresh":"synthetic-refresh-{label}","expires":9007199254740000}}"#)).unwrap()).unwrap(),
+                1,
+            )
+            .await
+            .unwrap();
+    }
+    drop(credentials);
+    store.shutdown().unwrap();
+
+    let (mut runtime, _, client, _) = spawn_server(&directory, None, true).await;
+    expect_antigravity_route(&client, &scopes, identity, OAUTH_PACKAGE).await;
+    for (label, package) in [("first", OAUTH_PACKAGE), ("second", ACP_PACKAGE)] {
+        call(
+            &client,
+            "credential.remove",
+            scopes[0].clone(),
+            &format!(r#"{{"params":{{"credentialID":"crd_antigravity_{label}"}},"query":{{}}}}"#),
+        )
+        .await;
+        expect_antigravity_route(&client, &scopes, identity, package).await;
+    }
+    for (index, location) in [directory.0.join("project"), configured].iter().enumerate() {
+        let created = call(
+            &client,
+            "session.create",
+            scopes[index].clone(),
+            &format!(
+                r#"{{"payload":{{"title":"Route check","location":{{"directory":{}}}}}}}"#,
+                quoted(location.to_str().unwrap())
+            ),
+        )
+        .await;
+        let session = launcher::string(field(&created, "data"), "id");
+        switch_fixture_model(&client, &session, MODEL, "Antigravity").await;
+        let mut events = subscribe(&client, &session).await;
+        prompt(
+            &client,
+            &session,
+            &format!("msg_route_{index}"),
+            "recover fixture output limit",
+        )
+        .await;
+        next(&mut events, "session.execution.succeeded", None, true).await;
         assert!(
+            log(&client, &session, None)
+                .await
+                .iter()
+                .any(|event| kind(event) == Some("session.text.ended")
+                    && optional(field(event, "data"), "text").and_then(string)
+                        == Some("recovered fixture answer"))
+        );
+    }
+    client.shutdown().await.unwrap();
+    drop(runtime.child.stdin.take());
+    assert!(runtime.wait().success());
+}
+
+const ACP_PACKAGE: &str = ycoding_core::tools::builtin::antigravity::PACKAGE;
+const OAUTH_PACKAGE: &str = "@ycoding-ai/ai/providers/antigravity";
+
+async fn expect_antigravity_route(
+    client: &Client,
+    scopes: &[Scope],
+    identity: bool,
+    package: &str,
+) {
+    let query = r#"{"query":{}}"#;
+    for scope in scopes {
+        let integrations = call(client, "integration.list", scope.clone(), query).await;
+        assert_eq!(
             array(field(&integrations, "data"))
                 .iter()
-                .any(|item| optional(item, "id").and_then(string) == Some("antigravity"))
+                .any(|item| optional(item, "id").and_then(string) == Some("antigravity")),
+            identity
         );
-        let providers = call(&client, "provider.list", scope.clone(), query).await;
-        assert!(array(field(&providers, "data")).iter().any(|provider| {
-            optional(provider, "id").and_then(string) == Some("antigravity")
-                && optional(provider, "package").and_then(string) == Some("antigravity-acp")
-        }));
-        let models = call(&client, "model.list", scope.clone(), query).await;
-        assert!(array(field(&models, "data")).iter().any(|model| {
-            optional(model, "providerID").and_then(string) == Some("antigravity")
-                && optional(model, "id").and_then(string) == Some("gemini-4-neon")
-                && optional(model, "package").and_then(string) == Some("antigravity-acp")
-        }));
+        let providers = call(client, "provider.list", scope.clone(), query).await;
+        assert_eq!(
+            array(field(&providers, "data"))
+                .iter()
+                .filter(|provider| optional(provider, "id").and_then(string) == Some("antigravity"))
+                .map(|provider| optional(provider, "package").and_then(string))
+                .collect::<Vec<_>>(),
+            [Some(package)]
+        );
+        let models = call(client, "model.list", scope.clone(), query).await;
+        assert_eq!(
+            array(field(&models, "data"))
+                .iter()
+                .find(|model| {
+                    optional(model, "providerID").and_then(string) == Some("antigravity")
+                        && optional(model, "id").and_then(string) == Some("gemini-4-neon")
+                })
+                .and_then(|model| optional(model, "package").and_then(string)),
+            Some(package)
+        );
         let provider = call(
-            &client,
+            client,
             "provider.get",
-            scope,
+            scope.clone(),
             r#"{"query":{},"params":{"providerID":"antigravity"}}"#,
         )
         .await;
         assert_eq!(
             optional(field(&provider, "data"), "package").and_then(string),
-            Some("antigravity-acp")
+            Some(package)
+        );
+        let expected = (package == ACP_PACKAGE).then_some("local_client_rpc");
+        let mut observed = None;
+        for _ in 0..200 {
+            observed = client
+                .call(
+                    "providerUsage.list",
+                    scope.clone(),
+                    payload(r#"{"query":{"refresh":true}}"#),
+                )
+                .await
+                .ok()
+                .map(|result| to_json(result).unwrap())
+                .map(|usage| {
+                    array(
+                        optional(field(&usage, "data"), "items")
+                            .unwrap_or_else(|| field(&usage, "data")),
+                    )
+                    .iter()
+                    .filter(|item| {
+                        optional(item, "providerID").and_then(string) == Some("antigravity")
+                    })
+                    .filter_map(|item| optional(item, "source").and_then(string).map(str::to_owned))
+                    .collect::<Vec<_>>()
+                });
+            if observed.as_ref().is_some_and(|sources| {
+                sources
+                    .iter()
+                    .map(String::as_str)
+                    .find(|source| *source == "local_client_rpc")
+                    == expected
+            }) {
+                break;
+            }
+            ycoding_core::exec::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            observed.as_ref().is_some_and(|sources| sources
+                .iter()
+                .map(String::as_str)
+                .find(|source| *source == "local_client_rpc")
+                == expected),
+            "{package} quota sources {observed:?}"
         );
     }
-
-    client.shutdown().await.unwrap();
-    drop(runtime.child.stdin.take());
-    assert!(runtime.wait().success());
 }
 
 async fn routed_children(selection: &str, provider: &str) {

@@ -120,6 +120,7 @@ pub struct ReplayReport {
     pub rebuilt_partitions: usize,
     pub held_partitions: usize,
     pub build_epoch: u64,
+    pub has_more: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -604,73 +605,58 @@ pub fn publish_changes(
 pub fn ingest_business_facts(
     client: &Client,
     limits: JournalLimits,
-) -> Result<(usize, PublishResult), Error> {
+) -> Result<(usize, PublishResult, bool), Error> {
     ensure_kv_supported(client)?;
     if !facts_supported(client) {
-        return Ok((0, PublishResult::default()));
+        return Ok((0, PublishResult::default(), false));
     }
-    let mut total_ingested = 0usize;
-    let mut combined = PublishResult::default();
-    loop {
-        let (batch, retained_floor, meta_seq) = {
-            let snapshot = client.snapshot()?;
-            let meta = read_meta(&snapshot)?;
-            let last_seq = meta.as_ref().map_or(0, |m| m.last_fact_seq);
-            let floor = analytics::facts::retained_floor(&snapshot)?;
-            let facts = analytics::facts::page(&snapshot, last_seq, DEFAULT_BATCH_LIMIT)?;
-            (facts, floor, last_seq)
-        };
-        let has_source_gap = retained_floor > meta_seq;
-        if batch.is_empty() && !has_source_gap {
-            break;
-        }
-        let batch_len = batch.len();
-        let max_seq = batch.last().map_or(meta_seq, |f| f.sequence);
-        let source_gap = has_source_gap.then_some(retained_floor);
-        let (ingested_now, pub_res) = client
-            .submit(move |tx| {
-                let current_seq = read_meta_tx(tx)?.map_or(0, |m| m.last_fact_seq);
-                let changes: Vec<ChangeInput> = batch
-                    .into_iter()
-                    .filter(|fact| fact.sequence > current_seq)
-                    .map(|fact| {
-                        let table = fact.kind.as_str().unwrap_or_default().to_owned();
-                        let (domain, owner_key, _) = route_table_change(&table, &fact.identity);
-                        let op = match fact.change {
-                            analytics::facts::Change::Put => "put",
-                            analytics::facts::Change::Remove => "remove",
-                            analytics::facts::Change::Purge => "purge",
-                        };
-                        ChangeInput {
-                            table,
-                            entity_key: fact.identity,
-                            owner_key,
-                            domain,
-                            op: op.to_owned(),
-                            fact_seq: Some(fact.sequence),
-                            views: Vec::new(),
-                        }
-                    })
-                    .collect();
-                let count = changes.len();
-                let advance = max_seq.max(retained_floor);
-                let res = publish_changes_in_tx(tx, changes, limits, Some(advance), source_gap)?;
-                Ok((count, res))
-            })?
-            .wait()?;
-        total_ingested = total_ingested.saturating_add(ingested_now);
-        combined.published = combined.published.saturating_add(pub_res.published);
-        combined.truncated = combined.truncated.saturating_add(pub_res.truncated);
-        combined.gap_marked = combined.gap_marked.saturating_add(pub_res.gap_marked);
-        combined.head_offset = pub_res.head_offset;
-        combined.retention_floor = pub_res.retention_floor;
-        combined.total_entries = pub_res.total_entries;
-        combined.total_bytes = pub_res.total_bytes;
-        if batch_len < DEFAULT_BATCH_LIMIT {
-            break;
-        }
+    let (batch, retained_floor, meta_seq) = {
+        let snapshot = client.snapshot()?;
+        let meta = read_meta(&snapshot)?;
+        let last_seq = meta.as_ref().map_or(0, |m| m.last_fact_seq);
+        let floor = analytics::facts::retained_floor(&snapshot)?;
+        let facts = analytics::facts::page(&snapshot, last_seq, DEFAULT_BATCH_LIMIT)?;
+        (facts, floor, last_seq)
+    };
+    let has_source_gap = retained_floor > meta_seq;
+    if batch.is_empty() && !has_source_gap {
+        return Ok((0, PublishResult::default(), false));
     }
-    Ok((total_ingested, combined))
+    let has_more = batch.len() >= DEFAULT_BATCH_LIMIT;
+    let max_seq = batch.last().map_or(meta_seq, |f| f.sequence);
+    let source_gap = has_source_gap.then_some(retained_floor);
+    let (ingested, published) = client
+        .submit(move |tx| {
+            let current_seq = read_meta_tx(tx)?.map_or(0, |m| m.last_fact_seq);
+            let changes: Vec<ChangeInput> = batch
+                .into_iter()
+                .filter(|fact| fact.sequence > current_seq)
+                .map(|fact| {
+                    let table = fact.kind.as_str().unwrap_or_default().to_owned();
+                    let (domain, owner_key, _) = route_table_change(&table, &fact.identity);
+                    let op = match fact.change {
+                        analytics::facts::Change::Put => "put",
+                        analytics::facts::Change::Remove => "remove",
+                        analytics::facts::Change::Purge => "purge",
+                    };
+                    ChangeInput {
+                        table,
+                        entity_key: fact.identity,
+                        owner_key,
+                        domain,
+                        op: op.to_owned(),
+                        fact_seq: Some(fact.sequence),
+                        views: Vec::new(),
+                    }
+                })
+                .collect();
+            let count = changes.len();
+            let advance = max_seq.max(retained_floor);
+            let res = publish_changes_in_tx(tx, changes, limits, Some(advance), source_gap)?;
+            Ok((count, res))
+        })?
+        .wait()?;
+    Ok((ingested, published, has_more))
 }
 
 pub fn inspect_consumer(
@@ -919,4 +905,134 @@ where
         held,
         has_more: !held && scanned >= batch_limit,
     })
+}
+
+pub fn apply_pending<F>(
+    client: &Client,
+    consumer: &str,
+    schema_version: u32,
+    partitions: &[u8],
+    report: &mut ReplayReport,
+    mut apply: F,
+) -> Result<(), Error>
+where
+    F: FnMut(&JournalEntry) -> Result<(), Error>,
+{
+    let share = (DEFAULT_BATCH_LIMIT / partitions.len().max(1)).max(1);
+    for &partition in partitions {
+        let outcome = apply_partition_batch(
+            client,
+            consumer,
+            schema_version,
+            partition,
+            share,
+            &mut apply,
+        )?;
+        report.applied = report.applied.saturating_add(outcome.applied);
+        report.duplicates_skipped = report
+            .duplicates_skipped
+            .saturating_add(outcome.duplicates_skipped);
+        if outcome.held {
+            report.held_partitions = report.held_partitions.saturating_add(1);
+        }
+        report.has_more |= outcome.has_more;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ycoding_store::{Options, Store, native};
+
+    fn owner_in(partition: u8) -> Vec<u8> {
+        (0u32..)
+            .map(|n| format!("ses_fair_{n}").into_bytes())
+            .find(|owner| partition_for(PartitionDomain::Session, owner) == partition)
+            .unwrap()
+    }
+
+    fn publish(client: &Client, owner: &[u8], count: usize) {
+        let changes = (0..count)
+            .map(|n| ChangeInput {
+                table: "session".into(),
+                entity_key: n.to_string().into_bytes(),
+                owner_key: owner.to_vec(),
+                domain: PartitionDomain::Session,
+                op: "put".into(),
+                fact_seq: None,
+                views: Vec::new(),
+            })
+            .collect();
+        publish_changes(client, changes, JournalLimits::default()).unwrap();
+    }
+
+    #[test]
+    fn pending_drain_is_fair_and_finite_with_a_held_and_a_hot_partition() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([55; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        record_rebuild_checkpoints(&client, "fair", 1, 1, &empty_meta(client.metadata())).unwrap();
+        let (held, hot, later) = (owner_in(0), owner_in(1), owner_in(2));
+        publish(&client, &held, 200);
+        publish(&client, &hot, 300);
+        publish(&client, &later, 3);
+
+        let mut applied = Vec::<(usize, Vec<u8>)>::new();
+        let mut pass = 0;
+        loop {
+            assert!(pass < 64, "pending drain never parked");
+            let mut report = ReplayReport::default();
+            apply_pending(&client, "fair", 1, &[0, 1, 2], &mut report, |entry| {
+                if entry.owner_key == held {
+                    return Err(Error::Rejected("held"));
+                }
+                applied.push((pass, entry.owner_key.clone()));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(report.held_partitions, 1);
+            assert!(report.applied <= DEFAULT_BATCH_LIMIT);
+            if pass < 8 {
+                publish(&client, &hot, 20);
+            }
+            if pass == 3 {
+                publish(&client, &later, 1);
+            }
+            pass += 1;
+            if !report.has_more {
+                break;
+            }
+        }
+
+        let count = |at: Option<usize>, owner: &[u8]| {
+            applied
+                .iter()
+                .filter(|(p, o)| at.is_none_or(|at| *p == at) && o == owner)
+                .count()
+        };
+        assert_eq!(
+            count(Some(0), &later),
+            3,
+            "a held or hot partition starved a later one"
+        );
+        assert_eq!(
+            count(Some(4), &later),
+            1,
+            "sustained hot writes starved a later partition"
+        );
+        assert_eq!(count(None, &hot), 300 + 8 * 20);
+        let snapshot = client.snapshot().unwrap();
+        let held_checkpoint = read_checkpoint(&snapshot, "fair", 1, 0).unwrap().unwrap();
+        assert_eq!(
+            held_checkpoint.applied_offset, 0,
+            "a held entry was skipped"
+        );
+        drop(snapshot);
+        store.shutdown().unwrap();
+    }
 }

@@ -178,6 +178,9 @@ struct Live {
     shortcuts: Arc<AtomicU64>,
 }
 fn live(capable: bool) -> Live {
+    live_with(capable, Options::default())
+}
+fn live_with(capable: bool, base: Options) -> Live {
     let facts = Arc::new(Mutex::new(vec![]));
     let sink = facts.clone();
     let results = Arc::new(Mutex::new(vec![]));
@@ -196,7 +199,7 @@ fn live(capable: bool) -> Live {
         shortcut: Arc::new(move || {
             pressed.fetch_add(1, Ordering::SeqCst);
         }),
-        ..Options::default()
+        ..base
     });
     let helper = Helper::new(capable);
     *helper.authority.lock().unwrap() = Some(Arc::downgrade(&authority));
@@ -794,6 +797,86 @@ async fn show_me_highlights_bound_to_the_observation_and_never_dispatches_input(
 }
 
 #[compio::test]
+async fn show_me_draws_bounded_normalized_strokes_and_refuses_malformed_geometry() {
+    let live = live(true);
+    let generation = grant(&live, Control::ShowMe).await;
+    let revision = live.authority.observe(SESSION, &generation).await.unwrap()["revision"]
+        .as_u64()
+        .unwrap();
+    let stroke = json!({"kind":"freehand","points":[{"x":0.1,"y":0.2},{"x":0.5,"y":0.25},{"x":0.9,"y":0.8}],"id":"ring-1","expiresMs":4000});
+    for refused in [
+        json!({"kind":"freehand"}),
+        json!({"kind":"freehand","points":[{"x":0.1,"y":0.2}]}),
+        json!({"kind":"freehand","points":[{"x":1.5,"y":0.2},{"x":0.5,"y":0.5}]}),
+        json!({"kind":"freehand","points":[{"x":-0.1,"y":0.2},{"x":0.5,"y":0.5}]}),
+        json!({"kind":"freehand","points":[{"x":0.1,"y":0.2,"z":1},{"x":0.5,"y":0.5}]}),
+        json!({"kind":"freehand","points":[{"x":"0.1","y":0.2},{"x":0.5,"y":0.5}]}),
+        json!({"kind":"freehand","points":vec![json!({"x":0.5,"y":0.5}); 257]}),
+        json!({"kind":"rectangle","points":[{"x":0.1,"y":0.2}]}),
+        json!({"kind":"pointer","points":[{"x":0.1,"y":0.2},{"x":0.5,"y":0.5}]}),
+        json!({"kind":"label","label":"Here","points":[]}),
+        json!({"kind":"spotlight","points":[{"x":0.1,"y":0.2},{"x":0.5,"y":0.5}]}),
+        json!({"kind":"label","label":"Here"}),
+        json!({"kind":"clear","points":[{"x":0.1,"y":0.2},{"x":0.5,"y":0.5}]}),
+        json!({"kind":"freehand","points":[{"x":0.1,"y":0.2},{"x":0.5,"y":0.5}],"expiresMs":100}),
+        json!({"kind":"freehand","points":[{"x":0.1,"y":0.2},{"x":0.5,"y":0.5}],"expiresMs":30001}),
+        json!({"kind":"freehand","points":[{"x":0.1,"y":0.2},{"x":0.5,"y":0.5}],"id":"bad id"}),
+        json!({"kind":"freehand","points":[{"x":0.1,"y":0.2},{"x":0.5,"y":0.5}],"id":"x".repeat(65)}),
+        json!({"kind":"circle"}),
+        json!({"kind":"underline"}),
+    ] {
+        assert_eq!(
+            live.authority
+                .highlight(SESSION, &generation, revision, refused.clone())
+                .await,
+            json!({"outcome":"refused","reason":"policy"}),
+            "{refused}"
+        );
+    }
+    let ring = json!({"kind":"circle","elementID":SLIDER,"id":"ring-2"});
+    let underline = json!({"kind":"underline","elementID":SLIDER,"label":"Set the limit"});
+    let two = json!([{"x":0.2,"y":0.3},{"x":0.6,"y":0.4}]);
+    let planned = [
+        json!({"kind":"arrow","points":two}),
+        json!({"kind":"rectangle","points":two}),
+        json!({"kind":"circle","points":two,"label":"Set the limit"}),
+        json!({"kind":"underline","points":two}),
+        json!({"kind":"pointer","points":[{"x":0.2,"y":0.3}]}),
+        json!({"kind":"label","label":"Here","points":[{"x":0.2,"y":0.3}]}),
+        json!({"kind":"rectangle","elementID":SLIDER,"points":two}),
+    ];
+    let clear = json!({"kind":"clear","id":"ring-1"});
+    let accepted_all = [stroke.clone(), ring, underline]
+        .into_iter()
+        .chain(planned)
+        .chain([clear])
+        .collect::<Vec<_>>();
+    for accepted in accepted_all.clone() {
+        assert_eq!(
+            live.authority
+                .highlight(SESSION, &generation, revision, accepted.clone())
+                .await,
+            json!({"outcome":"shown"}),
+            "{accepted}"
+        );
+    }
+    let presented = live
+        .helper
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            Event::Present(input) => Some(input["overlay"].clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(presented, accepted_all);
+    assert_eq!(live.helper.count(Operation::Perform), 0);
+    live.authority.shutdown().await.unwrap();
+}
+
+#[compio::test]
 async fn live_facts_carry_no_typed_text_and_background_grants_record_nothing() {
     let live = live(true);
     let generation = grant(&live, Control::Background).await;
@@ -1179,7 +1262,15 @@ async fn speech_onset_inhibits_open_commands_like_physical_input() {
 
 #[compio::test]
 async fn the_frame_a_streamed_command_was_planned_from_reaches_perform_as_its_capture_time() {
-    let live = live(true);
+    let live = live_with(
+        true,
+        Options {
+            destinations: Arc::new(
+                |_| json!({"planner":{"kind":"local","name":"session"},"visual":{"kind":"planner"}}),
+            ),
+            ..Options::default()
+        },
+    );
     let generation = grant(&live, Control::Attended).await;
     let frame = live
         .authority

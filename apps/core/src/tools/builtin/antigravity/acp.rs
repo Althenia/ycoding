@@ -40,6 +40,19 @@ struct Bound {
 pub(crate) struct Run(Option<Bound>);
 
 impl Run {
+    pub(crate) async fn downstream(
+        &self,
+        request: &llm::Request,
+        current_input_ids: &[ycoding_schema::LosslessString],
+    ) -> Option<crate::session::context_pressure::Downstream> {
+        let bound = self.0.as_ref()?;
+        let selection = selected_options(&bound.selection, &bound.slug).ok()?;
+        bound
+            .conversation
+            .downstream(request, current_input_ids, &selection)
+            .await
+    }
+
     pub(crate) async fn cancel(&mut self) {
         if let Some(bound) = self.0.take() {
             bound.conversation.cancel().await;

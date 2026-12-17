@@ -413,20 +413,25 @@ impl<I: Index> Projection<I> {
         journal::consumer_lag(&client, I::SOURCE, I::PROJECTION_SCHEMA_VERSION)
     }
 
-    pub(crate) fn recover_durable_if_needed(&self) -> Result<bool, Error> {
+    pub(crate) fn recover_durable_if_needed(
+        &self,
+    ) -> Result<crate::session::index::Recovery, Error> {
         let client = self.client.upgrade().ok_or(Error::Closed)?;
         if !journal::supported(&client) {
-            return Ok(false);
+            return Ok(crate::session::index::Recovery::default());
         }
         let lag = self.durable_lag()?;
         if lag.partitions_needing_rebuild == 0
             && lag.total_pending == 0
             && lag.uningested_facts == 0
         {
-            return Ok(false);
+            return Ok(crate::session::index::Recovery::default());
         }
         let report = self.durable_sync(journal::JournalLimits::default())?;
-        Ok(report.rebuilt_partitions > 0 || report.applied > 0)
+        Ok(crate::session::index::Recovery {
+            recovered: report.rebuilt_partitions > 0 || report.applied > 0,
+            more: report.has_more,
+        })
     }
 
     pub(crate) fn durable_sync(
@@ -443,7 +448,7 @@ impl<I: Index> Projection<I> {
                 <ycoding_store::resources::KvTable as ycoding_store::TableSpec>::NAME,
             ));
         }
-        let (ingested_facts, _) = journal::ingest_business_facts(&client, limits)?;
+        let (ingested_facts, _, ingest_more) = journal::ingest_business_facts(&client, limits)?;
         let plan = {
             let snapshot = client.snapshot()?;
             journal::inspect_consumer(
@@ -477,6 +482,7 @@ impl<I: Index> Projection<I> {
                 rebuilt_partitions: plan.rebuild_partitions,
                 held_partitions: 0,
                 build_epoch: plan.next_build_epoch,
+                has_more: ingest_more,
             });
         }
         let mut report = journal::ReplayReport {
@@ -486,6 +492,7 @@ impl<I: Index> Projection<I> {
             rebuilt_partitions: 0,
             held_partitions: 0,
             build_epoch: plan.current_build_epoch,
+            has_more: ingest_more,
         };
         if plan.pending_partitions.is_empty() {
             return Ok(report);
@@ -498,35 +505,20 @@ impl<I: Index> Projection<I> {
                 I::load(&snapshot)?
             }
         };
-        for partition in plan.pending_partitions {
-            loop {
-                let outcome = journal::apply_partition_batch(
-                    &client,
-                    I::SOURCE,
-                    I::PROJECTION_SCHEMA_VERSION,
-                    partition,
-                    journal::DEFAULT_BATCH_LIMIT,
-                    |entry| {
-                        let Some(mapped) = I::change_key(&entry.table, &entry.entity_key) else {
-                            return Ok(());
-                        };
-                        let snapshot = client.background_projection_snapshot()?;
-                        data.update(&snapshot, &mapped)
-                    },
-                )?;
-                report.applied = report.applied.saturating_add(outcome.applied);
-                report.duplicates_skipped = report
-                    .duplicates_skipped
-                    .saturating_add(outcome.duplicates_skipped);
-                if outcome.held {
-                    report.held_partitions = report.held_partitions.saturating_add(1);
-                    break;
-                }
-                if !outcome.has_more {
-                    break;
-                }
-            }
-        }
+        journal::apply_pending(
+            &client,
+            I::SOURCE,
+            I::PROJECTION_SCHEMA_VERSION,
+            &plan.pending_partitions,
+            &mut report,
+            |entry| {
+                let Some(mapped) = I::change_key(&entry.table, &entry.entity_key) else {
+                    return Ok(());
+                };
+                let snapshot = client.background_projection_snapshot()?;
+                data.update(&snapshot, &mapped)
+            },
+        )?;
         if report.applied > 0 {
             let _apply = self
                 .apply_lock

@@ -11,21 +11,36 @@ fn section(root: &JsonValue) -> Option<&JsonValue> {
 
 impl Configuration {
     pub fn live_control(&self) -> Settings {
+        self.load_live_control(false).unwrap_or_default()
+    }
+
+    pub fn live_control_checked(&self) -> Option<Settings> {
+        self.load_live_control(true)
+    }
+
+    fn load_live_control(&self, strict: bool) -> Option<Settings> {
         let mut entries = Vec::new();
         let mut diagnostics = Vec::new();
         for name in ["ycoding.json", "ycoding.jsonc"] {
-            if load_file(
-                &self.options.roots.config.join(name),
-                &self.options,
-                &mut entries,
-                &mut diagnostics,
-            )
-            .is_err()
-            {
-                return Settings::default();
+            let path = self.options.roots.config.join(name);
+            if strict && path.exists() && std::fs::File::open(&path).is_err() {
+                return None;
             }
+            load_file(&path, &self.options, &mut entries, &mut diagnostics).ok()?;
         }
-        Settings::decode(
+        if strict
+            && diagnostics.iter().any(|diagnostic| {
+                diagnostic.reason.0.as_str() == Some("invalid-json")
+                    || diagnostic
+                        .json_path
+                        .as_ref()
+                        .and_then(|path| path.as_str())
+                        .is_some_and(|path| path.starts_with("$.live_control"))
+            })
+        {
+            return None;
+        }
+        Some(Settings::decode(
             entries
                 .iter()
                 .filter_map(|entry| match entry {
@@ -33,7 +48,7 @@ impl Configuration {
                     _ => None,
                 })
                 .next_back(),
-        )
+        ))
     }
 
     pub fn write_live_control(&self, settings: &Settings) -> Result<Target, WriteError> {

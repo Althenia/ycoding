@@ -21,7 +21,7 @@ pub(super) fn start(
     planner: Arc<Planner>,
     read_only: bool,
 ) -> async_channel::Sender<Signal> {
-    let (sender, inbox) = async_channel::bounded(32);
+    let (sender, inbox) = async_channel::bounded(super::MAX_SIGNALS + 1);
     let pilot = Pilot {
         authority: Arc::downgrade(authority),
         session: session.to_owned(),
@@ -55,13 +55,16 @@ impl Pilot {
         let (signals, talker_inbox) = async_channel::bounded(32);
         let (outbox, events) = async_channel::bounded(64);
         let pump = async move {
-            self.observe(&signals).await;
+            if read_only {
+                self.observe(&signals).await;
+            }
             loop {
                 match select(pin!(inbox.recv()), pin!(events.recv())).await {
                     Either::Left((Ok(signal), _)) => {
-                        let resumed = matches!(signal, Signal::Resume { .. });
+                        let fresh =
+                            matches!(signal, Signal::Resume { .. } | Signal::Instruction { .. });
                         let _ = signals.send(signal).await;
-                        if resumed {
+                        if fresh {
                             self.observe(&signals).await;
                         }
                     }
@@ -82,6 +85,7 @@ impl Pilot {
             return;
         };
         let after = self.frame.map(|(sequence, ..)| sequence);
+        let mut seen = None;
         if let Some(frame) = authority
             .frame(&self.session, &self.generation, after)
             .await
@@ -89,9 +93,11 @@ impl Pilot {
             let number = |key: &str| frame[key].as_u64().unwrap_or_default();
             let (sequence, captured_ms) = (number("sequence"), number("capturedAtMs"));
             self.frame = Some((sequence, captured_ms, number("capturedAt")));
+            let id = format!("frame-{sequence}");
+            seen = Some(id.clone());
             let _ = signals
                 .send(Signal::Frame(Frame {
-                    id: format!("frame-{sequence}"),
+                    id,
                     mime_type: "image/jpeg".into(),
                     base64: frame["jpeg"].as_str().unwrap_or_default().into(),
                     width: u32::try_from(number("width")).unwrap_or_default(),
@@ -104,7 +110,15 @@ impl Pilot {
             return;
         };
         self.observed_at = super::now();
-        if let Ok(observation) = Observation::from_value(self.platform, &value) {
+        if let Some(postcondition) = value["postcondition"].as_str() {
+            let _ = signals
+                .send(Signal::Outcome(format!("observed result {postcondition}")))
+                .await;
+        }
+        if let Ok(mut observation) = Observation::from_value(self.platform, &value) {
+            if observation.frame.is_none() {
+                observation.frame = seen;
+            }
             let _ = signals.send(Signal::Observation(observation)).await;
         }
     }
@@ -117,6 +131,12 @@ impl Pilot {
                     .await
             }
             None => Value::Null,
+        }
+    }
+
+    fn guide(&self, intent: u64, text: &str, failed: bool) {
+        if let Some(authority) = self.authority.upgrade() {
+            authority.guide(&self.session, &self.generation, intent, text, failed);
         }
     }
 
@@ -167,38 +187,47 @@ impl Pilot {
                 let Some((id, captured, _)) = self.commands.remove(&proposal) else {
                     return;
                 };
-                let (action, element) = match plan.step {
-                    Step::Act {
-                        action, element, ..
-                    } => (action, element),
+                let overlay = plan.overlay();
+                let expectation = plan.expectation();
+                let action = match plan.step {
+                    Step::Act { action, .. } => action,
                     step => {
                         self.command(json!({"op":"cancelled","commandID":id,"intent":intent,"capturedAt":captured}))
                             .await;
-                        if let (
-                            Step::Highlight {
-                                element: Some(element),
-                                label,
-                                ..
-                            },
-                            Some(authority),
-                        ) = (step, self.authority.upgrade())
-                        {
-                            let label = label.chars().take(128).collect::<String>();
-                            authority
-                                .highlight(
-                                    &self.session,
-                                    &self.generation,
-                                    plan.revision,
-                                    json!({"kind":"spotlight","elementID":element,"label":label}),
-                                )
-                                .await;
-                        }
+                        let outcome = match (step, overlay, self.authority.upgrade()) {
+                            (Step::Guidance { text }, ..) => {
+                                self.guide(intent, &text, false);
+                                "guidance shown"
+                            }
+                            (Step::Highlight { label, .. }, Some(overlay), Some(authority)) => {
+                                let shown = authority
+                                    .highlight(
+                                        &self.session,
+                                        &self.generation,
+                                        plan.revision,
+                                        overlay,
+                                    )
+                                    .await;
+                                if shown["outcome"] == "shown" {
+                                    "highlight shown"
+                                } else {
+                                    self.guide(intent, &label, true);
+                                    "highlight failed; guidance shown"
+                                }
+                            }
+                            (Step::Highlight { label, .. }, ..) => {
+                                self.guide(intent, &label, true);
+                                "highlight failed; guidance shown"
+                            }
+                            (Step::Act { .. }, ..) => return,
+                        };
+                        let _ = signals.send(Signal::Outcome(outcome.to_owned())).await;
                         return;
                     }
                 };
                 let mut update = json!({"op":"ready","commandID":id,"intent":intent,"capturedAt":captured,"revision":plan.revision,"action":action});
-                if let Some(element) = element {
-                    update["expect"] = json!({"elementID":element});
+                if let Some(expect) = expectation {
+                    update["expect"] = expect;
                 }
                 let result = self.command(update).await;
                 let outcome = match result["outcome"].as_str() {

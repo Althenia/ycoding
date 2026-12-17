@@ -38,6 +38,7 @@ pub trait LiveControl: Send + Sync {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LiveVoiceEvent {
+    Level(u8),
     Listening,
     Speaking,
     Muted,
@@ -46,6 +47,7 @@ pub enum LiveVoiceEvent {
     Partial { utterance: u64, text: String },
     Instruction { utterance: u64, text: String },
     StopPhrase,
+    SpeechFailed(String),
     Failed(String),
     Ended,
 }
@@ -68,11 +70,18 @@ pub(super) enum Rendered {
     Waiting,
     Done,
     Stalled,
+    Failed(String),
 }
 
 #[cfg(any(target_os = "macos", test))]
 pub(super) trait Synth {
     fn speak(&mut self, text: &str) -> Result<(), String>;
+    fn speak_live(&mut self, text: &str, _generation: &str, _intent: u64) -> Result<(), String> {
+        self.speak(text)
+    }
+    fn interrupted(&mut self) -> bool {
+        false
+    }
     fn read(&mut self, frame: &mut [i16; FRAME_SAMPLES]) -> Rendered;
     fn cancel(&mut self);
 }
@@ -80,6 +89,12 @@ pub(super) trait Synth {
 #[cfg(any(target_os = "macos", test))]
 pub(super) enum LiveCommand {
     Say(String),
+    Speak {
+        text: String,
+        generation: String,
+        intent: u64,
+    },
+    Cut,
     Mute(bool),
 }
 
@@ -119,6 +134,7 @@ pub(super) struct Listener {
     clock: u64,
     envelope: SpeechEnvelope,
     reference_dbfs: f32,
+    queued: VecDeque<(u64, f32)>,
     user_heard: bool,
     echo_utterance: bool,
     utterance: u64,
@@ -129,6 +145,9 @@ pub(super) struct Listener {
     echo: VecDeque<Vec<String>>,
     echo_until: Option<u64>,
     reported: LiveVoiceEvent,
+    peak: u16,
+    failure: Option<String>,
+    cleared: bool,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -144,6 +163,7 @@ impl Listener {
             clock: 0,
             envelope: SpeechEnvelope::new(),
             reference_dbfs: ECHO_IGNORED_DBFS,
+            queued: VecDeque::new(),
             user_heard: false,
             echo_utterance: false,
             utterance: 0,
@@ -154,6 +174,9 @@ impl Listener {
             echo: VecDeque::new(),
             echo_until: None,
             reported: LiveVoiceEvent::Listening,
+            peak: 0,
+            failure: None,
+            cleared: false,
         }
     }
 
@@ -189,12 +212,31 @@ impl Listener {
             return Ok(());
         };
         synth.speak(text)?;
+        self.pending(text);
+        Ok(())
+    }
+
+    pub(super) fn say_live(
+        &mut self,
+        synth: &mut Option<impl Synth>,
+        text: &str,
+        generation: &str,
+        intent: u64,
+    ) -> Result<(), String> {
+        let Some(synth) = synth else {
+            return Ok(());
+        };
+        synth.speak_live(text, generation, intent)?;
+        self.pending(text);
+        Ok(())
+    }
+
+    fn pending(&mut self, text: &str) {
         if self.echo.len() == ECHO_TEXTS {
             self.echo.pop_front();
         }
         self.echo.push_back(words(text));
         self.voice_pending = true;
-        Ok(())
     }
 
     pub(super) fn mute(&mut self, device: &mut impl Device, muted: bool) {
@@ -213,7 +255,17 @@ impl Listener {
         }
         self.voice_pending = false;
         self.submitted = 0;
+        self.settle(u64::MAX);
         playing
+    }
+
+    fn settle(&mut self, played: u64) {
+        while let Some(&(end, level)) = self.queued.front()
+            && end <= played
+        {
+            self.queued.pop_front();
+            self.reference_dbfs = self.reference_dbfs.max(level);
+        }
     }
 
     fn fill(
@@ -221,10 +273,15 @@ impl Listener {
         device: &mut impl Device,
         synth: &mut Option<impl Synth>,
     ) -> Result<(), String> {
+        if synth.as_mut().is_some_and(Synth::interrupted) {
+            self.cleared |= self.cut(device, synth);
+            return Ok(());
+        }
         let Some(voice) = synth else {
             return Ok(());
         };
         let capacity = (DEVICE_BUFFERS * FRAME_SAMPLES) as u64;
+        self.settle(device.played());
         let mut frame = [0; FRAME_SAMPLES];
         while self.voice_pending && self.submitted.saturating_sub(device.played()) < capacity {
             match voice.read(&mut frame) {
@@ -232,12 +289,19 @@ impl Listener {
                     if !device.play(&frame) {
                         return Err(DEVICE_LOST.into());
                     }
+                    self.meter(&frame);
                     self.submitted += FRAME_SAMPLES as u64;
-                    self.reference_dbfs = self.reference_dbfs.max(self.envelope.band_dbfs(&frame));
+                    let [speech, fricative] = self.envelope.levels(&frame);
+                    self.queued
+                        .push_back((self.submitted, speech.max(fricative)));
                 }
                 Rendered::Waiting => break,
                 Rendered::Done => self.voice_pending = false,
                 Rendered::Stalled => return Err(VOICE_STALLED.into()),
+                Rendered::Failed(reason) => {
+                    self.voice_pending = false;
+                    self.failure = Some(reason);
+                }
             }
         }
         if self.playing(device) {
@@ -258,12 +322,21 @@ impl Listener {
             return Err(DEVICE_LOST.into());
         }
         self.fill(device, synth)?;
+        if std::mem::take(&mut self.cleared) {
+            emit(LiveVoiceEvent::AudioClear)?;
+        }
+        if let Some(reason) = self.failure.take() {
+            emit(LiveVoiceEvent::SpeechFailed(reason))?;
+        }
         if !self.muted {
             for _ in 0..4 {
                 let Some(frame) = device.read() else {
                     break;
                 };
                 self.clock += 1;
+                if !self.playing(device) {
+                    self.meter(&frame);
+                }
                 self.detect(&frame, device, synth, control, emit)?;
                 recognizer.accept(&frame)?;
             }
@@ -274,6 +347,15 @@ impl Listener {
         self.report(device, emit)
     }
 
+    fn meter(&mut self, frame: &[i16; FRAME_SAMPLES]) {
+        let peak = frame
+            .iter()
+            .map(|sample| sample.unsigned_abs())
+            .max()
+            .unwrap_or_default();
+        self.peak = self.peak.max(peak);
+    }
+
     fn detect(
         &mut self,
         frame: &[i16; FRAME_SAMPLES],
@@ -282,9 +364,16 @@ impl Listener {
         control: &(impl LiveControl + ?Sized),
         emit: &mut impl FnMut(LiveVoiceEvent) -> Result<(), String>,
     ) -> Result<(), String> {
+        self.settle(device.played());
         self.reference_dbfs -= REFERENCE_DECAY_DB;
-        let gate = if self.playing(device) || self.reference_dbfs > ECHO_IGNORED_DBFS {
-            self.reference_dbfs - ECHO_RETURN_LOSS_DB
+        let reference = self
+            .queued
+            .front()
+            .map_or(self.reference_dbfs, |(_, level)| {
+                self.reference_dbfs.max(*level)
+            });
+        let gate = if self.playing(device) || reference > ECHO_IGNORED_DBFS {
+            reference - ECHO_RETURN_LOSS_DB
         } else {
             f32::NEG_INFINITY
         };
@@ -400,6 +489,7 @@ pub(super) async fn run(
     publish(events, LiveVoiceEvent::Listening)?;
     let cadence = Duration::from_millis(8);
     let mut next = std::time::Instant::now();
+    let mut meter = next;
     loop {
         let wake = select_biased! {
             _ = ended.recv().fuse() => Wake::End,
@@ -408,12 +498,29 @@ pub(super) async fn run(
         };
         match wake {
             Wake::Command(Ok(LiveCommand::Say(text))) => listener.say(synth, &text)?,
+            Wake::Command(Ok(LiveCommand::Speak {
+                text,
+                generation,
+                intent,
+            })) => listener.say_live(synth, &text, &generation, intent)?,
+            Wake::Command(Ok(LiveCommand::Cut)) => {
+                if listener.cut(device, synth) {
+                    publish(events, LiveVoiceEvent::AudioClear)?;
+                }
+            }
             Wake::Command(Ok(LiveCommand::Mute(muted))) => listener.mute(device, muted),
             Wake::Tick => {
                 listener.tick(device, recognizer, synth, control, &mut |event| {
                     publish(events, event)
                 })?;
                 next = std::time::Instant::now() + cadence;
+                if next >= meter {
+                    let level = (std::mem::take(&mut listener.peak) / 128).min(255) as u8;
+                    meter = next + Duration::from_millis(100);
+                    if events.is_empty() && !listener.muted && level > 0 {
+                        let _ = events.try_send(LiveVoiceEvent::Level(level));
+                    }
+                }
                 continue;
             }
             Wake::Command(Err(_)) | Wake::End => {

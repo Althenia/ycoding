@@ -3268,7 +3268,44 @@ impl Local {
                         .map_or(resolved.info.limit.output.get(), |tokens| tokens as i64),
                     context_safety_margin_tokens: services.compaction.context_safety_margin_tokens,
                 });
+            if uses_antigravity_cli {
+                prepared.history_anchor_id = loaded
+                    .iter()
+                    .find(|message| super::model_history::is_checkpoint(message))
+                    .map(|message| message.id().as_lossless().clone())
+                    .or_else(|| {
+                        loaded.iter().find_map(|message| match message {
+                            session_message::Info::User(user)
+                                if messages::meaningful(&user.text) =>
+                            {
+                                Some(user.id.as_lossless().clone())
+                            }
+                            _ => None,
+                        })
+                    });
+            }
             {
+                let downstream = match &active_acp {
+                    Some(run) => {
+                        let current = if promoted_input_ids.is_empty() {
+                            &current_input_ids
+                        } else {
+                            &promoted_input_ids
+                        };
+                        let current = if provider_context.is_some() {
+                            resolve_provider_current_input_ids(
+                                current,
+                                &inputs,
+                                &loaded,
+                                &prepared.messages,
+                            )
+                        } else {
+                            prepared.current_input_ids.clone()
+                        };
+                        run.lock().await.downstream(&prepared, &current).await
+                    }
+                    None => None,
+                };
                 let gate = Box::pin(local.ensure_within_limit(compaction::GateInput {
                     agent: &agent.id,
                     session: &session,
@@ -3279,6 +3316,7 @@ impl Local {
                     output_limit: resolved.info.limit.output.get(),
                     force: overflow == Some(Overflow::Pending),
                     fallback: route.current.is_some(),
+                    downstream,
                 }))
                 .await?;
                 match gate {
@@ -3693,22 +3731,6 @@ impl Local {
                     &prepared.messages,
                 );
                 prepared.current_input_ids = current_input_ids.clone();
-            }
-            if uses_antigravity_cli {
-                prepared.history_anchor_id = loaded
-                    .iter()
-                    .find(|message| super::model_history::is_checkpoint(message))
-                    .map(|message| message.id().as_lossless().clone())
-                    .or_else(|| {
-                        loaded.iter().find_map(|message| match message {
-                            session_message::Info::User(user)
-                                if messages::meaningful(&user.text) =>
-                            {
-                                Some(user.id.as_lossless().clone())
-                            }
-                            _ => None,
-                        })
-                    });
             }
             let tracked = Tracked {
                 pending: match resumed.as_ref().and_then(|restart| restart.pending.clone()) {

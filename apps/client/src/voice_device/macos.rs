@@ -1,4 +1,6 @@
-use super::{Control, Device, FRAME_SAMPLES, Link, Provider, Publish, Transport, drive};
+use super::{
+    AuditionEvent, Control, Device, FRAME_SAMPLES, Link, Provider, Publish, Transport, drive,
+};
 use crate::Client;
 use async_channel::Receiver;
 use futures_util::{FutureExt, select_biased};
@@ -8,7 +10,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
-use ycoding_schema::voice::VoiceStart;
+use ycoding_schema::voice::{VoiceEvent, VoiceOptions, VoiceStart};
 
 static DEVICE_LEASE: AtomicBool = AtomicBool::new(false);
 
@@ -32,6 +34,7 @@ unsafe extern "C" {
     fn yc_voice_request_permission();
     fn yc_voice_open() -> *mut c_void;
     fn yc_voice_open_live() -> *mut c_void;
+    fn yc_voice_open_output() -> *mut c_void;
     fn yc_voice_running(handle: *mut c_void) -> bool;
     fn yc_voice_mute(handle: *mut c_void, muted: bool);
     fn yc_voice_read(handle: *mut c_void, samples: *mut i16) -> bool;
@@ -46,6 +49,14 @@ pub(super) struct Audio(NonNull<c_void>);
 impl Audio {
     fn open() -> Result<Self, String> {
         Self::from(unsafe { yc_voice_open() })
+    }
+
+    fn open_output() -> Result<Self, String> {
+        NonNull::new(unsafe { yc_voice_open_output() })
+            .map(Self)
+            .ok_or_else(|| {
+                "Could not open the macOS speaker for the voice preview. Check the output device, then play the preview again.".into()
+            })
     }
 
     pub(super) fn open_live() -> Result<Self, String> {
@@ -92,7 +103,7 @@ impl Device for Audio {
     }
 }
 
-fn epoch() -> String {
+pub(super) fn epoch() -> String {
     let mut value = 0_u128;
     unsafe { arc4random_buf((&raw mut value).cast(), size_of::<u128>()) };
     format!("{value:032x}")
@@ -125,6 +136,7 @@ pub(super) async fn conversation(
     client: Client,
     session_id: String,
     provider: Provider,
+    options: VoiceOptions,
     controls: Receiver<Control>,
     stopped: Receiver<()>,
     publisher: &Publish,
@@ -136,6 +148,7 @@ pub(super) async fn conversation(
         session_id,
         provider,
         client_epoch: epoch(),
+        options,
     };
     let opening = compio::time::timeout(Duration::from_secs(15), client.start_voice(start)).fuse();
     futures_util::pin_mut!(opening);
@@ -157,4 +170,104 @@ pub(super) async fn conversation(
     };
     let _ = link.send(ycoding_schema::voice::VoiceCommand::Stop);
     result
+}
+
+pub(super) async fn audition(
+    client: Client,
+    mut start: VoiceStart,
+    stopped: Receiver<()>,
+    events: &async_channel::Sender<AuditionEvent>,
+) -> Result<(), String> {
+    start.client_epoch = epoch();
+    let opening = compio::time::timeout(Duration::from_secs(15), client.start_voice(start)).fuse();
+    futures_util::pin_mut!(opening);
+    let stream = select_biased! {
+        _ = stopped.recv().fuse() => return Ok(()),
+        result = opening => match result {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => return Err(error.to_string()),
+            Err(_) => return Err("The voice service did not confirm the preview. Play it again to retry.".into()),
+        },
+    };
+    let mut audio = Audio::open_output()?;
+    let result = compio::time::timeout(
+        Duration::from_secs(45),
+        play(&mut audio, &stream, &stopped, events),
+    )
+    .await
+    .unwrap_or_else(|_| Err("The voice preview stalled. Check the device and try again.".into()));
+    if result.is_err() || stopped.is_closed() {
+        audio.interrupt();
+    }
+    let _ = stream.stop();
+    result
+}
+
+async fn play(
+    audio: &mut Audio,
+    stream: &crate::voice::VoiceStream,
+    stopped: &Receiver<()>,
+    events: &async_channel::Sender<AuditionEvent>,
+) -> Result<(), String> {
+    let mut pending = std::collections::VecDeque::<Vec<i16>>::new();
+    let mut received = 0_u64;
+    let mut level = 0_f32;
+    let mut ended = false;
+    loop {
+        while let Some(frame) = pending.front() {
+            if !audio.play(frame) {
+                break;
+            }
+            pending.pop_front();
+        }
+        if !audio.running() {
+            return Err(super::DEVICE_LOST.into());
+        }
+        let played = audio.played();
+        let _ = events.try_send(AuditionEvent::Playing {
+            played_samples: played,
+            received_samples: received,
+            level,
+        });
+        if ended {
+            if received == 0 {
+                return Err("No audio arrived. Choose another voice or try again.".into());
+            }
+            if pending.is_empty() && played >= received {
+                return Ok(());
+            }
+            select_biased! {
+                _ = stopped.recv().fuse() => return Ok(()),
+                _ = compio::time::sleep(Duration::from_millis(20)).fuse() => continue,
+            }
+        }
+        let event = select_biased! {
+            _ = stopped.recv().fuse() => return Ok(()),
+            event = stream.recv().fuse() => Some(event),
+            _ = compio::time::sleep(Duration::from_millis(20)).fuse() => None,
+        };
+        match event {
+            None | Some(Some(VoiceEvent::Status(_))) => {}
+            Some(None | Some(VoiceEvent::End)) => ended = true,
+            Some(Some(VoiceEvent::Error(error))) => return Err(super::voice_error(error).into()),
+            Some(Some(VoiceEvent::Audio { pcm, .. })) => {
+                if pending.len() >= super::PLAYBACK_FRAMES {
+                    return Err(super::PLAYBACK_FULL.into());
+                }
+                let samples = pcm
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(i16::from_le_bytes)
+                    .collect::<Vec<_>>();
+                received += samples.len() as u64;
+                if received > 30 * 24_000 {
+                    return Err("The sample exceeded 30 seconds. Choose another voice.".into());
+                }
+                level = super::envelope_level(&samples);
+                pending.push_back(samples);
+            }
+        }
+    }
 }

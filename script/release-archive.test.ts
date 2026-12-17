@@ -756,3 +756,23 @@ if (process.platform === "darwin") test("native Desktop create requires the bund
     await fs.rm(root, { recursive: true, force: true })
   }
 })
+
+if (process.platform === "darwin") test("native Desktop accepts the complete Interaction helper and refuses an incomplete helper", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-desktop-interaction-"))
+  try {
+    const app = await nativeDesktopFixture(root, splitVersion)
+    const helper = path.join(app, "Contents/Helpers/YCoding Interaction.app/Contents")
+    for (const file of ["Info.plist", "MacOS/ycoding-interaction", "Resources/YCoding.icns", "_CodeSignature/CodeResources", "Library/LaunchAgents/app.ycoding.interaction.agent.plist"]) {
+      await Bun.write(path.join(helper, file), "synthetic signed component\n")
+    }
+    await fs.chmod(path.join(helper, "MacOS/ycoding-interaction"), 0o755)
+    const created = execute(root, ["create-desktop", splitVersion, app, "prepared"])
+    expect(created.exitCode, created.stderr.toString()).toBe(0)
+    await fs.unlink(path.join(helper, "_CodeSignature/CodeResources"))
+    const refused = execute(root, ["create-desktop", splitVersion, app, "refused"])
+    expect(refused.exitCode).not.toBe(0)
+    expect(refused.stderr.toString()).toContain("unexpected or missing entries")
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})

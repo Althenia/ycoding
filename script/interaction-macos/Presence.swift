@@ -4,19 +4,39 @@ import QuartzCore
 
 @MainActor
 enum Presence {
-    static let frost = NSColor(srgbRed: 0xF2 / 255, green: 0xF3 / 255, blue: 0xF5 / 255, alpha: 1)
-    static let surface = NSColor(srgbRed: 0x24 / 255, green: 0x28 / 255, blue: 0x2F / 255, alpha: 1)
-    static let rule = NSColor(srgbRed: 0x3A / 255, green: 0x40 / 255, blue: 0x4A / 255, alpha: 1)
-    static let attention = NSColor(srgbRed: 0xF0 / 255, green: 0xBE / 255, blue: 0x62 / 255, alpha: 1)
-    static let glow = [0xFF5FA2, 0xFF9F43, 0xFFD66B, 0x5EF0B5, 0x6FB7FF, 0xA98BFF].map {
-        NSColor(srgbRed: CGFloat($0 >> 16 & 0xFF) / 255, green: CGFloat($0 >> 8 & 0xFF) / 255, blue: CGFloat($0 & 0xFF) / 255, alpha: 1)
-    }
-
     static var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
-
-    static func font(_ size: CGFloat) -> NSFont {
-        NSFont(name: "Geist", size: size) ?? .systemFont(ofSize: size, weight: .medium)
+    static var textScale: CGFloat { min(max(NSFont.preferredFont(forTextStyle: .body).pointSize / 13, 1), 2) }
+    static var solid: Bool {
+        NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast || NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
     }
+
+    static func color(_ hex: Int, _ alpha: CGFloat = 1) -> NSColor {
+        NSColor(srgbRed: CGFloat(hex >> 16 & 0xFF) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: alpha)
+    }
+
+    static let ink = color(0xFFFCFF)
+    static let microphone: NSImage = {
+        let image = NSImage(size: NSSize(width: 20, height: 20), flipped: true) { bounds in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            context.scaleBy(x: bounds.width / 24, y: bounds.height / 24)
+            context.setStrokeColor(NSColor.black.cgColor)
+            context.setLineWidth(1.85)
+            context.setLineCap(.round)
+            context.addPath(CGPath(roundedRect: CGRect(x: 8.5, y: 2, width: 7, height: 13), cornerWidth: 3.5, cornerHeight: 3.5, transform: nil))
+            context.move(to: CGPoint(x: 5, y: 10.5))
+            context.addArc(center: CGPoint(x: 12, y: 11.5), radius: 7, startAngle: .pi, endAngle: 0, clockwise: true)
+            context.addLine(to: CGPoint(x: 19, y: 10.5))
+            context.move(to: CGPoint(x: 12, y: 19))
+            context.addLine(to: CGPoint(x: 12, y: 22))
+            context.strokePath()
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }()
+    static let spectrum: [(Int, Double)] = [(0xFF72C3, 0), (0xFFB379, 0.09), (0xFFF0C3, 0.13), (0xFF68A8, 0.21), (0xEA73FF, 0.27),
+                                           (0x957CFF, 0.36), (0x77DFFF, 0.42), (0xBAF5FF, 0.46), (0x8590FF, 0.53), (0xE783FE, 0.60),
+                                           (0xFFC078, 0.68), (0xFF80A4, 0.74), (0xED92FF, 0.83), (0x91CFFF, 0.91), (0xFF72C3, 1)]
 
     static func activeScreen() -> NSScreen? {
         let location = NSEvent.mouseLocation
@@ -32,7 +52,7 @@ enum Presence {
     static func float(_ panel: NSPanel) {
         panel.level = .statusBar
         panel.animationBehavior = .none
-        panel.collectionBehavior = [.canJoinAllApplications, .canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
         panel.hidesOnDeactivate = false
         panel.isMovable = false
         panel.isReleasedWhenClosed = false
@@ -41,743 +61,705 @@ enum Presence {
         panel.hasShadow = false
     }
 
-    static func glass(_ frame: NSRect, radius: CGFloat) -> NSView {
-        let glass = NSVisualEffectView(frame: frame)
-        glass.material = .hudWindow
-        glass.blendingMode = .behindWindow
-        glass.state = .active
-        glass.appearance = NSAppearance(named: .darkAqua)
-        glass.wantsLayer = true
-        glass.layer?.cornerRadius = radius
-        glass.layer?.masksToBounds = true
-        glass.layer?.backgroundColor = surface.withAlphaComponent(0.55).cgColor
-        glass.layer?.borderColor = rule.withAlphaComponent(0.9).cgColor
-        glass.layer?.borderWidth = 1
-        return glass
+    static func conic() -> CAGradientLayer {
+        let layer = CAGradientLayer()
+        layer.type = .conic
+        layer.colors = spectrum.map { color($0.0).cgColor }
+        layer.locations = spectrum.map { NSNumber(value: $0.1) }
+        let start = 24 * CGFloat.pi / 180
+        layer.startPoint = CGPoint(x: 0.5, y: 0.5)
+        layer.endPoint = CGPoint(x: 0.5 + 0.5 * sin(start), y: 0.5 + 0.5 * cos(start))
+        return layer
     }
 
-    static func circle(_ button: NSButton, symbol: String, label: String, ring: NSColor? = nil) {
-        button.isBordered = false
-        button.title = ""
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
-            .withSymbolConfiguration(.init(pointSize: 11, weight: .bold))
-        button.contentTintColor = frost
-        button.imagePosition = .imageOnly
-        button.wantsLayer = true
-        button.layer?.cornerRadius = button.frame.height / 2
-        button.layer?.backgroundColor = surface.withAlphaComponent(0.9).cgColor
-        button.layer?.borderColor = (ring ?? rule).cgColor
-        button.layer?.borderWidth = ring == nil ? 1 : 1.5
-        button.setAccessibilityLabel(label)
-        button.toolTip = label
+    static func rounded(_ rect: CGRect, _ radius: CGFloat) -> CGPath {
+        let radius = min(radius, rect.width / 2, rect.height / 2)
+        return CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
     }
 }
 
-private final class PresencePanel: NSPanel {
+private final class PillPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+private final class GlowPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 }
 
-private final class FirstMouseButton: NSButton {
+private final class PillButton: NSButton {
+    var secondary: (() -> Void)?
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-}
 
-@MainActor
-private final class PanelAction: NSObject {
-    private let run: @MainActor () -> Void
-
-    init(_ run: @escaping @MainActor () -> Void) {
-        self.run = run
+    override func rightMouseDown(with event: NSEvent) {
+        guard let secondary else { return super.rightMouseDown(with: event) }
+        secondary()
     }
 
-    @objc func fire() { run() }
+    func style(symbol: String, size: CGFloat, weight: NSFont.Weight = .semibold, tint: NSColor, fill: NSColor, label: String) {
+        isBordered = false
+        title = ""
+        imagePosition = .imageOnly
+        image = symbol == "mic" ? Presence.microphone : NSImage(systemSymbolName: symbol, accessibilityDescription: label)?.withSymbolConfiguration(.init(pointSize: size, weight: weight))
+        contentTintColor = tint
+        wantsLayer = true
+        layer?.cornerRadius = frame.height / 2
+        layer?.backgroundColor = fill.cgColor
+        setAccessibilityLabel(label)
+        toolTip = label
+    }
 }
 
-private final class DragHandle: NSView {
-    var began: (NSPoint) -> Void = { _ in }
-    var moved: (NSPoint) -> Void = { _ in }
-    var ended: (Bool) -> Void = { _ in }
-    var hovered: (Bool) -> Void = { _ in }
-    private var start: NSPoint?
-    private var travelled = false
+private protocol DragHost: AnyObject {
+    @MainActor func dragBegan(_ point: NSPoint)
+    @MainActor func dragMoved(_ point: NSPoint) -> Bool
+    @MainActor func dragEnded() -> Bool
+}
+
+private final class PillField: NSTextField {
+    weak var host: (any DragHost)?
+    var activated: () -> Void = {}
+    private var tracking = false
+
+    var focusable = false {
+        didSet {
+            isEditable = focusable
+            isSelectable = focusable
+        }
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        guard !focusable, let point = window?.convertPoint(toScreen: event.locationInWindow) else {
+            return super.mouseDown(with: event)
+        }
+        tracking = true
+        host?.dragBegan(point)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard tracking, let point = window?.convertPoint(toScreen: event.locationInWindow) else { return super.mouseDragged(with: event) }
+        _ = host?.dragMoved(point)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard tracking else { return super.mouseUp(with: event) }
+        tracking = false
+        if host?.dragEnded() == false { activated() }
+    }
+}
+
+private final class BodyView: NSView {
+    weak var host: (any DragHost)?
+    var contextMenu: () -> NSMenu? = { nil }
+    var laidOut: () -> Void = {}
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
-    }
-
-    override func mouseEntered(with event: NSEvent) { hovered(true) }
-
-    override func mouseExited(with event: NSEvent) {
-        if start == nil { hovered(false) }
-    }
-
     override func mouseDown(with event: NSEvent) {
-        guard let point = screenPoint(event) else { return }
-        start = point
-        travelled = false
-        began(point)
+        guard let point = window?.convertPoint(toScreen: event.locationInWindow) else { return }
+        host?.dragBegan(point)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let start, let point = screenPoint(event) else { return }
-        if hypot(point.x - start.x, point.y - start.y) >= 3 { travelled = true }
-        moved(point)
+        guard let point = window?.convertPoint(toScreen: event.locationInWindow) else { return }
+        _ = host?.dragMoved(point)
     }
 
-    override func mouseUp(with event: NSEvent) {
-        guard start != nil else { return }
-        start = nil
-        ended(travelled)
-    }
+    override func mouseUp(with event: NSEvent) { _ = host?.dragEnded() }
 
-    override func accessibilityPerformPress() -> Bool {
-        ended(false)
-        return true
-    }
+    override func menu(for event: NSEvent) -> NSMenu? { contextMenu() }
 
-    private func screenPoint(_ event: NSEvent) -> NSPoint? {
-        window?.convertPoint(toScreen: event.locationInWindow)
+    override func layout() {
+        super.layout()
+        laidOut()
+    }
+}
+
+private final class GlowView: NSView {
+    var laidOut: () -> Void = {}
+
+    override func layout() {
+        super.layout()
+        laidOut()
     }
 }
 
 @MainActor
-private enum Tint {
-    static let cool = [Presence.glow[4], Presence.glow[5], Presence.glow[3], Presence.glow[4]]
-    static let frost = [Presence.frost, Presence.rule, Presence.frost]
-    static let amber = [Presence.attention, Presence.glow[1], Presence.glow[2], Presence.attention]
-
-    static func colors(_ tint: PresenceTint) -> [CGColor] {
-        switch tint {
-        case .spectrum: (Presence.glow + [Presence.glow[0]]).map(\.cgColor)
-        case .cool: cool.map(\.cgColor)
-        case .frost: frost.map(\.cgColor)
-        case .amber: amber.map(\.cgColor)
-        case .dark: [Presence.rule.cgColor, Presence.surface.cgColor, Presence.rule.cgColor]
-        }
-    }
-
-    static func spectrum(_ frame: CGRect) -> CAGradientLayer {
-        let spectrum = CAGradientLayer()
-        spectrum.type = .conic
-        spectrum.colors = colors(.spectrum)
-        spectrum.startPoint = CGPoint(x: 0.5, y: 0.5)
-        spectrum.endPoint = CGPoint(x: 0.5, y: 0)
-        spectrum.frame = frame
-        return spectrum
-    }
-}
-
-private enum Motion {
-    static func loop(_ keyPath: String, from: Any? = nil, to: Any, duration: Double, reverses: Bool = false) -> CABasicAnimation {
-        let animation = CABasicAnimation(keyPath: keyPath)
-        animation.fromValue = from
-        animation.toValue = to
-        animation.duration = duration
-        animation.autoreverses = reverses
-        animation.repeatCount = .infinity
-        animation.timingFunction = CAMediaTimingFunction(name: reverses ? .easeInEaseOut : .linear)
-        return animation
-    }
-
-    static func once(_ animation: CAAnimation, hold: Bool = false) -> CAAnimation {
-        if hold {
-            animation.fillMode = .forwards
-            animation.isRemovedOnCompletion = false
-        }
-        return animation
-    }
-
-    static func keys(_ layers: [CALayer]) -> Set<String> {
-        Set(layers.flatMap { [$0] + ($0.sublayers ?? []) }.flatMap { $0.animationKeys() ?? [] })
-    }
-}
-
-private final class OrbView: NSView {
-    static let halo: CGFloat = 12
-    private let body = CALayer()
-    private let blobs = CALayer()
-    private let disc = CALayer()
-    private let frost = CALayer()
-    private let acting = CAShapeLayer()
-    private let glyph = CALayer()
-    private let halo = CALayer()
-    private let band = CAShapeLayer()
-    private let ripple = CAShapeLayer()
-    private let beam = CAGradientLayer()
-    private let spectrum: CAGradientLayer
-    private(set) var look: PresenceLook?
-    private(set) var glyphName: String?
-
-    override init(frame: NSRect) {
-        spectrum = Tint.spectrum(CGRect(origin: .zero, size: frame.size).insetBy(dx: 3, dy: 3))
-        super.init(frame: frame)
-        wantsLayer = true
-        layerUsesCoreImageFilters = true
-        let host = CALayer()
-        body.frame = bounds
-        host.addSublayer(body)
-
-        halo.frame = bounds
-        halo.opacity = 0
-        band.frame = spectrum.bounds
-        band.path = CGPath(ellipseIn: spectrum.bounds.insetBy(dx: 6, dy: 6), transform: nil)
-        band.fillColor = nil
-        band.strokeColor = NSColor.black.cgColor
-        band.lineWidth = 7
-        spectrum.mask = band
-        halo.addSublayer(spectrum)
-        if let blur = CIFilter(name: "CIGaussianBlur", parameters: [kCIInputRadiusKey: 4]) { halo.filters = [blur] }
-        body.addSublayer(halo)
-
-        let size = bounds.insetBy(dx: Self.halo, dy: Self.halo).size
-        let local = CGRect(origin: .zero, size: size)
-        let center = CGPoint(x: bounds.midX, y: bounds.midY)
-        beam.frame = CGRect(x: center.x, y: center.y - 1.5, width: 64, height: 3)
-        beam.anchorPoint = CGPoint(x: 0, y: 0.5)
-        beam.position = center
-        beam.startPoint = CGPoint(x: 0, y: 0.5)
-        beam.endPoint = CGPoint(x: 1, y: 0.5)
-        beam.colors = [NSColor.clear.cgColor, NSColor.clear.cgColor, Presence.glow[4].cgColor, Presence.glow[5].withAlphaComponent(0).cgColor]
-        beam.locations = [0, 0.4, 0.55, 1]
-        beam.cornerRadius = 1.5
-        beam.isHidden = true
-        body.addSublayer(beam)
-
-        ripple.frame = bounds
-        ripple.path = CGPath(ellipseIn: bounds.insetBy(dx: Self.halo, dy: Self.halo), transform: nil)
-        ripple.fillColor = nil
-        ripple.strokeColor = Presence.frost.withAlphaComponent(0.8).cgColor
-        ripple.lineWidth = 1.5
-        ripple.opacity = 0
-        body.addSublayer(ripple)
-
-        disc.frame = local.offsetBy(dx: Self.halo, dy: Self.halo)
-        disc.cornerRadius = size.width / 2
-        disc.masksToBounds = true
-        disc.backgroundColor = Presence.surface.withAlphaComponent(0.6).cgColor
-        body.addSublayer(disc)
-        blobs.frame = local
-        for (index, color) in [Presence.glow[0], Presence.glow[5], Presence.glow[4], Presence.glow[3]].enumerated() {
-            let blob = CAGradientLayer()
-            blob.type = .radial
-            blob.colors = [color.withAlphaComponent(0.95).cgColor, color.withAlphaComponent(0).cgColor]
-            blob.startPoint = CGPoint(x: 0.5, y: 0.5)
-            blob.endPoint = CGPoint(x: 1, y: 1)
-            let side = size.width * 0.9
-            let angle = CGFloat(index) * .pi / 2
-            blob.frame = CGRect(x: local.midX - side / 2 + cos(angle) * 8, y: local.midY - side / 2 + sin(angle) * 8, width: side, height: side)
-            blobs.addSublayer(blob)
-        }
-        disc.addSublayer(blobs)
-        frost.frame = local
-        frost.backgroundColor = Presence.frost.withAlphaComponent(0.4).cgColor
-        frost.opacity = 0
-        disc.addSublayer(frost)
-        let shine = CAGradientLayer()
-        shine.type = .radial
-        shine.colors = [NSColor.white.withAlphaComponent(0.55).cgColor, NSColor.white.withAlphaComponent(0).cgColor]
-        shine.startPoint = CGPoint(x: 0.5, y: 0.5)
-        shine.endPoint = CGPoint(x: 1, y: 1)
-        shine.frame = CGRect(x: size.width * 0.12, y: size.height * 0.45, width: size.width * 0.5, height: size.height * 0.45)
-        disc.addSublayer(shine)
-        let edge = CALayer()
-        edge.frame = local
-        edge.cornerRadius = size.width / 2
-        edge.borderWidth = 1
-        edge.borderColor = Presence.frost.withAlphaComponent(0.35).cgColor
-        disc.addSublayer(edge)
-        let play = CGMutablePath()
-        let side = size.width * 0.28
-        play.move(to: CGPoint(x: local.midX - side * 0.4, y: local.midY - side / 2))
-        play.addLine(to: CGPoint(x: local.midX - side * 0.4, y: local.midY + side / 2))
-        play.addLine(to: CGPoint(x: local.midX + side * 0.55, y: local.midY))
-        play.closeSubpath()
-        acting.path = play
-        acting.fillColor = Presence.frost.cgColor
-        acting.opacity = 0
-        disc.addSublayer(acting)
-        glyph.frame = local.insetBy(dx: size.width * 0.3, dy: size.height * 0.3)
-        glyph.contentsGravity = .resizeAspect
-        disc.addSublayer(glyph)
-        layer = host
-        setAccessibilityElement(false)
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    var isActing = false {
-        didSet { acting.opacity = isActing && look?.animated == true ? 1 : 0 }
-    }
-
-    var glowing: OrbGlow {
-        if halo.opacity == 0 { return .off }
-        return Motion.keys([halo]).isEmpty ? .still : .animated
-    }
-
-    var motions: Set<String> { Motion.keys([body, halo, disc, blobs] + (blobs.sublayers ?? [])) }
-    var beaming: Bool { !beam.isHidden }
-
-    func apply(_ look: PresenceLook) {
-        guard look != self.look else { return }
-        let reviving = self.look?.motion == .retire
-        self.look = look
-        freeze()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        spectrum.colors = Tint.colors(look.tint)
-        band.strokeEnd = look.motion == .gather && look.animated ? 0.3 : 1
-        halo.opacity = look.glow == .off ? 0 : look.motion == .gather ? 0.6 : 0.85
-        frost.opacity = look.tint == .frost ? 1 : 0
-        blobs.opacity = look.tint == .frost ? 0.25 : look.tint == .dark ? 0.15 : 1
-        disc.opacity = look.motion == .gather ? 0.7 : 1
-        body.transform = look.motion == .stepBack ? CATransform3DMakeScale(0.8, 0.8, 1) : CATransform3DIdentity
-        body.opacity = look.motion == .retire && look.animated ? 0 : 1
-        if reviving { body.opacity = 1 }
-        beam.isHidden = !(look.motion == .guide && beam.isHidden == false)
-        acting.opacity = isActing && look.animated ? 1 : 0
-        glyphName = look.animated ? nil : look.glyph
-        glyph.contents = glyphName.flatMap(Self.symbol)
-        CATransaction.commit()
-        guard look.animated else { return }
-        switch look.motion {
-        case .gather:
-            disc.add(Motion.once({
-                let fade = CABasicAnimation(keyPath: "opacity")
-                fade.fromValue = 0.15
-                fade.toValue = 0.7
-                fade.duration = 0.8
-                return fade
-            }()), forKey: "gather.fade")
-            spectrum.add(Motion.loop("transform.rotation.z", to: -2 * CGFloat.pi, duration: 1.4), forKey: "gather")
-        case .swirl, .guide:
-            let slow = look.motion == .guide
-            spectrum.add(Motion.loop("transform.rotation.z", to: -2 * CGFloat.pi, duration: slow ? 9 : 6), forKey: look.motion.rawValue)
-            halo.add(Motion.loop("opacity", from: 0.45, to: 0.95, duration: slow ? 2.2 : 1.6, reverses: true), forKey: "breathe")
-            swirl()
-        case .stepBack:
-            let step = CASpringAnimation(keyPath: "transform")
-            step.fromValue = CATransform3DIdentity
-            step.toValue = body.transform
-            step.damping = 14
-            step.initialVelocity = 0
-            step.duration = step.settlingDuration
-            body.add(step, forKey: "stepBack")
-            frost.add({
-                let fade = CABasicAnimation(keyPath: "opacity")
-                fade.fromValue = 0
-                fade.toValue = 1
-                fade.duration = 0.4
-                return fade
-            }(), forKey: "stepBack.frost")
-        case .nudge:
-            let bounce = CAKeyframeAnimation(keyPath: "transform.translation.y")
-            bounce.values = [0, 7, -2, 3, 0]
-            bounce.keyTimes = [0, 0.3, 0.55, 0.8, 1]
-            bounce.duration = 0.6
-            body.add(bounce, forKey: "nudge")
-            let breathe = Motion.loop("opacity", from: 0.35, to: 0.95, duration: 2.4, reverses: true)
-            breathe.beginTime = CACurrentMediaTime() + 0.6
-            halo.add(breathe, forKey: "breathe")
-        case .retire:
-            let implode = CAAnimationGroup()
-            let shrink = CABasicAnimation(keyPath: "transform.scale")
-            shrink.fromValue = 1
-            shrink.toValue = 0.15
-            let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = 1
-            fade.toValue = 0
-            implode.animations = [shrink, fade]
-            implode.duration = 0.45
-            implode.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            body.add(Motion.once(implode, hold: true), forKey: "retire")
-        }
-    }
-
-    func halt() {
-        look = nil
-        freeze()
-        halo.opacity = 0
-        beam.isHidden = true
-    }
-
-    func pulse() {
-        guard let look, look.animated, look.motion == .swirl || look.motion == .guide else { return }
-        let grow = CABasicAnimation(keyPath: "transform.scale")
-        grow.fromValue = 1
-        grow.toValue = 1.55
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 0.9
-        fade.toValue = 0
-        let ring = CAAnimationGroup()
-        ring.animations = [grow, fade]
-        ring.duration = 0.6
-        ring.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        ripple.add(ring, forKey: "ripple")
-    }
-
-    func point(_ angle: CGFloat?) {
-        beam.removeAllAnimations()
-        guard let angle, look?.motion == .guide else {
-            beam.isHidden = true
-            return
-        }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        beam.isHidden = false
-        beam.setAffineTransform(CGAffineTransform(rotationAngle: angle))
-        CATransaction.commit()
-        guard look?.animated == true else { return }
-        let travel = CABasicAnimation(keyPath: "locations")
-        travel.fromValue = [0, 0.3, 0.42, 0.6]
-        travel.toValue = [0, 0.6, 0.85, 1]
-        travel.duration = 0.9
-        travel.repeatCount = .infinity
-        beam.add(travel, forKey: "beam")
-    }
-
-    private func freeze() {
-        for layer in [body, halo, spectrum, disc, frost, blobs] + (blobs.sublayers ?? []) {
-            if let presented = layer.presentation(), layer.animation(forKey: "morph") != nil || layer.animation(forKey: "spin") != nil {
-                layer.transform = presented.transform
-            }
-            layer.removeAllAnimations()
-        }
-    }
-
-    private func swirl() {
-        for (index, blob) in (blobs.sublayers ?? []).enumerated() {
-            let angle = CGFloat(index) * .pi / 2 + .pi / 3
-            let drift = Motion.loop("transform", to: CATransform3DScale(CATransform3DMakeTranslation(cos(angle) * 7, sin(angle) * 7, 0), 1.12, 0.92, 1),
-                                    duration: 4 + Double(index) * 0.7, reverses: true)
-            blob.add(drift, forKey: "morph")
-        }
-        blobs.add(Motion.loop("transform.rotation.z", to: 2 * CGFloat.pi, duration: 12), forKey: "spin")
-    }
-
-    private static func symbol(_ name: String) -> CGImage? {
-        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 14, weight: .bold).applying(.init(paletteColors: [Presence.frost]))) else { return nil }
-        var rect = NSRect(origin: .zero, size: image.size)
-        return image.cgImage(forProposedRect: &rect, context: nil, hints: nil)
-    }
-}
-
-private final class DotView: NSView {
-    private let spectrum: CAGradientLayer
-
-    override init(frame: NSRect) {
-        spectrum = Tint.spectrum(CGRect(origin: .zero, size: frame.size))
-        super.init(frame: frame)
-        wantsLayer = true
-        spectrum.cornerRadius = frame.width / 2
-        spectrum.masksToBounds = true
-        spectrum.borderWidth = 1
-        spectrum.borderColor = Presence.frost.withAlphaComponent(0.5).cgColor
-        let host = CALayer()
-        host.addSublayer(spectrum)
-        layer = host
-        setAccessibilityElement(false)
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    var glowing: OrbGlow {
-        if spectrum.opacity < 1 { return .off }
-        return spectrum.animation(forKey: "breathe") == nil ? .still : .animated
-    }
-
-    func apply(_ look: PresenceLook?) {
-        spectrum.removeAllAnimations()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        spectrum.colors = Tint.colors(look?.tint ?? .dark)
-        spectrum.opacity = (look?.glow ?? .off) == .off ? 0.5 : 1
-        CATransaction.commit()
-        if look?.glow == .animated {
-            spectrum.add(Motion.loop("opacity", from: 0.55, to: 1, duration: look?.motion == .nudge ? 2.4 : 1.6, reverses: true), forKey: "breathe")
-        }
-    }
+private final class MenuAction: NSObject {
+    let run: () -> Void
+    init(_ run: @escaping () -> Void) { self.run = run }
+    @objc func fire() { run() }
 }
 
 @MainActor
-final class ControlPanel {
-    private static let size = NSSize(width: 248, height: 124)
-    private static let orbFrame = NSRect(x: 86, y: 48, width: 76, height: 76)
-    private static let orbCenter = NSPoint(x: 124, y: 86)
-    private static let handleFrame = NSRect(x: 62, y: 60, width: 124, height: 52)
-    private static let controlsFrame = NSRect(x: 184, y: 4, width: 58, height: 32)
-    private static let dotFrame = NSRect(x: 112, y: 74, width: 24, height: 24)
+final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
+    struct Actions {
+        var stop: () -> Void
+        var pause: () -> Void
+        var resume: () -> Void
+        var stopAction: () -> Void
+        var takeOver: () -> Void
+        var voice: (Bool) -> Void
+        var submit: (String) -> Void
+        var draw: (Bool) -> Void
+        var undo: () -> Void
+        var clearDrawing: () -> Void
+        var settings: () -> Void
+    }
 
-    private let decor: PresencePanel
-    private let controls: PresencePanel
-    private let handle: PresencePanel
-    private let dot: PresencePanel
-    private let orb = OrbView(frame: ControlPanel.orbFrame)
-    private let dotView = DotView(frame: NSRect(x: 6, y: 6, width: 12, height: 12))
-    private let grip = DragHandle(frame: NSRect(origin: .zero, size: ControlPanel.handleFrame.size))
-    private let dotGrip = DragHandle(frame: NSRect(origin: .zero, size: ControlPanel.dotFrame.size))
-    private let status = NSTextField(labelWithString: "")
-    private let stopButton = FirstMouseButton(frame: NSRect(x: 30, y: 2, width: 28, height: 28))
-    private let resumeButton = FirstMouseButton(frame: NSRect(x: 0, y: 2, width: 28, height: 28))
-    private let minimizeButton = FirstMouseButton(frame: NSRect(x: 6, y: 14, width: 24, height: 24))
-    private let hideButton = FirstMouseButton(frame: NSRect(x: 94, y: 14, width: 24, height: 24))
-    private let mode: ControlMode
-    private let spots: PresenceSpots
+    static func steerText(_ text: String) -> String? {
+        let clean = OverlayShape.sanitized(text).replacingOccurrences(of: "  ", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty || clean.count > 4096 ? nil : clean
+    }
+
+    private let body: PillPanel
+    private let glow: GlowPanel
+    private let bodyView = BodyView()
+    private let glowView = GlowView()
+    private let rim = CALayer()
+    private let rimSpectrum = Presence.conic()
+    private let skin = NSView()
+    private let tint = CAGradientLayer()
+    private let shade = CAShapeLayer()
+    private let shadeMask = CAShapeLayer()
+    private let radiance = CALayer()
+    private let radianceClip = CALayer()
+    private let radianceSpectrum = Presence.conic()
+    private let progress = NSView()
+    private let divider = CAGradientLayer()
+    private let phaseIcon = NSImageView()
+    private let waveHost = NSView()
+    private var bars: [CALayer] = []
+    private let status = NSTextField(wrappingLabelWithString: "")
+    private let pauseButton = PillButton(frame: NSRect(x: 0, y: 0, width: 31, height: 31))
+    private let stopButton = PillButton(frame: NSRect(x: 0, y: 0, width: 31, height: 31))
+    private let command = NSView()
+    private let field = PillField()
+    private let mic = PillButton(frame: NSRect(x: 0, y: 0, width: 34, height: 34))
+    private let send = PillButton(frame: NSRect(x: 0, y: 0, width: 29, height: 29))
+    private let placements: PillPlacements
     private let reduceMotion: @MainActor () -> Bool
-    private var actions: [PanelAction] = []
-    private var phase = PresencePhase.connecting
-    private var drag: (pointer: NSPoint, origin: NSPoint)?
-    private var retired = false
+    private let textScale: @MainActor () -> CGFloat
+    lazy var announcer: @MainActor (String) -> Void = { [weak self] text in
+        guard let self else { return }
+        NSAccessibility.post(element: self.bodyView, notification: .announcementRequested,
+                             userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+    }
+    private var announced: String?
+    private var wasPaused = false
+    private var placedHeight: CGFloat?
+    private let actions: Actions
+    private var menuActions: [MenuAction] = []
+    private var anchor: PillAnchor?
+    private var home: String?
+    private var drag: (pointer: NSPoint, origin: NSPoint, moved: Bool)?
+    private var linger: Timer?
+    private var morph: Timer?
+    private var chord = EscapeChord()
+    private var screens: NSObjectProtocol?
+    private var shownEdge = PillEdge.off
     private var settling = ContinuousClock.now
     private var visibilityObserver: NSObjectProtocol?
     private var visibilityTimeout: Timer?
     private var visibilityWaiter: CheckedContinuation<Bool, Never>?
-    private(set) var presentation = PresencePresentation.expanded
-    private(set) var origin: NSPoint
+    private(set) var model = PillModel()
+    private(set) var drawing = false
+    private(set) var wave: [CGFloat] = []
+    var canDraw = false
 
-    init?(mode: ControlMode = .background, spots: PresenceSpots = PresenceSpots(), reduceMotion: @escaping @MainActor () -> Bool = { Presence.reduceMotion },
-          stop: @escaping () -> Void, resume: @escaping () -> Void = {}) {
-        guard let screen = Presence.activeScreen() else { return nil }
-        let area = screen.visibleFrame.insetBy(dx: PresenceSpot.margin, dy: PresenceSpot.margin)
-        guard area.width >= Self.size.width, area.height >= Self.size.height else { return nil }
-        let origin = PresenceSpot.origin(saved: Presence.display(screen).flatMap { spots.offset(display: $0) }, screen: screen.frame,
-                                         visible: screen.visibleFrame, size: Self.size)
-        self.origin = origin
-        self.mode = mode
-        self.spots = spots
+    init(placements: PillPlacements = PillPlacements(), reduceMotion: @escaping @MainActor () -> Bool = { Presence.reduceMotion },
+         textScale: @escaping @MainActor () -> CGFloat = { Presence.textScale }, actions: Actions) {
+        self.placements = placements
         self.reduceMotion = reduceMotion
-        decor = Self.panel(Self.decorFrame.offsetBy(dx: origin.x, dy: origin.y), title: "YCoding presence", clicks: false)
-        controls = Self.panel(Self.controlsFrame.offsetBy(dx: origin.x, dy: origin.y), title: "YCoding Stop", clicks: true)
-        handle = Self.panel(Self.handleFrame.offsetBy(dx: origin.x, dy: origin.y), title: "YCoding presence handle", clicks: true)
-        dot = Self.panel(Self.dotFrame.offsetBy(dx: origin.x, dy: origin.y), title: "YCoding presence dot", clicks: true)
-
-        let content = NSView(frame: NSRect(origin: .zero, size: Self.size))
-        content.addSubview(orb)
-        content.addSubview(Presence.glass(NSRect(x: 0, y: 0, width: Self.size.width, height: 40), radius: 20))
-        status.frame = NSRect(x: 16, y: 11, width: Self.size.width - 90, height: 18)
-        status.font = Presence.font(12)
-        status.textColor = Presence.frost
-        status.lineBreakMode = .byTruncatingTail
-        content.addSubview(status)
-        decor.contentView = content
-
-        controls.setAccessibilityLabel("YCoding control")
-        let buttons = NSView(frame: NSRect(origin: .zero, size: Self.controlsFrame.size))
-        buttons.addSubview(resumeButton)
-        buttons.addSubview(stopButton)
-        controls.contentView = buttons
-
-        handle.setAccessibilityLabel("YCoding presence")
-        grip.setAccessibilityElement(false)
-        grip.addSubview(minimizeButton)
-        grip.addSubview(hideButton)
-        handle.contentView = grip
-
-        dot.setAccessibilityLabel("YCoding presence")
-        dotGrip.addSubview(dotView)
-        dotGrip.setAccessibilityElement(true)
-        dotGrip.setAccessibilityRole(.button)
-        dotGrip.setAccessibilityLabel("Show YCoding presence")
-        dotGrip.toolTip = "Show YCoding presence"
-        dot.contentView = dotGrip
-
-        bind(stopButton, symbol: "stop.fill", label: "Stop control", ring: Presence.attention, stop)
-        bind(resumeButton, symbol: "play.fill", label: "Resume control", resume)
-        bind(minimizeButton, symbol: "minus", label: "Minimize presence") { [weak self] in self?.minimize() }
-        bind(hideButton, symbol: "eye.slash", label: "Hide presence (Control-Option-Command-Space shows it)") { [weak self] in self?.conceal() }
-        resumeButton.isHidden = true
-        minimizeButton.alphaValue = 0
-        hideButton.alphaValue = 0
-        for drag in [grip, dotGrip] {
-            drag.began = { [weak self] in self?.dragBegan($0) }
-            drag.moved = { [weak self] in self?.dragMoved($0) }
+        self.textScale = textScale
+        self.actions = actions
+        body = PillPanel(contentRect: NSRect(origin: .zero, size: PillGeometry.compact), styleMask: [.borderless, .nonactivatingPanel],
+                         backing: .buffered, defer: false)
+        glow = GlowPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        super.init()
+        anchor = placements.anchor()
+        Presence.float(glow)
+        glow.ignoresMouseEvents = true
+        glow.title = "YCoding Live Control glow"
+        glow.setAccessibilityElement(false)
+        Presence.float(body)
+        body.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        body.becomesKeyOnlyIfNeeded = true
+        body.title = "Control computer"
+        buildGlow()
+        buildBody()
+        screens = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) {
+            [weak self] _ in MainActor.assumeIsolated { self?.place(animated: false) }
         }
-        grip.ended = { [weak self] travelled in self?.dragEnded(travelled) }
-        grip.hovered = { [weak self] in self?.tools($0) }
-        dotGrip.ended = { [weak self] travelled in
-            self?.dragEnded(travelled)
-            if !travelled { self?.expand() }
-        }
-        render()
     }
 
-    private static var decorFrame: NSRect { NSRect(origin: .zero, size: size) }
-
-    private static func panel(_ frame: NSRect, title: String, clicks: Bool) -> PresencePanel {
-        let panel = PresencePanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        Presence.float(panel)
-        panel.ignoresMouseEvents = !clicks
-        if clicks { panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1) }
-        panel.title = title
-        return panel
+    private func buildGlow() {
+        glowView.wantsLayer = true
+        glowView.layerUsesCoreImageFilters = true
+        let host = CALayer()
+        shade.fillColor = Presence.color(0x000000).cgColor
+        shade.shadowColor = Presence.color(0x120922).cgColor
+        shade.shadowOpacity = 0.38
+        shade.shadowRadius = 14
+        shade.shadowOffset = CGSize(width: 0, height: -8)
+        shadeMask.fillRule = .evenOdd
+        shade.mask = shadeMask
+        host.addSublayer(shade)
+        radiance.opacity = 0
+        radianceClip.masksToBounds = true
+        radianceClip.addSublayer(radianceSpectrum)
+        radiance.addSublayer(radianceClip)
+        if let blur = CIFilter(name: "CIGaussianBlur", parameters: [kCIInputRadiusKey: 12]) { radiance.filters = [blur] }
+        host.addSublayer(radiance)
+        glowView.layer = host
+        glowView.laidOut = { [weak self] in self?.layoutGlow() }
+        glow.contentView = glowView
     }
 
-    private func bind(_ button: NSButton, symbol: String, label: String, ring: NSColor? = nil, _ run: @escaping @MainActor () -> Void) {
-        let action = PanelAction(run)
-        actions.append(action)
-        Presence.circle(button, symbol: symbol, label: label, ring: ring)
-        button.target = action
-        button.action = #selector(PanelAction.fire)
+    private func buildBody() {
+        bodyView.wantsLayer = true
+        bodyView.host = self
+        bodyView.contextMenu = { [weak self] in self?.menu() }
+        bodyView.laidOut = { [weak self] in self?.layoutBody() }
+        bodyView.setAccessibilityElement(true)
+        bodyView.setAccessibilityRole(.group)
+        bodyView.setAccessibilityLabel("Live Control. Drag to move.")
+        rim.masksToBounds = true
+        rim.opacity = 0
+        rim.addSublayer(rimSpectrum)
+        skin.wantsLayer = true
+        skin.layer?.masksToBounds = true
+        tint.startPoint = CGPoint(x: 0, y: 1)
+        tint.endPoint = CGPoint(x: 1, y: 0)
+        skin.layer?.addSublayer(tint)
+        bodyView.addSubview(skin)
+        bodyView.layer?.insertSublayer(rim, at: 0)
+
+        progress.wantsLayer = true
+        progress.alphaValue = 0
+        progress.isHidden = true
+        divider.startPoint = CGPoint(x: 0, y: 0.5)
+        divider.endPoint = CGPoint(x: 1, y: 0.5)
+        divider.colors = [Presence.color(0xFFFFFF, 0.15).cgColor, Presence.color(0xFFFFFF, 0.06).cgColor]
+        progress.layer?.addSublayer(divider)
+        phaseIcon.contentTintColor = Presence.color(0xE9C5FF)
+        phaseIcon.imageScaling = .scaleProportionallyUpOrDown
+        phaseIcon.setAccessibilityElement(false)
+        progress.addSubview(phaseIcon)
+        waveHost.wantsLayer = true
+        waveHost.setAccessibilityElement(false)
+        for index in 0..<5 {
+            let bar = CALayer()
+            bar.cornerRadius = 1.25
+            bar.backgroundColor = Presence.color(index % 2 == 0 ? 0xF8B1DC : 0xC4A2FF).cgColor
+            waveHost.layer?.addSublayer(bar)
+            bars.append(bar)
+        }
+        progress.addSubview(waveHost)
+        status.font = .systemFont(ofSize: 14, weight: .semibold)
+        status.textColor = Presence.ink
+        status.maximumNumberOfLines = 0
+        status.lineBreakMode = .byWordWrapping
+        status.cell?.wraps = true
+        status.cell?.truncatesLastVisibleLine = true
+        status.setAccessibilityRole(.staticText)
+        progress.addSubview(status)
+        pauseButton.target = self
+        pauseButton.action = #selector(pauseClicked)
+        stopButton.target = self
+        stopButton.action = #selector(stopClicked)
+        stopButton.style(symbol: "stop.fill", size: 12, weight: .bold, tint: Presence.color(0x211D27), fill: Presence.color(0xF6EFFA), label: "Stop control")
+        stopButton.toolTip = "Stop control (Esc Esc)"
+        progress.addSubview(pauseButton)
+        progress.addSubview(stopButton)
+        bodyView.addSubview(progress)
+
+        field.host = self
+        field.activated = { [weak self] in self?.focusField() }
+        field.delegate = self
+        field.focusable = false
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.textColor = Presence.ink
+        field.cell?.isScrollable = true
+        field.cell?.usesSingleLineMode = true
+        field.setAccessibilityLabel("Control computer")
+        command.addSubview(field)
+        mic.target = self
+        mic.action = #selector(micClicked)
+        mic.secondary = { [weak self] in self?.openSettings() }
+        command.addSubview(mic)
+        send.target = self
+        send.action = #selector(sendClicked)
+        send.style(symbol: "arrow.up", size: 13, weight: .bold, tint: Presence.color(0x201824), fill: Presence.color(0xFDF7FF), label: "Send")
+        send.isHidden = true
+        command.addSubview(send)
+        bodyView.addSubview(command)
+        bodyView.setAccessibilityCustomActions(customActions())
+        body.contentView = bodyView
+    }
+
+    var panels: [NSPanel] { [glow, body] }
+    var frame: NSRect { body.frame }
+    var radius: CGFloat { Self.radius(body.frame.height) }
+    var edge: PillEdge { shownEdge }
+
+    var texts: [String] {
+        let typed = field.stringValue.isEmpty ? model.placeholder : field.stringValue
+        return model.open ? [status.stringValue, typed] : [typed]
+    }
+
+    var motions: Set<String> {
+        func keys(_ layer: CALayer) -> [String] { (layer.animationKeys() ?? []) + (layer.sublayers ?? []).flatMap(keys) }
+        return Set([glowView.layer, bodyView.layer].compactMap { $0 }.flatMap(keys))
+    }
+
+    var timings: [String: Double] {
+        var result: [String: Double] = [:]
+        if let orbit = rimSpectrum.animation(forKey: "orbit") { result["orbit"] = orbit.duration }
+        if let bloom = radiance.animation(forKey: "bloom") { result["bloom"] = bloom.duration }
+        return result
     }
 
     var visible: Bool {
-        if retired { return false }
-        return switch presentation {
-        case .expanded: controls.isVisible && (controls.occlusionState.contains(.visible) || ContinuousClock.now < settling)
-        case .minimized: dot.isVisible
-        case .hidden: true
-        }
+        body.isVisible && (body.occlusionState.contains(.visible) || ContinuousClock.now < settling)
     }
 
-    var panels: [NSPanel] { [decor, controls, handle, dot] }
-    var texts: [String] { [status.stringValue] }
-    var look: PresenceLook { PresenceLook.of(phase, mode: mode, reduceMotion: reduceMotion()) }
-    var glow: OrbGlow { presentation == .minimized ? dotView.glowing : orb.glowing }
-    var motions: Set<String> { orb.motions }
-    var glyph: String? { orb.glyphName }
-    var beaming: Bool { orb.beaming }
+    private static func radius(_ height: CGFloat) -> CGFloat {
+        let progress = min(max((height - PillGeometry.compact.height) / (PillGeometry.expanded.height - PillGeometry.compact.height), 0), 1)
+        return PillGeometry.compactRadius + (PillGeometry.expandedRadius - PillGeometry.compactRadius) * progress
+    }
 
-    private static func onScreen(_ panel: NSPanel) -> Bool { panel.isVisible && panel.occlusionState.contains(.visible) }
+    private func layoutBody() {
+        let bounds = bodyView.bounds
+        let radius = Self.radius(bounds.height)
+        let open = (bounds.height - PillGeometry.compact.height) / (PillGeometry.expanded.height - PillGeometry.compact.height)
+        let inset = 1 + 0.85 * min(max(open, 0), 1)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        rim.frame = bounds
+        rim.cornerRadius = radius
+        let side = max(bounds.width, bounds.height) * 1.52
+        rimSpectrum.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+        rimSpectrum.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        skin.frame = bounds.insetBy(dx: inset, dy: inset)
+        skin.layer?.cornerRadius = radius - inset
+        tint.frame = skin.bounds
+        skin.layer?.borderWidth = Presence.solid ? 1.5 : 1
+        skin.layer?.borderColor = Presence.color(0xFFEFF5, Presence.solid ? 0.6 : 0.2).cgColor
+        divider.frame = CGRect(x: 0, y: 0, width: max(0, progress.bounds.width - 8), height: 1)
+        CATransaction.commit()
+    }
 
-    private func render() {
-        status.stringValue = PresenceCopy.status(phase, mode: mode)
-        status.setAccessibilityLabel("YCoding \(status.stringValue)")
-        if retired {
-            orb.halt()
-            dotView.apply(nil)
+    private func layoutGlow() {
+        let bounds = glowView.bounds
+        let silhouette = bounds.insetBy(dx: PillGeometry.glow, dy: PillGeometry.glow)
+        let radius = Self.radius(silhouette.height)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shade.frame = bounds
+        shade.path = Presence.rounded(silhouette, radius)
+        let ring = CGMutablePath()
+        ring.addRect(bounds)
+        ring.addPath(Presence.rounded(silhouette, radius))
+        shadeMask.path = ring
+        shadeMask.frame = bounds
+        radiance.frame = bounds
+        radianceClip.frame = silhouette.insetBy(dx: -5, dy: -5)
+        radianceClip.cornerRadius = radius + 5
+        let side = max(silhouette.width, silhouette.height) * 1.52
+        radianceSpectrum.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+        radianceSpectrum.position = CGPoint(x: radianceClip.bounds.midX, y: radianceClip.bounds.midY)
+        CATransaction.commit()
+    }
+
+    private func content(open: Bool, width: CGFloat, height: CGFloat? = nil, expansion: CGFloat? = nil) {
+        let rows = rows(width: width)
+        let height = height ?? (open ? 7 + rows.command + 2 + rows.lane + 5 : rows.command)
+        let step = expansion ?? (open ? 1 : 0)
+        command.frame = NSRect(x: 17 + 4 * step, y: 7 * step, width: width - 23 - 9 * step, height: rows.command)
+        progress.frame = NSRect(x: 21, y: height - 5 - rows.lane, width: width - 34, height: rows.lane)
+        let row = command.bounds
+        mic.frame = NSRect(x: row.width - 34, y: (row.height - 34) / 2, width: 34, height: 34)
+        send.frame = NSRect(x: row.width - 32, y: (row.height - 29) / 2, width: 29, height: 29)
+        placeField()
+        let lane = progress.bounds
+        stopButton.frame = NSRect(x: lane.width - 31, y: (lane.height - 31) / 2, width: 31, height: 31)
+        pauseButton.frame = NSRect(x: lane.width - 67, y: (lane.height - 31) / 2, width: 31, height: 31)
+        phaseIcon.frame = NSRect(x: 1.5, y: (lane.height - 20) / 2, width: 20, height: 20)
+        waveHost.frame = NSRect(x: 0, y: (lane.height - 22) / 2, width: 23, height: 22)
+        let line = max(0, lane.width - 27 - 77)
+        status.preferredMaxLayoutWidth = line
+        let lines = min(lane.height - 2, ceil(status.fittingSize.height))
+        status.frame = NSRect(x: 27, y: (lane.height - lines) / 2, width: line, height: lines)
+        stopButton.layer?.cornerRadius = 15.5
+        pauseButton.layer?.cornerRadius = 15.5
+    }
+
+    private func rows(width: CGFloat) -> (command: CGFloat, lane: CGFloat) {
+        let field = ceil(self.field.cell?.cellSize.height ?? 19)
+        let line = max(1, width - 34 - 27 - 77)
+        let text = status.stringValue.isEmpty ? 0 : ceil(status.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: line, height: 10_000)).height ?? 0)
+        return (max(PillGeometry.compact.height, field + 27), max(50, text + 16))
+    }
+
+    private func height(open: Bool, width: CGFloat) -> CGFloat {
+        let rows = rows(width: width)
+        return open ? 7 + rows.command + 2 + rows.lane + 5 : rows.command
+    }
+
+    private func placeField() {
+        let row = command.bounds
+        let height = ceil(field.cell?.cellSize.height ?? 19)
+        field.frame = NSRect(x: -1, y: (row.height - height) / 2, width: row.width - 38, height: height)
+    }
+
+    private func screen() -> (NSScreen, PillAnchor?)? {
+        if let anchor, let screen = NSScreen.screens.first(where: { Presence.display($0) == anchor.display }) { return (screen, anchor) }
+        if let home, let screen = NSScreen.screens.first(where: { Presence.display($0) == home }) { return (screen, nil) }
+        guard let screen = Presence.activeScreen() else { return nil }
+        home = Presence.display(screen)
+        return (screen, nil)
+    }
+
+    private func place(animated: Bool) {
+        guard drag == nil, let (screen, anchor) = screen() else { return }
+        let standard = PillGeometry.frame(anchor: anchor, open: model.open, visible: screen.visibleFrame)
+        let wanted = height(open: model.open, width: standard.width)
+        let target = PillGeometry.fit(CGRect(x: standard.minX, y: standard.maxY - wanted, width: standard.width, height: wanted), into: screen.visibleFrame)
+        placedHeight = wanted
+        settling = .now + .seconds(1)
+        morph?.invalidate()
+        morph = nil
+        let start = body.frame
+        guard animated, !reduceMotion(), body.isVisible, start.size != target.size else { return apply(frame: target) }
+        let began = CACurrentMediaTime()
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else { return timer.invalidate() }
+                let progress = min(1, (CACurrentMediaTime() - began) / PillGeometry.duration)
+                let eased = CGFloat(PillGeometry.ease(progress))
+                func mix(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a + (b - a) * eased }
+                self.apply(frame: CGRect(x: mix(start.minX, target.minX), y: mix(start.minY, target.minY),
+                                         width: mix(start.width, target.width), height: mix(start.height, target.height)))
+                if progress >= 1 {
+                    timer.invalidate()
+                    self.morph = nil
+                }
+            }
+        }
+        morph = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func apply(frame: CGRect) {
+        body.setFrame(frame, display: true)
+        glow.setFrame(frame.insetBy(dx: -PillGeometry.glow, dy: -PillGeometry.glow), display: true)
+        let open = (frame.height - PillGeometry.compact.height) / (PillGeometry.expanded.height - PillGeometry.compact.height)
+        content(open: open > 0.5, width: frame.width, height: frame.height, expansion: min(max(open, 0), 1))
+        bodyView.layoutSubtreeIfNeeded()
+        glowView.layoutSubtreeIfNeeded()
+    }
+
+    private func render(animated: Bool = true) {
+        let wasOpen = model.open
+        model.settle()
+        let open = model.open
+        let scale = textScale()
+        status.font = .systemFont(ofSize: 14 * scale, weight: .semibold)
+        if status.stringValue != model.line {
+            status.stringValue = model.line
+            apply(frame: body.frame)
+        }
+        status.setAccessibilityLabel(model.line)
+        let placeholderColor = open ? Presence.color(0xC0B9CA) : Presence.color(0xFFEDF5, 0.94)
+        let font: NSFont = .systemFont(ofSize: (open ? 14 : 15) * scale, weight: .regular)
+        field.font = font
+        field.placeholderAttributedString = NSAttributedString(string: model.placeholder, attributes: [.foregroundColor: placeholderColor, .font: font, .kern: -0.26])
+        placeField()
+        let empty = field.stringValue.isEmpty
+        send.isHidden = empty
+        mic.isHidden = !empty
+        mic.style(symbol: "mic", size: 20, weight: .regular,
+                  tint: model.listening ? Presence.color(0xF9B3DC) : Presence.color(0xFFEFF7),
+                  fill: model.listening ? Presence.color(0xF5ADD7, 0.09) : .clear, label: model.listening ? "Stop listening" : "Start voice")
+        mic.toolTip = model.listening ? "Stop listening (secondary click: Voice & audio)" : "Start voice (secondary click: Voice & audio)"
+        pauseButton.style(symbol: model.paused ? "play.fill" : "pause.fill", size: 12, weight: .bold, tint: Presence.ink,
+                          fill: Presence.color(0xFFFFFF, 0.063), label: model.paused ? "Resume" : "Pause")
+        pauseButton.isHidden = model.grant == nil
+        stopButton.isHidden = model.grant == nil && !model.listening
+        stopButton.setAccessibilityLabel(model.grant == nil ? "End voice" : "Stop control")
+        let glyph = model.glyph
+        phaseIcon.isHidden = glyph == nil
+        waveHost.isHidden = glyph != nil
+        phaseIcon.image = glyph.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 17, weight: .medium)) }
+        levels(model.status?.level)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        tint.colors = open
+            ? [Presence.color(0x221D2B, 0.97), Presence.color(0x17131F, 0.97), Presence.color(0x21192A, 0.97)].map { $0.withAlphaComponent(Presence.solid ? 1 : 0.97).cgColor }
+            : [Presence.color(0x534053, Presence.solid ? 1 : 0.73), Presence.color(0x402D44, Presence.solid ? 1 : 0.72)].map(\.cgColor)
+        tint.locations = open ? [0, 0.72, 1] : [0, 1]
+        CATransaction.commit()
+        if wasOpen != open {
+            if animated, !reduceMotion(), body.isVisible {
+                progress.isHidden = false
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = open ? 0.28 : 0.17
+                    progress.animator().alphaValue = open ? 1 : 0
+                } completionHandler: { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.progress.isHidden = !self.model.open
+                    }
+                }
+            } else {
+                progress.alphaValue = open ? 1 : 0
+                progress.isHidden = !open
+            }
+            place(animated: animated)
+        } else if body.isVisible, let placedHeight, abs(placedHeight - height(open: open, width: body.frame.width)) > 0.5 {
+            place(animated: animated)
+        }
+        setEdge(body.isVisible ? model.edge(reduceMotion: reduceMotion()) : .off)
+        bodyView.setAccessibilityCustomActions(customActions())
+        announce()
+    }
+
+    private func announce() {
+        let resumed = wasPaused && !model.paused && model.grant != nil
+        wasPaused = model.paused
+        let line = resumed ? model.grant.map { PresenceCopy.status(model.phase, mode: $0) } ?? model.line : model.line
+        let meaningful: Bool
+        if model.paused || resumed {
+            meaningful = true
+        } else if let phase = model.status?.phase {
+            meaningful = [.waiting, .failed, .done].contains(phase)
         } else {
-            orb.apply(look)
-            dotView.apply(look)
+            meaningful = model.grant != nil && model.phase == .connecting
         }
-        let paused = if case .paused = phase { true } else { false }
-        status.textColor = paused && look.motion == .nudge ? Presence.attention : Presence.frost
-        resumeButton.isHidden = !paused
+        guard meaningful, !line.isEmpty else { return announced = nil }
+        guard line != announced else { return }
+        announced = line
+        announcer(line)
     }
 
-    private func present() {
-        settling = .now + .seconds(1)
-        let expanded = presentation == .expanded && !retired
-        for panel in [decor, controls, handle] {
-            if expanded { panel.orderFrontRegardless() } else { panel.orderOut(nil) }
+    private func levels(_ level: Double?) {
+        let level = CGFloat(level ?? 0)
+        let weights: [CGFloat] = [0.6, 0.9, 1, 0.8, 0.55]
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        wave = weights.enumerated().map { index, weight in
+            let base: CGFloat = index == 0 || index == 4 ? 11 : 17
+            return base * (0.3 + 0.87 * level * weight)
         }
-        if presentation == .minimized, !retired { dot.orderFrontRegardless() } else { dot.orderOut(nil) }
-        render()
-    }
-
-    func minimize() {
-        guard !retired, presentation == .expanded else { return }
-        presentation = .minimized
-        present()
-    }
-
-    func expand() {
-        guard !retired, presentation != .expanded else { return }
-        presentation = .expanded
-        present()
-    }
-
-    func conceal() {
-        guard !retired else { return }
-        presentation = .hidden
-        present()
-    }
-
-    func reveal() { expand() }
-
-    private func tools(_ shown: Bool) {
-        for button in [minimizeButton, hideButton] {
-            if reduceMotion() { button.alphaValue = shown ? 1 : 0 } else { button.animator().alphaValue = shown ? 1 : 0 }
+        for (index, bar) in bars.enumerated() {
+            bar.frame = CGRect(x: 1.5 + CGFloat(index) * 4.5, y: (22 - wave[index]) / 2, width: 2.5, height: wave[index])
         }
+        CATransaction.commit()
     }
 
-    private func place(_ origin: NSPoint) {
-        self.origin = origin
-        settling = .now + .seconds(1)
-        for (panel, frame) in [(decor, Self.decorFrame), (controls, Self.controlsFrame), (handle, Self.handleFrame), (dot, Self.dotFrame)] {
-            panel.setFrameOrigin(NSPoint(x: origin.x + frame.minX, y: origin.y + frame.minY))
+    private func setEdge(_ edge: PillEdge) {
+        guard edge != shownEdge else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let previous = shownEdge
+        shownEdge = edge
+        let spectra = [rimSpectrum, radianceSpectrum]
+        let fade = !reduceMotion() && body.isVisible
+        func opacity(_ layer: CALayer, _ value: Float) {
+            if fade {
+                let animation = CABasicAnimation(keyPath: "opacity")
+                animation.fromValue = layer.presentation()?.opacity ?? layer.opacity
+                animation.toValue = value
+                animation.duration = 0.35
+                layer.add(animation, forKey: "fade")
+            }
+            layer.opacity = value
         }
-    }
-
-    private func screen(at point: NSPoint) -> NSScreen? {
-        NSScreen.screens.first(where: { $0.frame.contains(point) })
-    }
-
-    private func dragBegan(_ pointer: NSPoint) {
-        drag = (pointer, origin)
-    }
-
-    private func dragMoved(_ pointer: NSPoint) {
-        guard let drag else { return }
-        let center = NSPoint(x: origin.x + Self.size.width / 2, y: origin.y + Self.size.height / 2)
-        guard let screen = screen(at: pointer) ?? screen(at: center) ?? Presence.activeScreen() else { return }
-        let wanted = NSPoint(x: drag.origin.x + pointer.x - drag.pointer.x, y: drag.origin.y + pointer.y - drag.pointer.y)
-        place(PresenceSpot.clamp(wanted, into: screen.visibleFrame, size: Self.size))
-    }
-
-    private func dragEnded(_ travelled: Bool) {
-        drag = nil
-        let center = NSPoint(x: origin.x + Self.size.width / 2, y: origin.y + Self.size.height / 2)
-        guard travelled, let screen = screen(at: center), let display = Presence.display(screen) else { return }
-        spots.save(CGPoint(x: origin.x - screen.frame.minX, y: origin.y - screen.frame.minY), display: display)
-    }
-
-    func acting(_ active: Bool) {
-        orb.isActing = active
-        if phase == .connecting || active { phase = .working }
-        render()
-    }
-
-    func applied() {
-        orb.pulse()
-    }
-
-    func beam(toward point: NSPoint?) {
-        let center = NSPoint(x: origin.x + Self.orbCenter.x, y: origin.y + Self.orbCenter.y)
-        orb.point(point.map { atan2($0.y - center.y, $0.x - center.x) })
-    }
-
-    func pause(_ reason: PauseReason) {
-        orb.isActing = false
-        phase = .paused(reason)
-        render()
-    }
-
-    func resume() {
-        phase = .working
-        render()
-    }
-
-    func stopped() {
-        orb.isActing = false
-        phase = .stopped
-        render()
-        controls.orderOut(nil)
-        handle.orderOut(nil)
-        guard presentation == .expanded else { return hide() }
-        Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.hide() }
+        switch edge {
+        case .off:
+            opacity(rim, 0)
+            opacity(radiance, 0)
+            radiance.removeAnimation(forKey: "bloom")
+            for spectrum in spectra {
+                spectrum.removeAnimation(forKey: "orbit")
+                spectrum.speed = 1
+                spectrum.timeOffset = 0
+            }
+            if !fade { [rim, radiance].forEach { $0.removeAllAnimations() } }
+        case .still:
+            opacity(rim, 1)
+            opacity(radiance, 0.92)
+            radiance.removeAnimation(forKey: "bloom")
+            spectra.forEach { $0.removeAnimation(forKey: "orbit") }
+        case .frozen:
+            opacity(rim, 0.62)
+            radiance.removeAnimation(forKey: "bloom")
+            opacity(radiance, 0.28)
+            for spectrum in spectra {
+                let now = spectrum.convertTime(CACurrentMediaTime(), from: nil)
+                spectrum.speed = 0
+                spectrum.timeOffset = now
+            }
+        case .running:
+            opacity(rim, 1)
+            opacity(radiance, 0.92)
+            for spectrum in spectra {
+                if previous == .frozen, spectrum.animation(forKey: "orbit") != nil {
+                    let paused = spectrum.timeOffset
+                    spectrum.speed = 1
+                    spectrum.timeOffset = 0
+                    spectrum.beginTime = 0
+                    spectrum.beginTime = spectrum.convertTime(CACurrentMediaTime(), from: nil) - paused
+                    continue
+                }
+                let orbit = CABasicAnimation(keyPath: "transform.rotation.z")
+                orbit.fromValue = 0
+                orbit.toValue = -2 * CGFloat.pi
+                orbit.duration = 4.4
+                orbit.repeatCount = .infinity
+                orbit.timingFunction = CAMediaTimingFunction(name: .linear)
+                spectrum.add(orbit, forKey: "orbit")
+            }
+            let bloom = CABasicAnimation(keyPath: "opacity")
+            bloom.fromValue = 0.77
+            bloom.toValue = 1
+            bloom.duration = 2.4
+            bloom.autoreverses = true
+            bloom.repeatCount = .infinity
+            bloom.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            radiance.add(bloom, forKey: "bloom")
         }
     }
 
     func show() async -> Bool {
-        retired = false
-        present()
-        if Self.onScreen(controls) { return true }
+        if !body.isVisible {
+            place(animated: false)
+            glow.orderFrontRegardless()
+            body.orderFrontRegardless()
+            settling = .now + .seconds(1)
+            render(animated: false)
+        }
+        if body.isVisible && body.occlusionState.contains(.visible) { return true }
         return await withCheckedContinuation { continuation in
+            settleVisibility(false)
             visibilityWaiter = continuation
             visibilityObserver = NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification,
-                object: controls, queue: .main) { [weak self] _ in
+                object: body, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    if let controls = self?.controls, Self.onScreen(controls) { self?.settleVisibility(true) }
+                    if let body = self?.body, body.isVisible, body.occlusionState.contains(.visible) { self?.settleVisibility(true) }
                 }
             }
             let timer = Timer(timeInterval: 1, repeats: false) { [weak self] _ in
-                MainActor.assumeIsolated { self?.settleVisibility(self.map { Self.onScreen($0.controls) } == true) }
+                MainActor.assumeIsolated { self?.settleVisibility(self.map { $0.body.isVisible && $0.body.occlusionState.contains(.visible) } == true) }
             }
             visibilityTimeout = timer
             RunLoop.main.add(timer, forMode: .common)
@@ -794,10 +776,280 @@ final class ControlPanel {
         waiter?.resume(returning: value)
     }
 
-    func hide() {
-        retired = true
+    func reveal(focus: Bool = false) {
+        Task { @MainActor in
+            _ = await show()
+            if focus { focusField() }
+        }
+    }
+
+    func close() {
+        morph?.invalidate()
+        morph = nil
+        linger?.invalidate()
+        linger = nil
         settleVisibility(false)
+        if field.currentEditor() != nil { body.makeFirstResponder(nil) }
+        glow.orderOut(nil)
+        body.orderOut(nil)
+        setEdge(.off)
+        [glowView.layer, bodyView.layer].compactMap { $0 }.forEach { layer in
+            func strip(_ layer: CALayer) { layer.removeAllAnimations(); (layer.sublayers ?? []).forEach(strip) }
+            strip(layer)
+        }
+    }
+
+    func bind(_ mode: ControlMode) {
+        linger?.invalidate()
+        linger = nil
+        model.grant = mode
+        model.phase = .connecting
+        model.status = nil
+        canDraw = mode != .background
         render()
-        for panel in panels { panel.orderOut(nil) }
+    }
+
+    func unbind(announce: Bool) {
+        let wasGranted = model.grant != nil
+        model.grant = nil
+        model.listening = false
+        canDraw = false
+        if drawing { drawing = false }
+        model.status = announce && wasGranted ? PillStatus(phase: .done, text: "Stopped", level: nil) : nil
+        render()
+        if model.status != nil { scheduleCollapse() }
+    }
+
+    func apply(_ update: PillStatus) {
+        guard let update = update.sanitized else { return }
+        linger?.invalidate()
+        linger = nil
+        model.status = update.phase == .idle && update.text.isEmpty ? nil : update
+        if update.phase == .listening { model.listening = true }
+        if update.phase == .idle || update.phase == .failed { model.listening = false }
+        if update.phase == .acting, model.grant != nil, !model.paused { model.phase = .working }
+        render()
+        if model.grant == nil, update.phase == .done, update.decision != true { scheduleCollapse() }
+    }
+
+    func acting(_ active: Bool) {
+        guard model.grant != nil else { return }
+        if active || model.phase == .connecting { model.phase = .working }
+        render()
+    }
+
+    func pause(_ reason: PauseReason) {
+        guard model.grant != nil else { return }
+        model.phase = .paused(reason)
+        render()
+    }
+
+    func resume() {
+        guard model.grant != nil else { return }
+        model.phase = .working
+        render()
+    }
+
+    func listening(_ enabled: Bool) {
+        model.listening = enabled
+        render()
+    }
+
+    func penChanged(_ enabled: Bool) {
+        drawing = enabled
+        render()
+    }
+
+    private func scheduleCollapse() {
+        linger?.invalidate()
+        let timer = Timer(timeInterval: 1.5, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.model.grant == nil else { return }
+                self.model.status = nil
+                self.render()
+            }
+        }
+        linger = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    func resetPosition() {
+        placements.reset()
+        anchor = nil
+        if let current = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: body.frame.midX, y: body.frame.maxY - 1)) }) {
+            home = Presence.display(current)
+        }
+        place(animated: !reduceMotion())
+    }
+
+    func type(_ text: String) {
+        field.stringValue = text
+        controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
+    }
+
+    func openSettings() { actions.settings() }
+
+    func dragBegan(_ point: NSPoint) {
+        drag = (point, body.frame.origin, false)
+    }
+
+    func dragMoved(_ point: NSPoint) -> Bool {
+        guard var current = drag else { return false }
+        let dx = point.x - current.pointer.x
+        let dy = point.y - current.pointer.y
+        if !current.moved, hypot(dx, dy) < PillGeometry.dragThreshold { return false }
+        current.moved = true
+        drag = current
+        let wanted = CGRect(origin: CGPoint(x: current.origin.x + dx, y: current.origin.y + dy), size: body.frame.size)
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) ?? NSScreen.screens.first(where: { $0.frame.intersects(wanted) })
+        let fitted = screen.map { PillGeometry.fit(wanted, into: $0.visibleFrame) } ?? wanted
+        body.setFrameOrigin(fitted.origin)
+        glow.setFrameOrigin(NSPoint(x: fitted.minX - PillGeometry.glow, y: fitted.minY - PillGeometry.glow))
+        return true
+    }
+
+    func dragEnded() -> Bool {
+        guard let finished = drag else { return false }
+        drag = nil
+        guard finished.moved else { return false }
+        let top = NSPoint(x: body.frame.midX, y: body.frame.maxY - 1)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(top) }) ?? NSScreen.screens.first(where: { $0.frame.intersects(body.frame) }),
+              let display = Presence.display(screen) else { return true }
+        let saved = PillGeometry.anchor(body.frame, display: display, visible: screen.visibleFrame)
+        anchor = saved
+        home = display
+        placements.save(saved)
+        return true
+    }
+
+    private func focusField() {
+        field.focusable = true
+        body.makeKey()
+        body.makeFirstResponder(field)
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        model.draft = !field.stringValue.isEmpty
+        render()
+    }
+
+    func controlTextDidBeginEditing(_ notification: Notification) {
+        model.focused = true
+        render()
+    }
+
+    func controlTextDidEndEditing(_ notification: Notification) {
+        if field.stringValue.isEmpty { field.focusable = false }
+        model.focused = false
+        render()
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        switch selector {
+        case #selector(NSResponder.insertNewline(_:)):
+            sendClicked()
+            return true
+        case #selector(NSResponder.cancelOperation(_:)):
+            escape()
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func escape() {
+        if chord.press(at: clock_gettime_nsec_np(CLOCK_UPTIME_RAW)), model.grant != nil {
+            actions.stop()
+            return
+        }
+        if drawing {
+            actions.draw(false)
+            return
+        }
+        if !field.stringValue.isEmpty {
+            type("")
+            return
+        }
+        body.makeFirstResponder(nil)
+        body.resignKey()
+    }
+
+    @objc private func sendClicked() {
+        let text = field.stringValue
+        guard let clean = Self.steerText(text) else { return }
+        type("")
+        actions.submit(clean)
+    }
+
+    @objc private func micClicked() {
+        guard model.listening else { return actions.voice(true) }
+        endVoice()
+    }
+
+    private func endVoice() {
+        model.listening = false
+        if model.status?.phase == .listening { model.status = nil }
+        render()
+        actions.voice(false)
+    }
+
+    @objc private func pauseClicked() {
+        if model.paused { actions.resume() } else { actions.pause() }
+    }
+
+    @objc private func stopClicked() {
+        if model.grant != nil {
+            actions.stop()
+        } else if model.listening {
+            endVoice()
+        }
+    }
+
+    private func entries() -> [(String, String, Bool, () -> Void)] {
+        let granted = model.grant != nil
+        return [
+            ("Stop control", "\u{1B}", granted, { [weak self] in self?.actions.stop() }),
+            ("Stop action", "", granted, { [weak self] in self?.actions.stopAction() }),
+            ("Take over", "", granted && model.grant != .showMe && !model.paused, { [weak self] in self?.actions.takeOver() }),
+            (model.paused ? "Resume" : "Pause", "", granted, { [weak self] in self?.pauseClicked() }),
+            ("End voice", "", model.listening, { [weak self] in self?.endVoice() }),
+            (drawing ? "Stop drawing" : "Draw", "d", canDraw && granted, { [weak self] in
+                guard let self else { return }
+                self.actions.draw(!self.drawing)
+            }),
+            ("Undo stroke", "z", drawing, { [weak self] in self?.actions.undo() }),
+            ("Clear drawing", "", canDraw && granted, { [weak self] in self?.actions.clearDrawing() }),
+            ("Reset position", "", true, { [weak self] in self?.resetPosition() }),
+            ("Voice & audio…", ",", true, { [weak self] in self?.openSettings() }),
+        ]
+    }
+
+    private func menu() -> NSMenu {
+        let menu = NSMenu(title: "Live Control")
+        menu.autoenablesItems = false
+        menuActions = []
+        for (index, entry) in entries().enumerated() {
+            if index == 5 || index == 8 { menu.addItem(.separator()) }
+            let action = MenuAction(entry.3)
+            menuActions.append(action)
+            let item = NSMenuItem(title: entry.0, action: #selector(MenuAction.fire), keyEquivalent: entry.1 == "\u{1B}" ? "" : entry.1)
+            item.target = action
+            item.isEnabled = entry.2
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    private func customActions() -> [NSAccessibilityCustomAction] {
+        entries().filter(\.2).map { entry in
+            let run = entry.3
+            return NSAccessibilityCustomAction(name: entry.0) { run(); return true }
+        }
+    }
+
+    func showMenu() {
+        NSMenu.popUpContextMenu(menu(), with: NSEvent.mouseEvent(with: .rightMouseDown, location: NSPoint(x: 20, y: 20), modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: body.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+            pressure: 1) ?? NSEvent(), for: bodyView)
     }
 }

@@ -466,7 +466,7 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
     async present(target, overlay, fence = () => {}) {
       if (target.closing || target.documentChanged || target.nativeDetached) throw new ChromeFault("target_lost")
       const result = await run(target, fence, { operation: "present", ...overlay })
-      if (overlay ? result.shown !== true : result.cleared !== true) throw new ChromeFault(result.refusal ?? "stale")
+      if (overlay && overlay.kind !== "clear" ? result.shown !== true : result.cleared !== true) throw new ChromeFault(result.refusal ?? "stale")
     },
     async capture(target, fence) {
       if (target.dialogOpen || target.navigating || target.nativeDetached) throw new ChromeFault("busy")

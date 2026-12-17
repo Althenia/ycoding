@@ -55,7 +55,11 @@ struct StreamFrame: Encodable, Sendable {
     let capturedAtMs: UInt64
     let width: Int
     let height: Int
-    let jpeg: Data
+    let jpeg: Data?
+
+    var withoutImage: StreamFrame {
+        StreamFrame(sequence: sequence, capturedAt: capturedAt, capturedAtMs: capturedAtMs, width: width, height: height, jpeg: nil)
+    }
 }
 
 final class FrameSlot: @unchecked Sendable {
@@ -316,7 +320,11 @@ enum ShortcutAgent {
     }
 
     static let label = "app.ycoding.interaction.agent"
+    #if YCODING_INTERACTION_TEST_APPROVAL
+    static let notification = Notification.Name("app.ycoding.interaction.shortcut.test-approval")
+    #else
     static let notification = Notification.Name("app.ycoding.interaction.shortcut")
+    #endif
     static let shortcut = Shortcut(keyCode: 49, modifiers: ["control", "option", "command"])
     static let launchAgent: [String: Any] = [
         "Label": label,

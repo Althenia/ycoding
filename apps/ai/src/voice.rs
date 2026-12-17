@@ -29,6 +29,9 @@ pub struct VoiceConfig {
     pub model: String,
     pub instructions: Option<String>,
     pub voice: Option<String>,
+    pub language: Option<String>,
+    pub speed_percent: Option<u16>,
+    pub sample: Option<String>,
     pub gemini_async_tools: bool,
 }
 
@@ -40,6 +43,9 @@ impl VoiceConfig {
             model: model.into(),
             instructions: None,
             voice: None,
+            language: None,
+            speed_percent: None,
+            sample: None,
             gemini_async_tools: false,
         }
     }
@@ -50,6 +56,7 @@ impl fmt::Debug for VoiceConfig {
         f.debug_struct("VoiceConfig")
             .field("provider", &self.provider)
             .field("gemini_async_tools", &self.gemini_async_tools)
+            .field("sample", &self.sample.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -89,6 +96,7 @@ pub enum VoiceEvent {
     ToolCall(VoiceToolCall),
     ToolCancelled { call_id: String },
     Usage(VoiceUsage),
+    SampleDone,
     Closed(VoiceClose),
     Error(VoiceError),
 }
@@ -103,6 +111,7 @@ impl fmt::Debug for VoiceEvent {
             Self::ToolCall(_) => f.write_str("ToolCall(<redacted>)"),
             Self::ToolCancelled { .. } => f.write_str("ToolCancelled(<redacted>)"),
             Self::Usage(usage) => f.debug_tuple("Usage").field(usage).finish(),
+            Self::SampleDone => f.write_str("SampleDone"),
             Self::Closed(reason) => f.debug_tuple("Closed").field(reason).finish(),
             Self::Error(error) => f.debug_tuple("Error").field(error).finish(),
         }

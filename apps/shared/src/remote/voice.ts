@@ -1,11 +1,40 @@
+import catalog from "../protocol/voice-catalog.json"
+
 export type VoiceProvider = "geminiLive" | "openaiRealtime"
 export type VoiceStatus = "listening" | "speaking" | "thinking" | "interrupted"
-export type VoiceError = "unavailable" | "denied" | "invalid" | "overloaded" | "provider"
+export type VoiceError = "unavailable" | "denied" | "invalid" | "overloaded" | "provider" | "unsupported"
+export type VoicePersona = "direct" | "guide" | "coach"
 export type VoiceOptions = {
   readonly sessionID: string
   readonly provider: VoiceProvider
   readonly clientEpoch: string
+  readonly voice?: string
+  readonly persona?: VoicePersona
+  readonly locale?: string
+  readonly speedPercent?: number
+  readonly preview?: boolean
+  readonly profile?: string
   readonly signal?: AbortSignal
+}
+export type VoiceChoice = { readonly id: string; readonly description: string }
+export type VoiceRoute = {
+  readonly model: string
+  readonly defaultVoice: string
+  readonly voices: readonly VoiceChoice[]
+  readonly locales: readonly string[]
+  readonly speed: boolean
+}
+export const voiceCatalog: { readonly geminiLive: VoiceRoute; readonly openAiRealtime: VoiceRoute } = catalog
+
+export function voiceSelectionValid(options: Pick<VoiceOptions, "voice" | "locale" | "speedPercent" | "persona" | "profile">) {
+  const voice = options.voice === undefined || /^[A-Za-z0-9_.-]{1,64}$/.test(options.voice)
+  const locale = options.locale === undefined ||
+    (options.locale.length >= 2 && options.locale.length <= 35 && /^[A-Za-z0-9]{1,8}(-[A-Za-z0-9]{1,8})*$/.test(options.locale))
+  const speed = options.speedPercent === undefined ||
+    (Number.isInteger(options.speedPercent) && options.speedPercent >= 75 && options.speedPercent <= 130 && options.speedPercent % 5 === 0)
+  const persona = options.persona === undefined || ["direct", "guide", "coach"].includes(options.persona)
+  const profile = options.profile === undefined || (options.profile.length > 0 && new TextEncoder().encode(options.profile).length <= 128)
+  return voice && locale && speed && persona && profile
 }
 export type VoiceEvent =
   | { readonly type: "audio"; readonly pcm: Uint8Array; readonly outputID: string }

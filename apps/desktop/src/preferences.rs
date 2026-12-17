@@ -2,7 +2,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::voice::Provider as VoiceProvider;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Deserializer, Serialize};
 use url::Url;
@@ -290,7 +289,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], prefix: &str) -> Result<()
     Ok(())
 }
 
-fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, ()> {
+pub(crate) fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, ()> {
     read_with_limit(path, PREFERENCES_BYTES)
 }
 
@@ -422,41 +421,6 @@ impl Attention {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SavedVoice {
-    provider: SavedVoiceProvider,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum SavedVoiceProvider {
-    GeminiLive,
-    OpenaiRealtime,
-}
-
-pub(crate) fn load_voice_provider(path: &Path) -> Result<VoiceProvider, &'static str> {
-    const UNREADABLE: &str = "Saved voice provider could not be read. Voice chat uses Gemini Live.";
-    let Some(bytes) = read_bounded(path).map_err(|()| UNREADABLE)? else {
-        return Ok(VoiceProvider::GeminiLive);
-    };
-    let saved: SavedVoice = serde_json::from_slice(&bytes).map_err(|_| UNREADABLE)?;
-    Ok(match saved.provider {
-        SavedVoiceProvider::GeminiLive => VoiceProvider::GeminiLive,
-        SavedVoiceProvider::OpenaiRealtime => VoiceProvider::OpenAIRealtime,
-    })
-}
-
-pub(crate) fn save_voice_provider(path: &Path, provider: VoiceProvider) -> Result<(), ()> {
-    let provider = match provider {
-        VoiceProvider::GeminiLive => SavedVoiceProvider::GeminiLive,
-        VoiceProvider::OpenAIRealtime => SavedVoiceProvider::OpenaiRealtime,
-    };
-    let mut bytes = serde_json::to_vec(&SavedVoice { provider }).map_err(|_| ())?;
-    bytes.push(b'\n');
-    write_atomic(path, &bytes, "voice-preferences")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,46 +524,6 @@ mod tests {
             Err("Saved attention preferences could not be read. Attention is off.")
         );
         assert_eq!(changed.save(&fixture.0), Err(AttentionSaveError));
-    }
-
-    #[test]
-    fn voice_provider_defaults_to_gemini_live_persists_and_reports_unreadable_data() {
-        let mut nonce = [0u8; 16];
-        SystemRandom::new().fill(&mut nonce).unwrap();
-        let directory = std::env::temp_dir().join(format!(
-            "ycoding-voice-test-{:032x}",
-            u128::from_ne_bytes(nonce)
-        ));
-        fs::create_dir(&directory).unwrap();
-        struct Fixture(std::path::PathBuf);
-        impl Drop for Fixture {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let fixture = Fixture(directory);
-        let path = fixture.0.join("voice.json");
-        assert_eq!(load_voice_provider(&path), Ok(VoiceProvider::GeminiLive));
-        save_voice_provider(&path, VoiceProvider::OpenAIRealtime).unwrap();
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            "{\"provider\":\"openaiRealtime\"}\n"
-        );
-        assert_eq!(
-            load_voice_provider(&path),
-            Ok(VoiceProvider::OpenAIRealtime)
-        );
-        fs::write(&path, b"{\"provider\":\"elevenLabs\"}").unwrap();
-        assert_eq!(
-            load_voice_provider(&path),
-            Err("Saved voice provider could not be read. Voice chat uses Gemini Live.")
-        );
-        save_voice_provider(&path, VoiceProvider::GeminiLive).unwrap();
-        assert_eq!(load_voice_provider(&path), Ok(VoiceProvider::GeminiLive));
-        assert_eq!(
-            save_voice_provider(&fixture.0, VoiceProvider::GeminiLive),
-            Err(())
-        );
     }
 
     #[test]

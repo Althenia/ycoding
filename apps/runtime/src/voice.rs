@@ -2,7 +2,7 @@ use crate::{
     Boxed,
     voice_media::{
         VoiceCommand, VoiceContext, VoiceDuplex, VoiceError, VoiceEvent, VoiceHandler,
-        VoiceProvider, VoiceStart, VoiceStatus,
+        VoicePersona, VoiceProvider, VoiceStart, VoiceStatus,
     },
 };
 use futures_util::FutureExt;
@@ -12,6 +12,7 @@ use std::{
 };
 use ycoding_core::{
     exec,
+    platform::interaction::{Value, planner::SpeechOutput},
     session::{
         store::Service,
         voice::{Binding, Error, Receipt},
@@ -25,11 +26,52 @@ use ycoding_core::{
             VoiceToolRejection as Rejection, VoiceToolResult,
         },
     },
-    ycoding_schema::{credential, provider, session, voice::Playback},
+    ycoding_schema::{
+        credential, provider, session,
+        voice::{Playback, preview_sample, route},
+    },
 };
 
 #[cfg(test)]
 mod tests;
+
+const PREVIEW_INSTRUCTIONS: &str = "Read the user's text aloud exactly once, word for word, in its language. Add nothing, answer nothing and ask nothing.";
+const PREVIEW_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+const LIVE_CHECK: std::time::Duration = std::time::Duration::from_millis(100);
+
+fn style(persona: VoicePersona) -> &'static str {
+    match persona {
+        VoicePersona::Direct => "Speaking style: Direct. Give the next step in one sentence.",
+        VoicePersona::Guide => {
+            "Speaking style: Guide. Name the control involved and explain its effect."
+        }
+        VoicePersona::Coach => {
+            "Speaking style: Coach. Suggest one small experiment and how to check its result."
+        }
+    }
+}
+
+fn language(locale: &str) -> &'static str {
+    match locale {
+        "th-TH" => "RESPOND IN THAI. YOU MUST RESPOND UNMISTAKABLY IN THAI.",
+        _ => "Respond in English.",
+    }
+}
+
+fn instructions(start: &VoiceStart) -> String {
+    let options = &start.options;
+    let mut text = String::from(INSTRUCTIONS);
+    if let Some(persona) = options.persona {
+        text.push(' ');
+        text.push_str(style(persona));
+        text.push_str(" The style never changes facts, uncertainty, warnings, consent, permissions or the work you propose.");
+    }
+    if let Some(locale) = &options.locale {
+        text.push(' ');
+        text.push_str(language(locale));
+    }
+    text
+}
 
 const INSTRUCTIONS: &str = "Discuss the user's request conversationally. Only propose work explicitly requested in the current utterance. A proposal is never approval, consent, a review answer or permission to change settings. Submit one complete request, or steer existing work using its returned work_id. You can continue talking during work. Check status for that work_id before reporting results. Accepted means admitted, not completed. Cancel only an explicitly named pending item or active voice turn on request. Never infer a cancellation from an interruption. Do not ask for credentials.";
 
@@ -39,9 +81,36 @@ pub(crate) struct Coordinator {
     owners: Arc<Mutex<HashSet<session::Id>>>,
     #[cfg(test)]
     peer: Option<std::net::SocketAddr>,
+    #[cfg(test)]
+    live_status: Option<std::path::PathBuf>,
+}
+
+enum LiveStatus {
+    Authority(Arc<ycoding_core::platform::interaction::Authority>),
+    #[cfg(test)]
+    File(std::path::PathBuf),
+}
+
+impl LiveStatus {
+    fn read(&self, session: &str) -> Value {
+        match self {
+            Self::Authority(authority) => authority.status(session),
+            #[cfg(test)]
+            Self::File(path) => std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| text.parse().ok())
+                .unwrap_or(Value::Null),
+        }
+    }
 }
 
 struct Lease(Arc<Mutex<HashSet<session::Id>>>, session::Id);
+type Prepared = (
+    Option<Lease>,
+    live::VoiceConfig,
+    Option<Credential>,
+    &'static str,
+);
 impl Drop for Lease {
     fn drop(&mut self) {
         self.0
@@ -66,14 +135,14 @@ impl Coordinator {
             peer: env
                 .get("YCODING_VOICE_TEST_PEER")
                 .map(|s| s.parse().unwrap()),
+            #[cfg(test)]
+            live_status: env
+                .get("YCODING_VOICE_TEST_LIVE_STATUS")
+                .map(std::path::PathBuf::from),
         }
     }
 
-    fn prepare(
-        &self,
-        context: &VoiceContext,
-        start: &VoiceStart,
-    ) -> Result<(Lease, live::VoiceConfig, Option<Credential>, &'static str), VoiceError> {
+    fn prepare(&self, context: &VoiceContext, start: &VoiceStart) -> Result<Prepared, VoiceError> {
         let id = &context.session.id;
         if id.as_lossless().as_str() != Some(&start.session_id)
             || start.client_epoch.is_empty()
@@ -81,47 +150,68 @@ impl Coordinator {
         {
             return Err(VoiceError::Invalid);
         }
-        let (provider, endpoint, model, key, vendor, voice) = match start.provider {
+        let (provider, endpoint, key, vendor) = match start.provider {
             VoiceProvider::GeminiLive => (
                 live::Provider::GeminiLive,
                 live::GEMINI_LIVE_ENDPOINT,
-                "gemini-4-live",
                 &self.gemini,
                 "google",
-                "Kore",
             ),
             VoiceProvider::OpenAIRealtime => (
                 live::Provider::OpenAIRealtime,
                 live::OPENAI_REALTIME_ENDPOINT,
-                "gpt-realtime-2.1",
                 &self.openai,
                 "openai",
-                "marin",
             ),
         };
-        let mut config = live::VoiceConfig::new(provider, endpoint, model);
-        config.voice = Some(voice.into());
-        config.instructions = Some(INSTRUCTIONS.into());
-        config.gemini_async_tools = provider == live::Provider::GeminiLive;
+        start.options.check(start.provider)?;
+        let options = &start.options;
+        let route = route(start.provider);
+        let mut config = live::VoiceConfig::new(provider, endpoint, route.model);
+        config.voice = Some(
+            options
+                .voice
+                .as_deref()
+                .unwrap_or(route.default_voice)
+                .into(),
+        );
+        config.language = options
+            .locale
+            .clone()
+            .filter(|_| provider == live::Provider::GeminiLive);
+        config.speed_percent = options.speed_percent.filter(|speed| *speed != 100);
+        if options.preview || options.live() {
+            let mut text = String::from(PREVIEW_INSTRUCTIONS);
+            if let Some(locale) = &options.locale {
+                text.push(' ');
+                text.push_str(language(locale));
+            }
+            config.instructions = Some(text);
+            config.sample = options
+                .preview
+                .then(|| preview_sample(options.persona, options.locale.as_deref()).into());
+        } else {
+            config.instructions = Some(instructions(start));
+            config.gemini_async_tools = provider == live::Provider::GeminiLive;
+        }
         #[cfg(test)]
         if let Some(peer) = self.peer {
             assert!(peer.ip().is_loopback());
             config.endpoint = format!("ws://{peer}{}", url::Url::parse(endpoint).unwrap().path());
         }
-        if !self
+        let lease = if options.preview || options.live() {
+            None
+        } else if self
             .owners
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id.clone())
         {
+            Some(Lease(self.owners.clone(), id.clone()))
+        } else {
             return Err(VoiceError::Denied);
-        }
-        Ok((
-            Lease(self.owners.clone(), id.clone()),
-            config,
-            key.clone(),
-            vendor,
-        ))
+        };
+        Ok((lease, config, key.clone(), vendor))
     }
 }
 
@@ -133,15 +223,60 @@ impl VoiceHandler for Coordinator {
         stream: VoiceDuplex,
     ) -> Boxed<Result<(), VoiceError>> {
         let route = self.prepare(&context, &start);
+        #[cfg(test)]
+        let file = self.live_status.clone();
         Box::pin(async move {
-            let (_lease, config, env, vendor) = route?;
+            let options = &start.options;
+            if options.live() && context.remote {
+                return Err(VoiceError::Denied);
+            }
+            if options.preview || options.live() {
+                let configuration = context
+                    .core
+                    .global_configuration
+                    .clone()
+                    .ok_or(VoiceError::Denied)?;
+                let settings = exec::spawn_blocking(move || configuration.live_control_checked())
+                    .await
+                    .map_err(|_| VoiceError::Denied)?;
+                if settings.is_none_or(|settings| {
+                    settings.local_only
+                        || (options.live() && settings.speech.output == SpeechOutput::Silent)
+                }) {
+                    return Err(VoiceError::Denied);
+                }
+            }
+            let (_lease, mut config, env, vendor) = route?;
+            let source = context.core.interaction.clone().map(LiveStatus::Authority);
+            #[cfg(test)]
+            let source = file.map(LiveStatus::File).or(source);
+            let live_task = match (&options.live_generation, options.live_intent) {
+                (Some(generation), Some(intent)) => {
+                    let source = source.ok_or(VoiceError::Denied)?;
+                    let status = source.read(&start.session_id);
+                    config.sample = Some(live_summary(&status, generation, intent)?);
+                    Some((source, status))
+                }
+                _ => None,
+            };
+            let current = || {
+                live_task.as_ref().is_none_or(|(source, initial)| {
+                    same_task(&source.read(&start.session_id), initial)
+                })
+            };
             let session = &context.session.id;
-            let binding = context
-                .core
-                .sessions
-                .voice_authorize(session, &context.core.coordination)
-                .await
-                .map_err(|_| VoiceError::Denied)?;
+            let binding = if options.preview || options.live() {
+                None
+            } else {
+                Some(
+                    context
+                        .core
+                        .sessions
+                        .voice_authorize(session, &context.core.coordination)
+                        .await
+                        .map_err(|_| VoiceError::Denied)?,
+                )
+            };
             let services = context
                 .services
                 .production
@@ -154,11 +289,25 @@ impl VoiceHandler for Coordinator {
                 return Err(VoiceError::Denied);
             }
             let credentials = context.core.credentials.clone();
+            let profile = options.profile.clone();
             let key = exec::spawn_blocking(move || {
-                match credentials
-                    .active(&vendor.into())
-                    .map_err(|_| VoiceError::Unavailable)?
-                {
+                let selected = match &profile {
+                    Some(name) => {
+                        let mut matching = credentials
+                            .list(&vendor.into())
+                            .map_err(|_| VoiceError::Unavailable)?
+                            .into_iter()
+                            .filter(|row| row.label().as_str() == Some(name.as_str()));
+                        match (matching.next(), matching.next()) {
+                            (Some(info), None) => Some(info),
+                            _ => return Err(VoiceError::Unavailable),
+                        }
+                    }
+                    None => credentials
+                        .active(&vendor.into())
+                        .map_err(|_| VoiceError::Unavailable)?,
+                };
+                match selected {
                     Some(info) => match info
                         .secret()
                         .domain()
@@ -177,6 +326,9 @@ impl VoiceHandler for Coordinator {
             })
             .await
             .map_err(|_| VoiceError::Unavailable)??;
+            if !current() {
+                return Err(VoiceError::Denied);
+            }
             let model = config.model.clone();
             let connecting = live::connect(config, key).fuse();
             futures_util::pin_mut!(connecting);
@@ -184,6 +336,9 @@ impl VoiceHandler for Coordinator {
             let provider = loop {
                 futures_util::select! {
                     result=connecting => break result.map_err(|_|VoiceError::Provider)?,
+                    _=exec::sleep(LIVE_CHECK).fuse()=>if !current() {
+                        return Ok(());
+                    },
                     input=stream.commands.recv().fuse()=>match input {
                         Ok(VoiceCommand::Mute(value))=> muted=value,
                         Ok(VoiceCommand::Audio(_)|VoiceCommand::Interrupt{..})=>(),
@@ -197,8 +352,18 @@ impl VoiceHandler for Coordinator {
                     .await
                     .map_err(|_| VoiceError::Provider)?;
             }
-            let mut work = Work::new(&context, &start, binding);
-            let result = conversation(&stream, &provider, &mut work, vendor, &model).await;
+            let result = match binding {
+                None => exec::timeout(
+                    PREVIEW_LIMIT,
+                    audition(&stream, &provider, &context, vendor, &model, &current),
+                )
+                .await
+                .unwrap_or(Err(VoiceError::Unavailable)),
+                Some(binding) => {
+                    let mut work = Work::new(&context, &start, binding);
+                    conversation(&stream, &provider, &mut work, vendor, &model).await
+                }
+            };
             let _ = provider.send(Command::Close).await;
             result
         })
@@ -422,6 +587,115 @@ impl ProviderPlayback {
     }
 }
 
+fn live_summary(status: &Value, generation: &str, intent: u64) -> Result<String, VoiceError> {
+    let task = &status["task"];
+    let speakable = status["state"] == "active"
+        && status["generation"] == generation
+        && task["intent"].as_u64() == Some(intent)
+        && task["pendingDecisions"].as_u64() == Some(0)
+        && !matches!(task["outcome"].as_str(), Some("offered" | "dispatched"))
+        && (task.get("voice").is_none() || task["voice"] == "requested");
+    task["summary"]
+        .as_str()
+        .map(str::trim)
+        .filter(|summary| speakable && !summary.is_empty())
+        .map(str::to_owned)
+        .ok_or(VoiceError::Denied)
+}
+
+fn same_task(now: &Value, initial: &Value) -> bool {
+    let (Some(generation), Some(intent)) = (
+        initial["generation"].as_str(),
+        initial["task"]["intent"].as_u64(),
+    ) else {
+        return false;
+    };
+    now["control"] == initial["control"]
+        && live_summary(now, generation, intent).ok()
+            == live_summary(initial, generation, intent).ok()
+        && live_summary(now, generation, intent).is_ok()
+}
+
+async fn audition(
+    stream: &VoiceDuplex,
+    provider: &live::VoiceConnection,
+    context: &VoiceContext,
+    vendor: &str,
+    model: &str,
+    current: &impl Fn() -> bool,
+) -> Result<(), VoiceError> {
+    let mut output = None::<String>;
+    loop {
+        enum Next {
+            Input(Result<VoiceCommand, async_channel::RecvError>),
+            Output(Option<Event>),
+            Check,
+        }
+        let next = futures_util::select! {
+            command=stream.commands.recv().fuse()=>Next::Input(command),
+            event=provider.recv().fuse()=>Next::Output(event),
+            _=exec::sleep(LIVE_CHECK).fuse()=>Next::Check,
+        };
+        if !current() {
+            if output.is_some() {
+                stream
+                    .events
+                    .send(VoiceEvent::Status(VoiceStatus::Interrupted))
+                    .await
+                    .map_err(|_| VoiceError::Unavailable)?;
+            }
+            return Ok(());
+        }
+        let event = match next {
+            Next::Check => continue,
+            Next::Input(Err(_) | Ok(VoiceCommand::Stop)) => return Ok(()),
+            Next::Input(Ok(VoiceCommand::Mute(_))) => continue,
+            Next::Input(Ok(VoiceCommand::Audio(_) | VoiceCommand::Interrupt { .. })) => {
+                return Err(VoiceError::Invalid);
+            }
+            Next::Output(Some(Event::Audio { output_id, pcm })) => {
+                if output.as_ref() != Some(&output_id) {
+                    output = Some(output_id.clone());
+                    stream
+                        .events
+                        .send(VoiceEvent::Status(VoiceStatus::Speaking))
+                        .await
+                        .map_err(|_| VoiceError::Unavailable)?;
+                }
+                VoiceEvent::Audio { output_id, pcm }
+            }
+            Next::Output(Some(Event::Usage(usage))) => {
+                voice_usage::record(
+                    &context.core.sessions,
+                    &context.session.id,
+                    voice_usage::Response {
+                        conversation_id: &context.conversation_id,
+                        response_id: "preview",
+                        provider: vendor,
+                        model,
+                        input_tokens: usage.input_tokens,
+                        output_tokens: usage.output_tokens,
+                        cached_input_tokens: usage.cached_input_tokens,
+                    },
+                )
+                .await
+                .map_err(|_| VoiceError::Unavailable)?;
+                continue;
+            }
+            Next::Output(Some(Event::SampleDone)) => return Ok(()),
+            Next::Output(Some(Event::Closed(_) | Event::Error(_)) | None) => {
+                return Err(VoiceError::Provider);
+            }
+            Next::Output(Some(_)) => continue,
+        };
+        stream
+            .events
+            .send(event)
+            .await
+            .map_err(|_| VoiceError::Unavailable)?;
+    }
+}
+
 async fn conversation(
     stream: &VoiceDuplex,
     provider: &live::VoiceConnection,
@@ -576,7 +850,7 @@ async fn conversation(
                     }
                     Some(Event::Usage(usage)) => enqueue(Action::Usage(usage))?,
                     Some(Event::Closed(live::VoiceClose::Client)) => return Ok(()),
-                    Some(Event::Closed(_) | Event::Error(_)) | None => {
+                    Some(Event::Closed(_) | Event::Error(_) | Event::SampleDone) | None => {
                         return Err(VoiceError::Provider);
                     }
                 },

@@ -24,7 +24,7 @@ It does not own wire messages or operation descriptors (`protocol/ycoding/v5`, b
 | `src/event_manifest.rs`, `src/durable_event_manifest.rs` | Complete event type manifest and the versioned durable Session manifest |
 | `src/meeting.rs` | Google Meet codes, participation modes, the default Join mode and lifecycle phases. |
 | `src/session*.rs`, `src/session_message.rs` | Session, message, pending input, orchestration, review and scope shapes |
-| `src/voice.rs` | Ephemeral conversational voice types shared by native clients and the runtime; no durable events |
+| `src/voice.rs` | Ephemeral conversational voice types shared by native clients and the runtime, including the validated voice selection and the versioned per-route voice catalog mirrored by `apps/shared/src/protocol/voice-catalog.json`; no durable events |
 | `src/permission.rs`, `src/guardrail.rs`, `src/question.rs`, `src/form.rs` | Decision request and reply shapes |
 | `tests/*.rs` | Typed round trips and contract checks; one Cargo target per file |
 | `tests/fixtures/`, `tests/generate-*.ts` | Parity vectors and their Bun generators; `tests/fixtures/ui-v2/` is the hand-written `ycoding-ui` golden corpus (`<case>.md` input, `<case>.json` expected) shared with `apps/shared/test/atelier-v2.test.ts` |

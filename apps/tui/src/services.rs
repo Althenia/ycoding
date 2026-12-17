@@ -4470,7 +4470,7 @@ mod tests {
     fn antigravity_catalog_fixture(id: &str, name: &str) -> crate::connect::catalog::Result {
         crate::connect::catalog::Result::Ready(crate::model::ProviderCatalog {
             models: vec![
-                json!({"providerID":"antigravity","id":id,"name":name,"enabled":true,"variants":[{"id":"low"},{"id":"high"}]}),
+                json!({"providerID":"antigravity","id":id,"name":name,"enabled":true,"package":"antigravity-acp","variants":[{"id":"low"},{"id":"high"}]}),
             ],
             providers: vec![
                 json!({"id":"antigravity","name":"Antigravity","package":"antigravity-acp"}),
@@ -4677,6 +4677,144 @@ mod tests {
                 assert!(matches!(key(&mut app, Key::Escape, size), Next::None));
             }
         }
+    }
+
+    fn antigravity_oauth(linked: bool) -> Response {
+        let Response::Connect(crate::connect::Response::Loaded(Ok((mut integrations, mut ids)))) =
+            integrations()
+        else {
+            panic!("expected loaded integration fixture");
+        };
+        integrations.push(json!({
+            "id": "antigravity", "name": "Antigravity",
+            "methods": [{"type": "oauth", "id": "google", "label": "Google AI Ultra plan"}],
+            "connections": if linked {
+                json!([{"type": "credential", "id": "cred_9", "label": "work", "active": true, "kind": "oauth", "status": "connected"}])
+            } else {
+                json!([])
+            }
+        }));
+        ids.push("antigravity".into());
+        Response::Connect(crate::connect::Response::Loaded(Ok((integrations, ids))))
+    }
+
+    fn agy_row(app: &mut App, size: (usize, usize)) -> Next {
+        keys(app, &"agy".chars().map(Key::Char).collect::<Vec<_>>(), size);
+        key(app, Key::Enter, size)
+    }
+
+    fn probe(
+        app: &mut App,
+        size: (usize, usize),
+    ) -> std::sync::Arc<crate::connect::catalog::Ticket> {
+        assert!(matches!(agy_row(app, size), Next::None));
+        let Next::Requests(requests) = key(app, Key::Enter, size) else {
+            panic!("expected local catalog lookup");
+        };
+        let [Request::Connect(crate::connect::Request::Antigravity(ticket))] = &requests[..] else {
+            panic!("expected only the local catalog lookup");
+        };
+        ticket.clone()
+    }
+
+    #[test]
+    fn antigravity_acp_row_manages_oauth_profiles_while_oauth_is_linked() {
+        for size in [(40, 24), SIZE] {
+            let mut app = opened(Command::Connect, size);
+            settle(&mut app, antigravity_oauth(true));
+            keys(
+                &mut app,
+                &"agy".chars().map(Key::Char).collect::<Vec<_>>(),
+                size,
+            );
+            let list = render(&app, size);
+            assert!(list.contains("Manage OA"), "{size:?}: {list}");
+            assert!(!list.contains("Linked · agy"), "{size:?}: {list}");
+            assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+            let frame = render(&app, size);
+            assert!(frame.contains("Disconnect work"), "{size:?}: {frame}");
+            assert!(
+                !frame.contains("Subscription (agy CLI)"),
+                "{size:?}: {frame}"
+            );
+            assert!(
+                !frame.contains("Connect Antigravity ACP"),
+                "{size:?}: {frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn oauth_linked_during_an_acp_probe_never_signals_success() {
+        let mut app = opened(Command::Connect, SIZE);
+        settle(&mut app, antigravity_oauth(false));
+        let ticket = probe(&mut app, SIZE);
+        assert!(render(&app, SIZE).contains("Loading local models"));
+        settle(&mut app, antigravity_oauth(true));
+        settle(
+            &mut app,
+            Response::Connect(crate::connect::Response::Antigravity(
+                ticket,
+                antigravity_catalog_fixture("fixture", "Fixture"),
+            )),
+        );
+        assert!(!app.models.iter().any(crate::model::is_antigravity));
+        assert!(matches!(app.modal, Modal::Service(_)));
+        let frame = render(&app, SIZE);
+        assert!(frame.contains("OAuth owns"), "{frame}");
+        assert!(frame.contains("manage profiles"), "{frame}");
+        assert!(matches!(key(&mut app, Key::Enter, SIZE), Next::None));
+        let frame = render(&app, SIZE);
+        assert!(frame.contains("Disconnect work"), "{frame}");
+    }
+
+    #[test]
+    fn mixed_or_unlisted_acp_responses_never_signal_success() {
+        let ready = |mixed: bool| {
+            let crate::connect::catalog::Result::Ready(mut catalog) =
+                antigravity_catalog_fixture("fixture", "Fixture")
+            else {
+                panic!("fixture is ready");
+            };
+            if mixed {
+                catalog.models.push(json!({"providerID":"antigravity","id":"other","enabled":true,"package":"@ai-sdk/google"}));
+            } else {
+                catalog.providers.clear();
+            }
+            crate::connect::catalog::accept(
+                &json!({"id":"antigravity","package":"antigravity-acp"}),
+                catalog,
+            )
+        };
+        for mixed in [true, false] {
+            let mut app = opened(Command::Connect, SIZE);
+            settle(&mut app, antigravity_oauth(false));
+            let ticket = probe(&mut app, SIZE);
+            settle(
+                &mut app,
+                Response::Connect(crate::connect::Response::Antigravity(ticket, ready(mixed))),
+            );
+            assert!(!app.models.iter().any(crate::model::is_antigravity));
+            assert!(matches!(app.modal, Modal::Service(_)));
+            assert!(render(&app, SIZE).contains("OAuth owns"));
+        }
+    }
+
+    #[test]
+    fn acp_connects_after_the_last_oauth_profile_is_removed() {
+        let mut app = opened(Command::Connect, SIZE);
+        settle(&mut app, antigravity_oauth(true));
+        settle(&mut app, antigravity_oauth(false));
+        let ticket = probe(&mut app, SIZE);
+        settle(
+            &mut app,
+            Response::Connect(crate::connect::Response::Antigravity(
+                ticket,
+                antigravity_catalog_fixture("fixture", "Fixture"),
+            )),
+        );
+        assert!(app.models.iter().any(crate::model::is_antigravity));
+        assert!(matches!(app.modal, Modal::None));
     }
 
     #[test]

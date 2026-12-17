@@ -1133,3 +1133,77 @@ fn voice_packets_validate_direction_pcm_ids_and_redact_audio() {
     packet.sequence = 0;
     assert!(decode(&packet.encode_to_vec(), Direction::In).is_none());
 }
+
+#[test]
+fn voice_start_selection_fields_are_bounded_and_optional() {
+    use v5::voice_packet::Body;
+    use ycoding_protocol::voice::{Direction, decode, encode};
+    let start = |change: &dyn Fn(&mut v5::VoiceStart)| {
+        let mut start = v5::VoiceStart {
+            session_id: "ses_1".into(),
+            provider: v5::VoiceProvider::OpenAiRealtime as i32,
+            ..Default::default()
+        };
+        change(&mut start);
+        v5::VoicePacket {
+            client_epoch: "fresh".into(),
+            conversation_id: String::new(),
+            sequence: 1,
+            body: Some(Body::Start(start)),
+        }
+    };
+    let accepted = |change: &dyn Fn(&mut v5::VoiceStart)| {
+        let packet = start(change);
+        let decoded = decode(&packet.encode_to_vec(), Direction::In);
+        assert_eq!(decoded.is_some(), encode(&packet, Direction::In).is_some());
+        decoded.is_some()
+    };
+    assert!(accepted(&|_| {}));
+    assert!(accepted(&|s| {
+        s.voice = Some("cedar".into());
+        s.persona = Some(v5::VoicePersona::Coach as i32);
+        s.locale = Some("th-TH".into());
+        s.speed_percent = Some(125);
+        s.preview = Some(true);
+    }));
+    for voice in ["", "two words", "bad\n", &"v".repeat(65)] {
+        assert!(!accepted(&|s| s.voice = Some(voice.into())), "{voice:?}");
+    }
+    for locale in ["e", "en_US", "en-US-", "th-TH\n"] {
+        assert!(!accepted(&|s| s.locale = Some(locale.into())), "{locale:?}");
+    }
+    for speed in [0, 70, 74, 102, 131, 135] {
+        assert!(!accepted(&|s| s.speed_percent = Some(speed)), "{speed}");
+    }
+    for speed in [75, 100, 130] {
+        assert!(accepted(&|s| s.speed_percent = Some(speed)), "{speed}");
+    }
+    assert!(!accepted(&|s| s.persona = Some(9)));
+    let generation = "10000000-0000-4000-8000-000000000001";
+    assert!(accepted(&|s| {
+        s.profile = Some("Voice key".into());
+        s.live_generation = Some(generation.into());
+        s.live_intent = Some(3);
+    }));
+    for profile in ["", "bad\nname", &"p".repeat(129)] {
+        assert!(
+            !accepted(&|s| s.profile = Some(profile.into())),
+            "{profile:?}"
+        );
+    }
+    assert!(!accepted(&|s| s.live_generation = Some(generation.into())));
+    assert!(!accepted(&|s| s.live_intent = Some(3)));
+    assert!(!accepted(&|s| {
+        s.live_generation = Some("not-a-generation".into());
+        s.live_intent = Some(3);
+    }));
+    assert!(!accepted(&|s| {
+        s.live_generation = Some(generation.into());
+        s.live_intent = Some(0);
+    }));
+    assert!(!accepted(&|s| {
+        s.live_generation = Some(generation.into());
+        s.live_intent = Some(3);
+        s.preview = Some(true);
+    }));
+}

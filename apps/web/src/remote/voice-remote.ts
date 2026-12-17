@@ -7,6 +7,7 @@ const errors: Record<VoiceError, string> = {
   invalid: "The machine rejected the voice request. Update the clients and try again.",
   overloaded: "Voice is busy. Wait briefly, then start again.",
   provider: "The provider could not connect. Check its setup on the machine and try again.",
+  unsupported: "The machine cannot use this voice, language or speed on this route. Choose another in Voice & audio.",
 }
 
 async function receiveVoice(stream: VoiceStream, signal: AbortSignal, receive: (event: VoiceSessionEvent) => void) {
@@ -22,6 +23,8 @@ async function receiveVoice(stream: VoiceStream, signal: AbortSignal, receive: (
   }
   if (!signal.aborted) receive({ kind: "end" })
 }
+
+export const voiceErrorMessage = (code: VoiceError) => errors[code]
 
 export function remoteVoiceError(cause: unknown) {
   return cause instanceof VoiceStartError ? errors[cause.code] : undefined

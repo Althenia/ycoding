@@ -6,8 +6,12 @@ const maxConsentMs = 120_000
 const maxLeaseMs = 15 * 60_000
 const pauseHandoffs = new Set(["captcha", "sensitive"])
 const controls = new Set(["attended", "show_me"])
-const overlays = new Set(["spotlight", "rectangle", "pointer", "label"])
+const pointCounts = { pointer: [1, 1], label: [1, 1], freehand: [2, 256], arrow: [2, 256], rectangle: [2, 256], circle: [2, 256], underline: [2, 256] }
+const overlays = new Set(["spotlight", ...Object.keys(pointCounts), "clear"])
+const overlayFields = new Set(["kind", "elementID", "label", "points", "id", "expiresMs"])
+const overlayID = /^[A-Za-z0-9_-]{1,64}$/
 const maxOverlayLabel = 128
+const unit = (value) => typeof value === "number" && value >= 0 && value <= 1
 const doubleEscapeMs = 1000
 const label = /^[^\u0000-\u001f\u007f]{0,256}$/u
 const secret = /^[A-Za-z0-9_-]{43}$/
@@ -482,17 +486,27 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
     async present(input) {
       if (!requireLease(input).control) throw new ChromeFault("unsupported")
       const overlay = input.overlay
-      const clear = overlay?.kind === "clear"
-      if (!clear && !overlays.has(overlay?.kind)) throw new ChromeFault(["arrow", "freehand"].includes(overlay?.kind) ? "unsupported" : "invalid")
+      if (!overlays.has(overlay?.kind) || Object.keys(overlay).some((key) => !overlayFields.has(key))) throw new ChromeFault("invalid")
+      const clear = overlay.kind === "clear"
+      const range = pointCounts[overlay.kind]
       if (overlay.label !== undefined && (typeof overlay.label !== "string" || overlay.label.length > maxOverlayLabel || !label.test(overlay.label)))
+        throw new ChromeFault("invalid")
+      if (overlay.id !== undefined && !(typeof overlay.id === "string" && overlayID.test(overlay.id))) throw new ChromeFault("invalid")
+      if (overlay.expiresMs !== undefined && !(Number.isInteger(overlay.expiresMs) && overlay.expiresMs >= 500 && overlay.expiresMs <= 30_000))
+        throw new ChromeFault("invalid")
+      if (overlay.points !== undefined && !(range && Array.isArray(overlay.points) && overlay.points.length >= range[0] && overlay.points.length <= range[1] &&
+        overlay.points.every((point) => point !== null && typeof point === "object" && Object.keys(point).length === 2 && unit(point.x) && unit(point.y))))
+        throw new ChromeFault("invalid")
+      if (clear ? ["elementID", "label", "points", "expiresMs"].some((key) => overlay[key] !== undefined) : overlay.elementID === undefined && overlay.points === undefined)
         throw new ChromeFault("invalid")
       return withLease(input, async (lease, fence) => {
         if (clear) {
-          await platform.present(lease.target, undefined, fence)
+          await platform.present(lease.target, overlay.id === undefined ? { kind: "clear" } : { kind: "clear", id: overlay.id }, fence)
           return { cleared: true }
         }
-        if (lease.awaitingObservation || !lease.refs.has(overlay.elementID)) throw new ChromeFault("stale")
-        await platform.present(lease.target, { kind: overlay.kind, elementID: overlay.elementID, label: overlay.label ?? "" }, fence)
+        if (lease.awaitingObservation || (overlay.elementID !== undefined && !lease.refs.has(overlay.elementID))) throw new ChromeFault("stale")
+        await platform.present(lease.target, { kind: overlay.kind, elementID: overlay.elementID, label: overlay.label ?? "", points: overlay.points, id: overlay.id,
+          expiresMs: overlay.expiresMs }, fence)
         return { shown: true }
       })
     },

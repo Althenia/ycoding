@@ -20,12 +20,3 @@ test("the composer microphone is one toggle with no provider choice or popover",
   expect(html).not.toContain("Mute microphone")
   expect(html).not.toContain("Interrupt playback")
 })
-
-test("the voice provider is a persisted setting that defaults to Gemini Live and ignores unknown values", async () => {
-  const preference = await import("../voice-preference")
-  expect(preference.readVoiceProvider(memory())).toBe("geminiLive")
-  expect(preference.readVoiceProvider(memory({ "ycoding.voice.provider": "elevenLabs" }))).toBe("geminiLive")
-  const storage = memory()
-  expect(preference.saveVoiceProvider(storage, "openaiRealtime")).toBe(true)
-  expect(preference.readVoiceProvider(storage)).toBe("openaiRealtime")
-})

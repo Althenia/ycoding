@@ -1032,6 +1032,7 @@ fn maintain_quota(
     incoming: Receiver,
     runtime: CompositionHandle,
 ) {
+    let mut lanes = Lanes::default();
     loop {
         if wake.stopped.load(Ordering::Acquire) {
             break;
@@ -1047,7 +1048,7 @@ fn maintain_quota(
             continue;
         };
         let needs_retry = contained("provider limit publication", || {
-            publish_quotas(&source, wake, &runtime)
+            publish_quotas(&source, wake, &runtime, &mut lanes)
         })
         .unwrap_or(true);
         let due = source
@@ -1064,7 +1065,95 @@ fn maintain_quota(
     }
 }
 
-fn publish_quotas(source: &Inputs, wake: &Wake, runtime: &CompositionHandle) -> bool {
+const LOCATION_SLOTS: usize = 4;
+const LOCATION_BUDGET: Duration = Duration::from_secs(30);
+const BACKOFF_FLOOR: Duration = Duration::from_secs(10);
+const BACKOFF_CEILING: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settled {
+    Published,
+    Failed,
+}
+
+struct Job {
+    reference: ycoding_core::ycoding_schema::location::Ref,
+    generation: u64,
+    providers: Vec<ycoding_core::ycoding_schema::provider::Id>,
+    quota: ycoding_core::resources::model::quota::Service,
+}
+
+#[derive(Default)]
+struct Lanes {
+    cursor: usize,
+    backoff: std::collections::BTreeMap<String, (u32, Instant)>,
+}
+
+impl Lanes {
+    fn schedule(&mut self, keys: Vec<String>, now: Instant) -> (Vec<String>, bool) {
+        self.backoff.retain(|key, _| keys.contains(key));
+        let total = keys.len();
+        let mut ready = keys
+            .into_iter()
+            .filter(|key| self.backoff.get(key).is_none_or(|(_, until)| *until <= now))
+            .collect::<Vec<_>>();
+        let waiting = ready.len() < total;
+        if !ready.is_empty() {
+            let shift = self.cursor % ready.len();
+            ready.rotate_left(shift);
+            self.cursor = self.cursor.wrapping_add(LOCATION_SLOTS);
+        }
+        (ready, waiting)
+    }
+
+    fn settle(&mut self, key: String, settled: Settled, now: Instant) {
+        if settled == Settled::Published {
+            self.backoff.remove(&key);
+            return;
+        }
+        let failures = self
+            .backoff
+            .get(&key)
+            .map_or(1, |(failures, _)| failures + 1);
+        let wait = BACKOFF_FLOOR
+            .saturating_mul(1 << (failures - 1).min(8))
+            .min(BACKOFF_CEILING);
+        self.backoff.insert(key, (failures, now + wait));
+    }
+}
+
+async fn fan_out<J, F, Fut>(
+    jobs: Vec<(String, J)>,
+    slots: usize,
+    budget: Duration,
+    publish: F,
+) -> Vec<(String, Settled)>
+where
+    F: Fn(J) -> Fut,
+    Fut: Future<Output = Settled>,
+{
+    use futures_util::StreamExt as _;
+    futures_util::stream::iter(jobs)
+        .map(|(key, job)| {
+            let work = publish(job);
+            async move {
+                let settled = ycoding_core::exec::timeout(budget, work)
+                    .await
+                    .unwrap_or(Settled::Failed);
+                (key, settled)
+            }
+        })
+        .buffer_unordered(slots)
+        .collect()
+        .await
+}
+
+fn publish_quotas(
+    source: &Inputs,
+    wake: &Wake,
+    runtime: &CompositionHandle,
+    lanes: &mut Lanes,
+) -> bool {
     let Some(locations) = source
         .locations
         .get()
@@ -1111,11 +1200,14 @@ fn publish_quotas(source: &Inputs, wake: &Wake, runtime: &CompositionHandle) -> 
             .collect::<Vec<_>>()
     };
     source.quota.retain_publications(&loaded(&locations));
-    let mut needs_retry = false;
+    let Ok(now) =
+        ycoding_core::ycoding_schema::schema::NonNegativeInt::new(crate::ids::now_millis())
+    else {
+        tracing::error!("Quota publication clock unavailable");
+        return true;
+    };
+    let mut table = std::collections::BTreeMap::new();
     for set in locations.current_sets() {
-        if wake.stopped.load(Ordering::Acquire) {
-            break;
-        }
         let Some(composed) = &set.production else {
             continue;
         };
@@ -1146,44 +1238,71 @@ fn publish_quotas(source: &Inputs, wake: &Wake, runtime: &CompositionHandle) -> 
             .collect::<Vec<_>>();
         let quota = source.quota.for_catalog(&catalog);
         drop(catalog);
-        let Ok(now) =
-            ycoding_core::ycoding_schema::schema::NonNegativeInt::new(crate::ids::now_millis())
-        else {
-            tracing::error!("Quota publication clock unavailable");
-            return true;
-        };
-        let published = runtime
-            .block_on(async {
-                let mut stopped = std::pin::pin!(wake.shutdown.wait());
-                let _ = stopped.as_mut().subscribe();
-                if wake.stopped.load(Ordering::Acquire) {
-                    return None;
-                }
-                let publish = std::pin::pin!(quota.publish(
-                    &source.views,
-                    &reference,
-                    composed.generation,
-                    &providers,
-                    now
-                ));
-                match futures_util::future::select(stopped, publish).await {
-                    futures_util::future::Either::Left(_) => None,
-                    futures_util::future::Either::Right((result, _)) => Some(result),
-                }
-            })
-            .ok()
-            .flatten();
-        match published {
-            None => break,
-            Some(Ok(_)) => {}
-            Some(Err(error)) => {
-                needs_retry = true;
-                tracing::error!("Quota publication failed ({error})")
-            }
-        }
-        source.quota.retain_publications(&loaded(&locations));
+        table.insert(
+            format!("{reference:?}#{}", composed.generation),
+            Job {
+                reference,
+                generation: composed.generation,
+                providers,
+                quota,
+            },
+        );
     }
-    needs_retry
+    let (ready, waiting) = lanes.schedule(table.keys().cloned().collect(), Instant::now());
+    let jobs = ready
+        .into_iter()
+        .filter_map(|key| table.remove(&key).map(|job| (key, job)))
+        .collect::<Vec<_>>();
+    let settled = runtime
+        .block_on(async {
+            let mut stopped = std::pin::pin!(wake.shutdown.wait());
+            let _ = stopped.as_mut().subscribe();
+            if wake.stopped.load(Ordering::Acquire) {
+                return None;
+            }
+            let publish = std::pin::pin!(fan_out(
+                jobs,
+                LOCATION_SLOTS,
+                LOCATION_BUDGET,
+                |job: Job| async move {
+                    match job
+                        .quota
+                        .publish(
+                            &source.views,
+                            &job.reference,
+                            job.generation,
+                            &job.providers,
+                            now,
+                        )
+                        .await
+                    {
+                        Ok(_) => Settled::Published,
+                        Err(error) => {
+                            tracing::error!("Quota publication failed ({error})");
+                            Settled::Failed
+                        }
+                    }
+                },
+            ));
+            match futures_util::future::select(stopped, publish).await {
+                futures_util::future::Either::Left(_) => None,
+                futures_util::future::Either::Right((settled, _)) => Some(settled),
+            }
+        })
+        .ok()
+        .flatten();
+    source.quota.retain_publications(&loaded(&locations));
+    let Some(settled) = settled else {
+        return false;
+    };
+    let finished = Instant::now();
+    let failed = settled
+        .iter()
+        .any(|(_, settled)| *settled == Settled::Failed);
+    for (key, settled) in settled {
+        lanes.settle(key, settled, finished);
+    }
+    failed || waiting
 }
 
 fn capacity_error(error: &ycoding_core::ycoding_store::Error) -> bool {
@@ -1455,5 +1574,164 @@ mod tests {
             next_usage_wait(1_800_000, true, Some(std::time::Duration::from_secs(300))),
             std::time::Duration::from_secs(30)
         );
+    }
+
+    #[compio::test]
+    async fn an_independent_location_settles_while_another_is_stalled() {
+        let (release, gate) = futures_channel::oneshot::channel::<()>();
+        let release = std::cell::RefCell::new(Some(release));
+        let gate = std::cell::RefCell::new(Some(gate));
+        let settled = ycoding_core::exec::timeout(
+            Duration::from_secs(2),
+            fan_out(
+                vec![("a".to_owned(), "a"), ("b".to_owned(), "b")],
+                LOCATION_SLOTS,
+                Duration::from_secs(5),
+                |name| {
+                    let release = release.borrow_mut().take_if(|_| name == "b");
+                    let gate = gate.borrow_mut().take_if(|_| name == "a");
+                    async move {
+                        if let Some(release) = release {
+                            let _ = release.send(());
+                        }
+                        if let Some(gate) = gate {
+                            let _ = gate.await;
+                        }
+                        Settled::Published
+                    }
+                },
+            ),
+        )
+        .await;
+        let mut settled = settled.expect("b must settle without waiting for a");
+        settled.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            settled,
+            vec![
+                ("a".to_owned(), Settled::Published),
+                ("b".to_owned(), Settled::Published)
+            ]
+        );
+    }
+
+    #[compio::test]
+    async fn a_stalled_location_is_failed_at_its_budget_and_frees_its_slot() {
+        let started = Instant::now();
+        let mut settled = fan_out(
+            vec![("a".to_owned(), true), ("b".to_owned(), false)],
+            1,
+            Duration::from_millis(50),
+            |stalls| async move {
+                if stalls {
+                    std::future::pending::<()>().await;
+                }
+                Settled::Published
+            },
+        )
+        .await;
+        settled.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            settled,
+            vec![
+                ("a".to_owned(), Settled::Failed),
+                ("b".to_owned(), Settled::Published)
+            ]
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[compio::test]
+    async fn location_publication_concurrency_is_bounded_by_its_slots() {
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let jobs = (0..10).map(|n| (n.to_string(), ())).collect::<Vec<_>>();
+        let settled = fan_out(jobs, 3, Duration::from_secs(5), |()| {
+            let (active, peak) = (active.clone(), peak.clone());
+            async move {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                ycoding_core::exec::sleep(Duration::from_millis(20)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Settled::Published
+            }
+        })
+        .await;
+        assert_eq!(settled.len(), 10);
+        assert_eq!(peak.load(Ordering::SeqCst), 3);
+    }
+
+    #[compio::test]
+    async fn dropping_the_fan_out_cancels_every_running_location() {
+        struct Guard(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let jobs = (0..LOCATION_SLOTS + 2)
+            .map(|n| (n.to_string(), ()))
+            .collect::<Vec<_>>();
+        let outcome = ycoding_core::exec::timeout(
+            Duration::from_millis(50),
+            fan_out(jobs, LOCATION_SLOTS, Duration::from_secs(30), |()| {
+                started.fetch_add(1, Ordering::SeqCst);
+                let guard = Guard(dropped.clone());
+                async move {
+                    let _guard = guard;
+                    std::future::pending::<Settled>().await
+                }
+            }),
+        )
+        .await;
+        assert!(outcome.is_err());
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            LOCATION_SLOTS,
+            "jobs beyond the slots never start while the slots are held"
+        );
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            LOCATION_SLOTS,
+            "dropping the fan-out cancels every location that was running"
+        );
+    }
+
+    #[test]
+    fn lanes_back_off_failed_locations_and_rotate_the_start() {
+        let mut lanes = Lanes::default();
+        let now = Instant::now();
+        let keys = || ["a", "b", "c"].map(str::to_owned).to_vec();
+        let (first, waiting) = lanes.schedule(keys(), now);
+        assert_eq!((first, waiting), (keys(), false));
+        lanes.settle("a".into(), Settled::Failed, now);
+        let (ready, waiting) = lanes.schedule(keys(), now + Duration::from_secs(1));
+        assert!(waiting && !ready.contains(&"a".to_owned()) && ready.len() == 2);
+        let (ready, waiting) = lanes.schedule(keys(), now + BACKOFF_FLOOR);
+        assert!(!waiting && ready.contains(&"a".to_owned()));
+        lanes.settle("a".into(), Settled::Failed, now + BACKOFF_FLOOR);
+        let (_, waiting) = lanes.schedule(keys(), now + BACKOFF_FLOOR + BACKOFF_FLOOR);
+        assert!(waiting, "the second failure doubles the wait");
+        for _ in 0..12 {
+            lanes.settle("a".into(), Settled::Failed, now);
+        }
+        let (_, waiting) = lanes.schedule(keys(), now + BACKOFF_CEILING);
+        assert!(!waiting, "the wait never exceeds the ceiling");
+        lanes.settle("a".into(), Settled::Published, now);
+        assert!(lanes.backoff.is_empty());
+        let (retired, _) = lanes.schedule(vec!["b".to_owned()], now);
+        assert_eq!(retired, vec!["b".to_owned()]);
+    }
+
+    #[test]
+    fn lanes_start_each_round_at_a_different_location() {
+        let mut lanes = Lanes::default();
+        let keys = (0..8).map(|n| n.to_string()).collect::<Vec<_>>();
+        let now = Instant::now();
+        let firsts = (0..2)
+            .map(|_| lanes.schedule(keys.clone(), now).0.remove(0))
+            .collect::<Vec<_>>();
+        assert_ne!(firsts[0], firsts[1]);
     }
 }

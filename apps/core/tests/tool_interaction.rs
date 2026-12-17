@@ -230,6 +230,34 @@ fn live_control_inputs_are_typed_and_the_agent_cannot_choose_a_control_mode() {
     assert!(decode_input(&json!({"operation":"perform","generation":generation,"revision":1,"expect":{"text":"x"},"action":action})).is_err());
     assert!(decode_input(&json!({"operation":"highlight","generation":generation,"revision":1,"overlay":{"kind":"spotlight","elementID":TARGET,"label":"Parallel jobs"}})).is_ok());
     assert!(decode_input(&json!({"operation":"highlight","generation":generation,"revision":1,"overlay":{"kind":"click","elementID":TARGET}})).is_err());
+    let overlay = |overlay: serde_json::Value| {
+        decode_input(
+            &json!({"operation":"highlight","generation":generation,"revision":1,"overlay":overlay}),
+        )
+    };
+    assert!(overlay(json!({"kind":"freehand","points":[{"x":0.1,"y":0.2},{"x":0.9,"y":0.8}],"id":"ring-1","expiresMs":4000})).is_ok());
+    assert!(overlay(json!({"kind":"circle","elementID":TARGET})).is_ok());
+    assert!(
+        overlay(json!({"kind":"underline","elementID":TARGET,"label":"Set the limit"})).is_ok()
+    );
+    assert!(overlay(json!({"kind":"clear","id":"ring-1"})).is_ok());
+    assert!(
+        overlay(json!({"kind":"freehand","points":[{"x":0.1,"y":0.2},{"x":0.9,"y":0.8,"z":0}]}))
+            .is_err()
+    );
+    assert!(
+        overlay(json!({"kind":"freehand","points":[{"x":0.1,"y":0.2},{"x":1.1,"y":0.8}]})).is_err()
+    );
+    assert!(
+        overlay(json!({"kind":"freehand","points":vec![json!({"x":0.5,"y":0.5}); 257]})).is_err()
+    );
+    assert!(overlay(json!({"kind":"freehand","points":[{"x":0.1,"y":0.2},{"x":0.9,"y":0.8}],"expiresMs":30001})).is_err());
+    assert!(
+        overlay(
+            json!({"kind":"freehand","points":[{"x":0.1,"y":0.2},{"x":0.9,"y":0.8}],"id":"a b"})
+        )
+        .is_err()
+    );
     for control in ["attended", "show_me", "background"] {
         assert!(
             decode_input(

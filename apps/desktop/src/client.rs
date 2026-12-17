@@ -176,8 +176,26 @@ pub trait Client: Send + Sync {
     fn start_voice(
         &self,
         _session: &str,
-        _provider: crate::voice::Provider,
+        _selection: &crate::voice::Selection,
     ) -> Result<Box<dyn crate::voice::Conversation>, String> {
+        Err("Voice is unavailable for this connection.".into())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn live_cloud(
+        &self,
+        _session: &str,
+        _selection: &crate::voice::Selection,
+    ) -> Option<ycoding_client::voice_device::LiveCloud> {
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    fn preview_voice(
+        &self,
+        _session: &str,
+        _selection: &crate::voice::Selection,
+    ) -> Result<ycoding_client::voice_device::Audition, String> {
         Err("Voice is unavailable for this connection.".into())
     }
 
@@ -1243,14 +1261,46 @@ impl Client for NativeClient {
     }
 
     #[cfg(target_os = "macos")]
+    fn live_cloud(
+        &self,
+        session: &str,
+        selection: &crate::voice::Selection,
+    ) -> Option<ycoding_client::voice_device::LiveCloud> {
+        Some(ycoding_client::voice_device::LiveCloud {
+            client: self.client.clone(),
+            session_id: session.to_owned(),
+            provider: selection.provider,
+            options: selection.options(),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
     fn start_voice(
         &self,
         session: &str,
-        provider: crate::voice::Provider,
+        selection: &crate::voice::Selection,
     ) -> Result<Box<dyn crate::voice::Conversation>, String> {
-        let conversation =
-            ycoding_client::voice_device::Conversation::start(&self.client, session, provider)?;
+        let conversation = ycoding_client::voice_device::Conversation::start(
+            &self.client,
+            session,
+            selection.provider,
+            selection.options(),
+        )?;
         Ok(Box::new(conversation))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn preview_voice(
+        &self,
+        session: &str,
+        selection: &crate::voice::Selection,
+    ) -> Result<ycoding_client::voice_device::Audition, String> {
+        ycoding_client::voice_device::Audition::start(
+            &self.client,
+            session,
+            selection.provider,
+            selection.options(),
+        )
     }
 
     fn transcript_events<'a>(

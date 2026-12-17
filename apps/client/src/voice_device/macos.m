@@ -221,6 +221,33 @@ static void *open_audio(double rate, uint32_t slots, BOOL keepOldest, AVAudioFra
     }
 }
 
+void *yc_voice_open_output(void) {
+    @autoreleasepool {
+        YCVoiceAudio *audio = [YCVoiceAudio new];
+        audio->cursor = [YCVoiceCursor new];
+        @try {
+            audio->engine = [AVAudioEngine new];
+            audio->player = [AVAudioPlayerNode new];
+            audio->renderFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:24000 channels:1];
+            [audio->engine attachNode:audio->player];
+            [audio->engine connect:audio->player to:audio->engine.mainMixerNode format:audio->renderFormat];
+            if (![audio->engine startAndReturnError:nil]) {
+                [audio close];
+                return NULL;
+            }
+            __weak YCVoiceAudio *weakAudio = audio;
+            audio->observer = [NSNotificationCenter.defaultCenter addObserverForName:AVAudioEngineConfigurationChangeNotification object:audio->engine queue:nil usingBlock:^(__unused NSNotification *note) {
+                YCVoiceAudio *active = weakAudio;
+                if (active) atomic_store(&active->lost, true);
+            }];
+            return (__bridge_retained void *)audio;
+        } @catch (__unused NSException *exception) {
+            [audio close];
+            return NULL;
+        }
+    }
+}
+
 void *yc_voice_open(void) {
     return open_audio(24000, CaptureSlots, NO, 512);
 }

@@ -195,31 +195,35 @@ impl Protocol for State {
             (_, true) => return Err(VoiceError::InvalidConfig),
             (_, false) => None,
         };
-        let declarations = tool_definitions().into_iter().map(|tool| {
-            let mut declaration = json!({
-                "name":tool["name"], "description":tool["description"], "parametersJsonSchema":tool["parameters"],
-            });
-            if let Some(behavior) = behavior {
-                declaration["behavior"] = json!(behavior);
-            }
-            declaration
-        }).collect::<Vec<_>>();
         let mut setup = json!({
             "model":format!("models/{model}"),
             "generationConfig":{"responseModalities":["AUDIO"]},
-            "realtimeInputConfig":{
+        });
+        if config.sample.is_none() {
+            let declarations = tool_definitions().into_iter().map(|tool| {
+                let mut declaration = json!({
+                    "name":tool["name"], "description":tool["description"], "parametersJsonSchema":tool["parameters"],
+                });
+                if let Some(behavior) = behavior {
+                    declaration["behavior"] = json!(behavior);
+                }
+                declaration
+            }).collect::<Vec<_>>();
+            setup["realtimeInputConfig"] = json!({
                 "automaticActivityDetection":{"disabled":false},
                 "activityHandling":"START_OF_ACTIVITY_INTERRUPTS"
-            },
-            "tools":[{"functionDeclarations":declarations}]
-        });
+            });
+            setup["tools"] = json!([{"functionDeclarations":declarations}]);
+        }
         if let Some(instructions) = &config.instructions {
             setup["systemInstruction"] = json!({"parts":[{"text":instructions}]});
         }
         if let Some(voice) = &config.voice {
-            setup["generationConfig"]["speechConfig"] = json!({
-                "voiceConfig":{"prebuiltVoiceConfig":{"voiceName":voice}}
-            });
+            setup["generationConfig"]["speechConfig"]["voiceConfig"] =
+                json!({"prebuiltVoiceConfig":{"voiceName":voice}});
+        }
+        if let Some(language) = &config.language {
+            setup["generationConfig"]["speechConfig"]["languageCode"] = json!(language);
         }
         actions.send(json!({"setup":setup}));
         Ok(())
@@ -231,7 +235,7 @@ impl Protocol for State {
 
     fn receive(
         &mut self,
-        _: &VoiceConfig,
+        config: &VoiceConfig,
         message: &Value,
         actions: &mut Actions,
     ) -> Result<(), VoiceError> {
@@ -261,6 +265,11 @@ impl Protocol for State {
                 return Err(VoiceError::Protocol);
             }
             self.ready = true;
+            if let Some(sample) = &config.sample {
+                actions.send(json!({"clientContent":{
+                    "turns":[{"role":"user","parts":[{"text":sample}]}],"turnComplete":true
+                }}));
+            }
             return Ok(());
         }
         if let Some(activity) = message.get("voiceActivity") {
@@ -272,7 +281,12 @@ impl Protocol for State {
         }
         match kind {
             Some(("setupComplete", _)) => return Err(VoiceError::Protocol),
-            Some(("serverContent", value)) => self.server_content(value, actions)?,
+            Some(("serverContent", value)) => {
+                self.server_content(value, actions)?;
+                if config.sample.is_some() && flag(value, "turnComplete")? {
+                    actions.emit(VoiceEvent::SampleDone);
+                }
+            }
             Some(("toolCall", value)) => self.tool_calls(value, actions)?,
             Some(("toolCallCancellation", value)) => self.cancel_calls(value, actions)?,
             Some(("goAway", _)) => {

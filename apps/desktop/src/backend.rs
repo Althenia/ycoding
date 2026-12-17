@@ -187,6 +187,15 @@ fn private_command(runtime: &VerifiedRuntime, password: &str) -> Command {
         .unwrap()
         .stdout(Stdio::piped())
         .unwrap();
+    if runtime
+        .executable()
+        .ends_with("Contents/Resources/backend/ycoding-runtime")
+        && let Some(contents) = runtime.executable().ancestors().nth(3)
+    {
+        command
+            .arg("--frontend-executable")
+            .arg(contents.join("MacOS/ycoding-desktop"));
+    }
     command
 }
 
@@ -396,6 +405,20 @@ impl DirectChild {
 mod tests {
     use super::*;
 
+    #[test]
+    fn private_backend_uses_the_frontend_in_its_verified_desktop_bundle() {
+        let runtime = VerifiedRuntime::fixture_at(
+            "/synthetic/YCoding Desktop.app/Contents/Resources/backend/ycoding-runtime".into(),
+            "0.14.0",
+            "synthetic",
+        );
+        let command = private_command(&runtime, "synthetic-auth");
+        let args = command.get_args().collect::<Vec<_>>();
+        assert!(args.ends_with(&[
+            std::ffi::OsStr::new("--frontend-executable"),
+            std::ffi::OsStr::new("/synthetic/YCoding Desktop.app/Contents/MacOS/ycoding-desktop")
+        ]));
+    }
     #[test]
     fn lifecycle_private_command_and_readiness_use_only_the_owned_lease() {
         let runtime = VerifiedRuntime::fixture("0.14.0", "synthetic");

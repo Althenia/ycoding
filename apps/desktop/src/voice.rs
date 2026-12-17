@@ -1,5 +1,7 @@
 use crate::ui::{Page, State as DesktopState};
 
+pub use crate::voice_audio::Selection;
+
 pub use ycoding_client::voice_device::{
     DEFAULT_STOP_PHRASES, LiveControl, LiveVoice, LiveVoiceEvent, LiveVoiceSettings, Provider,
     SpeechInput, SpeechOutput, State,

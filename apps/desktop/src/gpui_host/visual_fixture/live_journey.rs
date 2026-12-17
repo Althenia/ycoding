@@ -10,9 +10,19 @@ const CORRECTION_DRAFT: &str = "half-typed correction";
 struct SyntheticListening {
     events: async_channel::Receiver<LiveVoiceEvent>,
     ended: Rc<std::cell::Cell<usize>>,
+    cuts: Rc<std::cell::Cell<usize>>,
 }
 
 impl Listening for SyntheticListening {
+    fn say(&self, text: &str, generation: &Generation, _intent: u64) -> Result<(), String> {
+        assert!(!text.trim().is_empty());
+        assert_eq!(generation.0.as_str(), Some(GENERATION));
+        Ok(())
+    }
+
+    fn cut(&self) {
+        self.cuts.set(self.cuts.get() + 1);
+    }
     fn events(&self) -> async_channel::Receiver<LiveVoiceEvent> {
         self.events.clone()
     }
@@ -28,6 +38,7 @@ struct LiveFixture {
     other: RefCell<Vec<Intent>>,
     listens: std::cell::Cell<usize>,
     ended: Rc<std::cell::Cell<usize>>,
+    cuts: Rc<std::cell::Cell<usize>>,
     voice: RefCell<Option<async_channel::Sender<LiveVoiceEvent>>>,
 }
 
@@ -99,7 +110,12 @@ impl LiveFixture {
         self.commands
             .borrow()
             .iter()
-            .filter(|command| !matches!(command, Command::Refresh | Command::Inhibit(_)))
+            .filter(|command| {
+                !matches!(
+                    command,
+                    Command::Refresh | Command::Inhibit(_) | Command::PillAudio { .. }
+                )
+            })
             .cloned()
             .collect()
     }
@@ -166,7 +182,11 @@ impl Application for LiveFixture {
         (self.state.borrow().connection.clone(), Vec::new())
     }
 
-    fn start_live_voice(&self, scope: &crate::voice::Scope) -> Result<Box<dyn Listening>, String> {
+    fn start_live_voice(
+        &self,
+        scope: &crate::voice::Scope,
+        _prefs: &crate::voice_audio::Prefs,
+    ) -> Result<Box<dyn Listening>, String> {
         if crate::voice::Scope::current(&self.state.borrow()).as_ref() != Some(scope) {
             return Err("Listening was not scoped to the selected synthetic Session".into());
         }
@@ -176,6 +196,7 @@ impl Application for LiveFixture {
         Ok(Box::new(SyntheticListening {
             events,
             ended: self.ended.clone(),
+            cuts: self.cuts.clone(),
         }))
     }
 
@@ -378,16 +399,20 @@ impl Journey {
             || format!("Live control entry is not beside Voice: {voice:?} {entry:?}"),
         )?;
         self.click(cx, "live-control-entry")?;
+        self.until(cx, "opened panel", |desktop| desktop.live.open)
+            .await?;
+        check(self.fixture.executed().is_empty(), || {
+            "Opening Live control requested control before Start".into()
+        })?;
+        self.click(cx, "live-start")?;
         self.executed(cx, 1).await?;
         check(
             matches!(
                 self.fixture.executed()[0],
                 Command::Live(crate::interaction::Request::Macos, Mode::WorkWithMe)
             ),
-            || "The entry did not request attended control of a Mac window".into(),
+            || "Start did not request attended control of a Mac window".into(),
         )?;
-        self.until(cx, "requested panel", |desktop| desktop.live.open)
-            .await?;
         self.capture(cx, "02-requested", Some(&base))?;
         check(probe("live-routes").is_some(), || {
             "No destination indicator".into()
@@ -453,6 +478,9 @@ impl Journey {
             matches!(&self.fixture.executed()[2], Command::Steer { spoken: false, text, .. } if text == "Actually, just show me where it is"),
             || "Typing while the microphone is live was not a typed correction".into(),
         )?;
+        check(self.fixture.cuts.get() == 1, || {
+            "A typed correction did not cut queued speech".into()
+        })?;
         self.fixture
             .active(4, "highlight", Some(Phase::Verified), 1);
         self.fixture.emit(LiveVoiceEvent::Partial {
@@ -545,15 +573,17 @@ impl Journey {
         })
         .await?;
         self.fixture.request_voice(true);
-        self.until(cx, "task voice requested starts listening", |_| {
+        self.in_background(cx, "task voice requested")?;
+        self.capture(cx, "08b-voice-requested", None)?;
+        check(
+            self.fixture.listens.get() == 2 && self.fixture.ended.get() == 2,
+            || "A task voice request opened the microphone without the user".into(),
+        )?;
+        self.click(cx, "live-listen")?;
+        self.until(cx, "listening on an explicit click", |_| {
             self.fixture.listens.get() == 3
         })
         .await?;
-        self.capture(cx, "08b-voice-requested", None)?;
-        check(
-            self.fixture.listens.get() == 3 && self.fixture.ended.get() == 2,
-            || "Repeated task voice restarted listening".into(),
-        )?;
         self.press(cx, "escape")?;
         self.until(cx, "first Escape hides the panel", |desktop| {
             !desktop.live.open
@@ -597,13 +627,21 @@ impl Journey {
         self.update(cx, |desktop, window, cx| {
             desktop.handle(Action::RunShortcut("live-control"), window, cx)
         })?;
+        self.until(cx, "the shortcut opens the sheet", |desktop| {
+            desktop.live.open
+        })
+        .await?;
+        check(self.fixture.executed().len() == 6, || {
+            "The shortcut requested control before Start".into()
+        })?;
+        self.click(cx, "live-start")?;
         self.executed(cx, 7).await?;
         check(
             matches!(
                 self.fixture.executed()[6],
                 Command::Live(crate::interaction::Request::Macos, Mode::ShowMe)
             ),
-            || "The shortcut did not request show-me control".into(),
+            || "Start did not request show-me control".into(),
         )
     }
 }
@@ -648,6 +686,7 @@ pub fn live_journey(output: PathBuf, viewport: Option<&str>) -> Result<(), Strin
             },
             "machine": "Synthetic Mac"
         }))),
+        pill_action: None,
     });
     let fixture = Rc::new(LiveFixture {
         state: RefCell::new(Arc::new(state)),
@@ -655,6 +694,7 @@ pub fn live_journey(output: PathBuf, viewport: Option<&str>) -> Result<(), Strin
         other: RefCell::default(),
         listens: Default::default(),
         ended: Rc::default(),
+        cuts: Rc::default(),
         voice: RefCell::default(),
     });
     let outcome = Rc::new(RefCell::new(Err("Live journey exited early".into())));

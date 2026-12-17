@@ -61,10 +61,22 @@ for (const scene of [{ width: 1440, theme: "dark", provider: "geminiLive" }, { w
       await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__switcher').click()`)
       await waitFor(page, `!!document.querySelector('.overlay--sessions-sheet[open] .destinations a[data-destination="settings"]')`)
       await page.evaluate(`document.querySelector('.overlay--sessions-sheet[open] .destinations a[data-destination="settings"]').click()`)
-      const radio = `[...document.querySelectorAll('[aria-labelledby="voice-provider-label"] [role="radio"]')].find((button) => button.textContent.trim() === ${JSON.stringify(providerLabels[scene.provider])})`
-      await waitFor(page, `!!${radio}`)
-      await page.evaluate(`${radio}.click()`)
-      await waitFor(page, `${radio}.getAttribute('aria-checked') === 'true' && localStorage.getItem('ycoding.voice.provider') === ${JSON.stringify(scene.provider)}`)
+      const opener = `[...document.querySelectorAll('.list__row button')].find((button) => button.textContent.trim() === 'Voice & audio')`
+      const dialog = `document.querySelector('dialog.voice-lab')?.open === true`
+      const source = `document.querySelector('#voice-lab-source')`
+      await waitFor(page, `!!${opener}`)
+      await page.evaluate(`${opener}.click()`)
+      await waitFor(page, dialog)
+      await page.evaluate(`(() => { const select = ${source}; select.value = ${JSON.stringify(scene.provider)}; select.dispatchEvent(new Event('change', { bubbles: true })) })()`)
+      await waitFor(page, `${source}.value === ${JSON.stringify(scene.provider)} && !document.querySelector('.voice-lab__save').disabled`)
+      await page.evaluate(`document.querySelector('.voice-lab__save').click()`)
+      await waitFor(page, `document.querySelector('dialog.voice-lab') === null && JSON.parse(localStorage.getItem('ycoding.voice.v2')).source === ${JSON.stringify(scene.provider)}`)
+      await waitFor(page, `document.querySelector('#voice-audio-detail').textContent.includes(${JSON.stringify(providerLabels[scene.provider])})`)
+      await page.evaluate(`${opener}.click()`)
+      await waitFor(page, dialog)
+      expect(await page.evaluate(`${source}.value`)).toBe(scene.provider)
+      await page.evaluate(`document.querySelector('.voice-lab__close').click()`)
+      await waitFor(page, `document.querySelector('dialog.voice-lab') === null`)
 
       await page.navigate(fixture)
       await waitFor(page, `!!${mic} && !!document.querySelector('.composer__input:not(:disabled)')`)

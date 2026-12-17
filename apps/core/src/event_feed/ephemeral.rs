@@ -59,10 +59,7 @@ data!(CompactionFragment {
     session_id: session::Id => "sessionID",
     text: LosslessString => "text",
 });
-data!(InteractionChanged {
-    session_id: session::Id => "sessionID",
-    generation: ycoding_schema::interaction::Generation => "generation",
-});
+pub use ycoding_schema::interaction::ChangedData as InteractionChanged;
 
 macro_rules! events {
     ($($variant:ident($data:ty) => $name:literal),* $(,)?) => {

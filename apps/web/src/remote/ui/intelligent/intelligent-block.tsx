@@ -1,8 +1,9 @@
-import { For, Show, createEffect, createMemo, createSignal, untrack } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js"
 import { Icon } from "../../../ui/icon"
 import { blockState, commitBlock, saveScenario, SAVED_COUNT, updateBlock, type InputText, type Reading, type Saved, type SaveOutcome } from "./block-state"
 import { AtelierEval } from "@ycoding-ai/remote/atelier"
 import { assign, boolOf, change, memoryFor, numberOf, reading, shown, stateFor, type Evaluation, type Spec, type State } from "./engine"
+import { holdMeshes, releaseMeshes } from "./mesh-artifact"
 import { renderScene, type Bound } from "./scene-adapter"
 import { SceneView } from "./scene-view"
 import { attachChip, partChip, scenarioChip } from "./answer-context"
@@ -100,6 +101,9 @@ export function IntelligentBlock(props: { readonly block: Answer; readonly scope
   }
   Object.defineProperty(live, "spec", { get: spec })
   const scene = createMemo(() => spec().scene ? renderScene(spec().scene!, bound(spec(), evaluation(), state())) : undefined)
+  const meshHolder = {}
+  createEffect(() => holdMeshes(meshHolder, spec().scene?.parts.flatMap(part => part.shape.type === "mesh" ? [part.shape.artifact] : []) ?? []))
+  onCleanup(() => releaseMeshes(meshHolder))
   const sceneView = () => spec().views.flatMap(view => view.body.type === "scene" ? [view.body] : []).at(0)
   const readouts = () => spec().views.filter(view => view.body.type === "values" || view.body.type === "chart" || view.body.type === "text")
   const extras = () => spec().views.filter(view => view.body.type === "table" || view.body.type === "diagram" || view.body.type === "steps")

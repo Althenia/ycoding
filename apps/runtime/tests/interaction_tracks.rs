@@ -138,6 +138,7 @@ async fn interaction_tracks_stream_status_and_frames_without_store_writes_and_en
                 Data::InteractionChanged(Box::new(InteractionChanged {
                     session_id,
                     generation: Generation(generation.into()),
+                    pill_action: None,
                 })),
                 None,
             );

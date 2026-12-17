@@ -7,9 +7,9 @@ private let frameLimit = 1_048_576
 enum Operation: String, Decodable, Sendable {
     case hello, inventory, choose, attach, authorize, confirmIsolated, bindIsolated
     case observe, perform, preview, resume, detach
-    case fence, block, present, recognize, stream, frame
+    case fence, block, inhibit, present, recognize, stream, frame, status, reveal, metrics
 
-    static let live: Set<Operation> = [.fence, .block, .present, .recognize, .stream, .frame]
+    static let live: Set<Operation> = [.fence, .block, .inhibit, .present, .recognize, .stream, .frame, .status, .reveal, .metrics]
 }
 
 struct Command: Decodable, Sendable {
@@ -24,7 +24,11 @@ struct Command: Decodable, Sendable {
     let stoppedAt: UInt64?
     let capturedAt: UInt64?
     let scope: String?
+    let visual: String?
     let fps: Double?
+    let enabled: Bool?
+    let until: Int64?
+    let status: PillStatus?
     let after: UInt64?
     let overlay: OverlayRequest?
     let target: InteractionTarget?
@@ -81,6 +85,7 @@ final class LiveGate: @unchecked Sendable {
     private var lease: UUID?
     private var intents = IntentGate()
     private var barrier = InputBarrier()
+    private var inhibition: UInt64 = 0
 
     var version: Int {
         get { lock.withLock { protocolVersion } }
@@ -96,6 +101,10 @@ final class LiveGate: @unchecked Sendable {
         }
     }
 
+    func supersede(_ lease: UUID) -> UInt64? {
+        lock.withLock { lease == self.lease ? intents.supersede() : nil }
+    }
+
     func fence(_ lease: UUID?, intent: UInt64?) {
         lock.withLock {
             guard let lease, lease == self.lease, let intent else { return }
@@ -107,8 +116,28 @@ final class LiveGate: @unchecked Sendable {
         lock.withLock {
             guard let lease, lease == self.lease else { return false }
             barrier.block()
+            inhibition &+= 1
             return true
         }
+    }
+
+    func inhibit(_ lease: UUID?, enabled: Bool, until: Int64?, now: Int64 = Int64(Date.now.timeIntervalSince1970 * 1000)) -> Bool {
+        let scheduled = lock.withLock { () -> (InputBarrier, UInt64)? in
+            guard let lease, lease == self.lease else { return nil }
+            inhibition &+= 1
+            barrier.inhibit(enabled && until.map { $0 > now } != false)
+            return (barrier, inhibition)
+        }
+        guard let (barrier, token) = scheduled else { return false }
+        if enabled, let until, until > now {
+            DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + .milliseconds(Int(until - now))) { [weak self] in
+                self?.lock.withLock {
+                    guard self?.inhibition == token, self?.barrier === barrier else { return }
+                    barrier.inhibit(false)
+                }
+            }
+        }
+        return true
     }
 }
 
@@ -140,12 +169,20 @@ private struct Response: Encodable {
     var pictureRequiredAfter: UInt64?
     var at: UInt64?
     var quietUntil: UInt64?
+    var requestID: UUID?
+    var intent: UInt64?
+    var visual: VisualCounts?
 }
 
-private final class Output: @unchecked Sendable {
+final class Output: @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.ycoding.interaction.output")
+    private let handle: FileHandle
 
-    func send(_ response: Response, afterDispatch: Bool = false, valid: @escaping () -> Bool = { true }) {
+    init(handle: FileHandle = .standardOutput) {
+        self.handle = handle
+    }
+
+    fileprivate func send(_ response: Response, afterDispatch: Bool = false, valid: @escaping () -> Bool = { true }) {
         queue.async {
             let encoder = JSONEncoder()
             guard let data = try? encoder.encode(response), data.count < frameLimit else { _exit(1) }
@@ -169,7 +206,7 @@ private final class Output: @unchecked Sendable {
         do {
             var line = data
             line.append(10)
-            try FileHandle.standardOutput.write(contentsOf: line)
+            try handle.write(contentsOf: line)
         } catch { _exit(1) }
     }
 }
@@ -247,16 +284,15 @@ final class Service {
         let lease: UUID
         let target: InteractionTarget
         let generation: UUID
-        let panel: ControlPanel
         let watch: ForegroundWatch
         let mode: ControlMode
         let barrier: InputBarrier
         let attended: AttendedSession?
         let overlay: LiveOverlay?
         let input: AttendedWatch?
-        let prompt: PromptPill?
         let inputGuard: InputGuard
         var stream: FrameStream?
+        var visual = VisualRoute.off
     }
 
     private struct Confirmation {
@@ -292,7 +328,9 @@ final class Service {
     private var confirmation: Confirmation?
     private var isolated = IsolatedConsentFence()
     private var isolatedChannel = false
-    private var isolatedPanel: ControlPanel?
+    private var isolatedPill = false
+    private var pill: LivePill?
+    private let meter = VisualMeter()
     private var chooserUsed = false
     private var choosing = false
     private var attached = false
@@ -346,26 +384,31 @@ final class Service {
             case .present:
                 guard let lease = command.lease, let active = binding, active.lease == lease, active.generation == command.generation,
                       let overlay = active.overlay, let request = command.overlay else { throw Refusal.stopped }
-                guard active.panel.visible else { stop(lease); throw Refusal.stopped }
+                guard pillVisible else { stop(lease); throw Refusal.stopped }
                 if request.kind == "clear" {
-                    overlay.clear()
-                    active.panel.beam(toward: nil)
+                    if let id = request.id { overlay.clear(id: id) } else { overlay.clear() }
                     output.send(Response(id: command.id, generation: command.generation, state: "ok", lease: lease, shown: false))
                     return
                 }
-                guard let revision = command.revision, let controlID = request.controlID else { throw Refusal.invalidRequest }
-                let frame = try await worker.frame(lease: lease, target: active.target, revision: revision, controlID: controlID, fence: fence)
+                guard let revision = command.revision, request.controlID != nil || request.points?.isEmpty == false else { throw Refusal.invalidRequest }
+                var frame: CGRect?
+                if let controlID = request.controlID {
+                    frame = try await worker.frame(lease: lease, target: active.target, revision: revision, controlID: controlID, fence: fence)
+                }
+                try fence.check(lease, target: active.target, revision: revision)
                 guard let placement = WindowHost.placement(active.target) else { throw Refusal.targetChanged }
-                let shapes = try OverlayLayout.shapes(kind: request.kind, control: frame, label: request.label, in: placement.bounds.size)
+                let shapes = try OverlayLayout.shapes(kind: request.kind, control: frame, label: request.label, points: request.points,
+                                                      in: placement.bounds.size)
                 let anchor = try OverlayAnchor(placement: placement, revision: revision, shapes: shapes)
                 try fence.check(lease, target: active.target, revision: revision)
-                let shown = overlay.show(anchor)
-                active.panel.beam(toward: overlay.focus)
+                let shown = overlay.show(anchor, id: request.id, expiresMs: request.expiresMs)
                 output.send(Response(id: command.id, generation: command.generation, state: "ok", lease: lease, shown: shown))
             case .recognize:
                 guard let lease = command.lease, let active = binding, active.lease == lease, active.generation == command.generation,
                       let revision = command.revision else { throw Refusal.stopped }
+                guard (command.visual.map { VisualRoute(wire: $0) } ?? active.visual) != .off else { throw Refusal.notAuthorized }
                 let lines = try await worker.recognize(lease: lease, target: active.target, revision: revision, fence: fence)
+                meter.recognized()
                 output.send(Response(id: command.id, generation: command.generation, state: "ok", lease: lease, text: lines, revision: revision)) {
                     [fence] in (try? fence.check(lease, target: active.target, revision: revision)) != nil
                 }
@@ -376,7 +419,11 @@ final class Service {
                 try fence.check(lease, target: active.target)
                 active.stream?.stop()
                 binding?.stream = nil
-                let stream = try await FrameStream.start(active.target, scope: command.scope ?? "window", fps: command.fps ?? 10)
+                let route = VisualRoute(wire: command.visual)
+                let scope = command.scope ?? "window"
+                binding?.visual = route
+                try meter.start(route, scope: scope)
+                let stream = try await FrameStream.start(active.target, scope: scope, fps: command.fps ?? 10)
                 guard binding?.lease == lease, (try? fence.check(lease, target: active.target)) != nil else {
                     stream.stop()
                     throw Refusal.stopped
@@ -390,7 +437,8 @@ final class Service {
                       let stream = active.stream else { throw Refusal.stopped }
                 try fence.check(lease, target: active.target, whilePaused: true)
                 let after = command.after
-                let frame = await Task.detached(priority: .userInitiated) { stream.slot.latest(after: after) }.value
+                let route = active.visual
+                let frame = meter.deliver(await Task.detached(priority: .userInitiated) { stream.slot.latest(after: after) }.value, route: route)
                 output.send(Response(id: command.id, generation: command.generation, state: "ok", lease: lease, frame: frame,
                                      dropped: stream.slot.dropped, pictureRequiredAfter: active.inputGuard.pictureRequiredAfter)) { [fence] in
                     (try? fence.check(lease, target: active.target, whilePaused: true)) != nil
@@ -401,27 +449,43 @@ final class Service {
                 output.send(Response(id: command.id, generation: command.generation, state: "ok", consent: consent, candidateID: command.isolated?.candidateID))
             case .bindIsolated:
                 guard isolatedChannel, let candidateID = command.candidateID, let lease = command.lease,
-                      WindowHost.awake(), isolatedPanel?.visible == true,
+                      WindowHost.awake(), isolatedPill, pillVisible,
                       isolated.bind(candidateID: candidateID, lease: lease, now: Int64(Date.now.timeIntervalSince1970 * 1000)) else {
                     throw Refusal.notAuthorized
                 }
                 output.send(Response(id: command.id, generation: command.generation, state: "ok", lease: lease, candidateID: candidateID))
             case .resume:
                 guard let lease = command.lease, let active = binding, active.lease == lease, active.generation == command.generation,
-                      active.panel.visible else { throw Refusal.stopped }
+                      pillVisible else { throw Refusal.stopped }
                 try fence.resume(lease, target: active.target)
                 active.watch.reset()
                 active.barrier.resume()
-                active.panel.resume()
+                pill?.resume()
                 output.send(Response(id: command.id, generation: command.generation, state: "ok", lease: lease))
             case .detach:
                 guard let lease = command.lease else { throw Refusal.invalidRequest }
                 stop(lease, report: false)
                 output.send(Response(id: command.id, generation: command.generation, state: "ok"))
+            case .inhibit:
+                return
+            case .status:
+                guard let status = command.status, status.sanitized != nil else { throw Refusal.invalidRequest }
+                if let lease = command.lease {
+                    guard let active = binding, active.lease == lease, active.generation == command.generation else { throw Refusal.stopped }
+                }
+                let shown = ensurePill()
+                shown.apply(status)
+                if status.phase != .idle { shown.reveal() }
+                output.send(Response(id: command.id, generation: command.generation, state: "ok", lease: command.lease))
+            case .reveal:
+                ensurePill().reveal()
+                output.send(Response(id: command.id, generation: command.generation, state: "ok"))
+            case .metrics:
+                output.send(Response(id: command.id, generation: command.generation, state: "ok", visual: meter.counts))
             case .authorize, .observe, .perform, .preview:
                 guard let lease = command.lease, let target = command.target, let active = binding,
                       active.lease == lease, active.generation == command.generation else { throw Refusal.stopped }
-                guard active.panel.visible else {
+                guard pillVisible else {
                     stop(lease)
                     throw Refusal.stopped
                 }
@@ -432,7 +496,7 @@ final class Service {
                 }
                 if command.operation == .preview {
                     let preview = try await worker.preview(lease: lease, target: target, fence: fence)
-                    guard active.panel.visible else { stop(lease); throw Refusal.stopped }
+                    guard pillVisible else { stop(lease); throw Refusal.stopped }
                     output.send(Response(id: command.id, generation: command.generation, state: "ok", lease: lease, preview: preview.frame)) {
                         (try? preview.verify()) != nil
                     }
@@ -442,14 +506,11 @@ final class Service {
                     guard confirmation?.matches(command) == true else { throw Refusal.confirmationRequired }
                     confirmation = nil
                 }
-                active.panel.acting(command.operation == .perform)
-                defer { if binding?.lease == lease { active.panel.acting(false) } }
+                pill?.acting(command.operation == .perform)
                 let response = try await worker.run(command, lease: lease, target: target, fence: fence, watch: active.watch,
                                                     attended: active.attended)
-                if command.operation == .perform { active.panel.applied() }
                 if let overlay = active.overlay, command.operation == .perform || response.observation?.revision != overlay.revision {
                     overlay.clear()
-                    active.panel.beam(toward: nil)
                 }
                 output.send(response, afterDispatch: command.operation == .perform) { [fence] in
                     (try? fence.check(lease, target: target)) != nil
@@ -473,8 +534,12 @@ final class Service {
         guard [.authorize, .observe, .perform].contains(operation), let active = binding, active.lease == lease,
               (try? fence.pause(lease, target: active.target, reason: reason)) != nil else { return false }
         confirmation = nil
+        active.overlay?.endPen()
         active.overlay?.clear()
-        active.panel.pause(reason)
+        active.stream?.stop()
+        binding?.stream = nil
+        pill?.penChanged(false)
+        pill?.pause(reason)
         return true
     }
 
@@ -502,21 +567,83 @@ final class Service {
     }
 
     func shortcut() {
-        (binding?.panel ?? isolatedPanel)?.reveal()
-        if let prompt = binding?.prompt {
-            prompt.show()
-        } else if let connection {
+        ensurePill().reveal()
+        if binding == nil, let connection {
             output.send(Response(generation: connection, state: "shortcut"))
         }
     }
 
-    private func resumeFromPanel(_ lease: UUID) {
-        guard let active = binding, active.lease == lease, active.panel.visible,
-              (try? fence.resume(lease, target: active.target)) != nil else { return }
+    private var pillVisible: Bool { pill?.visible == true }
+
+    private func ensurePill() -> LivePill {
+        if let pill { return pill }
+        let created = LivePill(actions: LivePill.Actions(
+            stop: { [weak self] in self?.stopFromPill() },
+            pause: { [weak self] in self?.pauseFromPill() },
+            resume: { [weak self] in self?.resumeFromPill() },
+            stopAction: { [weak self] in self?.stopActionFromPill() },
+            takeOver: { [weak self] in self?.pauseFromPill() },
+            voice: { [weak self] enabled in self?.notice("voice", enabled: enabled) },
+            submit: { [weak self] text in self?.submit(text) },
+            draw: { [weak self] enabled in self?.draw(enabled) },
+            undo: { [weak self] in self?.binding?.overlay?.undo() },
+            clearDrawing: { [weak self] in self?.clearDrawing() },
+            settings: { [weak self] in self?.notice("settings") }))
+        pill = created
+        return created
+    }
+
+    private func notice(_ state: String, enabled: Bool? = nil, instruction: String? = nil, requestID: UUID? = nil, intent: UInt64? = nil) {
+        guard let generation = binding?.generation ?? connection else { return }
+        output.send(Response(generation: generation, state: state, lease: binding?.lease, instruction: instruction, enabled: enabled,
+                             requestID: requestID, intent: intent))
+    }
+
+    private func submit(_ text: String) {
+        notice(binding == nil ? "request" : "steer", instruction: text, requestID: UUID())
+    }
+
+    private func stopFromPill() {
+        if let lease = binding?.lease { stop(lease, announce: true) } else if isolatedPill, let generation = connection { stopIsolated(generation) }
+    }
+
+    private func stopActionFromPill() {
+        guard let active = binding, active.attended != nil, let intent = gate.supersede(active.lease) else { return }
+        active.overlay?.clear()
+        notice("stopAction", intent: intent)
+    }
+
+    private func pauseFromPill() {
+        guard let active = binding else { return }
+        active.barrier.yieldToUser()
+        active.inputGuard.trip()
+        guard pause(active.lease, reason: .userTakeover, operation: .perform) else { return }
+        output.send(Response(generation: active.generation, state: "paused", lease: active.lease, reason: .userTakeover))
+    }
+
+    private func resumeFromPill() {
+        guard let active = binding, pillVisible, (try? fence.resume(active.lease, target: active.target)) != nil else { return }
         active.watch.reset()
         active.barrier.resume()
-        active.panel.resume()
-        output.send(Response(generation: active.generation, state: "resumed", lease: lease))
+        pill?.resume()
+        output.send(Response(generation: active.generation, state: "resumed", lease: active.lease))
+    }
+
+    private func draw(_ enabled: Bool) {
+        guard let active = binding, let overlay = active.overlay else { return }
+        if enabled {
+            guard overlay.beginPen() else { return }
+        } else {
+            overlay.endPen()
+        }
+        pill?.penChanged(overlay.penActive)
+        notice("pen", enabled: overlay.penActive)
+    }
+
+    private func clearDrawing() {
+        guard let active = binding, let overlay = active.overlay else { return }
+        overlay.clear()
+        notice("drawingCleared")
     }
 
     private func choose(_ request: WindowChoiceRequest?) async -> UUID? {
@@ -541,12 +668,13 @@ final class Service {
         }
         guard (try? await authenticate("Allow YCoding to open isolated Chrome at \(request.url)")) != nil,
               WindowHost.awake(), request.valid(now: Int64(Date.now.timeIntervalSince1970 * 1000)),
-              URLComponents(string: request.url)?.host?.isEmpty == false,
-              let panel = ControlPanel(stop: { [weak self] in self?.stopIsolated(generation) }) else {
+              URLComponents(string: request.url)?.host?.isEmpty == false else {
             _ = isolated.stop()
             return .denied
         }
-        isolatedPanel = panel
+        let panel = ensurePill()
+        isolatedPill = true
+        panel.bind(.background)
         let shown = await panel.show()
         guard isolated.finish(request, visible: shown && panel.visible && WindowHost.awake(), now: Int64(Date.now.timeIntervalSince1970 * 1000)) else {
             stopIsolated(generation)
@@ -555,7 +683,7 @@ final class Service {
         let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                if self.isolatedPanel?.visible != true || !WindowHost.awake()
+                if !self.pillVisible || !WindowHost.awake()
                     || !self.isolated.live(now: Int64(Date.now.timeIntervalSince1970 * 1000)) {
                     self.stopIsolated(generation)
                 }
@@ -571,8 +699,8 @@ final class Service {
         authentication.cancel()
         monitoring?.invalidate()
         monitoring = nil
-        isolatedPanel?.hide()
-        isolatedPanel = nil
+        if isolatedPill { pill?.unbind(announce: id != nil) }
+        isolatedPill = false
         if let id { output.send(Response(generation: generation, state: "stopped", lease: id)) }
     }
 
@@ -590,16 +718,14 @@ final class Service {
         do {
             try await authenticate("Allow YCoding to \(verb) \(app), window \(target.windowID): \(title)")
             try WindowHost.verifyTarget(target)
-            guard let panel = ControlPanel(mode: mode, stop: { [weak self] in self?.stop(lease) },
-                resume: { [weak self] in self?.resumeFromPanel(lease) }) else {
-                throw Refusal.unavailable
-            }
+            let panel = ensurePill()
+            panel.bind(mode)
             guard await panel.show() else {
-                panel.hide()
+                panel.unbind(announce: false)
                 throw Refusal.notAuthorized
             }
             do { try fence.activate(lease, target: target, visible: panel.visible) } catch {
-                panel.hide()
+                panel.unbind(announce: false)
                 throw error
             }
             let (intents, barrier) = gate.bind(lease)
@@ -615,18 +741,11 @@ final class Service {
                     self?.inputEffect(lease, effect)
                 }
             }
-            let generation = command.generation
-            let prompt = mode == .background ? nil : PromptPill(submit: { [weak self] text in
-                self?.output.send(Response(generation: generation, state: "steer", lease: lease, instruction: text))
-            }, voice: { [weak self] enabled in
-                self?.output.send(Response(generation: generation, state: "voice", lease: lease, enabled: enabled))
-            })
-            prompt?.show()
-            binding = Binding(lease: lease, target: target, generation: command.generation, panel: panel, watch: ForegroundWatch(target),
+            binding = Binding(lease: lease, target: target, generation: command.generation, watch: ForegroundWatch(target),
                               mode: mode, barrier: barrier,
                               attended: mode == .background ? nil : AttendedSession(target: target, mode: mode, barrier: barrier,
                                                                                     intents: intents, guard: inputGuard),
-                              overlay: overlay, input: input, prompt: prompt, inputGuard: inputGuard)
+                              overlay: overlay, input: input, inputGuard: inputGuard)
             let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.checkBinding() }
             }
@@ -692,7 +811,7 @@ final class Service {
             try WindowHost.verifyTarget(active.target)
             present = true
         } catch { present = error as? Refusal == .sensitive }
-        if !active.panel.visible || (try? fence.check(active.lease, target: active.target, whilePaused: true)) == nil
+        if !pillVisible || (try? fence.check(active.lease, target: active.target, whilePaused: true)) == nil
             || !present || !AXIsProcessTrusted() {
             stop(active.lease)
         } else if active.mode == .background, (try? fence.check(active.lease, target: active.target)) != nil,
@@ -714,8 +833,7 @@ final class Service {
         active.stream?.stop()
         active.inputGuard.trip()
         active.overlay?.close()
-        active.prompt?.hide()
-        if announce { active.panel.stopped() } else { active.panel.hide() }
+        pill?.unbind(announce: announce || report)
         if report { output.send(Response(generation: active.generation, state: "stopped", lease: lease)) }
     }
 }
@@ -759,10 +877,12 @@ enum HelperMain {
             owner.setEventHandler { fence.stop(); _exit(0) }
             owner.resume()
             withExtendedLifetime(owner) {
-                receive(ownerPID: ownerPID, fence: fence, gate: gate, output: output) { command in
+                receive(from: STDIN_FILENO, ownerPID: ownerPID, fence: fence, gate: gate, output: output) { command in
                     Task { @MainActor in await service.accept(command) }
                 }
             }
+            fence.stop()
+            _exit(0)
         }
         withExtendedLifetime(summon) { app.run() }
         _exit(0)
@@ -790,14 +910,14 @@ enum HelperMain {
         Darwin.close(fd)
     }
 
-    private static func receive(ownerPID: Int32, fence: InteractionFence, gate: LiveGate, output: Output, handle: (Command) -> Void) {
+    static func receive(from input: Int32, ownerPID: Int32, fence: InteractionFence, gate: LiveGate, output: Output, handle: (Command) -> Void) {
         var bytes = [UInt8](repeating: 0, count: 4096)
         var line = Data()
         var generation: UUID?
         var lastID: UInt32 = 0
         let decoder = JSONDecoder()
         while true {
-            let count = bytes.withUnsafeMutableBytes { read(STDIN_FILENO, $0.baseAddress, $0.count) }
+            let count = bytes.withUnsafeMutableBytes { read(input, $0.baseAddress, $0.count) }
             if count < 0 && errno == EINTR { continue }
             guard count > 0 else { break }
             for byte in bytes.prefix(count) {
@@ -812,7 +932,7 @@ enum HelperMain {
                 if let generation {
                     guard generation == command.generation, command.operation != .hello,
                           command.version == nil, command.maxVersion == nil, command.ownerPID == nil,
-                          command.stoppedAt == nil || command.operation == .block,
+                          command.stoppedAt == nil || command.operation == .block || command.operation == .inhibit,
                           gate.version >= 4 || !Operation.live.contains(command.operation) && command.control == nil
                               && command.intent == nil && command.overlay == nil else { fence.stop(); _exit(1) }
                 } else {
@@ -833,6 +953,13 @@ enum HelperMain {
                                 stoppedAt: stoppedAt, blockedAt: clock_gettime_nsec_np(CLOCK_UPTIME_RAW)))
                         }
                     }
+                case .inhibit:
+                    let enabled = command.enabled == true
+                    if gate.inhibit(command.lease, enabled: enabled, until: command.until), let lease = command.lease {
+                        output.send(Response(generation: command.generation, state: "inhibited", lease: lease, enabled: enabled,
+                            stoppedAt: command.stoppedAt, blockedAt: clock_gettime_nsec_np(CLOCK_UPTIME_RAW)))
+                    }
+                    continue
                 case .detach:
                     if let lease = command.lease { fence.stop(lease) }
                 default: break
@@ -840,7 +967,5 @@ enum HelperMain {
                 handle(command)
             }
         }
-        fence.stop()
-        _exit(0)
     }
 }

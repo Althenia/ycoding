@@ -49,6 +49,7 @@ pub(super) struct GateInput<'a> {
     pub output_limit: i64,
     pub force: bool,
     pub fallback: bool,
+    pub downstream: Option<context_pressure::Downstream>,
 }
 
 struct MandatoryBudget {
@@ -88,14 +89,22 @@ impl Local {
                 .map_or(input.output_limit, |tokens| tokens as i64),
             context_safety_margin_tokens: policy.context_safety_margin_tokens,
         };
+        let estimate = compaction_gate::estimated_provider_input_tokens(input.request);
+        let (pressure, capabilities) =
+            match context_pressure::Window::of(&input.request.model.route.id) {
+                context_pressure::Window::Downstream => {
+                    context_pressure::downstream_budget(capabilities, estimate, input.downstream)
+                }
+                context_pressure::Window::Request => (
+                    self.latest_provider_input_pressure(&input, estimate)
+                        .await?,
+                    capabilities,
+                ),
+            };
         let cap = context_pressure::hard_input_cap_tokens(&capabilities);
         if cap <= 0 {
             return Ok(Gate::Exceeded(budget_error(0, cap)));
         }
-        let estimate = compaction_gate::estimated_provider_input_tokens(input.request);
-        let pressure = self
-            .latest_provider_input_pressure(&input, estimate)
-            .await?;
         let blocked = || {
             Ok(if pressure < cap {
                 Gate::Proceed
@@ -128,10 +137,12 @@ impl Local {
                         } else {
                             session_compaction::Trigger::Advised
                         };
-                        let target =
-                            compaction_gate::target_input_tokens(input.context_window, policy)
-                                .min(cap)
-                                .max(1);
+                        let target = compaction_gate::target_input_tokens(
+                            capabilities.context_window_tokens,
+                            policy,
+                        )
+                        .min(cap)
+                        .max(1);
                         let make_admission =
                             |trigger: session_compaction::Trigger, observed: i64| {
                                 compaction_job::AdmitInput {
@@ -227,14 +238,15 @@ impl Local {
             let _ = self.settle(&input, existing).await?;
             return Ok(Gate::Restart);
         }
-        let target = compaction_gate::target_input_tokens(input.context_window, policy)
-            .min(cap)
-            .max(1);
+        let target =
+            compaction_gate::target_input_tokens(capabilities.context_window_tokens, policy)
+                .min(cap)
+                .max(1);
         let owner = input.session.id.clone();
         let history = input.history.to_vec();
         let request = input.request.clone();
         let force = input.force;
-        let context_window = input.context_window;
+        let context_window = capabilities.context_window_tokens;
         let boundaries = self
             .off_reactor(move |local| {
                 local.mandatory_boundaries(
@@ -418,7 +430,7 @@ impl Local {
                 compaction_gate::estimated_provider_input_tokens(&prefix)
             });
         Ok(context_pressure::calibrated_input_pressure(
-            context_pressure::Window::of(&input.request.model.route.id),
+            context_pressure::Window::Request,
             estimate,
             Some(provider_input),
             estimate_before,

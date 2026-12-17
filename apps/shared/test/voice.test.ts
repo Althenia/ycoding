@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
 import type { MessageInitShape } from "@bufbuild/protobuf"
-import { create, encodeStrict, VoiceError, VoicePacketSchema, VoiceProvider, VoiceStatus } from "../src/protocol/v5"
+import { create, encodeStrict, VoiceError, VoicePacketSchema, VoicePersona, VoiceProvider, VoiceStatus } from "../src/protocol/v5"
 import {
   MOQ_PUBLISH_DONE_TRACK_ENDED,
   MOQ_REQUEST_ERROR_UNAUTHORIZED,
@@ -12,7 +12,7 @@ import {
 import { decodeVoicePacket } from "../src/protocol/v5/voice"
 import {
   createRelayConnection, handoffBinary, PeerRole, receiveBinary, ReservationBudget, startVoice, WireLimit,
-  VoiceStartError, type VoiceEvent, type VoiceOptions, type VoiceStream,
+  VoiceStartError, voiceCatalog, type VoiceEvent, type VoiceOptions, type VoiceStream,
 } from "../src/remote"
 import { createRemoteTransport, type RemoteTransport } from "../src/remote/transport"
 
@@ -468,4 +468,38 @@ test("media before readiness, cancellation by either peer, and iterator return r
   expect(f.peer.events).toContainEqual(expect.objectContaining({ type: "unsubscribe", requestID: last.id }))
   expect(f.peer.events).toContainEqual(expect.objectContaining({ type: "publishDone", requestID: last.reverse }))
   expect(f.peer.failures).toEqual([])
+})
+
+test("selected voice, persona, locale, speed and preview reach the start packet and unsupported choices are refused", async () => {
+  const f = fixture()
+  const selected = {
+    ...input, provider: "openaiRealtime", voice: "cedar", persona: "coach", locale: "th-TH", speedPercent: 125, preview: true, profile: "work key",
+  } as const
+  const pair = f.negotiate(selected)
+  const start = f.peer.sent().at(-1)?.body
+  expect(start?.case).toBe("start")
+  expect(start?.value).toMatchObject({
+    sessionId: input.sessionID, provider: VoiceProvider.OPEN_AI_REALTIME, voice: "cedar",
+    persona: VoicePersona.COACH, locale: "th-TH", speedPercent: 125, preview: true, profile: "work key",
+  })
+  f.peer.packet(pair.id, 1n, { case: "error", value: VoiceError.UNSUPPORTED }, input.clientEpoch, "")
+  await rejected(pair.pending, "unsupported")
+  const plain = f.negotiate({ ...input, clientEpoch: "epoch-plain" })
+  const bare = f.peer.sent().at(-1)?.body
+  expect(bare?.case).toBe("start")
+  expect(Object.keys(bare?.value ?? {}).sort()).toEqual(["$typeName", "provider", "sessionId"])
+  f.peer.packet(plain.id, 1n, { case: "error", value: VoiceError.DENIED }, "epoch-plain", "")
+  await rejected(plain.pending, "denied")
+  for (const invalid of [{ voice: "two words" }, { locale: "en_US" }, { speedPercent: 102 }, { speedPercent: 140 }, { profile: "" }, { profile: "x".repeat(129) }, { profile: "é".repeat(65) }])
+    await rejected(startVoice(f.client, { ...input, clientEpoch: "epoch-bad", ...invalid }), "invalid")
+  expect(f.peer.failures).toEqual([])
+})
+
+test("the shared voice catalog lists each route's default voice and speed capability", () => {
+  expect(voiceCatalog.geminiLive.defaultVoice).toBe("Kore")
+  expect(voiceCatalog.geminiLive.speed).toBe(false)
+  expect(voiceCatalog.openAiRealtime.defaultVoice).toBe("marin")
+  expect(voiceCatalog.openAiRealtime.speed).toBe(true)
+  expect(voiceCatalog.openAiRealtime.voices.map((voice) => voice.id)).toContain("cedar")
+  expect(voiceCatalog.geminiLive.locales).toEqual(["en-US", "th-TH"])
 })

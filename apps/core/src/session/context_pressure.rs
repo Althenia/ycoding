@@ -76,16 +76,49 @@ pub fn calibrated_input_pressure(
     provider_input: Option<i64>,
     estimate_before_measured: Option<i64>,
 ) -> i64 {
-    match provider_input {
-        Some(reported) if reported > 0 => {
-            let added = estimate_before_measured.map_or(0, |before| (estimate - before).max(0));
-            let measured = reported.saturating_add(added);
-            match window {
-                Window::Request => estimate.max(measured),
-                Window::Downstream => measured,
-            }
+    match (window, provider_input, estimate_before_measured) {
+        (Window::Request, Some(reported), before) if reported > 0 => {
+            let added = before.map_or(0, |before| (estimate - before).max(0));
+            estimate.max(reported.saturating_add(added))
+        }
+        (Window::Downstream, Some(reported), Some(before)) if reported >= 0 => {
+            reported.saturating_add((estimate - before).max(0))
         }
         _ => estimate,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Downstream {
+    Continued {
+        used: i64,
+        size: i64,
+        added: Option<i64>,
+    },
+    Fresh {
+        bootstrap: i64,
+    },
+}
+
+pub fn downstream_budget(
+    capabilities: Capabilities,
+    estimate: i64,
+    downstream: Option<Downstream>,
+) -> (i64, Capabilities) {
+    match downstream {
+        Some(Downstream::Fresh { bootstrap }) => (bootstrap, capabilities),
+        Some(Downstream::Continued {
+            used,
+            size,
+            added: Some(added),
+        }) if used >= 0 && size > 0 && added >= 0 => (
+            used.saturating_add(added),
+            Capabilities {
+                context_window_tokens: capabilities.context_window_tokens.min(size),
+                ..capabilities
+            },
+        ),
+        _ => (estimate, capabilities),
     }
 }
 

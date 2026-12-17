@@ -1817,6 +1817,12 @@ impl Backlog {
 
 type DegradedObserver = dyn Fn() -> bool + Send + Sync;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Recovery {
+    pub recovered: bool,
+    pub more: bool,
+}
+
 #[must_use]
 pub struct DegradationObservation {
     index: Weak<SessionIndex>,
@@ -2107,7 +2113,7 @@ impl SessionIndex {
             .journal_sync
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let (ingested_facts, _) = journal::ingest_business_facts(client, limits)?;
+        let (ingested_facts, _, ingest_more) = journal::ingest_business_facts(client, limits)?;
         let plan = {
             let snapshot = client.snapshot()?;
             journal::inspect_consumer(
@@ -2138,6 +2144,7 @@ impl SessionIndex {
                 rebuilt_partitions: plan.rebuild_partitions,
                 held_partitions: 0,
                 build_epoch: plan.next_build_epoch,
+                has_more: ingest_more,
             });
         }
         let mut report = journal::ReplayReport {
@@ -2147,33 +2154,19 @@ impl SessionIndex {
             rebuilt_partitions: 0,
             held_partitions: 0,
             build_epoch: plan.current_build_epoch,
+            has_more: ingest_more,
         };
-        for partition in plan.pending_partitions {
-            loop {
-                let outcome = journal::apply_partition_batch(
-                    client,
-                    SESSION_INDEX_CONSUMER,
-                    SESSION_INDEX_SCHEMA_VERSION,
-                    partition,
-                    journal::DEFAULT_BATCH_LIMIT,
-                    |entry| {
-                        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                        self.apply_journal_entry_locked(&mut guard, client, entry)
-                    },
-                )?;
-                report.applied = report.applied.saturating_add(outcome.applied);
-                report.duplicates_skipped = report
-                    .duplicates_skipped
-                    .saturating_add(outcome.duplicates_skipped);
-                if outcome.held {
-                    report.held_partitions = report.held_partitions.saturating_add(1);
-                    break;
-                }
-                if !outcome.has_more {
-                    break;
-                }
-            }
-        }
+        journal::apply_pending(
+            client,
+            SESSION_INDEX_CONSUMER,
+            SESSION_INDEX_SCHEMA_VERSION,
+            &plan.pending_partitions,
+            &mut report,
+            |entry| {
+                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                self.apply_journal_entry_locked(&mut guard, client, entry)
+            },
+        )?;
         Ok(report)
     }
 
@@ -2233,10 +2226,10 @@ impl SessionIndex {
 
     /// Rebuilds a degraded index from committed rows, then re-applies the
     /// changes committed while it rebuilt. Commands are never replayed.
-    pub fn recover_if_needed(&self, client: &Client) -> Result<bool, Error> {
+    pub fn recover_if_needed(&self, client: &Client) -> Result<Recovery, Error> {
         let degraded =
             self.needs_recovery.load(AtomicOrdering::Acquire) || self.current.load().is_none();
-        let mut recovered = false;
+        let mut recovery = Recovery::default();
         if !degraded {
             if journal::supported(client) {
                 let lag = self.durable_lag(client)?;
@@ -2245,7 +2238,8 @@ impl SessionIndex {
                     || lag.uningested_facts > 0
                 {
                     let report = self.sync_durable_journal(client)?;
-                    recovered |= report.rebuilt_partitions > 0 || report.applied > 0;
+                    recovery.recovered = report.rebuilt_partitions > 0 || report.applied > 0;
+                    recovery.more = report.has_more;
                 }
             }
         } else {
@@ -2261,16 +2255,19 @@ impl SessionIndex {
                         .unwrap_or_else(|error| error.into_inner()) = Backlog::default();
                     self.hydrate_locked(&mut guard, client)?;
                     self.catch_up_locked(&mut guard, client)?;
-                    recovered = true;
+                    recovery.recovered = true;
                 }
             }
-            if recovered && journal::supported(client) {
-                let _ = self.sync_durable_journal(client)?;
+            if recovery.recovered && journal::supported(client) {
+                recovery.more = self.sync_durable_journal(client)?.has_more;
             }
         }
-        recovered |= crate::session::skill_status::recover_durable_if_needed(client)?;
-        recovered |= crate::model_incident::recover_durable_if_needed(client)?;
-        Ok(recovered)
+        let skills = crate::session::skill_status::recover_durable_if_needed(client)?;
+        let incidents = crate::model_incident::recover_durable_if_needed(client)?;
+        Ok(Recovery {
+            recovered: recovery.recovered || skills.recovered || incidents.recovered,
+            more: recovery.more || skills.more || incidents.more,
+        })
     }
 
     fn catch_up_locked(&self, guard: &mut (), client: &Client) -> Result<(), Error> {
@@ -4981,7 +4978,7 @@ mod tests {
                 max_entries: 4,
                 max_bytes: journal::DEFAULT_MAX_BYTES,
             };
-            let (ingested, publish) = journal::ingest_business_facts(&client, tight).unwrap();
+            let (ingested, publish, _) = journal::ingest_business_facts(&client, tight).unwrap();
             assert!(ingested >= 12);
             assert!(
                 publish.truncated > 0,
@@ -5040,6 +5037,61 @@ mod tests {
             store.shutdown().unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn durable_journal_backlog_recovers_in_bounded_slices_without_losing_sessions() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(DatabaseKind::Core),
+            Metadata::new([54; 16], 1),
+        )
+        .unwrap();
+        seed_idx_project(&store);
+        let client = store.client();
+        let service = Service::new(client.clone());
+        let index = SessionIndex::for_client(&client);
+        service
+            .create(create_event("ses_slice_000", None, "Slice 0", 100))
+            .await
+            .unwrap();
+        let _ = index.recover_if_needed(&client).unwrap();
+        let backlog = journal::DEFAULT_BATCH_LIMIT as i64 * 3;
+        for n in 1..=backlog {
+            let id = format!("ses_slice_{n:03}");
+            service
+                .create(create_event(&id, None, "Slice", 100 + n))
+                .await
+                .unwrap();
+        }
+        let before = index.durable_lag(&client).unwrap();
+        assert!(before.uningested_facts > journal::DEFAULT_BATCH_LIMIT as i64);
+
+        let _ = index.recover_if_needed(&client).unwrap();
+        let after_one = index.durable_lag(&client).unwrap();
+        assert!(
+            after_one.uningested_facts < before.uningested_facts,
+            "a recovery pass made no progress: {before:?} -> {after_one:?}"
+        );
+        assert!(
+            after_one.uningested_facts > 0 || after_one.total_pending > 0,
+            "one recovery pass drained the whole backlog in a single unbounded step"
+        );
+
+        let mut passes = 1;
+        loop {
+            let lag = index.durable_lag(&client).unwrap();
+            if lag.uningested_facts == 0 && lag.total_pending == 0 {
+                break;
+            }
+            assert!(passes < 64, "bounded recovery never converged: {lag:?}");
+            let _ = index.recover_if_needed(&client).unwrap();
+            passes += 1;
+        }
+        let snapshot = service.index_snapshot().unwrap();
+        assert_eq!(snapshot.sessions.by_id.len() as i64, backlog + 1);
+        drop((snapshot, service, index));
+        store.shutdown().unwrap();
     }
 
     #[test]

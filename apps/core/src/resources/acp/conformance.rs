@@ -1,7 +1,7 @@
 use super::{
-    AcpProtocol, Bridge, Client, PermissionAction, PromptOutcome, PromptResponse, Proposal, Resume,
-    ResumeContext, Selection, build_session_request, close_blocks, emit, finish, finish_prompt,
-    prompt_rejection, pump, resume_state, send_prompt, tool_results,
+    AcpProtocol, Body, Bridge, Client, PermissionAction, PromptOutcome, PromptResponse, Proposal,
+    Resume, ResumeContext, Sample, Selection, build_session_request, close_blocks, emit, finish,
+    finish_prompt, outgoing, prompt_rejection, pump, resume_state, send_prompt, tool_results,
 };
 use crate::exec::CancellationToken;
 use crate::resources::downstream::{
@@ -4495,4 +4495,154 @@ async fn v1_pump_does_not_duplicate_bridged_ycoding_mcp_tools_from_session_updat
         .collect();
     assert_eq!(tool_calls, vec![("bridged-1".into(), None)]);
     client.close().await.unwrap();
+}
+
+#[test]
+fn downstream_budget_follows_only_the_live_conversation_it_continues() {
+    use crate::session::context_pressure::{Downstream, estimate};
+    let user = |text: &str| json!({"role":"user","content":[{"type":"text","text":text}]});
+    let assistant =
+        |text: &str| json!({"role":"assistant","content":[{"type":"text","text":text}]});
+    let tools = vec![json!({"name":"read"})];
+    let covered = vec![user("Old request"), assistant("Old answer")];
+    let mut history = covered.clone();
+    history.push(user("Next request"));
+    let body = |tools: &[Value]| Body {
+        system: "sys".into(),
+        system_updates: Vec::new(),
+        tools: tools.to_vec(),
+        tool_payloads: None,
+        history: history.clone(),
+    };
+    let selection = Selection::default();
+    let pending = PendingBatch::default();
+    let name_map = NameMap::default();
+    let live_tools = Value::Array(tools.clone());
+    let context = |client_closed| ResumeContext {
+        client_closed,
+        system: "sys",
+        system_updates: &[],
+        tools: &live_tools,
+        selection: &selection.options,
+        history: &covered,
+        pending: &pending,
+        name_map: &name_map,
+        deferred_context: false,
+    };
+    let open = context(false);
+    let closed = context(true);
+    let tail = estimate(&Value::Array(vec![user("Next request")]).to_string());
+    for used in [0, 330_000] {
+        assert_eq!(
+            outgoing(
+                Some((
+                    &open,
+                    Some(Sample {
+                        context: (used, 350_000),
+                        covered: 2
+                    })
+                )),
+                &body(&tools),
+                &selection,
+                &[1]
+            ),
+            Some(Downstream::Continued {
+                used: used as i64,
+                size: 350_000,
+                added: Some(tail),
+            })
+        );
+    }
+    assert_eq!(
+        outgoing(Some((&open, None)), &body(&tools), &selection, &[1]),
+        None
+    );
+    assert_eq!(
+        outgoing(
+            Some((
+                &open,
+                Some(Sample {
+                    context: (1_000, 350_000),
+                    covered: 0
+                })
+            )),
+            &body(&tools),
+            &selection,
+            &[1]
+        ),
+        Some(Downstream::Continued {
+            used: 1_000,
+            size: 350_000,
+            added: Some(estimate(&Value::Array(history.clone()).to_string())),
+        }),
+        "a sample taken before a tool turn leaves the history it never saw uncovered"
+    );
+    let fresh = outgoing(None, &body(&tools), &selection, &[1]);
+    let mut updated = body(&tools);
+    updated.system_updates = vec!["x".repeat(400)];
+    assert!(matches!(
+        (outgoing(None, &updated, &selection, &[1]), fresh),
+        (Some(Downstream::Fresh { bootstrap: with }), Some(Downstream::Fresh { bootstrap: without }))
+            if with == without + 100
+    ));
+    let mut steered = body(&tools);
+    steered.history.push(user("Second steer"));
+    assert_eq!(
+        outgoing(
+            Some((
+                &open,
+                Some(Sample {
+                    context: (330_000, 350_000),
+                    covered: 2
+                })
+            )),
+            &steered,
+            &selection,
+            &[1, 2]
+        ),
+        Some(Downstream::Continued {
+            used: 330_000,
+            size: 350_000,
+            added: Some(estimate(
+                &Value::Array(vec![user("Next request"), user("Second steer")]).to_string()
+            )),
+        }),
+        "every promoted steer the continued prompt sends is budgeted"
+    );
+    assert!(matches!(fresh, Some(Downstream::Fresh { bootstrap }) if bootstrap > 0));
+    assert_eq!(
+        outgoing(
+            Some((
+                &closed,
+                Some(Sample {
+                    context: (900_000, 1_000_000),
+                    covered: 2
+                })
+            )),
+            &body(&tools),
+            &selection,
+            &[1]
+        ),
+        fresh,
+        "a reconnect budgets the replay, not the closed conversation's occupancy"
+    );
+    let changed = vec![json!({"name":"read"}), json!({"name":"fixture_signal"})];
+    for used in [1_000, 900_000] {
+        assert_eq!(
+            outgoing(
+                Some((
+                    &open,
+                    Some(Sample {
+                        context: (used, 1_000_000),
+                        covered: 2
+                    })
+                )),
+                &body(&changed),
+                &selection,
+                &[1]
+            ),
+            outgoing(None, &body(&changed), &selection, &[1]),
+            "a tool change opens a fresh conversation whatever the old count was"
+        );
+    }
 }

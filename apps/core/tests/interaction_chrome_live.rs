@@ -266,3 +266,82 @@ async fn chrome_extension_v3_receives_the_attended_offer_fences_overlay_and_a_bl
     extension.channel.shutdown().await.unwrap();
     transport.close();
 }
+
+async fn observe(
+    authority: &Arc<Authority>,
+    extension: &Extension,
+    generation: &str,
+    revision: u64,
+) {
+    let observing = ycoding_core::exec::spawn({
+        let authority = authority.clone();
+        let generation = generation.to_owned();
+        async move { authority.observe(SESSION, &generation).await }
+    });
+    let request = extension.next("request").await;
+    assert_eq!(request["op"], "observe");
+    extension
+        .reply(
+            &request,
+            json!({"revision":revision,"pathname":"/settings","elements":[{"id":ELEMENT,"role":"button","label":"Parallel jobs","editable":false}]}),
+        )
+        .await;
+    assert_eq!(observing.await.unwrap().unwrap()["revision"], revision);
+}
+
+#[compio::test]
+async fn speech_inhibits_chrome_input_for_its_lease_until_the_quiet_window_ends() {
+    let (authority, transport, extension, _) = enrolled(3).await;
+    let (generation, _) = attach(&authority, &extension, Control::Attended).await;
+    let click = json!({"platform":"chrome","type":"click","elementID":ELEMENT});
+    observe(&authority, &extension, &generation, 2).await;
+    assert!(authority.inhibit(SESSION, &generation).await);
+    observe(&authority, &extension, &generation, 3).await;
+    assert_eq!(
+        authority
+            .propose(
+                SESSION,
+                &generation,
+                3,
+                "10000000-0000-4000-8000-0000000000b1",
+                click.clone(),
+                None,
+                None
+            )
+            .await,
+        json!({"outcome":"refused","reason":"busy"})
+    );
+    assert!(
+        extension
+            .silent()
+            .await
+            .iter()
+            .all(|frame| frame["op"] != "perform")
+    );
+    crate_sleep(2_100).await;
+    observe(&authority, &extension, &generation, 4).await;
+    let proposing = ycoding_core::exec::spawn({
+        let authority = authority.clone();
+        let generation = generation.clone();
+        async move {
+            authority
+                .propose(
+                    SESSION,
+                    &generation,
+                    4,
+                    "10000000-0000-4000-8000-0000000000b2",
+                    click,
+                    None,
+                    None,
+                )
+                .await
+        }
+    });
+    let perform = extension.next("request").await;
+    assert_eq!(perform["op"], "perform");
+    extension
+        .reply(&perform, json!({"outcome":"applied"}))
+        .await;
+    assert_ne!(proposing.await.unwrap()["outcome"], "refused");
+    transport.close();
+}

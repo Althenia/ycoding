@@ -25,6 +25,19 @@ pub enum Reply {
         async_channel::Receiver<()>,
         Vec<JsonValue>,
     ),
+    Revised(serde_json::Value),
+}
+
+pub fn requested_revision(body: &JsonValue) -> u64 {
+    let body = ycoding_schema::stringify_json(body);
+    let marker = "revision\\\":";
+    let at = body.rfind(marker).expect("the request names a revision") + marker.len();
+    body[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .unwrap()
 }
 
 #[derive(Default)]
@@ -36,6 +49,7 @@ pub struct Provider {
 impl ProcessAttempt for Provider {
     fn attempt(&self, input: ProcessInput) -> AttemptFuture<'_> {
         Box::pin(async move {
+            let revision = requested_revision(&input.body);
             self.bodies.lock().unwrap().push(input.body);
             let reply = self
                 .replies
@@ -50,6 +64,10 @@ impl ProcessAttempt for Provider {
                     started.send(()).await.unwrap();
                     let _ = release.recv().await;
                     Ok(frames)
+                }
+                Reply::Revised(mut proposal) => {
+                    proposal["revision"] = json!(revision);
+                    Ok(text(&proposal.to_string()))
                 }
             }
         })

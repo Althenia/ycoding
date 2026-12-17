@@ -53,6 +53,17 @@ impl Run {
         }
     }
 
+    pub(crate) async fn downstream(
+        &self,
+        request: &ycoding_ai::llm::Request,
+        current_input_ids: &[ycoding_schema::LosslessString],
+    ) -> Option<crate::session::context_pressure::Downstream> {
+        match self {
+            Self::Empty => None,
+            Self::Acp(run) => run.downstream(request, current_input_ids).await,
+        }
+    }
+
     pub(crate) async fn acp(&mut self) -> &mut acp::Run {
         if !matches!(self, Self::Acp(_)) {
             self.cancel().await;
