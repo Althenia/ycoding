@@ -56,6 +56,29 @@ fn text(value: &LosslessString) -> &str {
     value.as_str().expect("decoded from UTF-8 JSON")
 }
 
+fn utc_minute(milliseconds: u64) -> String {
+    let days = (milliseconds / 86_400_000) as i64 + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = era * 400 + year_of_era + i64::from(month <= 2);
+    let minutes = milliseconds / 60_000 % 1_440;
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        minutes / 60,
+        minutes % 60
+    )
+}
+
 impl Brief {
     pub fn parse(
         data: &Value,
@@ -97,7 +120,7 @@ impl Brief {
                 detail.push(format!("Depends on {}", ids.join(", ")));
             }
             if let Some(due) = item.next_due_at {
-                detail.push(format!("Due {} (Unix ms)", due.get()));
+                detail.push(format!("Due {}", utc_minute(due.get() as u64)));
             }
             detail.push(format!(
                 "{kind} {} · revision {} · occurrence {}",
@@ -271,6 +294,28 @@ mod tests {
         let decision = &entries("Recorded decisions")[0];
         assert!(decision.text.contains("Markdown"));
         assert!(decision.detail.as_deref().unwrap().contains("docs"));
+    }
+
+    #[test]
+    fn a_due_time_reads_as_a_utc_date_and_time_not_epoch_milliseconds() {
+        for (due, expected) in [
+            (1_797_537_605_000_u64, "Due 2026-12-17 20:00 UTC"),
+            (951_829_620_000, "Due 2000-02-29 13:07 UTC"),
+        ] {
+            let mut snapshot = data();
+            snapshot["outcomes"][0]["state"] = json!("scheduled");
+            snapshot["outcomes"][0]["nextDueAt"] = json!(due);
+            let brief = Brief::parse(&snapshot, "cgrp_demo", "ses_master", 4, false).unwrap();
+            let detail = brief
+                .sections
+                .iter()
+                .find(|section| section.title == "Responsibilities")
+                .and_then(|section| section.entries.first())
+                .and_then(|entry| entry.detail.clone())
+                .unwrap();
+            assert!(detail.contains(expected), "{detail}");
+            assert!(!detail.contains("Unix ms"), "{detail}");
+        }
     }
 
     #[test]

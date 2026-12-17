@@ -2572,6 +2572,28 @@ fn sessions_panel_view(
             }),
         )
     };
+    let icon_control =
+        |id: &str, label: &str, glyph: icons::Icon, pressed: Option<bool>, action: Action| {
+            let sender = sender.clone();
+            gpui_view::action_button_with_body(
+                id.into(),
+                icons::icon(glyph, 16., palette.ink),
+                label.into(),
+                pressed,
+                Rc::new(move || {
+                    let _ = sender.try_send(action.clone());
+                }),
+            )
+            .tooltip(icons::hint(label, palette))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .size(px(32.))
+            .p_0()
+            .rounded(px(6.))
+            .hover(move |style| crate::gpui_host::shell::raise(style, palette))
+        };
     let mut panel = page_column(palette).gap(px(16.));
     let Some((page, actionable_revision)) =
         view::displayable_at(&state.sessions, &state.connection)
@@ -2616,19 +2638,12 @@ fn sessions_panel_view(
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(secondary(
-                        button(
-                            "pin-mode".into(),
-                            if pin_mode {
-                                "Done pinning"
-                            } else {
-                                "Manage pins"
-                            }
-                            .into(),
-                            Some(pin_mode),
-                            Action::PinMode,
-                        ),
-                        palette,
+                    .child(icon_control(
+                        "pin-mode",
+                        "Edit pins",
+                        icons::Icon::Pin,
+                        Some(pin_mode),
+                        Action::PinMode,
                     ))
                     .child(secondary(
                         button(
@@ -2672,22 +2687,22 @@ fn sessions_panel_view(
     }
     if let Some(search) = search {
         let find = if actionable_revision.is_some() {
-            secondary(
-                button(
-                    "search-sessions".into(),
-                    "Search Sessions".into(),
-                    None,
-                    Action::Search,
-                ),
-                palette,
+            icon_control(
+                "search-sessions",
+                "Search Sessions",
+                icons::Icon::Search,
+                None,
+                Action::Search,
             )
         } else {
-            unavailable_control(
-                "search-sessions".into(),
-                "Search Sessions",
-                "Search Sessions",
-                palette,
-            )
+            gpui_view::disabled_button("search-sessions".into(), "", "Search Sessions".into())
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_none()
+                .size(px(32.))
+                .p_0()
+                .child(icons::icon(icons::Icon::Search, 16., palette.tertiary_ink))
         };
         panel = panel.child(
             div()

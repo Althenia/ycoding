@@ -632,10 +632,10 @@ fn dragging_inside_one_table_copies_only_the_selected_cells(cx: &mut TestAppCont
 }
 
 #[gpui::test]
-fn clicking_a_bubble_opens_an_overlay_that_copies_markdown_and_closes(cx: &mut TestAppContext) {
+fn clicking_a_reply_opens_no_overlay_and_its_copy_icon_copies_markdown(cx: &mut TestAppContext) {
     let (_, mut window) = mount(
         cx,
-        interactive_state(vec![message("msg_a", false, "**Hello** world")]),
+        interactive_state(vec![reply("msg_a", "**Hello** world", None)]),
     );
     window.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
     let text = window.debug_bounds("transcript-4-msg_a-0-0").unwrap();
@@ -643,10 +643,9 @@ fn clicking_a_bubble_opens_an_overlay_that_copies_markdown_and_closes(cx: &mut T
         gpui::point(text.origin.x + gpui::px(4.), text.center().y),
         Default::default(),
     );
-    assert!(window.debug_bounds("message-overlay").is_some());
-    assert!(window.debug_bounds("message-undo").is_none());
-    assert!(window.debug_bounds("message-edit").is_none());
-    let copy = window.debug_bounds("message-copy").unwrap();
+    assert!(window.debug_bounds("message-overlay").is_none());
+    let copy = window.debug_bounds("message-copy-msg_a").unwrap();
+    assert!(copy.top() >= text.bottom());
     window.simulate_click(copy.center(), Default::default());
     assert_eq!(
         cx.read_from_clipboard()
@@ -658,24 +657,31 @@ fn clicking_a_bubble_opens_an_overlay_that_copies_markdown_and_closes(cx: &mut T
 }
 
 #[gpui::test]
-fn escape_dismisses_the_overlay(cx: &mut TestAppContext) {
+fn a_user_bubble_carries_its_copy_icon_beside_the_receipt(cx: &mut TestAppContext) {
     let (_, mut window) = mount(
         cx,
-        interactive_state(vec![message("msg_a", false, "Hello")]),
+        interactive_state(vec![message("msg_q", true, "Question here")]),
     );
     window.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
-    let text = window.debug_bounds("transcript-4-msg_a-0-0").unwrap();
-    window.simulate_click(
-        gpui::point(text.origin.x + gpui::px(4.), text.center().y),
-        Default::default(),
-    );
-    assert!(window.debug_bounds("message-overlay").is_some());
-    window.simulate_keystrokes("escape");
+    let bubble = window.debug_bounds("user-bubble-msg_q").unwrap();
+    window.simulate_click(bubble.center(), Default::default());
     assert!(window.debug_bounds("message-overlay").is_none());
+    let copy = window.debug_bounds("message-copy-msg_q").unwrap();
+    let receipt = window.debug_bounds("delivery-sent-msg_q").unwrap();
+    assert!(copy.top() >= bubble.bottom());
+    assert!(copy.right() <= receipt.left());
+    assert!((copy.center().y - receipt.center().y).abs() <= gpui::px(2.));
+    window.simulate_click(copy.center(), Default::default());
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("Question here")
+    );
 }
 
 #[gpui::test]
-fn undo_is_offered_only_for_queued_messages_and_uses_the_pending_remove_intent(
+fn queued_prompts_show_undo_and_edit_icons_and_undo_uses_the_pending_remove_intent(
     cx: &mut TestAppContext,
 ) {
     let mut state = interactive_state(vec![
@@ -706,21 +712,16 @@ fn undo_is_offered_only_for_queued_messages_and_uses_the_pending_remove_intent(
     });
     let (actions, mut window) = mount(cx, state);
     window.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
-    let sent = window.debug_bounds("transcript-4-msg_sent-0").unwrap();
-    window.simulate_click(
-        gpui::point(sent.origin.x + gpui::px(4.), sent.center().y),
-        Default::default(),
-    );
-    assert!(window.debug_bounds("message-copy").is_some());
-    assert!(window.debug_bounds("message-undo").is_none());
-    window.simulate_keystrokes("escape");
-    let queued = window.debug_bounds("transcript-4-msg_queued-0").unwrap();
-    window.simulate_click(
-        gpui::point(queued.origin.x + gpui::px(4.), queued.center().y),
-        Default::default(),
-    );
-    assert!(window.debug_bounds("message-edit").is_some());
-    let undo = window.debug_bounds("message-undo").unwrap();
+    assert!(window.debug_bounds("message-copy-msg_sent").is_some());
+    assert!(window.debug_bounds("message-undo-msg_sent").is_none());
+    assert!(window.debug_bounds("message-edit-msg_sent").is_none());
+    let queued = window.debug_bounds("user-bubble-msg_queued").unwrap();
+    window.simulate_click(queued.center(), Default::default());
+    assert!(window.debug_bounds("message-overlay").is_none());
+    assert!(actions.borrow().is_empty());
+    let edit = window.debug_bounds("message-edit-msg_queued").unwrap();
+    let undo = window.debug_bounds("message-undo-msg_queued").unwrap();
+    assert!(undo.top() >= queued.bottom() && edit.top() >= queued.bottom());
     window.simulate_click(undo.center(), Default::default());
     assert!(matches!(
         &actions.borrow()[..],
@@ -917,7 +918,8 @@ fn focus_keeps_sent_evidence_literal_and_copies_the_original_prompt_once(cx: &mu
     let start = gpui::point(excerpt.left() + gpui::px(6.), excerpt.top() + gpui::px(12.));
     window.simulate_click(start, Default::default());
     assert_eq!(platform.opened_url(), None);
-    let copy = window.debug_bounds("message-copy").unwrap();
+    assert!(window.debug_bounds("message-overlay").is_none());
+    let copy = window.debug_bounds("message-copy-sent").unwrap();
     window.simulate_click(copy.center(), Default::default());
     assert_eq!(
         platform.read_from_clipboard().and_then(|item| item.text()),
@@ -1447,6 +1449,10 @@ fn settled_replies_offer_thumbs_and_the_latest_offers_regenerate(cx: &mut TestAp
     let (actions, mut cx) = mount(cx, reaction_state(false));
     cx.run_until_parked();
     assert!(cx.debug_bounds("reply-regenerate-msg_earlier").is_none());
+    let copy = cx.debug_bounds("message-copy-msg_latest").unwrap();
+    let up = cx.debug_bounds("reply-up-msg_latest").unwrap();
+    assert!(copy.right() <= up.left());
+    assert!((copy.center().y - up.center().y).abs() <= gpui::px(1.));
     for id in [
         "reply-up-msg_latest",
         "reply-down-msg_latest",
@@ -1479,5 +1485,169 @@ fn a_running_session_keeps_thumbs_but_cannot_regenerate(cx: &mut TestAppContext)
     assert_eq!(
         actions.borrow().as_slice(),
         &[react("msg_latest", ui::Reaction::Rate(None))]
+    );
+}
+
+#[gpui::test]
+fn focus_replies_carry_copy_and_reactions_and_a_click_opens_no_overlay(cx: &mut TestAppContext) {
+    let state = reaction_state(false);
+    let session = match &state.chat.transcript {
+        ui::Read::Ready(messages) => messages.value.clone(),
+        _ => unreachable!(),
+    };
+    let (_, window) = cx.add_window_view(move |_, _| FocusSheet {
+        state,
+        session,
+        ..Default::default()
+    });
+    window.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(900.)));
+    let reply = window.debug_bounds("focus-reply-msg_latest").unwrap();
+    window.simulate_click(
+        gpui::point(reply.left() + gpui::px(6.), reply.top() + gpui::px(30.)),
+        Default::default(),
+    );
+    assert!(window.debug_bounds("message-overlay").is_none());
+    let copy = window.debug_bounds("message-copy-msg_latest").unwrap();
+    let up = window.debug_bounds("reply-up-msg_latest").unwrap();
+    assert!(copy.top() >= reply.top() && copy.right() <= up.left());
+    assert!(window.debug_bounds("reply-regenerate-msg_latest").is_some());
+    assert!(
+        window
+            .debug_bounds("reply-regenerate-msg_earlier")
+            .is_none()
+    );
+    assert!(window.debug_bounds("message-copy-msg_prompt").is_some());
+    window.simulate_click(copy.center(), Default::default());
+    assert_eq!(
+        window
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("Amber")
+    );
+}
+
+fn tool_step(id: &str) -> ui::Message {
+    ui::Message {
+        parts: vec![
+            ui::MessagePart::Reasoning(ui::ReasoningPart {
+                text: "Checking the tree".into(),
+                created: Some(1),
+                completed: Some(2),
+            }),
+            ui::MessagePart::Reply {
+                text: "\n  ".into(),
+                completed: Some(2),
+                failed: false,
+            },
+            focus_tool(&format!("call_{id}"), "bash", "completed"),
+        ],
+        ..message(id, false, "")
+    }
+}
+
+fn turn_state(messages: Vec<ui::Message>) -> ui::State {
+    let mut state = reaction_state(false);
+    state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+        revision: 4,
+        value: messages,
+    });
+    state
+}
+
+const STEPS: [&str; 3] = ["msg_step_1", "msg_step_2", "msg_step_3"];
+
+fn tool_only_turn(reply_text: Option<&str>) -> Vec<ui::Message> {
+    let mut messages = vec![message("msg_prompt", true, "Run the checks")];
+    messages.extend(STEPS.map(tool_step));
+    messages.extend(reply_text.map(|text| reply("msg_reply", text, None)));
+    messages
+}
+
+#[gpui::test]
+fn three_tool_only_steps_and_a_reply_show_one_action_row_on_the_reply(cx: &mut TestAppContext) {
+    let (_, mut cx) = mount(cx, turn_state(tool_only_turn(Some("All checks pass"))));
+    cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(1400.)));
+    for id in STEPS {
+        for control in ["message-copy", "reply-up", "reply-down", "reply-regenerate"] {
+            assert!(
+                cx.debug_bounds(format!("{control}-{id}").leak()).is_none(),
+                "{control} on {id}"
+            );
+        }
+    }
+    for control in ["message-copy", "reply-up", "reply-down", "reply-regenerate"] {
+        assert!(
+            cx.debug_bounds(format!("{control}-msg_reply").leak())
+                .is_some(),
+            "{control}"
+        );
+    }
+}
+
+#[gpui::test]
+fn a_tool_only_turn_without_text_shows_no_action_row(cx: &mut TestAppContext) {
+    let (_, mut cx) = mount(cx, turn_state(tool_only_turn(None)));
+    cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(1400.)));
+    for id in STEPS {
+        for control in ["message-copy", "reply-up", "reply-down", "reply-regenerate"] {
+            assert!(
+                cx.debug_bounds(format!("{control}-{id}").leak()).is_none(),
+                "{control} on {id}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn focus_shows_the_action_row_only_on_the_turn_output(cx: &mut TestAppContext) {
+    let state = turn_state(tool_only_turn(Some("All checks pass")));
+    let session = tool_only_turn(Some("All checks pass"));
+    let (_, window) = cx.add_window_view(move |_, _| FocusSheet {
+        state,
+        session,
+        ..Default::default()
+    });
+    window.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(1400.)));
+    for id in STEPS {
+        assert!(
+            window
+                .debug_bounds(format!("reply-up-{id}").leak())
+                .is_none()
+        );
+        assert!(
+            window
+                .debug_bounds(format!("message-copy-{id}").leak())
+                .is_none()
+        );
+    }
+    assert!(window.debug_bounds("reply-up-msg_reply").is_some());
+    assert!(window.debug_bounds("message-copy-msg_reply").is_some());
+}
+
+#[gpui::test]
+fn a_thought_row_names_its_disclosure_like_web(cx: &mut TestAppContext) {
+    let mut thought = reply("msg_thought", "Answer", None);
+    thought.parts.insert(
+        0,
+        ui::MessagePart::Reasoning(ui::ReasoningPart {
+            text: "Weighing the options".into(),
+            created: Some(1),
+            completed: Some(4),
+        }),
+    );
+    let (_, mut cx) = mount(cx, interactive_state(vec![thought]));
+    cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+    let summary = cx
+        .debug_bounds("reasoning-session-msg_thought-0-summary")
+        .unwrap();
+    let hint = cx
+        .debug_bounds("reasoning-session-msg_thought-0-hint-closed")
+        .unwrap();
+    assert!(summary.left() < hint.left() && hint.right() <= summary.right());
+    cx.simulate_click(summary.center(), Default::default());
+    assert!(
+        cx.debug_bounds("reasoning-session-msg_thought-0-hint-open")
+            .is_some()
     );
 }

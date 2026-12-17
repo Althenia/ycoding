@@ -197,10 +197,6 @@ fn context(state: &mut State, panel: &mut model::Snapshot, case: Case) -> Read<m
     };
     let usage = json!({"scope":"session","logical":3,"physical":3,"tokens":{"input":40000,"output":15000,"reasoning":9000,"cache":{"read":60000,"write":0}},"cost":1.2,"models":[{"cost":1.2},{}]});
     state.chat.cost = case.read(revision(crate::usage::session_spend(&usage)));
-    let section = |label, data| model::Section {
-        label,
-        data: Ok(display(data)),
-    };
     for (metric, value) in panel.accounting.iter_mut().zip([
         model::Section::usage(Ok(usage)),
         model::Section::usage(Ok(
@@ -210,28 +206,44 @@ fn context(state: &mut State, panel: &mut model::Snapshot, case: Case) -> Read<m
             use crate::ui::DisplayValue::{List, Text};
             model::Section {
                 label: "Child task costs",
-                data: Ok(List(vec![List(vec![
-                    Text("Proof captions".into()),
-                    Text("$0.20".into()),
-                    Text("Costs so far".into()),
-                ])])),
+                data: Ok(List(
+                    [
+                        ("ses_proof", "$0.20"),
+                        ("ses_contrast", "$0.05"),
+                        ("ses_compare", "$0.25"),
+                        ("ses_export", "$0.12"),
+                        ("ses_cover", "No recorded cost"),
+                    ]
+                    .into_iter()
+                    .map(|(id, cost)| {
+                        List(vec![Text(id.into()), Text(cost.into()), Text(String::new())])
+                    })
+                    .collect(),
+                )),
             }
         },
     ]) {
         if case != Case::Loading { metric.update(Ok(Some(value))); }
     }
-    detail.sections = vec![
-        section("Session tasks", tasks),
-        model::Section {
-            label: "Diagnostics",
-            data: if case == Case::Error {
-                Err("Request timed out".into())
-            } else {
-                Ok(display(json!({"messages":messages.len()})))
+    detail.tasks = model_tasks(&tasks);
+    detail.compactions = if case == Case::Error {
+        Err("Request timed out".into())
+    } else if case == Case::Empty {
+        Ok(vec![])
+    } else {
+        Ok(vec![
+            model::Compaction {
+                trigger: "mandatory".into(),
+                status: "completed".into(),
+                code: None,
             },
-        },
-        section("Compaction history", json!([])),
-    ];
+            model::Compaction {
+                trigger: "manual".into(),
+                status: "failed".into(),
+                code: Some("provider_failed".into()),
+            },
+        ])
+    };
     if case == Case::Error {
         Read::Ready(detail)
     } else {
@@ -490,11 +502,10 @@ fn open(desktop: &mut Desktop, tab: Tab, case: Case, window: &mut Window, cx: &m
                 desktop.handle_companion(companion::Action::File(Some(GUIDE.into())), window, cx);
             }
         }
-        (Tab::Context, Case::Unavailable) => {
-            desktop.companion.expanded.push("Latest response cache")
-        }
+        (Tab::Context, Case::Unavailable) => desktop.companion.expanded.push("Diagnostics"),
         (Tab::Context, Case::Expanded | Case::Stale) => {
-            desktop.companion.expanded = vec!["Estimated input", "Latest response cache"];
+            desktop.companion.expanded =
+                vec!["Estimated input", "Diagnostics", "Compaction history"];
         }
         _ => {}
     }
@@ -572,7 +583,7 @@ fn focused_control(tab: Tab) -> &'static str {
         Tab::Running => "open-companion-child-ses_contrast",
         Tab::Review => "review-ses_cover-review_print",
         Tab::Changes => "companion-scope",
-        Tab::Context => "companion-cache",
+        Tab::Context => "companion-usage",
     }
 }
 
@@ -766,7 +777,7 @@ fn validate(
         }
         if case == Case::Expanded {
             center("companion-context-category-chart", window)?;
-            center("companion-cache", window)?;
+            center("companion-usage", window)?;
         } else if probe("companion-context-category-chart").is_some() {
             return Err("unexpected context chart".into());
         }
@@ -791,7 +802,7 @@ fn scroll_context(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<(), String> {
-    let (_, top) = center("companion-cache", window)?;
+    let top = probe("companion-usage").ok_or("missing companion-usage")?[1];
     window.dispatch_event(
         gpui::PlatformInput::Scroll(gpui::ScrollEvent {
             position: gpui::point(px(120.), px(250.)),
@@ -807,20 +818,17 @@ fn scroll_context(
         .0
         .as_ref()
         .ok_or("lost inspector after scrolling")?;
-    let (_, after) = center("companion-cache", window)?;
+    let after = probe("companion-usage").ok_or("missing companion-usage")?[1];
     center("companion-policy", window)?;
     if after >= top
         || !window.last_input_was_keyboard()
         || !focus.is_some_and(|target| target.is_focused(window))
         || !desktop.companion.expanded.contains(&"Estimated input")
-        || !desktop
-            .companion
-            .expanded
-            .contains(&"Latest response cache")
+        || !desktop.companion.expanded.contains(&"Compaction history")
         || desktop.companion.state.tab != Tab::Context
     {
         return Err(format!(
-            "Context scroll or retained focus/disclosures failed: cache center {top} -> {after}"
+            "Context scroll or retained focus/disclosures failed: usage top {top} -> {after}"
         ));
     }
     Ok(())
@@ -1288,4 +1296,16 @@ pub(super) fn capture(name: &str, output: PathBuf, viewport: Option<&str>) -> Re
         offscreen::run(outcome.clone(), start);
     }
     outcome.replace(Ok(()))
+}
+
+fn model_tasks(tasks: &serde_json::Value) -> Result<Vec<model::Todo>, String> {
+    Ok(tasks
+        .as_array()
+        .ok_or("synthetic tasks")?
+        .iter()
+        .map(|task| model::Todo {
+            status: task["status"].as_str().unwrap_or_default().into(),
+            content: task["content"].as_str().unwrap_or_default().into(),
+        })
+        .collect())
 }

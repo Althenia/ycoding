@@ -1,5 +1,4 @@
 import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup, onMount, useContext, type JSX } from "solid-js"
-import { Portal } from "solid-js/web"
 import { Icon } from "../../ui/icon"
 import { Collapsible } from "../../ui/collapsible"
 import { remoteDotsPeerLabel } from "@ycoding-ai/remote"
@@ -38,7 +37,6 @@ import { escapeDisplayText, toolDisplayName, toolSourceLabel } from "../presenta
 import {
   canUndoOrEditMessage,
   capturedChangesVisible,
-  clampOverlayPosition,
   draftWithEditedMessage,
   dotSteerReceipt,
   familyTaskActivity,
@@ -47,7 +45,6 @@ import {
   promptReceipt,
   reasoningSummary,
   shellOutputPaging,
-  shouldOpenMessageOverlay,
   transcriptActivity,
   userMessageDisplay,
 } from "../view-model"
@@ -71,7 +68,7 @@ import { DotTrail } from "./dot-trail"
 import { SharedCompactionDivider, SharedDeliveryStatus, SharedMessageTurn, SharedTurnHead } from "./shared-workspace"
 import { FileChangeCard } from "./file-change-card"
 import { MessageDelete } from "./message-delete"
-import { ReplyReactions } from "./reply-reactions"
+import { ReplyReactions, isOutputResponse } from "./reply-reactions"
 import { LifecycleEntryView, RecallEntryView } from "./recall-entry"
 import { ImagePreview, UserImage } from "./image"
 import { AttachmentDownload } from "./attachment-download"
@@ -482,122 +479,23 @@ function TurnHead(props: { readonly children: JSX.Element }): JSX.Element {
   return <SharedTurnHead>{props.children}</SharedTurnHead>
 }
 
-function MessageActionOverlay(props: {
-  readonly anchor: { readonly x: number; readonly y: number }
-  readonly copyText?: string
-  readonly canUndoEdit: boolean
-  readonly onCopy: () => Promise<boolean>
+function QueuedMessageActions(props: {
   readonly onUndo: () => Promise<string | undefined>
   readonly onEdit: () => Promise<string | undefined>
-  readonly onClose: () => void
 }): JSX.Element {
   const [busy, setBusy] = createSignal(false)
   const [error, setError] = createSignal<string>()
-  const [position, setPosition] = createSignal(clampOverlayPosition({
-    x: props.anchor.x,
-    y: props.anchor.y,
-    width: props.canUndoEdit ? 232 : 112,
-    height: 44,
-    viewportWidth: typeof window === "undefined" ? 1280 : window.innerWidth,
-    viewportHeight: typeof window === "undefined" ? 800 : window.innerHeight,
-  }))
-  let surface: HTMLDivElement | undefined
-
-  createEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return
-      event.preventDefault()
-      event.stopPropagation()
-      props.onClose()
-    }
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target instanceof Node ? event.target : null
-      if (surface && target && surface.contains(target)) return
-      props.onClose()
-    }
-    window.addEventListener("keydown", onKeyDown, { capture: true })
-    window.addEventListener("pointerdown", onPointerDown, { capture: true })
-    onCleanup(() => {
-      window.removeEventListener("keydown", onKeyDown, { capture: true })
-      window.removeEventListener("pointerdown", onPointerDown, { capture: true })
-    })
-  })
-
-  const measure = (element: HTMLDivElement) => {
-    surface = element
-    queueMicrotask(() => {
-      const rect = element.getBoundingClientRect()
-      if (rect.width === 0 || rect.height === 0) return
-      setPosition(clampOverlayPosition({
-        x: props.anchor.x,
-        y: props.anchor.y,
-        width: rect.width,
-        height: rect.height,
-        viewportWidth: window.innerWidth,
-        viewportHeight: window.innerHeight,
-      }))
-    })
-  }
-
-  const runCopy = async () => {
+  const run = async (action: () => Promise<string | undefined>) => {
     if (busy()) return
     setBusy(true)
     setError(undefined)
-    const ok = await props.onCopy()
-    setBusy(false)
-    if (ok) props.onClose()
-    else setError("Copy failed — clipboard unavailable.")
+    setError(await action().finally(() => setBusy(false)))
   }
-
-  const runUndo = async () => {
-    if (busy()) return
-    setBusy(true)
-    setError(undefined)
-    const message = await props.onUndo()
-    setBusy(false)
-    if (message === undefined) props.onClose()
-    else setError(message)
-  }
-
-  const runEdit = async () => {
-    if (busy()) return
-    setBusy(true)
-    setError(undefined)
-    const message = await props.onEdit()
-    setBusy(false)
-    if (message === undefined) props.onClose()
-    else setError(message)
-  }
-
-  return (
-    <Portal>
-      <div
-        ref={measure}
-        class="message-action-overlay"
-        role="menu"
-        aria-label="Message actions"
-        style={{ "inset-inline-start": `${position().left}px`, "inset-block-start": `${position().top}px` }}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <div class="message-action-overlay__actions">
-          <Show when={props.copyText !== undefined}>
-            <button type="button" role="menuitem" class="message-action-overlay__button" disabled={busy()} onClick={() => void runCopy()}>
-              <Icon name="copy" size={14} /><span>Copy</span>
-            </button>
-          </Show>
-          <Show when={props.canUndoEdit}>
-            <button type="button" role="menuitem" class="message-action-overlay__button" disabled={busy()} onClick={() => void runEdit()}>
-              <Icon name="edit" size={14} /><span>Edit</span>
-            </button>
-            <button type="button" role="menuitem" class="message-action-overlay__button message-action-overlay__button--danger" disabled={busy()} onClick={() => void runUndo()}>
-              <Icon name="undo" size={14} /><span>Undo</span>
-            </button>
-          </Show>
-        </div>
-        <Show when={error()}>{(text) => <p class="message-action-overlay__error" role="alert">{text()}</p>}</Show>
-      </div>
-    </Portal>
-  )
+  return <span class="message-queued-actions">
+    <button type="button" class="message-queued-action" aria-label="Edit queued message" data-tooltip="Edit queued message" disabled={busy()} onClick={(event) => { event.stopPropagation(); void run(props.onEdit) }}><Icon name="edit" size={16} /></button>
+    <button type="button" class="message-queued-action" aria-label="Undo queued message" data-tooltip="Undo queued message" disabled={busy()} onClick={(event) => { event.stopPropagation(); void run(props.onUndo) }}><Icon name="undo" size={16} /></button>
+    <Show when={error()}>{(text) => <span class="message-queued-actions__error" role="alert">{text()}</span>}</Show>
+  </span>
 }
 
 export function MessageRow(props: { readonly preview?: (target: PreviewTarget) => void; readonly message: () => RemoteMessageView; readonly continued?: boolean; readonly head?: boolean }): JSX.Element {
@@ -607,7 +505,6 @@ export function MessageRow(props: { readonly preview?: (target: PreviewTarget) =
   const selectedView = () => remote.state().view
   const sessionDirectory = () => remote.state().selectedSessionInfo?.directory
     ?? remote.state().sessions.find((session) => session.id === remote.state().activeSessionID)?.directory
-  const [overlayAnchor, setOverlayAnchor] = createSignal<{ readonly x: number; readonly y: number }>()
   const [linkNotice, setLinkNotice] = createSignal<string>()
   const [localFileRequest, setLocalFileRequest] = createSignal<ResolvedFileReference>()
   const [htmlOpenRequest, setHtmlOpenRequest] = createSignal<ResolvedFileReference>()
@@ -618,7 +515,6 @@ export function MessageRow(props: { readonly preview?: (target: PreviewTarget) =
   let previewURL: string | undefined
   let htmlSequence = 0
   let linkNoticeTimer: ReturnType<typeof setTimeout> | undefined
-  let pointerOrigin: { readonly x: number; readonly y: number } | undefined
   const clearFilePreview = () => {
     htmlSequence++
     fileController?.abort()
@@ -779,10 +675,9 @@ export function MessageRow(props: { readonly preview?: (target: PreviewTarget) =
     return time === undefined ? receipt()?.detail : `${receipt()?.detail} · ${time}`
   }
   const copyText = () => messageCopyText(props.message())
-  const settledReply = () => {
-    const message = assistantOf(props.message())
-    return message !== undefined && message.completed !== undefined && message.retry === undefined && (copyText() !== undefined || message.error !== undefined) ? message : undefined
-  }
+  const outputResponse = () => kind() === "assistant" && isOutputResponse(selectedView()?.messages ?? [], props.message().id)
+  const settledReply = () => outputResponse() ? assistantOf(props.message()) : undefined
+  const shownCopyText = () => kind() === "assistant" && !outputResponse() ? undefined : copyText()
   const regenerateState = (id: string) => {
     const view = remote.state().view
     if (view === undefined || view.messages.findLast((message) => message.kind === "assistant")?.id !== id) return "hidden"
@@ -807,32 +702,22 @@ export function MessageRow(props: { readonly preview?: (target: PreviewTarget) =
     const message = props.message()
     return steer() !== undefined && message.kind === "synthetic" && message.pending ? (message.delivery ?? "steer") : undefined
   }
-  const supportsOverlay = () => {
+  const undoQueued = () => remote.store.settlePendingInput("remove", props.message().id)
+  const editQueued = async () => {
     const message = props.message()
-    return (message.kind === "user" || message.kind === "assistant" || message.kind === "synthetic" || message.kind === "system" || message.kind === "shell")
-      && (copyText() !== undefined || canUndoEdit())
-  }
-  const onPointerDown = (event: PointerEvent) => {
-    if (event.button !== 0) return
-    pointerOrigin = { x: event.clientX, y: event.clientY }
-  }
-  const onMessageClick = (event: MouseEvent) => {
-    if (!supportsOverlay()) return
-    const origin = pointerOrigin
-    pointerOrigin = undefined
-    const target = event.target instanceof HTMLElement ? event.target : undefined
-    const interactiveTarget = target?.closest("a, button, summary, input, textarea, select, pre, table, img, dialog, .transcript-image, .transcript-tool, [role='button'], [role='link'], [contenteditable='true']") !== null
-    const selection = typeof window === "undefined" ? null : window.getSelection()
-    const selectionCollapsed = !selection || selection.isCollapsed
-    const distancePx = origin ? Math.hypot(event.clientX - origin.x, event.clientY - origin.y) : 0
-    if (!shouldOpenMessageOverlay({ distancePx, selectionCollapsed, interactiveTarget })) return
-    setOverlayAnchor({ x: event.clientX, y: event.clientY })
+    const sessionID = remote.state().activeSessionID
+    const result = await remote.store.settlePendingInput("remove", message.id)
+    if (result === undefined && message.kind === "user" && sessionID !== undefined) {
+      remote.store.setDraft(sessionID, draftWithEditedMessage(remote.state().drafts[sessionID] ?? "", message.text))
+      window.dispatchEvent(new Event("ycoding:composer-expand"))
+    }
+    return result
   }
   return (
     <Show when={kind() !== "notice"} fallback={<p class="notice">{noticeText(props.message())}</p>}>
       <Show when={!hiddenEmptySteer()}>
       <MarkdownLinkContext.Provider value={{ baseDirectory: sessionDirectory, onOpenFile: handleOpenFile }}>
-      <SharedMessageTurn kind={kind()} bubble={steer() !== undefined} origin={dotOrigin() ? "chatgpt" : undefined} steer={steer() !== undefined || dotsDelivery() === "steer"} reactions={<Show when={settledReply()}>{(reply) => <ReplyReactions rating={reply().rating} regenerate={regenerateState(reply().id)} onRate={(rating) => remote.store.rateReply(reply().id, rating)} onRegenerate={() => remote.store.regenerateReply(reply().id)} />}</Show>} copyText={copyText()} onPointerDown={onPointerDown} onClick={onMessageClick} actions={<Show when={ownMessage()}><MessageDelete eligible={userState(props.message()) === "promoted"} onDelete={() => remote.store.deleteMessage(props.message().id)} /></Show>} articleLabel={steer() !== undefined ? "Dot steer prompt" : undefined} deliveryState={steerDeliveryState()} markdownText={steer()?.text ?? (display().text || undefined)} bubbleAttachments={display().references || display().images.length > 0 || display().files.length > 0 ? <>
+      <SharedMessageTurn kind={kind()} bubble={steer() !== undefined} origin={dotOrigin() ? "chatgpt" : undefined} steer={steer() !== undefined || dotsDelivery() === "steer"} reactions={<Show when={settledReply()}>{(reply) => <ReplyReactions rating={reply().rating} regenerate={regenerateState(reply().id)} onRate={(rating) => remote.store.rateReply(reply().id, rating)} onRegenerate={() => remote.store.regenerateReply(reply().id)} />}</Show>} copyText={shownCopyText()} actions={<><Show when={canUndoEdit()}><QueuedMessageActions onUndo={undoQueued} onEdit={editQueued} /></Show><Show when={ownMessage()}><MessageDelete eligible={userState(props.message()) === "promoted"} onDelete={() => remote.store.deleteMessage(props.message().id)} /></Show></>} articleLabel={steer() !== undefined ? "Dot steer prompt" : undefined} deliveryState={steerDeliveryState()} markdownText={steer()?.text ?? (display().text || undefined)} bubbleAttachments={display().references || display().images.length > 0 || display().files.length > 0 ? <>
             <SentContext references={display().references} />
             <Show when={display().images.length > 0}><span class="transcript-message__images" aria-label={`${display().images.length} attached image${display().images.length === 1 ? "" : "s"}`} role="group">
               <For each={imageKeys()}>{(key) => {
@@ -864,29 +749,6 @@ export function MessageRow(props: { readonly preview?: (target: PreviewTarget) =
         <Show when={preview().html}><p>Interactive HTML is not rendered here. Download it to open it with a trusted viewer; its companion files are not included.</p></Show>
         <Show when={preview().binary}><a href={preview().url} download={preview().filename}>Download file</a></Show>
       </section>}</Show>
-      <Show when={overlayAnchor()}>{(anchor) => (
-        <MessageActionOverlay
-          anchor={anchor()}
-          copyText={copyText()}
-          canUndoEdit={canUndoEdit()}
-          onCopy={async () => {
-            const text = copyText()
-            return text === undefined ? false : writeClipboard(text)
-          }}
-          onUndo={() => remote.store.settlePendingInput("remove", props.message().id)}
-          onEdit={async () => {
-            const message = props.message()
-            const sessionID = remote.state().activeSessionID
-            const result = await remote.store.settlePendingInput("remove", message.id)
-            if (result === undefined && message.kind === "user" && sessionID !== undefined) {
-              remote.store.setDraft(sessionID, draftWithEditedMessage(remote.state().drafts[sessionID] ?? "", message.text))
-              window.dispatchEvent(new Event("ycoding:composer-expand"))
-            }
-            return result
-          }}
-          onClose={() => setOverlayAnchor(undefined)}
-        />
-      )}</Show>
       </MarkdownLinkContext.Provider>
       </Show>
     </Show>

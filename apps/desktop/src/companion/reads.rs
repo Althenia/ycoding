@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    pending::display,
+    ui::DisplayValue,
     workspace::{
         INVALID_DATA, Lease, Workspace, WorkspaceError, array, check_location, field, integer,
         location_request, machine, sanitize, session_params, session_scope, shell_owner, text,
@@ -254,22 +254,28 @@ pub(crate) async fn read(
                     workspace.read(&lease, "remote.get", machine(), json!({})),
                 );
                 let dots = dots.and_then(|response| Ok(field(&response, "data")?.clone()));
+                let state = |label, value: Result<&Value>, key| Section {
+                    label,
+                    data: value
+                        .and_then(|value| text(field(value, key)?, "state"))
+                        .map(|state| DisplayValue::Text(state.to_owned()))
+                        .map_err(|error| error.to_string()),
+                };
                 Ok(vec![
-                    section(
+                    state(
                         "Dots connection",
-                        dots.as_ref().map_err(Clone::clone).and_then(|value| {
-                            Ok(json!(text(field(value, "connection")?, "state")?))
-                        }),
+                        dots.as_ref().map_err(Clone::clone),
+                        "connection",
                     ),
-                    section(
+                    state(
                         "Computer attachment",
-                        dots.and_then(|value| {
-                            Ok(json!(text(field(&value, "computer")?, "state")?))
-                        }),
+                        dots.as_ref().map_err(Clone::clone),
+                        "computer",
                     ),
-                    section(
+                    state(
                         "Remote Session relay",
-                        remote.and_then(|value| Ok(json!(text(field(&value, "data")?, "state")?))),
+                        remote.as_ref().map_err(Clone::clone),
+                        "data",
                     ),
                 ])
             }
@@ -290,19 +296,35 @@ async fn session_data(
         input["query"] = query;
     }
     let result = workspace.read(lease, op, session_scope(id), input).await?;
-    if op == "session.diagnostics" {
-        return Ok(result.get("data").cloned().unwrap_or(Value::Null));
-    }
     field(&result, "data").cloned()
 }
 
-fn section(label: &'static str, result: Result<Value>) -> Section {
-    Section {
-        label,
-        data: result
-            .map(|data| display(sanitize(&data)))
-            .map_err(|error| error.to_string()),
-    }
+pub(super) fn todos(value: &Value) -> Result<Vec<Todo>> {
+    array(value)?
+        .iter()
+        .map(|task| {
+            Ok(Todo {
+                status: text(task, "status")?.to_owned(),
+                content: text(task, "content")?.to_owned(),
+            })
+        })
+        .collect()
+}
+
+pub(super) fn compactions(value: &Value) -> Result<Vec<Compaction>> {
+    array(field(value, "data")?)?
+        .iter()
+        .map(|job| {
+            Ok(Compaction {
+                trigger: text(job, "trigger")?.to_owned(),
+                status: text(job, "status")?.to_owned(),
+                code: job["code"]
+                    .as_str()
+                    .filter(|code| !code.is_empty())
+                    .map(str::to_owned),
+            })
+        })
+        .collect()
 }
 
 pub(super) fn usage_label(usage: &Result<Value>) -> &'static str {
@@ -313,8 +335,7 @@ pub(super) fn usage_label(usage: &Result<Value>) -> &'static str {
     }
 }
 
-fn table(rows: impl IntoIterator<Item = Vec<String>>) -> crate::ui::DisplayValue {
-    use crate::ui::DisplayValue;
+fn table(rows: impl IntoIterator<Item = Vec<String>>) -> DisplayValue {
     DisplayValue::List(
         rows.into_iter()
             .map(|cells| DisplayValue::List(cells.into_iter().map(DisplayValue::Text).collect()))
@@ -328,11 +349,20 @@ impl Section {
             label: usage_label(&result),
             data: result
                 .map(|summary| {
-                    table(
-                        crate::usage::scope_usage(&summary)
-                            .into_iter()
-                            .map(|(label, value)| vec![label.to_owned(), value]),
-                    )
+                    table(crate::usage::scope_usage(&summary).into_iter().filter_map(
+                        |(label, value)| match label {
+                            "Tokens" => Some(vec![
+                                "Reported tokens".to_owned(),
+                                value.strip_prefix('≥').map_or_else(
+                                    || value.clone(),
+                                    |count| format!("at least {count}"),
+                                ),
+                            ]),
+                            "Recorded cost" => Some(vec![label.to_owned(), value]),
+                            "Prices" => Some(vec!["Pricing".to_owned(), value]),
+                            _ => None,
+                        },
+                    ))
                 })
                 .map_err(|error| error.to_string()),
         }
@@ -388,20 +418,20 @@ async fn child_costs(
 
 async fn context(workspace: &Workspace, lease: &Lease, id: &str) -> Result<Context> {
     let load = |op| session_data(workspace, lease, id, op, Value::Null);
-    let (todos, diagnostics, compact, guardrails, policy, defaults) = futures_util::join!(
+    let (todo_list, compaction_list, guardrails, policy, defaults) = futures_util::join!(
         load("session.todo.list"),
-        load("session.diagnostics"),
         load("session.compaction.list"),
         load("session.guardrail.status"),
         load("session.autonomy.get"),
         crate::application::autonomy_defaults(workspace, lease),
     );
-    let sections = vec![
-        section("Session tasks", todos),
-        section("Diagnostics", diagnostics),
-        section("Compaction history", compact),
-    ];
     Ok(Context {
+        tasks: todo_list
+            .and_then(|value| todos(&value))
+            .map_err(|error| error.to_string()),
+        compactions: compaction_list
+            .and_then(|value| compactions(&value))
+            .map_err(|error| error.to_string()),
         defaults: defaults.map_err(|error| error.to_string()),
         policy: policy
             .and_then(|value| SessionPolicy::reported(&value))
@@ -409,7 +439,6 @@ async fn context(workspace: &Workspace, lease: &Lease, id: &str) -> Result<Conte
         guardrails: guardrails
             .map(|data| GuardrailHistory::reported(&sanitize(&data)))
             .map_err(|error| error.to_string()),
-        sections,
     })
 }
 

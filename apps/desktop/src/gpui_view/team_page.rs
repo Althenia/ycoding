@@ -162,6 +162,12 @@ impl RenderOnce for Page {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        let master_title = self
+            .state
+            .chat
+            .session
+            .as_ref()
+            .map(|session| safe_text(&session.title));
         let mut roster = col()
             .id("team-roster")
             .debug_selector(|| "team-roster".into())
@@ -217,10 +223,7 @@ impl RenderOnce for Page {
         let blockers = team::blockers(&data);
         let show_blockers = state.blockers;
         let toggle = selection.clone();
-        let label = format!(
-            "Blockers & Escalations · {}",
-            team::count(blockers.len() as u64)
-        );
+        let label = team::blockers_label(blockers.len());
         roster = roster.child(
             div().flex().child(
                 button(
@@ -563,7 +566,7 @@ impl RenderOnce for Page {
                     .text_color(rgb(palette.tertiary_ink))
                     .child("SELECTED CHILD"),
             );
-            for (label, value) in team::detail(&data, child, now) {
+            for (label, value) in team::detail(master_title.as_deref(), child, now) {
                 inspector = inspector.child(
                     col()
                         .gap_0p5()

@@ -7,7 +7,7 @@ pub const TITLE: &str = "Master-Session Team View";
 pub const EMPTY: &str = "No direct subagents reported.";
 pub const NO_SELECTION: &str = "Select a reported direct child to inspect it.";
 pub const NO_BLOCKERS: &str = "No waiting or failed direct subagents in the loaded results.";
-pub const OPEN_CHILD: &str = "Open Dedicated Child Session";
+pub const OPEN_CHILD: &str = "Open child Session";
 pub const COLUMNS: [(&str, &str); 4] = [
     ("assignment", "Assignment"),
     ("model", "Model"),
@@ -240,6 +240,10 @@ pub fn elapsed(child: &TeamChild, now: u64) -> String {
     duration(end.saturating_sub(created))
 }
 
+pub fn blockers_label(count: usize) -> String {
+    format!("Blockers and escalations · {}", self::count(count as u64))
+}
+
 pub fn duration(ms: u64) -> String {
     if ms == 0 {
         return "0 ms".into();
@@ -305,22 +309,32 @@ pub fn row(child: &TeamChild, now: u64) -> Row {
     }
 }
 
-pub fn detail(team: &Team, child: &TeamChild, now: u64) -> Vec<(&'static str, String)> {
+pub fn detail(
+    master_title: Option<&str>,
+    child: &TeamChild,
+    now: u64,
+) -> Vec<(&'static str, String)> {
     let mut detail = vec![
         (
             "Lineage",
-            format!("Master {} › Child {}", team.session_id, child.session_id),
+            format!(
+                "{} › {}",
+                master_title
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or("Master Session"),
+                child.title
+            ),
         ),
         ("Agent", agent(child).to_owned()),
         ("State", state_label(&child.status)),
-        ("Assignment Scope", child.title.clone()),
+        ("Assignment", child.title.clone()),
         ("Model", model(child)),
     ];
     detail.extend(effort(child).map(|effort| ("Effort / Profile", effort)));
     detail.push(("Elapsed", elapsed(child, now)));
     detail.extend(tokens(child).map(|tokens| ("Tokens", tokens)));
     detail.push((
-        "Last Progress Line",
+        "Latest progress",
         child
             .progress
             .clone()
@@ -430,22 +444,36 @@ mod tests {
         waiting.question = Some("Which branch?".into());
         waiting.variant = Some("high".into());
         assert_eq!(blocker_text(&waiting), "Which branch?");
-        let detail = detail(&team, &waiting, 61_400);
+        let detail = detail(Some("Refactor pagination"), &waiting, 61_400);
         assert_eq!(
             detail[0],
-            ("Lineage", "Master ses_master › Child ses_b".into())
+            ("Lineage", "Refactor pagination › Task ses_b".into())
         );
+        assert_eq!(detail[3].0, "Assignment");
         assert_eq!(detail[2], ("State", "Waiting".into()));
         assert_eq!(detail[4], ("Model", "openai/gpt-5".into()));
         assert_eq!(detail[5], ("Effort / Profile", "high".into()));
         assert_eq!(detail[6], ("Elapsed", "1m 0s".into()));
-        assert_eq!(detail[7].1, "Progress not reported");
+        assert_eq!(
+            detail[7],
+            ("Latest progress", "Progress not reported".into())
+        );
         assert_eq!(detail[8].1, "Which branch?");
+        assert!(
+            detail
+                .iter()
+                .all(|(_, value)| !value.contains("ses_master")),
+            "the inspector names Sessions by title, never by identifier: {detail:?}"
+        );
+        assert_eq!(
+            super::detail(None, &waiting, 61_400)[0],
+            ("Lineage", "Master Session › Task ses_b".into())
+        );
         assert!(
             detail.iter().all(|(label, _)| !label.contains("Tokens")),
             "an unreported token count leaves no label behind: {detail:?}"
         );
-        let settled = super::detail(&team, &team.children[2], 99_999);
+        let settled = super::detail(None, &team.children[2], 99_999);
         assert!(
             settled
                 .iter()
@@ -467,6 +495,13 @@ mod tests {
             pending(&team.children[1]),
             "Waiting; no question was reported for this child."
         );
+    }
+
+    #[test]
+    fn team_controls_use_the_web_wording() {
+        assert_eq!(blockers_label(0), "Blockers and escalations · 0");
+        assert_eq!(blockers_label(1_200), "Blockers and escalations · 1,200");
+        assert_eq!(OPEN_CHILD, "Open child Session");
     }
 
     #[test]

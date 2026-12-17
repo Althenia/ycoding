@@ -323,30 +323,91 @@ pub struct Context {
     pub policy: Result<SessionPolicy, String>,
     pub defaults: Result<crate::ui::AutonomyModes, String>,
     pub guardrails: Result<GuardrailHistory, String>,
-    pub sections: Vec<Section>,
+    pub tasks: Result<Vec<Todo>, String>,
+    pub compactions: Result<Vec<Compaction>, String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Todo {
+    pub status: String,
+    pub content: String,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Todo {
+    pub(crate) fn label(&self) -> String {
+        match self.status.as_str() {
+            "completed" => "✓ Done".into(),
+            "in_progress" => "● In progress".into(),
+            "pending" => "○ Pending".into(),
+            "cancelled" => "× Cancelled".into(),
+            other => words(other),
+        }
+    }
+
+    pub(crate) fn heading(tasks: &[Self]) -> String {
+        let done = tasks
+            .iter()
+            .filter(|task| task.status == "completed")
+            .count();
+        if tasks.is_empty() {
+            "Session tasks".into()
+        } else {
+            format!("Session tasks · {done} of {} done", tasks.len())
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Compaction {
+    pub trigger: String,
+    pub status: String,
+    pub code: Option<String>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Compaction {
+    pub(crate) fn line(&self) -> String {
+        let mut line = format!("{} · {}", self.trigger, self.status);
+        if let Some(code) = &self.code {
+            line.push_str(&format!(" · {code}"));
+        }
+        line
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn words(value: &str) -> String {
+    let mut letters = value.chars();
+    letters.next().map_or_else(String::new, |first| {
+        first
+            .to_uppercase()
+            .chain(letters)
+            .collect::<String>()
+            .replace('_', " ")
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn diagnostics(
+    report: Option<&ContextReport>,
+    cache: Option<&StepCache>,
+) -> (String, Vec<(&'static str, String)>) {
+    let model = report.map_or_else(
+        || "No measured model yet".to_owned(),
+        |report| format!("{}/{}", report.provider, report.model),
+    );
+    let tokens = cache.map_or_else(Vec::new, |cache| {
+        vec![
+            ("Output", format!("{} tokens", grouped(cache.output))),
+            ("Reasoning", format!("{} tokens", grouped(cache.reasoning))),
+        ]
+    });
+    (model, tokens)
 }
 
 #[cfg(any(target_os = "macos", test))]
 impl Section {
-    pub(crate) fn tasks(&self) -> Result<Vec<(&str, &str)>, &str> {
-        use crate::ui::DisplayValue;
-        let DisplayValue::List(items) = self.data.as_ref().map_err(String::as_str)? else {
-            return Err("Task list not reported");
-        };
-        items
-            .iter()
-            .map(|item| {
-                if let DisplayValue::Fields(fields) = item
-                    && let Some(DisplayValue::Text(status)) = fields.get("status")
-                    && let Some(DisplayValue::Text(content)) = fields.get("content")
-                {
-                    return Ok((status.as_str(), content.as_str()));
-                }
-                Err("Task details not reported")
-            })
-            .collect()
-    }
-
     pub(crate) fn pairs(&self) -> Option<Vec<(String, String)>> {
         use crate::ui::DisplayValue;
         let Ok(DisplayValue::List(rows)) = &self.data else {
@@ -555,6 +616,24 @@ impl SessionPolicy {
                 policy.execution.label(),
             ),
         )
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn definitions(&self) -> Vec<(&'static str, String)> {
+        let (goal, _, _) = Self::labels(Some(self));
+        let mode = |mode: &str| match mode {
+            "manual" => "Always Ask",
+            "approve_for_me" => "Approve for me",
+            _ => "Auto",
+        };
+        vec![
+            ("Goal", goal.trim_start_matches("Goal · ").to_owned()),
+            ("Permissions", mode(&self.permissions).to_owned()),
+            ("Guardrails", mode(&self.guardrails).to_owned()),
+            ("Answers", mode(&self.answers).to_owned()),
+            ("Execution", self.execution.label().to_owned()),
+            ("Defer", if self.deferred { "On" } else { "Off" }.to_owned()),
+        ]
     }
 }
 
@@ -1236,7 +1315,8 @@ mod tests {
             policy: Ok(SessionPolicy::reported(&older).unwrap()),
             defaults: Err(String::new()),
             guardrails: Err(String::new()),
-            sections: vec![],
+            tasks: Ok(vec![]),
+            compactions: Ok(vec![]),
         })));
         let Read::Ready(context) = &data.context else {
             panic!("Context missing")
@@ -1437,10 +1517,8 @@ mod tests {
         assert_eq!(
             usage.pairs(),
             pairs(&[
-                ("Tokens", "124,000"),
+                ("Reported tokens", "124,000"),
                 ("Recorded cost", "$1.20 recorded"),
-                ("Cache read", "≥59,000"),
-                ("Cache write", "1,000"),
             ])
         );
         let missing = Section::usage(Ok(json!({"scope":"session"})));
@@ -1457,12 +1535,7 @@ mod tests {
         summary["cost"] = json!(0.0);
         assert_eq!(
             Section::usage(Ok(summary)).pairs(),
-            pairs(&[
-                ("Tokens", "0"),
-                ("Recorded cost", "$0.00"),
-                ("Cache read", "0"),
-                ("Cache write", "0"),
-            ])
+            pairs(&[("Reported tokens", "0"), ("Recorded cost", "$0.00")])
         );
         assert!(
             Section::usage(Err(crate::workspace::INVALID_DATA))
@@ -1471,30 +1544,195 @@ mod tests {
         );
     }
 
+    mod workspace_support {
+        use crate as ycoding_desktop;
+        include!("../tests/workspace_support/mod.rs");
+    }
+
+    #[compio::test]
+    async fn context_read_keeps_no_wire_keys_or_epoch_values_for_the_inspector() {
+        use serde_json::json;
+        use workspace_support::{Script, get, operation, request_data, success};
+        let script = Script::new(|request| {
+            Box::pin(async move {
+                let data = match operation(&request).diagnostic_name.as_str() {
+                    "session.todo.list" => json!({"data":[
+                        {"content":"Gather captions","status":"completed","priority":"high"}
+                    ]}),
+                    "session.compaction.list" => json!({"data":{
+                        "data":[{"jobID":"cmp_synthetic","trigger":"mandatory","status":"failed",
+                            "created":1765900000000_u64,"code":"provider_failed"}],
+                        "truncated":false,"completedBefore":1765900200000_u64,
+                        "completedCount":0,"totalSavedTokens":0
+                    }}),
+                    _ => return Err(crate::client::ClientError::Unavailable),
+                };
+                Ok(success(request, data))
+            })
+        });
+        let workspace = crate::workspace::Workspace::default();
+        workspace.connect(2, script.clone()).unwrap();
+        let owner = Owner {
+            revision: 2,
+            generation: 1,
+            session: "ses_synthetic".into(),
+        };
+        let mut snapshot = Snapshot::new(owner.clone());
+        let request = Request {
+            owner,
+            query: Query::Context,
+        };
+        snapshot.finish(read(&workspace, &request, &snapshot, vec![]).await);
+        let Read::Ready(context) = &snapshot.context else {
+            panic!("Context did not load: {:?}", snapshot.context)
+        };
+        let shown = format!("{context:?}");
+        for key in [
+            "completedBefore",
+            "jobID",
+            "cmp_synthetic",
+            "totalSavedTokens",
+        ] {
+            assert!(!shown.contains(key), "{key} reaches the inspector: {shown}");
+        }
+        assert!(
+            !shown
+                .split(|c: char| !c.is_ascii_digit())
+                .any(|digits| digits.len() >= 10),
+            "epoch milliseconds reach the inspector: {shown}"
+        );
+        assert!(
+            shown.contains("Gather captions") && shown.contains("provider_failed"),
+            "{shown}"
+        );
+        let session =
+            ycoding_protocol::domain_json::Domain::Text("ses_synthetic".encode_utf16().collect());
+        for call in script.calls() {
+            let name = operation(&call).diagnostic_name.as_str();
+            assert_ne!(
+                name, "session.diagnostics",
+                "the inspector shows no raw diagnostics"
+            );
+            if name.starts_with("session.") {
+                assert_eq!(
+                    get(get(&request_data(&call), "params"), "sessionID"),
+                    &session
+                );
+            }
+        }
+    }
+
     #[test]
-    fn context_tasks_keep_empty_failed_and_cancelled_states_separate() {
+    fn context_sections_read_as_plain_words_without_wire_keys_or_epoch_values() {
         use serde_json::json;
 
-        let mut section = Section {
-            label: "Session tasks",
-            data: Err("Connection lost".into()),
+        let tasks = reads::todos(&json!([
+            {"id":"todo_1","content":"Gather captions","status":"completed","priority":"high"},
+            {"id":"todo_2","content":"Check every foldout","status":"in_progress","priority":"medium"},
+            {"id":"todo_3","content":"Print","status":"cancelled","priority":"low"}
+        ]))
+        .unwrap();
+        let compactions = reads::compactions(&json!({
+            "data":[
+                {"jobID":"cmp_1","trigger":"auto","status":"completed",
+                    "time":{"created":1765900000000_u64,"completed":1765900004000_u64}},
+                {"jobID":"cmp_2","trigger":"manual","status":"failed","code":"provider_error",
+                    "time":{"created":1765900100000_u64}}
+            ],
+            "completedBefore":1765900200000_u64
+        }))
+        .unwrap();
+        let policy = SessionPolicy::reported(&json!({
+            "revision":3,"mode":"normal",
+            "effective":{"permissions":"approve_for_me","guardrails":"manual","answers":"auto",
+                "deferred":true,"execution":"full_access"}
+        }))
+        .unwrap();
+        let report = ContextReport {
+            used: 1,
+            estimated_window: false,
+            limit: 2,
+            breakdown: vec![],
+            retained_messages: 0,
+            model: "illustration".into(),
+            provider: "synthetic".into(),
+            variant: None,
+            stale: None,
+            history: vec![],
         };
-        assert_eq!(section.tasks(), Err("Connection lost"));
-        section.data = Ok(crate::pending::display(json!([])));
-        assert_eq!(section.tasks(), Ok(vec![]));
-        section.data = Ok(crate::pending::display(json!([
-            {"content":"Gather captions","status":"completed"},
-            {"content":"Print","status":"cancelled"}
-        ])));
-        assert_eq!(
-            section.tasks(),
-            Ok(vec![
-                ("completed", "Gather captions"),
-                ("cancelled", "Print")
-            ])
+        let cache = StepCache {
+            uncached_input: 8000,
+            output: 620,
+            reasoning: 1200,
+            cache_read: 0,
+            cache_write: 0,
+            read_reported: false,
+            write_reported: false,
+            hit_tenths: None,
+        };
+        let (model, tokens) = diagnostics(Some(&report), Some(&cache));
+        let mut shown = vec![Todo::heading(&tasks), model.clone()];
+        shown.extend(
+            tasks
+                .iter()
+                .flat_map(|task| [task.label(), task.content.clone()]),
         );
-        section.data = Ok(crate::pending::display(json!([{}])));
-        assert!(section.tasks().is_err());
+        shown.extend(compactions.iter().map(Compaction::line));
+        shown.extend(
+            policy
+                .definitions()
+                .into_iter()
+                .chain(tokens.clone())
+                .flat_map(|(label, value)| [label.to_owned(), value]),
+        );
+        for line in &shown {
+            let camel = line
+                .as_bytes()
+                .windows(2)
+                .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase());
+            let epoch = line
+                .split(|c: char| !c.is_ascii_digit())
+                .any(|digits| digits.len() >= 10);
+            assert!(
+                !camel && !epoch && !line.contains('{') && !line.contains('"'),
+                "{line}"
+            );
+        }
+        assert_eq!(Todo::heading(&tasks), "Session tasks · 1 of 3 done");
+        assert_eq!(
+            tasks.iter().map(Todo::label).collect::<Vec<_>>(),
+            ["✓ Done", "● In progress", "× Cancelled"]
+        );
+        assert_eq!(
+            compactions.iter().map(Compaction::line).collect::<Vec<_>>(),
+            ["auto · completed", "manual · failed · provider_error"]
+        );
+        assert_eq!(model, "synthetic/illustration");
+        assert_eq!(
+            tokens,
+            [
+                ("Output", "620 tokens".to_owned()),
+                ("Reasoning", "1,200 tokens".to_owned())
+            ]
+        );
+        assert_eq!(
+            policy.definitions(),
+            [
+                ("Goal", "Off".to_owned()),
+                ("Permissions", "Approve for me".to_owned()),
+                ("Guardrails", "Always Ask".to_owned()),
+                ("Answers", "Auto".to_owned()),
+                ("Execution", "Full Access".to_owned()),
+                ("Defer", "On".to_owned()),
+            ]
+        );
+        assert_eq!(
+            diagnostics(None, None),
+            ("No measured model yet".into(), vec![])
+        );
+        assert!(reads::todos(&json!([{}])).is_err());
+        assert!(reads::compactions(&json!({"data":[{"trigger":"auto"}]})).is_err());
+        assert_eq!(reads::compactions(&json!({"data":[]})).unwrap(), vec![]);
     }
 
     #[test]
@@ -1725,7 +1963,8 @@ mod tests {
             }),
             defaults: Err("not reported".into()),
             guardrails: Err("not reported".into()),
-            sections: Vec::new(),
+            tasks: Ok(Vec::new()),
+            compactions: Ok(Vec::new()),
         });
         state.companion = Some(data);
         assert!(matches!(
@@ -2071,7 +2310,7 @@ mod tests {
         let rows = family.pairs().expect("labeled values");
         assert!(rows.contains(&("Recorded cost".to_owned(), "$167.65 recorded".to_owned())));
         assert!(rows.contains(&(
-            "Prices".to_owned(),
+            "Pricing".to_owned(),
             "927 of 4,022 requests priced".to_owned()
         )));
         assert!(

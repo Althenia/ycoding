@@ -23,6 +23,11 @@ pub(crate) enum Icon {
     Pin,
     ThumbUp,
     ThumbDown,
+    Copy,
+    Undo,
+    Edit,
+    ArrowUp,
+    Stop,
 }
 
 fn circle(path: &mut gpui::PathBuilder, origin: gpui::Point<Pixels>, x: f32, y: f32, radius: f32) {
@@ -191,6 +196,51 @@ pub(crate) fn icon(icon: Icon, dimension: f32, color: u32) -> impl IntoElement {
                     path.line_to(p(12.8, y(13.)));
                     path.line_to(p(11.5, y(14.)));
                     path.line_to(p(4.5, y(14.)));
+                }
+                Icon::Copy => {
+                    path.move_to(p(5.5, 5.5));
+                    path.line_to(p(13.5, 5.5));
+                    path.line_to(p(13.5, 14.));
+                    path.line_to(p(5.5, 14.));
+                    path.close();
+                    path.move_to(p(3., 11.));
+                    path.line_to(p(2.5, 11.));
+                    path.line_to(p(2.5, 2.));
+                    path.line_to(p(10.5, 2.));
+                    path.line_to(p(10.5, 3.));
+                }
+                Icon::Undo => {
+                    path.move_to(p(5.5, 2.5));
+                    path.line_to(p(2.5, 5.5));
+                    path.line_to(p(5.5, 8.5));
+                    path.move_to(p(2.5, 5.5));
+                    path.line_to(p(9.5, 5.5));
+                    path.arc_to(radii(4.), px(0.), false, true, p(9.5, 13.5));
+                    path.line_to(p(5., 13.5));
+                }
+                Icon::Edit => {
+                    path.move_to(p(10.5, 2.5));
+                    path.line_to(p(13.5, 5.5));
+                    path.line_to(p(5.5, 13.5));
+                    path.line_to(p(2.5, 13.5));
+                    path.line_to(p(2.5, 10.5));
+                    path.close();
+                    path.move_to(p(8.5, 4.5));
+                    path.line_to(p(11.5, 7.5));
+                }
+                Icon::ArrowUp => {
+                    path.move_to(p(8., 13.5));
+                    path.line_to(p(8., 2.5));
+                    path.move_to(p(3.5, 7.));
+                    path.line_to(p(8., 2.5));
+                    path.line_to(p(12.5, 7.));
+                }
+                Icon::Stop => {
+                    path.move_to(p(4., 4.));
+                    path.line_to(p(12., 4.));
+                    path.line_to(p(12., 12.));
+                    path.line_to(p(4., 12.));
+                    path.close();
                 }
                 Icon::Clip => {
                     path.move_to(p(11.5, 6.));

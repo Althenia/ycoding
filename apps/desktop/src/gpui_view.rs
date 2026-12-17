@@ -24,7 +24,7 @@ pub(crate) use desk::page_title;
 pub use transcript_focus::{focus_sheet, gate_decision, live_activity, running_tool};
 pub use transcript_selection::TranscriptUi;
 use transcript_selection::{
-    Scope, Scoper, TranscriptText, bubble_click, feedback_view, message_overlay, tracker,
+    Queued, Scope, Scoper, TranscriptText, copy_button, feedback_view, queued_actions, tracker,
 };
 
 thread_local! {
@@ -75,6 +75,67 @@ pub(crate) fn action_button(
 ) -> Stateful<Div> {
     action_button_with_body(id, text, label, pressed, activate)
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ComposerButton {
+    Send,
+    Stop,
+}
+
+impl ComposerButton {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Send => "Send prompt",
+            Self::Stop => "Interrupt the running step",
+        }
+    }
+}
+
+pub fn composer_button(
+    id: &str,
+    action: ComposerButton,
+    enabled: bool,
+    palette: crate::presentation::ShellPalette,
+    activate: Rc<dyn Fn()>,
+) -> Stateful<Div> {
+    use crate::gpui_host::icons::{self, Icon};
+    let label = action.label();
+    let (glyph, ink, fill) = match action {
+        ComposerButton::Send => (Icon::ArrowUp, palette.on_accent, palette.accent_solid),
+        ComposerButton::Stop => (Icon::Stop, palette.danger_ink, palette.sheet),
+    };
+    let button = if enabled {
+        action_button_with_body(
+            id.to_owned(),
+            icons::icon(glyph, tokens::ICON_ROW, ink),
+            label.to_owned(),
+            None,
+            activate,
+        )
+        .bg(rgb(fill))
+        .hover(move |style| style.shadow(crate::gpui_host::shell::glow(palette)))
+        .focus_visible(move |style| style.shadow(crate::gpui_host::shell::glow(palette)))
+    } else {
+        div()
+            .scene_probe(id)
+            .debug_selector(|| id.to_owned())
+            .id(id.to_owned())
+            .role(Role::Button)
+            .aria_label(format!("{label}, unavailable"))
+            .child(icons::icon(glyph, tokens::ICON_ROW, palette.tertiary_ink))
+    };
+    button
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(COMPOSER_BUTTON))
+        .p_0()
+        .rounded(px(tokens::RADIUS_CONTROL))
+        .tooltip(crate::gpui_host::icons::hint(label, palette))
+}
+
+const COMPOSER_BUTTON: f32 = 32.;
 
 pub(crate) fn disabled_button(id: String, text: &str, label: String) -> Stateful<Div> {
     div()
@@ -1115,8 +1176,6 @@ pub fn pending_inputs(
             for item in items {
                 let mut row = div()
                     .id(format!("pending-row-{}", item.id))
-                    .on_click(bubble_click(interaction, item.id.clone()))
-                    .cursor_pointer()
                     .flex()
                     .items_center()
                     .flex_none()
@@ -1147,7 +1206,15 @@ pub fn pending_inputs(
                                 PendingDelivery::Queue => "Queued",
                                 PendingDelivery::Steer => "Steering · next step",
                             }),
-                    );
+                    )
+                    .children(queued_actions(
+                        state,
+                        interaction,
+                        &submit,
+                        ("pending", &item.id),
+                        &[Queued::Edit],
+                        palette,
+                    ));
                 if !state.chat.pending_input_busy {
                     for (label, action) in [
                         ("Remove", PendingInputAction::Remove),
@@ -1286,7 +1353,7 @@ pub fn transcript(
         Some(submit.clone()),
         palette.selection,
     );
-    let overlay = message_overlay(state, interaction, &submit, palette);
+    interaction.observe(state);
     div()
         .relative()
         .flex()
@@ -1316,7 +1383,6 @@ pub fn transcript(
                 )))
                 .child(div().flex_none().h(px(bottom_inset))),
         )
-        .children(overlay)
         .children(artifact_viewer::artifact_drawer_view(
             state, submit, palette,
         ))
@@ -1463,17 +1529,30 @@ fn transcript_rows(
                     palette,
                 ));
                 row = row
+                    .child(bubble.id(format!("bubble-{}", message.id)))
                     .child(
-                        bubble
-                            .id(format!("bubble-{}", message.id))
-                            .on_click(bubble_click(interaction, message.id.clone())),
-                    )
-                    .child(delivery_status_view(
-                        &message.id,
-                        message.delivery,
-                        palette,
-                        animate,
-                    ));
+                        receipt_row()
+                            .children(copy_button(
+                                interaction,
+                                &message.id,
+                                crate::view::message_markdown(message),
+                                palette,
+                            ))
+                            .children(queued_actions(
+                                state,
+                                interaction,
+                                &submit,
+                                ("message", &message.id),
+                                &[Queued::Undo, Queued::Edit],
+                                palette,
+                            ))
+                            .child(delivery_status_view(
+                                &message.id,
+                                message.delivery,
+                                palette,
+                                animate,
+                            )),
+                    );
             } else {
                 row = row.child(agent_header(
                     &crate::view::safe_text(&message.author),
@@ -1537,26 +1616,18 @@ fn transcript_rows(
                 presentation.theme,
                 &scoper,
             ));
-            if let (Some(revision), Some(session)) = (actionable_revision, &state.chat.session)
-                && let Some(footer) = crate::view::reply_footer(state, &messages.value, message)
-            {
-                row = row.child(reply_reactions(
-                    footer,
-                    ReplyTarget {
-                        revision,
-                        session_id: &session.id,
-                        message_id: &message.id,
-                    },
+            if !message.from_user {
+                row = row.children(reply_actions(
+                    state,
+                    &messages.value,
+                    message,
+                    actionable_revision,
+                    interaction,
                     palette,
                     &submit,
                 ));
             }
-            panel = panel.child(
-                row.id(format!("message-{}", message.id))
-                    .when(!message.from_user, |row| {
-                        row.on_click(bubble_click(interaction, message.id.clone()))
-                    }),
-            );
+            panel = panel.child(row.id(format!("message-{}", message.id)));
         }
         if captured.is_some_and(|data| data.partial) {
             panel = panel.child("Only the first three pages of captured change groups are shown.");
@@ -1602,8 +1673,7 @@ fn transcript_rows(
                 markdown,
                 links,
             })
-            .id(format!("bubble-{}", item.id))
-            .on_click(bubble_click(interaction, item.id.clone()));
+            .id(format!("bubble-{}", item.id));
         panel = panel.child(
             div()
                 .scene_probe(&format!("transcript-message-{}", item.id))
@@ -1615,12 +1685,21 @@ fn transcript_rows(
                 .min_w_0()
                 .items_end()
                 .child(bubble)
-                .child(delivery_status_view(
-                    &item.id,
-                    item.status,
-                    palette,
-                    animate,
-                )),
+                .child(
+                    receipt_row()
+                        .children(copy_button(
+                            interaction,
+                            &item.id,
+                            item.text.clone(),
+                            palette,
+                        ))
+                        .child(delivery_status_view(
+                            &item.id,
+                            item.status,
+                            palette,
+                            animate,
+                        )),
+                ),
         );
     }
     panel.child(tracker(interaction))
@@ -1701,6 +1780,52 @@ struct ReplyTarget<'a> {
     revision: u64,
     session_id: &'a str,
     message_id: &'a str,
+}
+
+pub(crate) fn receipt_row() -> Div {
+    div().flex().items_center().justify_end().gap_1()
+}
+
+pub(crate) fn reply_actions(
+    state: &ui::State,
+    messages: &[ui::Message],
+    message: &ui::Message,
+    revision: Option<u64>,
+    interaction: &TranscriptUi,
+    palette: crate::presentation::ShellPalette,
+    submit: &Rc<dyn Fn(Intent)>,
+) -> Option<Stateful<Div>> {
+    let footer = crate::view::reply_footer(state, messages, message)?;
+    let copy = copy_button(
+        interaction,
+        &message.id,
+        crate::view::message_markdown(message),
+        palette,
+    );
+    let reactions = revision
+        .zip(state.chat.session.as_ref())
+        .map(|(revision, session)| {
+            reply_reactions(
+                footer,
+                ReplyTarget {
+                    revision,
+                    session_id: &session.id,
+                    message_id: &message.id,
+                },
+                palette,
+                submit,
+            )
+        });
+    Some(
+        div()
+            .id(format!("reply-actions-{}", message.id))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .children(copy)
+            .children(reactions),
+    )
 }
 
 fn reply_reactions(
@@ -2072,6 +2197,16 @@ impl RenderOnce for TranscriptDisclosure {
                     ))
                     .when(self.reasoning, |row| row.child(reasoning_icon()))
                     .child(self.summary.clone())
+                    .when(self.reasoning, |row| {
+                        let state = if open { "open" } else { "closed" };
+                        let hint = format!("{}-hint-{state}", self.id);
+                        row.child(
+                            div()
+                                .debug_selector(move || hint)
+                                .text_color(rgb(palette.tertiary_ink))
+                                .child(if open { "Hide details" } else { "Show details" }),
+                        )
+                    })
                     .on_key_down(move |event, _, cx| {
                         if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                             keyboard.update(cx, |open, cx| {

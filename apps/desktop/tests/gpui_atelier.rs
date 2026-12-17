@@ -934,6 +934,37 @@ fn only_the_active_view_page_and_open_overlays_are_built() {
 }
 
 #[test]
+fn session_list_pin_search_and_refresh_are_icon_controls_like_web() {
+    let switcher = capture("atelier-switcher", (1440, 900));
+    for id in [
+        "pin-ses_test",
+        "pin-ses_carrier",
+        "pin-ses_relay",
+        "refresh",
+    ] {
+        let rect = switcher.rect(id);
+        assert!(
+            (rect[2] - rect[3]).abs() <= 1. && rect[2] <= 28.,
+            "{id} is a square icon target, not a text label: {rect:?}"
+        );
+    }
+    let sessions = capture("atelier-sessions", (1440, 900));
+    for id in ["pin-mode", "search-sessions"] {
+        let rect = sessions.rect(id);
+        assert!(
+            (rect[2] - rect[3]).abs() <= 1. && rect[2] <= 32.,
+            "Sessions {id} is a square icon target, not a text label: {rect:?}"
+        );
+    }
+    let carrier = switcher.rect("pin-ses_carrier");
+    let relay = switcher.rect("pin-ses_relay");
+    assert!(
+        (carrier[0] - relay[0]).abs() <= 1.,
+        "Pin and Unpin share one column: {carrier:?} {relay:?}"
+    );
+}
+
+#[test]
 fn deferred_review_preserves_focus_geometry_and_independent_work() {
     for (suffix, size) in [("", (1440, 900)), ("-daylight", (1000, 780))] {
         let before = capture(&format!("atelier-processing{suffix}"), size);
@@ -2729,4 +2760,98 @@ fn the_focus_changes_panel_is_the_movable_inspector_workbench_panel() {
             "{name}: the conversation sits beside the docked Inspector"
         );
     }
+}
+
+#[test]
+fn focus_inspector_keeps_its_five_tabs_on_one_row_before_close() {
+    for width in [320, 440] {
+        let scene = inspector("focus-context-expanded", (width, 1008));
+        let rect = |name: &str| {
+            *scene
+                .get(name)
+                .unwrap_or_else(|| panic!("{width}: {name} is missing"))
+        };
+        let close = rect("companion-close");
+        let tabs = [
+            "companion-tab-Activity",
+            "companion-tab-Review",
+            "companion-tab-Running",
+            "companion-tab-Changes",
+            "companion-tab-Context",
+        ]
+        .map(|name| (name, rect(name)));
+        assert!(
+            !scene.contains_key("companion-tab-more"),
+            "{width}: no More menu"
+        );
+        assert!(
+            rect("companion-tabs")[3] <= 41.,
+            "{width}: the tab header is one row"
+        );
+        for pair in tabs.windows(2) {
+            let ((_, before), (name, after)) = (pair[0], pair[1]);
+            assert_eq!(top(after), top(before), "{width}: {name} shares the row");
+            assert!(
+                left(after) >= right(before),
+                "{width}: {name} follows in order"
+            );
+        }
+        assert!(
+            right(tabs[4].1) <= left(close),
+            "{width}: tabs end before Close"
+        );
+    }
+}
+
+#[test]
+fn focus_context_legend_keeps_reasoning_and_tool_calls_on_one_line() {
+    for width in [320, 440] {
+        let scene = inspector("focus-context-expanded", (width, 1008));
+        let legend = scene["companion-context-category-legend"];
+        let one_line_rows = 7. * 29. + 1.;
+        assert!(
+            legend[3] <= one_line_rows,
+            "{width}: a category label wrapped, legend is {}pt tall for 7 rows",
+            legend[3]
+        );
+        assert!(legend[2] >= 192., "{width}: legend keeps its label room");
+    }
+}
+
+fn inspector(scene: &str, viewport: (u32, u32)) -> BTreeMap<String, Rect> {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let output = std::env::temp_dir().join(format!(
+        "ycoding-gpui-atelier-{}-{scene}-{}x{}",
+        std::process::id(),
+        viewport.0,
+        viewport.1
+    ));
+    let _ = fs::remove_dir_all(&output);
+    let result = Command::new(fixture())
+        .arg("--offscreen")
+        .arg(scene)
+        .arg(&output)
+        .arg(format!("{}x{}", viewport.0, viewport.1))
+        .output()
+        .expect("run the visual_scene fixture");
+    assert!(
+        result.status.success(),
+        "{scene} at {viewport:?} failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let manifest = output.join(format!("stitch-{scene}-{}x{}.json", viewport.0, viewport.1));
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).expect("read manifest")).expect("manifest");
+    let _ = fs::remove_dir_all(&output);
+    manifest["geometry"]
+        .as_object()
+        .expect("geometry")
+        .iter()
+        .map(|(name, rect)| {
+            let value = |index: usize| rect[index].as_f64().expect("rect") as f32;
+            (name.clone(), [value(0), value(1), value(2), value(3)])
+        })
+        .collect()
 }

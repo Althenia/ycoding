@@ -792,7 +792,7 @@ export function MiniComposer(props: {
           <button ref={pathPickerTrigger} type="button" class="composer__browse-path" aria-label="Browse machine files or folders" disabled={props.disabled || remote.state().transport.kind !== "open" || remote.state().connection.kind !== "connected"} onClick={() => setPathPickerOpen(true)} data-tooltip="Browse files & folders"><Icon name="folder" size={16} /></button>
           <Show when={props.voiceScope && sessionIDForTarget()}><VoiceControl sessionID={sessionIDForTarget()} owner={voiceOwner()} suspended={collapsed() || props.disabled} start={remote.store.startVoice} onStatus={setVoiceStatus} /></Show>
           <Show when={!props.allowEmpty}><button type="button" class="composer__delivery-toggle" aria-label={delivery() === "steer" ? "Steer mode; switch to Queue" : "Queue mode; switch to Steer"} aria-pressed={delivery() === "queue"} onClick={() => setDelivery(delivery() === "steer" ? "queue" : "steer")}>{delivery()}</button></Show>
-          <button type="button" class={interruptAction() ? "mini-composer__interrupt" : "mini-composer__send"} aria-label={interruptAction() ? "Interrupt the running step" : props.allowEmpty ? "New chat" : "Send prompt"} aria-busy={interruptAction() ? props.interruptPending : undefined} aria-description={!interruptAction() && props.sendDisabled ? props.sendDescription : undefined} disabled={props.disabled || (interruptAction() ? props.interruptPending : sendUnavailable())} onClick={() => { if (interruptAction()) props.onInterrupt?.(); else void send() }}><Show when={interruptAction()} fallback={<>{props.allowEmpty && !props.text.trim() && attachments().length === 0 ? "New chat" : "Send"}<Icon name="arrow-up" size={14} /></>}><Icon name="stop" size={14} />Stop</Show></button>
+          <ComposerSubmit kind={interruptAction() ? "interrupt" : props.allowEmpty ? "new" : "send"} busy={interruptAction() ? props.interruptPending : undefined} description={!interruptAction() && props.sendDisabled ? props.sendDescription : undefined} disabled={props.disabled || (interruptAction() ? props.interruptPending : sendUnavailable())} onClick={() => { if (interruptAction()) props.onInterrupt?.(); else void send() }} />
         </div>
       } feedback={<>
       <p class="composer__attachment-disclosure visually-hidden">Device files only · browser cannot read host paths</p>
@@ -888,6 +888,12 @@ function SuggestDialog(props: {
 }
 
 export type ComposerApproval = (mode: AutonomyMode, sessionID: string) => Promise<boolean>
+
+const submitLabels = { send: "Send prompt", new: "New chat", interrupt: "Interrupt the running step" } as const
+
+export function ComposerSubmit(props: { readonly kind: keyof typeof submitLabels; readonly disabled?: boolean; readonly busy?: boolean; readonly description?: string; readonly onClick: () => void }): JSX.Element {
+  return <button type="button" class={props.kind === "interrupt" ? "mini-composer__interrupt" : "mini-composer__send"} aria-label={submitLabels[props.kind]} data-tooltip={submitLabels[props.kind]} aria-busy={props.busy} aria-description={props.description} disabled={props.disabled} onClick={() => props.onClick()}><Icon name={props.kind === "interrupt" ? "stop" : "arrow-up"} size={16} /></button>
+}
 
 export function Composer(props: { readonly footer?: JSX.Element; readonly glow?: boolean; readonly sessionID?: string; readonly voiceScope?: string; readonly running: boolean; readonly canSend: boolean; readonly sendDisabled?: boolean; readonly metadataMount?: HTMLElement; readonly companionContextOpen?: boolean; readonly onOpenContext?: () => void; readonly registerPaletteModel?: (binding: PaletteModelBinding) => () => void; readonly registerPaletteApproval?: (approve: ComposerApproval) => () => void }): JSX.Element {
   const remote = useRemote()

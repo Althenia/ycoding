@@ -4866,7 +4866,6 @@ impl Desktop {
             self.composer.view().into_any_element()
         };
         let send_enabled = !self.draft.text().trim().is_empty();
-        let send_label = "Send";
         let composer = column()
             .scene_probe("composer-dock")
             .flex_none()
@@ -4888,13 +4887,17 @@ impl Desktop {
                         None,
                         Action::FocusComposer,
                     ))
-                    .child(if send_enabled {
-                        self.button("compose", send_label, None, Action::Compose)
-                            .bg(rgb(palette.current))
-                            .text_color(rgb(palette.current_ink))
-                            .into_any_element()
-                    } else {
-                        disabled(send_label).into_any_element()
+                    .child({
+                        let sender = self.sender.clone();
+                        gpui_view::composer_button(
+                            "compose",
+                            gpui_view::ComposerButton::Send,
+                            send_enabled,
+                            palette,
+                            Rc::new(move || {
+                                let _ = sender.try_send(Action::Compose);
+                            }),
+                        )
                     }),
             );
         body.child(gpui_view::conversation_inset().child(composer))
@@ -5139,52 +5142,52 @@ impl Desktop {
                 && view::visible(&state.chat.directories, revision)
                     .is_some_and(|dirs| !dirs.iter().any(|dir| &dir.path == path))
         });
-        let (label, hint, enabled) = if self.has_tool_command() {
-            (
-                "Open Session tool",
-                "enter open",
-                self.opening_session.is_none(),
-            )
+        let send = if self.has_tool_command() {
+            let enabled = self.opening_session.is_none() && !self.inline_child_answer_open();
+            if enabled {
+                self.button("compose", "enter open", None, Action::Compose)
+                    .aria_label("Open Session tool")
+                    .text_color(rgb(palette.on_accent))
+                    .bg(rgb(palette.accent_solid))
+                    .hover(move |style| style.shadow(shell::glow(palette)))
+            } else {
+                gpui_view::disabled_button(
+                    "compose".into(),
+                    "enter open",
+                    "Open Session tool".into(),
+                )
+                .text_color(rgb(palette.tertiary_ink))
+            }
+            .flex_none()
+            .h(px(28.))
+            .px_2()
+            .py_0()
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .font_family("Menlo")
+            .text_size(px(12.))
+            .focus_visible(move |style| style.shadow(shell::glow(palette)))
         } else {
-            match self.draft.action(state) {
+            let (action, enabled) = match self.draft.action(state) {
                 ComposerAction::Send => (
-                    "Send",
-                    "enter send",
+                    gpui_view::ComposerButton::Send,
                     !self.draft.text().trim().is_empty() && !directory_invalid,
                 ),
-                ComposerAction::Stop => ("Stop", "stop", true),
-            }
+                ComposerAction::Stop => (gpui_view::ComposerButton::Stop, true),
+            };
+            let sender = self.sender.clone();
+            gpui_view::composer_button(
+                "compose",
+                action,
+                enabled && !self.inline_child_answer_open(),
+                palette,
+                Rc::new(move || {
+                    let _ = sender.try_send(Action::Compose);
+                }),
+            )
         };
-        let stop = label == "Stop";
-        let send = if enabled && !self.inline_child_answer_open() {
-            self.button("compose", hint, None, Action::Compose)
-                .aria_label(label)
-                .text_color(rgb(if stop {
-                    palette.danger_ink
-                } else {
-                    palette.on_accent
-                }))
-                .bg(rgb(if stop {
-                    palette.sheet
-                } else {
-                    palette.accent_solid
-                }))
-                .hover(move |style| style.shadow(shell::glow(palette)))
-        } else {
-            gpui_view::disabled_button("compose".into(), hint, label.into())
-                .text_color(rgb(palette.tertiary_ink))
-        }
-        .flex_none()
-        .h(px(28.))
-        .px_2()
-        .py_0()
-        .flex()
-        .items_center()
-        .rounded(px(6.))
-        .font_family("Menlo")
-        .text_size(px(12.))
-        .when(stop, |button| button.font_weight(gpui::FontWeight::BOLD))
-        .focus_visible(move |style| style.shadow(shell::glow(palette)));
+        let stop = self.draft.action(state) == ComposerAction::Stop && !self.has_tool_command();
         let send = if gpui_view::frame_motion() {
             send.with_animation(
                 if stop { "compose-stop" } else { "compose-send" },

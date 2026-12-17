@@ -802,6 +802,7 @@ fn home_reading_track(
                 .child(desk::stat_label("Master Session · Focus", palette)),
         )
         .child(entries_section(
+            project,
             "inbox",
             "Inbox",
             inbox.map(Vec::as_slice),
@@ -826,6 +827,7 @@ fn home_reading_track(
             "Not available without a Project snapshot."
         };
         content = content.child(entries_section(
+            project,
             key,
             title,
             entries,
@@ -871,6 +873,26 @@ fn home_text(text: &str, ink: u32) -> Div {
         .child(crate::view::safe_text(text))
 }
 
+fn titled(project: &ui::ProjectGroup, text: &str) -> String {
+    let identifier = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(identifier) {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest.find(|c: char| !identifier(c)).unwrap_or(rest.len());
+        let token = &rest[..end];
+        let title = std::iter::once(&project.master)
+            .chain(&project.members)
+            .find(|participant| participant.session_id == token && !participant.title.is_empty())
+            .map_or(token, |participant| participant.title.as_str());
+        out.push_str(title);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn home_section(key: &str, title: &str, palette: ShellPalette) -> Stateful<Div> {
     let id = format!("project-home-{key}");
     div()
@@ -894,7 +916,9 @@ fn home_section(key: &str, title: &str, palette: ShellPalette) -> Stateful<Div> 
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn entries_section(
+    project: &ui::ProjectGroup,
     key: &str,
     title: &str,
     entries: Option<&[ycoding_client::project::Entry]>,
@@ -926,9 +950,12 @@ fn entries_section(
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(home_text(&entry.text, palette.ink).font_weight(FontWeight::SEMIBOLD))
+                    .child(
+                        home_text(&titled(project, &entry.text), palette.ink)
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
                     .when_some(entry.detail.as_deref(), |body, detail| {
-                        body.child(home_text(detail, palette.secondary_ink))
+                        body.child(home_text(&titled(project, detail), palette.secondary_ink))
                     }),
             )
             .when_some(entry.session_id.as_ref(), |row, session| {
@@ -939,7 +966,10 @@ fn entries_section(
                 };
                 let submit = submit.clone();
                 let session = session.clone();
-                let label = format!("{action_label}: {}", crate::view::safe_text(&entry.text));
+                let label = format!(
+                    "{action_label}: {}",
+                    crate::view::safe_text(&titled(project, &entry.text))
+                );
                 row.child(
                     desk::pill(
                         format!("project-{key}-open-{index}"),
@@ -1210,6 +1240,46 @@ fn board_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn participant(session_id: &str, title: &str) -> ui::Participant {
+        ui::Participant {
+            session_id: session_id.into(),
+            title: title.into(),
+            directory: "/synthetic/release".into(),
+            state: "idle".into(),
+        }
+    }
+
+    #[test]
+    fn project_home_names_participants_by_title_instead_of_session_identifier() {
+        let project = ui::ProjectGroup {
+            id: "cgrp_release".into(),
+            name: "Release train".into(),
+            revision: 3,
+            active: true,
+            master: participant("ses_lead", "Coordinate the release"),
+            members: vec![
+                participant("ses_relay", "Relay reconnect"),
+                participant("ses_untitled", ""),
+            ],
+        };
+        assert_eq!(
+            titled(&project, "ses_relay · waiting · pending · uncertain"),
+            "Relay reconnect · waiting · pending · uncertain"
+        );
+        assert_eq!(
+            titled(
+                &project,
+                "Waiting for a target. · Task msg_reconnect · Owner ses_lead"
+            ),
+            "Waiting for a target. · Task msg_reconnect · Owner Coordinate the release"
+        );
+        assert_eq!(
+            titled(&project, "From ses_check · ses_relay_2 · ses_untitled"),
+            "From ses_check · ses_relay_2 · ses_untitled",
+            "unknown, longer or untitled identifiers stay as reported"
+        );
+    }
 
     #[test]
     fn create_intent_needs_a_revision_a_name_and_a_directory() {

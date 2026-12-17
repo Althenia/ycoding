@@ -926,7 +926,8 @@ fn native_goal_rechecks_selected_session_busy_state_and_baseline_before_replacem
         policy: Ok(policy.clone()),
         defaults: Err(String::new()),
         guardrails: Err(String::new()),
-        sections: vec![],
+        tasks: Ok(vec![]),
+        compactions: Ok(vec![]),
     });
     state.companion = Some(panel);
     for duplicate in ["Initial", "Update"] {

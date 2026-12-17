@@ -966,7 +966,8 @@ fn fixture_context() -> Read<model::Context> {
         }),
         defaults: Err("Defaults are not part of this fixture.".into()),
         guardrails: Err("Guardrails are not part of this fixture.".into()),
-        sections: Vec::new(),
+        tasks: Ok(Vec::new()),
+        compactions: Ok(Vec::new()),
     })
 }
 

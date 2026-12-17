@@ -1,7 +1,18 @@
 import { createSignal, Show } from "solid-js"
 import { Icon } from "../../ui/icon"
-import type { ReplyRating } from "../projection"
+import type { RemoteMessageView, ReplyRating } from "../projection"
+import { assistantCopyText } from "../view-model"
 import "./reply-reactions.css"
+
+export function isOutputResponse(messages: readonly RemoteMessageView[], id: string): boolean {
+  const index = messages.findIndex((message) => message.id === id)
+  if (index < 0) return false
+  const start = messages.findLastIndex((message, position) => position < index && message.kind === "user") + 1
+  const next = messages.findIndex((message, position) => position > index && message.kind === "user")
+  const response = messages.slice(start, next < 0 ? undefined : next).findLast((message) =>
+    message.kind === "assistant" && (assistantCopyText(message) !== "" || message.error?.trim()))
+  return response?.id === id && response.kind === "assistant" && response.completed !== undefined && response.retry === undefined
+}
 
 export const ratingAfter = (current: ReplyRating | undefined, chosen: ReplyRating): ReplyRating | undefined => (current === chosen ? undefined : chosen)
 

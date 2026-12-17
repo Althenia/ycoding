@@ -318,6 +318,11 @@ Before and After name `visual_scene` scenes. Capture each in both themes (append
 | `icon:Pin` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
 | `icon:ThumbUp` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | `tests/gpui_transcript.rs` |
 | `icon:ThumbDown` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | `tests/gpui_transcript.rs` |
+| `icon:Copy` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
+| `icon:Undo` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
+| `icon:Edit` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
+| `icon:ArrowUp` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
+| `icon:Stop` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
 | `component:action_button` | component | `src/gpui_view.rs` | rest, hover, focus, pressed, disabled | tokens | `atelier-default` | `atelier-default` | `gpui_view::conversation_layout_tests`, `tests/gpui_transcript.rs` |
 | `component:disabled_button` | component | `src/gpui_view.rs` | rest, hover, focus, pressed, disabled | tokens | `atelier-default` | `atelier-default` | `gpui_view::conversation_layout_tests`, `tests/gpui_transcript.rs` |
 | `component:action_button_with_body` | component | `src/gpui_view.rs` | rest, hover, focus, pressed, disabled | tokens | `atelier-default` | `atelier-default` | `gpui_view::conversation_layout_tests`, `tests/gpui_transcript.rs` |
@@ -328,6 +333,7 @@ Before and After name `visual_scene` scenes. Capture each in both themes (append
 | `component:dot_status_badge` | component | `src/gpui_view.rs` | rest, hover, focus, pressed, disabled | tokens | `atelier-default` | `atelier-default` | `gpui_view::conversation_layout_tests`, `tests/gpui_transcript.rs` |
 | `component:transcript_loading` | component | `src/gpui_view.rs` | rest, hover, focus, pressed, disabled | tokens | `atelier-default` | `atelier-default` | `gpui_view::conversation_layout_tests`, `tests/gpui_transcript.rs` |
 | `component:transcript_failure` | component | `src/gpui_view.rs` | rest, hover, focus, pressed, disabled | tokens | `atelier-default` | `atelier-default` | `gpui_view::conversation_layout_tests`, `tests/gpui_transcript.rs` |
+| `component:receipt_row` | component | `src/gpui_view.rs` | sent, read, queued (Undo, Edit), withdrawing, still queued | icon action, delivery status | `atelier-focus` | `atelier-focus` | `tests/gpui_transcript.rs` |
 | `component:glyph` | component | `src/gpui_view/desk.rs` | rest, selected, muted, attention, failed | tokens | `atelier-projects`, `atelier-team` | `atelier-projects`, `atelier-team` | `tests/gpui_atelier.rs`, `presentation::tests` |
 | `component:dot` | component | `src/gpui_view/desk.rs` | rest, selected, muted, attention, failed | tokens | `atelier-projects`, `atelier-team` | `atelier-projects`, `atelier-team` | `tests/gpui_atelier.rs`, `presentation::tests` |
 | `component:page_title` | component | `src/gpui_view/desk.rs` | rest, selected, muted, attention, failed | tokens | `atelier-projects`, `atelier-team` | `atelier-projects`, `atelier-team` | `tests/gpui_atelier.rs`, `presentation::tests` |

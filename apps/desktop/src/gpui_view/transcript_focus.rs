@@ -7,9 +7,9 @@ use gpui::{
 
 use super::{
     SceneProbe, Scoper, Section, TranscriptDisclosure, TranscriptText, TranscriptUi, action_button,
-    attachment_chip, bubble_click, conversation_inset, delivery_status_view, desk, disabled_button,
-    feedback_view, message_overlay, scoped_markdown, section_element, tracker, transcript,
-    transcript_notice,
+    attachment_chip, conversation_inset, copy_button, delivery_status_view, desk, disabled_button,
+    feedback_view, queued_actions, receipt_row, reply_actions, scoped_markdown, section_element,
+    tracker, transcript, transcript_notice,
 };
 use crate::{
     atelier::{Status, Unit},
@@ -1174,7 +1174,7 @@ pub fn focus_sheet(
         palette.selection,
     );
     let bottom_inset = interaction.take_bottom_inset();
-    let overlay = message_overlay(state, interaction, &submit, palette);
+    interaction.observe(state);
     let gates = crate::view::dockable_requests(state);
     let history = state.chat.transcript_history.as_ref().filter(|history| {
         displayed_phase(state)
@@ -1296,6 +1296,16 @@ pub fn focus_sheet(
             _ => false,
         })
     });
+    let last_replies = list
+        .iter()
+        .enumerate()
+        .filter_map(|(position, entry)| match entry {
+            Entry::Reply { message, .. } => Some((message.id.as_str(), position)),
+            _ => None,
+        })
+        .collect::<std::collections::HashMap<_, _>>()
+        .into_values()
+        .collect::<HashSet<_>>();
     for (position, entry) in list.iter().enumerate() {
         match entry {
             Entry::Compaction {
@@ -1320,7 +1330,6 @@ pub fn focus_sheet(
                         let id = format!("focus-prompt-{}", message.id);
                         move || id
                     })
-                    .on_click(bubble_click(interaction, message.id.clone()))
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -1416,12 +1425,29 @@ pub fn focus_sheet(
                                                 .debug_selector(move || id),
                                         )
                                     })
-                                    .child(delivery_status_view(
-                                        &message.id,
-                                        message.delivery,
-                                        palette,
-                                        animate,
-                                    )),
+                                    .child(
+                                        receipt_row()
+                                            .children(copy_button(
+                                                interaction,
+                                                &message.id,
+                                                message.text.clone(),
+                                                palette,
+                                            ))
+                                            .children(queued_actions(
+                                                state,
+                                                interaction,
+                                                &submit,
+                                                ("message", &message.id),
+                                                &[super::Queued::Undo, super::Queued::Edit],
+                                                palette,
+                                            ))
+                                            .child(delivery_status_view(
+                                                &message.id,
+                                                message.delivery,
+                                                palette,
+                                                animate,
+                                            )),
+                                    ),
                             ),
                     ),
                 );
@@ -1560,7 +1586,6 @@ pub fn focus_sheet(
                         div()
                             .id(format!("message-{}-{index}", message.id))
                             .debug_selector(move || reply)
-                            .on_click(bubble_click(interaction, message.id.clone()))
                             .flex()
                             .flex_col()
                             .gap_3()
@@ -1589,7 +1614,18 @@ pub fn focus_sheet(
                                         .into_any_element()
                                     })),
                             )
-                            .children(caret),
+                            .children(caret)
+                            .when(last_replies.contains(&position), |column| {
+                                column.children(reply_actions(
+                                    state,
+                                    values,
+                                    message,
+                                    actionable,
+                                    interaction,
+                                    palette,
+                                    &submit,
+                                ))
+                            }),
                     ),
                 );
             }
@@ -1779,7 +1815,6 @@ pub fn focus_sheet(
                         .child(tracker(interaction)),
                 ),
         )
-        .children(overlay)
         .children(super::artifact_viewer::artifact_drawer_view(
             state, submit, palette,
         ))

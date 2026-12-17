@@ -1445,13 +1445,26 @@ impl Desktop {
                 Action::System(management::Tab::Dots),
                 connected,
             ))
-            .child(self.switcher_link(
-                "refresh",
-                "Refresh",
-                palette,
-                Action::Intent(Intent::Refresh),
-                connected,
-            ));
+            .child(if connected {
+                self.icon_button(
+                    "refresh",
+                    "Refresh",
+                    Icon::Refresh,
+                    palette,
+                    Action::Intent(Intent::Refresh),
+                )
+                .size(px(28.))
+                .into_any_element()
+            } else {
+                gpui_view::disabled_button("refresh".into(), "", "Refresh".into())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(28.))
+                    .p_0()
+                    .child(icon(Icon::Refresh, 16., palette.tertiary_ink))
+                    .into_any_element()
+            });
         let waiting = self.waiting_sessions(state);
         let dot_threads = view::displayable(&state.dot_threads, &state.connection)
             .is_some_and(|threads| !threads.is_empty());
@@ -1702,32 +1715,38 @@ impl Desktop {
         .text_size(px(14.))
         .font_weight(FontWeight::NORMAL)
         .focus_visible(move |style| style.shadow(glow(palette)));
-        let pin_text = if row.pinned { "Unpin" } else { "Pin" };
+        let pin_label = view::safe_text(&view::pin_label(row));
+        let pin_ink = if row.pinned {
+            palette.accent_graphic
+        } else {
+            palette.secondary_ink
+        };
         let pin = match actionable {
             Some(revision) => {
                 let tx = self.sender.clone();
                 let intent = view::pin_intent(revision, row);
-                gpui_view::action_button(
+                gpui_view::action_button_with_body(
                     format!("pin-{}", row.id),
-                    pin_text.into(),
-                    view::safe_text(&view::pin_label(row)),
+                    icon(Icon::Pin, 14., pin_ink),
+                    pin_label.clone(),
                     None,
                     Rc::new(move || {
                         let _ = tx.try_send(Action::Intent(intent.clone()));
                     }),
                 )
+                .hover(move |style| crate::gpui_host::shell::raise(style, palette))
             }
-            None => gpui_view::disabled_button(
-                format!("pin-{}", row.id),
-                pin_text,
-                view::safe_text(&view::pin_label(row)),
-            ),
+            None => gpui_view::disabled_button(format!("pin-{}", row.id), "", pin_label.clone())
+                .child(icon(Icon::Pin, 14., palette.tertiary_ink)),
         }
+        .tooltip(super::icons::hint(&pin_label, palette))
         .flex_none()
-        .px_1()
-        .py_0()
-        .text_size(px(tokens::LABEL.size))
-        .text_color(rgb(palette.secondary_ink))
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(24.))
+        .p_0()
+        .rounded(px(6.))
         .opacity(if selected || row.pinned { 1. } else { 0. })
         .group_hover(group.clone(), |style| style.opacity(1.))
         .focus_visible(|style| style.opacity(1.));

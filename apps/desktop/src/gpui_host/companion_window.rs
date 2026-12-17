@@ -80,6 +80,24 @@ pub(super) fn brief(state: &State, now: u64) -> Option<Brief> {
     })
 }
 
+fn follow_up(field: AnyElement, palette: ShellPalette, send: Rc<dyn Fn()>) -> AnyElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(div().flex_1().min_w_0().h(px(36.)).child(field))
+        .child(crate::gpui_view::composer_button(
+            "companion-window-send",
+            crate::gpui_view::ComposerButton::Send,
+            true,
+            palette,
+            send,
+        ))
+        .into_any_element()
+}
+
 /// The companion card: Session title, state, the latest reply, a follow-up field and the way
 /// back to the main window.
 pub(super) fn card(
@@ -216,14 +234,7 @@ pub(super) fn card(
                     .bg(rgb(palette.recess))
                     .border_l_2()
                     .border_color(rgb(palette.accent_graphic))
-                    .child(div().flex_1().min_w_0().h(px(36.)).child(field))
-                    .child(
-                        mono()
-                            .flex_none()
-                            .text_size(px(12.))
-                            .text_color(rgb(palette.tertiary_ink))
-                            .child("enter send"),
-                    ),
+                    .child(field),
             )
         })
         .children(notice.map(|notice| {
@@ -268,6 +279,7 @@ pub(super) struct CompanionWindow {
     sender: Sender<Action>,
     field: Result<Input, String>,
     notice: Option<&'static str>,
+    submit: async_channel::Sender<()>,
     _root: Subscription,
     _submits: Task<()>,
 }
@@ -281,6 +293,7 @@ impl CompanionWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let (submit, submits) = async_channel::unbounded::<()>();
+        let enter = submit.clone();
         let field = Input::attach(
             window,
             cx,
@@ -290,7 +303,7 @@ impl CompanionWindow {
                 InputEvent::Command {
                     command: InputCommand::Enter,
                     shift: false,
-                } => submit.try_send(()).is_ok(),
+                } => enter.try_send(()).is_ok(),
                 _ => false,
             }),
         )
@@ -327,6 +340,7 @@ impl CompanionWindow {
             sender,
             field,
             notice: None,
+            submit,
             _root: subscription,
             _submits: submits,
         }
@@ -395,6 +409,7 @@ impl Render for CompanionWindow {
             .and(desktop.current_companion_policy())
             .map(|policy| policy.execution);
         let main = self.main;
+        let submit = self.submit.clone();
         let field = match &self.field {
             Ok(field) if !desktop.mirror_inputs() => {
                 field.set_editable(brief.is_some());
@@ -424,7 +439,13 @@ impl Render for CompanionWindow {
             desktop.atelier_view.label(),
             execution,
             palette,
-            field,
+            follow_up(
+                field,
+                palette,
+                Rc::new(move || {
+                    let _ = submit.try_send(());
+                }),
+            ),
             self.notice,
             move |_, cx| {
                 let _ = main.update(cx, |_, window, cx| {
@@ -566,10 +587,14 @@ mod tests {
         let palette = crate::presentation::shell_palette("dark", true);
         let opened = std::rc::Rc::new(std::cell::Cell::new(false));
         let flag = opened.clone();
+        let sent = std::rc::Rc::new(std::cell::Cell::new(0));
+        let sends = sent.clone();
         let (_, cx) = cx.add_window_view(move |_, _| {
+            let sends = sends.clone();
             Card(Some((
                 brief.clone(),
                 palette,
+                std::rc::Rc::new(move || sends.set(sends.get() + 1)),
                 std::rc::Rc::new(move || flag.set(true)),
             )))
         });
@@ -584,7 +609,13 @@ mod tests {
             assert!(cx.debug_bounds(selector).is_some(), "{selector} renders");
         }
         assert!(cx.debug_bounds("companion-window-notice").is_none());
-        cx.update(|window, cx| window.focus_next(cx));
+        let send = cx.debug_bounds("companion-window-send").expect("send icon");
+        assert_eq!(send.size.width, send.size.height);
+        assert!(send.size.width >= px(32.));
+        cx.simulate_click(send.center(), gpui::Modifiers::none());
+        assert_eq!(sent.get(), 1, "the send icon submits like Enter");
+        assert!(!opened.get());
+        cx.update(|window, cx| window.focus_prev(cx));
         cx.simulate_keystrokes("enter");
         assert!(
             opened.replace(false),
@@ -595,13 +626,18 @@ mod tests {
         assert!(opened.get(), "the link returns to the main window");
     }
 
-    type CardInput = (Option<Brief>, ShellPalette, std::rc::Rc<dyn Fn()>);
+    type CardInput = (
+        Option<Brief>,
+        ShellPalette,
+        std::rc::Rc<dyn Fn()>,
+        std::rc::Rc<dyn Fn()>,
+    );
 
     struct Card(Option<CardInput>);
 
     impl Render for Card {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let Some((brief, palette, open)) = self.0.clone() else {
+            let Some((brief, palette, send, open)) = self.0.clone() else {
                 return div().into_any_element();
             };
             card(
@@ -609,7 +645,7 @@ mod tests {
                 "Focus",
                 Some(ui::ExecutionMode::Sandboxed),
                 palette,
-                div().into_any_element(),
+                follow_up(div().into_any_element(), palette, send),
                 None,
                 move |_, _| open(),
             )

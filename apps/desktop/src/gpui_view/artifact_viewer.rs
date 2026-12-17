@@ -765,7 +765,7 @@ mod tests {
             palette,
         });
         cx.run_until_parked();
-        assert!(ui.close_overlay());
+        assert!(ui.step_back());
         assert_eq!(
             actions.borrow().as_slice(),
             &[Intent::Artifact(Command::StepBack)]

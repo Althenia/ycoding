@@ -545,6 +545,7 @@ mod tests {
         cx.update(|window, cx| {
             window.focus_next(cx);
             window.focus_next(cx);
+            window.focus_next(cx);
         });
         press(cx, "enter");
         for visible in [

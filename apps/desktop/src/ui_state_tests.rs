@@ -1401,7 +1401,7 @@ fn defer_reserves_ordinary_reviews_for_explicit_selection_across_policy_and_owne
         Read::Ready(Context {
         policy: Ok(SessionPolicy::reported(&serde_json::json!({"effective": {
             "permissions":"manual", "guardrails":"manual", "answers":"manual", "deferred":deferred
-        }})).unwrap()), defaults: Err("not reported".into()), guardrails: Err("not reported".into()), sections: vec![],
+        }})).unwrap()), defaults: Err("not reported".into()), guardrails: Err("not reported".into()), tasks: Ok(vec![]), compactions: Ok(vec![]),
     })
     };
     let keys = |state: &State| {

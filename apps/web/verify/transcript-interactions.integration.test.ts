@@ -228,121 +228,74 @@ describe("native selection and canonical copy", () => {
   }, 60_000)
 })
 
-describe("message bubble overlay", () => {
+describe("message actions", () => {
   const queuedText = "Queued **markdown** text"
   const queuedRow = { id: "msg_queued", sessionID: "ses_fixture", admittedSeq: 9, timeCreated: Date.now(), type: "user", delivery: "queue", data: { text: queuedText } }
   const rows = [userRow("msg_sent", "Dispatched prompt", 1), assistantRow("probe_reply_4", [textPart("Agent **reply** with `code`")], 3)]
   const bubble = (id: string) => `[data-message-id="${id}"] .transcript-message__bubble-text p`
-  const overlay = `.message-action-overlay`
-  const menuLabels = async (page: Page) => decodeArray(decodeString)(await page.evaluate(`[...document.querySelectorAll('.message-action-overlay [role="menuitem"]')].map((item) => item.textContent.trim())`))
+  const copy = (id: string) => `[data-message-id="${id}"] .transcript-message__copy`
+  const undo = (id: string) => `[data-message-id="${id}"] [aria-label="Undo queued message"]`
+  const edit = (id: string) => `[data-message-id="${id}"] [aria-label="Edit queued message"]`
+  const noMenu = `document.querySelector('.message-action-overlay, [role="menu"][aria-label="Message actions"]') === null`
   const stubClipboard = (page: Page, mode: "ok" | "fail") => page.evaluate(`(() => {
     window.written = []
     navigator.clipboard.writeText = (text) => ${mode === "ok" ? "{ window.written.push(text); return Promise.resolve() }" : "Promise.reject(new Error('blocked'))"}
     document.execCommand = () => false
   })()`)
   const operations = async (page: Page) => decodeArray((value: unknown) => decodeRecord(value))(await page.evaluate(`window.remotePendingOperations.map((entry) => ({ operation: entry.operation, messageID: entry.input?.messageID }))`))
+  const queue = async (page: Page) => {
+    await inject(page, rows, `document.querySelector('[data-message-id="msg_sent"]') !== null`)
+    await page.evaluate(`window.remoteSetPendingInputs(${JSON.stringify([queuedRow])}).then(() => true)`)
+    await wait(page, `document.querySelector('[data-message-id="msg_queued"]') !== null`)
+  }
 
-  test("a click opens Copy for dispatched and agent messages, writes the clipboard and dismisses; drag, selection and links never open it", async () => {
+  test("a click on a reply or prompt opens no menu and each message's copy icon writes its Markdown", async () => {
     const page = await browser!.openPage()
     try {
       await open(page)
       await inject(page, richRows.slice(0, 1).concat([assistantRow("probe_reply_4", [textPart(`${richMarkdown}\n\nAgent **reply**`)], 3)]), richReady)
       await stubClipboard(page, "ok")
-
       await click(page, `[data-message-id="probe_reply_4"] .transcript-md > p:last-of-type`, 0.5, 0.5)
-      await wait(page, `document.querySelector('${overlay}') !== null`)
-      expect(await menuLabels(page)).toEqual(["Copy"])
-      await click(page, `${overlay} [role="menuitem"]`)
-      await wait(page, `document.querySelector('${overlay}') === null`)
-      expect(decodeArray(decodeString)(await page.evaluate(`window.written`))).toEqual([`${richMarkdown}\n\nAgent **reply**`])
-
-      const text = await point(page, `[data-message-id="msg_ask"] .transcript-message__bubble-text p`, 0.2, 0.5)
-      await page.mouse("mouseMoved", text.x, text.y)
-      await page.mouse("mousePressed", text.x, text.y)
-      await page.mouse("mouseMoved", text.x + 60, text.y, true)
-      await page.mouse("mouseReleased", text.x + 60, text.y)
+      await click(page, `[data-message-id="msg_ask"] .transcript-message__bubble-text p`, 0.5, 0.5)
       await frames(page, 4)
-      expect(decodeBoolean(await page.evaluate(`document.querySelector('${overlay}') === null`))).toBe(true)
-
-      await page.evaluate(`getSelection().selectAllChildren(document.querySelector('[data-message-id="probe_reply_4"] .transcript-md > p:last-of-type'))`)
-      await click(page, `[data-message-id="probe_reply_4"] .transcript-md > p:last-of-type`, 0.5, 0.5)
-      await frames(page, 4)
-      expect(decodeBoolean(await page.evaluate(`document.querySelector('${overlay}') === null`))).toBe(true)
-      await page.evaluate(`getSelection().removeAllRanges()`)
-
-      await click(page, `[data-message-id="probe_reply_4"] .transcript-md__table table tbody td`)
-      await click(page, `[data-message-id="probe_reply_4"] .transcript-md__code code`)
-      await frames(page, 4)
-      expect(decodeBoolean(await page.evaluate(`document.querySelector('${overlay}') === null`))).toBe(true)
+      expect(decodeBoolean(await page.evaluate(noMenu))).toBe(true)
+      await click(page, copy("probe_reply_4"))
+      await wait(page, `window.written.length === 1`)
+      await click(page, copy("msg_ask"))
+      await wait(page, `window.written.length === 2`)
+      const written = decodeArray(decodeString)(await page.evaluate(`window.written`))
+      expect(written[0]).toBe(`${richMarkdown}\n\nAgent **reply**`)
+      expect(written[1]?.length).toBeGreaterThan(0)
+      expect(decodeBoolean(await page.evaluate(noMenu))).toBe(true)
     } finally { await page.close() }
   }, 60_000)
 
-  test("a refused clipboard write keeps the overlay open with an accurate failure and Escape or an outside press dismisses it", async () => {
+  test("a refused clipboard write marks the copy icon failed without opening anything", async () => {
     const page = await browser!.openPage()
     try {
       await open(page)
       await inject(page, rows, `document.querySelector('[data-message-id="msg_sent"]') !== null`)
       await stubClipboard(page, "fail")
-      await click(page, bubble("msg_sent"))
-      await wait(page, `document.querySelector('${overlay}') !== null`)
-      await click(page, `${overlay} [role="menuitem"]`)
-      await wait(page, `document.querySelector('${overlay} [role="alert"]') !== null`)
-      expect(decodeString(await page.evaluate(`document.querySelector('${overlay} [role="alert"]').textContent`))).toBe("Copy failed — clipboard unavailable.")
-      expect(decodeBoolean(await page.evaluate(`document.querySelector('${overlay}') !== null`))).toBe(true)
-
-      await page.pressEscape()
-      await wait(page, `document.querySelector('${overlay}') === null`)
-
-      await click(page, bubble("msg_sent"))
-      await wait(page, `document.querySelector('${overlay}') !== null`)
-      await clickAt(page, 700, 880)
-      await wait(page, `document.querySelector('${overlay}') === null`)
+      await click(page, copy("msg_sent"))
+      await wait(page, `document.querySelector(${JSON.stringify(copy("msg_sent"))}).dataset.state === 'failed'`)
+      expect(decodeBoolean(await page.evaluate(noMenu))).toBe(true)
     } finally { await page.close() }
   }, 60_000)
 
-  test("the overlay stays inside the viewport at the edges of a phone and a desktop window", async () => {
-    const page = await browser!.openPage()
-    try {
-      for (const [width, height] of [[390, 700], [1440, 900]] as const) {
-        await open(page, width, height)
-        await inject(page, rows, `document.querySelector('[data-message-id="msg_sent"]') !== null`)
-        await page.evaluate(`document.querySelector(${JSON.stringify(bubble("msg_sent"))}).scrollIntoView({ block: "center" })`)
-        await frames(page, 4)
-        const box = decodeRecord(await page.evaluate(`(() => { const r = document.querySelector(${JSON.stringify(bubble("msg_sent"))}).getBoundingClientRect(); return { right: r.right - 2, top: r.top + 2, bottom: r.bottom - 2 } })()`))
-        await clickAt(page, decodeNumber(box["right"]), decodeNumber(box["top"]))
-        await wait(page, `document.querySelector('${overlay}') !== null`)
-        await frames(page, 4)
-        const rect = decodeRecord(await page.evaluate(`(() => { const r = document.querySelector('${overlay}').getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: innerWidth, height: innerHeight } })()`))
-        expect(decodeNumber(rect["left"])).toBeGreaterThanOrEqual(0)
-        expect(decodeNumber(rect["top"])).toBeGreaterThanOrEqual(0)
-        expect(decodeNumber(rect["right"])).toBeLessThanOrEqual(decodeNumber(rect["width"]))
-        expect(decodeNumber(rect["bottom"])).toBeLessThanOrEqual(decodeNumber(rect["height"]))
-        await page.pressEscape()
-        await wait(page, `document.querySelector('${overlay}') === null`)
-      }
-    } finally { await page.close() }
-  }, 60_000)
-
-  test("Undo and Edit appear only for a queued message and Undo removes it only after session.pending.remove succeeds", async () => {
+  test("Undo and Edit icons appear only on a queued message and Undo removes it only after session.pending.remove succeeds", async () => {
     const page = await browser!.openPage()
     try {
       await open(page)
-      await inject(page, rows, `document.querySelector('[data-message-id="msg_sent"]') !== null`)
-      await page.evaluate(`window.remoteSetPendingInputs(${JSON.stringify([queuedRow])}).then(() => true)`)
-      await wait(page, `document.querySelector('[data-message-id="msg_queued"]') !== null`)
-
-      await click(page, bubble("msg_sent"))
-      await wait(page, `document.querySelector('${overlay}') !== null`)
-      expect(await menuLabels(page)).toEqual(["Copy"])
-      await page.pressEscape()
-      await wait(page, `document.querySelector('${overlay}') === null`)
-
+      await queue(page)
+      expect(decodeBoolean(await page.evaluate(`document.querySelector(${JSON.stringify(undo("msg_sent"))}) === null && document.querySelector(${JSON.stringify(edit("msg_sent"))}) === null`))).toBe(true)
       await click(page, bubble("msg_queued"))
-      await wait(page, `document.querySelector('${overlay}') !== null`)
-      expect(await menuLabels(page)).toEqual(["Copy", "Edit", "Undo"])
+      await frames(page, 4)
+      expect(decodeBoolean(await page.evaluate(noMenu))).toBe(true)
       expect(await operations(page)).toEqual([])
-      await click(page, `${overlay} .message-action-overlay__button--danger`)
-      await wait(page, `document.querySelector('${overlay}') === null && document.querySelector('[data-message-id="msg_queued"]') === null`)
+      const sizes = decodeArray((value: unknown) => decodeNumber(value))(await page.evaluate(`[${JSON.stringify(undo("msg_queued"))}, ${JSON.stringify(edit("msg_queued"))}].flatMap((selector) => { const r = document.querySelector(selector).getBoundingClientRect(); return [r.width, r.height] })`))
+      expect(sizes.every((size) => size >= 32)).toBe(true)
+      await click(page, undo("msg_queued"))
+      await wait(page, `document.querySelector('[data-message-id="msg_queued"]') === null`)
       expect(await operations(page)).toEqual([{ operation: "session.pending.remove", messageID: "msg_queued" }])
     } finally { await page.close() }
   }, 60_000)
@@ -351,17 +304,13 @@ describe("message bubble overlay", () => {
     const page = await browser!.openPage()
     try {
       await open(page)
-      await inject(page, rows, `document.querySelector('[data-message-id="msg_sent"]') !== null`)
-      await page.evaluate(`window.remoteSetPendingInputs(${JSON.stringify([queuedRow])}).then(() => true)`)
-      await wait(page, `document.querySelector('[data-message-id="msg_queued"]') !== null`)
+      await queue(page)
       await page.evaluate(`window.remoteStaleInput('msg_queued')`)
-      await click(page, bubble("msg_queued"))
-      await wait(page, `document.querySelector('${overlay}') !== null`)
-      await click(page, `${overlay} .message-action-overlay__button--danger`)
+      await click(page, undo("msg_queued"))
       await wait(page, `window.remotePendingOperations.length === 1`)
       await frames(page, 8)
       expect(await operations(page)).toEqual([{ operation: "session.pending.remove", messageID: "msg_queued" }])
-      const outcome = decodeString(await page.evaluate(`document.querySelector('${overlay} [role="alert"]')?.textContent ?? document.querySelector('[data-message-id="msg_queued"]') === null ? 'settled' : ''`))
+      const outcome = decodeString(await page.evaluate(`document.querySelector('[data-message-id="msg_queued"] [role="alert"]')?.textContent ?? (document.querySelector('[data-message-id="msg_queued"]') === null ? 'settled' : '')`))
       expect(outcome === "settled" || outcome === "That input is no longer pending.").toBe(true)
       expect(decodeString(await page.evaluate(`document.body.innerText`))).not.toMatch(/withdrawn|undone/i)
     } finally { await page.close() }
@@ -372,9 +321,8 @@ describe("message bubble overlay", () => {
     try {
       await open(page, width, width === 390 ? 844 : 900)
       await page.evaluate(`document.documentElement.dataset.theme = '${theme}'`)
-      await inject(page, rows, `document.querySelector('[data-message-id="msg_sent"]') !== null`)
-      await page.evaluate(`window.remoteSetPendingInputs(${JSON.stringify([queuedRow])}).then(() => true)`)
-      await wait(page, `document.querySelector('[data-message-id="msg_queued"]') !== null && document.querySelector('.composer-resident .composer__input') !== null`)
+      await queue(page)
+      await wait(page, `document.querySelector('.composer-resident .composer__input') !== null`)
       await frames(page)
       const output = process.env.YCODING_WEB_CAPTURE_DIR
       const stem = `${output}/delivery-${width}-${theme}`
@@ -382,11 +330,8 @@ describe("message bubble overlay", () => {
       expect(await page.evaluate(`Array.from(document.querySelectorAll('.transcript-message--user'), row => [row.ariaLabel, row.innerText.includes('YOU'), !!row.querySelector('.transcript-message__copy')])`)).toEqual([["You",false,true],["You",false,true]])
       await click(page, `.composer-resident .composer__input`)
       for (const character of "draft") await page.pressKey(character, "Key", character.charCodeAt(0), character)
-      await click(page, bubble("msg_queued"))
-      await wait(page, `document.querySelector('${overlay}') !== null`)
-      if (output) await Bun.write(`${stem}-actions.png`, Buffer.from(await page.screenshot(), "base64"))
-      await click(page, `${overlay} [role="menuitem"]:nth-child(2)`)
-      await wait(page, `document.querySelector('${overlay}') === null`)
+      await click(page, edit("msg_queued"))
+      await wait(page, `document.querySelector('[data-message-id="msg_queued"]') === null`)
       expect(await operations(page)).toEqual([{ operation: "session.pending.remove", messageID: "msg_queued" }])
       await wait(page, `document.querySelector('.composer-resident .composer__input').value === ${JSON.stringify(`${queuedText}\n\ndraft`)}`)
       await frames(page)

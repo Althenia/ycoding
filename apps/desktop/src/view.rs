@@ -2317,8 +2317,20 @@ pub fn reply_footer(
     messages: &[crate::ui::Message],
     message: &crate::ui::Message,
 ) -> Option<ReplyFooter> {
-    let settled = !message.from_user
-        && !message.streaming
+    let answers = |row: &crate::ui::Message| {
+        !row.from_user
+            && row.parts.iter().any(|part| {
+                matches!(part, crate::ui::MessagePart::Reply { text, .. } if !text.trim().is_empty())
+            })
+    };
+    let position = messages.iter().position(|row| row.id == message.id)?;
+    let output = messages[position..]
+        .iter()
+        .take_while(|row| !row.from_user)
+        .filter(|row| answers(row))
+        .last()
+        .is_some_and(|row| row.id == message.id);
+    let settled = !message.streaming
         && message.parts.iter().any(|part| {
             matches!(
                 part,
@@ -2328,7 +2340,7 @@ pub fn reply_footer(
                 }
             )
         });
-    if !settled {
+    if !output || !settled {
         return None;
     }
     let latest = messages

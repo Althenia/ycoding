@@ -16,12 +16,12 @@ import { ToastLayer } from "./notifications"
 import { ReviewItemCard } from "./review-box"
 import { foldRecallEvents } from "../presentation/cue-recall"
 
-function render(view: () => JSX.Element, running = false, mutations: readonly PendingMutation[] = [], mutationToasts: readonly MutationToast[] = []): string {
+function render(view: () => JSX.Element, running = false, mutations: readonly PendingMutation[] = [], mutationToasts: readonly MutationToast[] = [], messages: readonly RemoteMessageView[] = []): string {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
   Object.defineProperty(globalThis, "window", { configurable: true, value: { location: { search: "" } } })
   const store = createRemoteStore({ http: createRemoteHttp(), createTransport: () => { throw new Error("Transcript rendering must not connect") } })
   try {
-    store.container.setState((current) => ({ ...current, mutations, mutationToasts, activeSessionID: "ses_a", view: { ...createSessionView("ses_a"), status: running ? "running" : "idle" }, connection: { kind: "connected", deviceName: "Fixture" }, transport: { kind: "open" } }))
+    store.container.setState((current) => ({ ...current, mutations, mutationToasts, activeSessionID: "ses_a", view: { ...createSessionView("ses_a"), status: running ? "running" : "idle", messages: [...messages] }, connection: { kind: "connected", deviceName: "Fixture" }, transport: { kind: "open" } }))
     return renderToString(() => <RemoteProvider createStore={() => ({ ...store, load: async () => {} })}>{view()}</RemoteProvider>)
   } finally {
     store.dispose()
@@ -375,4 +375,26 @@ test("pending command, model effort, approval and answer render before acknowled
   expect(html).toContain("Updating approval…")
   expect(html).toContain("Next draft")
   expect(html).not.toContain('aria-label="Sent"')
+})
+
+const toolStep = (id: string, created: number): RemoteMessageView => ({ kind: "assistant", id, created, completed: created + 1, agent: "build", parts: [
+  { kind: "reasoning", ordinal: 0, text: "Checking the tree", started: created, completed: created + 1 },
+  { kind: "text", ordinal: 1, text: "\n  " },
+  { kind: "tool", ordinal: 2, callID: `call_${id}`, name: "bash", status: "completed", content: [{ kind: "text", text: "ok" }] },
+] } as RemoteMessageView)
+const turnRows = (messages: readonly RemoteMessageView[]) => messages.map((message) => render(() => <MessageRow message={() => message} />, false, [], [], messages))
+const actionRows = (html: string) => html.split('aria-label="Reply reactions"').length - 1
+const copyIcons = (html: string) => html.split("transcript-message__copy--assistant").length - 1
+
+test("a turn of three tool-only steps and a text reply shows exactly one action row, on the reply", () => {
+  const reply: RemoteMessageView = { ...assistant, id: "msg_reply", created: 9, completed: 10 }
+  const rows = turnRows([user, toolStep("msg_step_1", 2), toolStep("msg_step_2", 4), toolStep("msg_step_3", 6), reply])
+  expect(rows.map(actionRows)).toEqual([0, 0, 0, 0, 1])
+  expect(rows.map(copyIcons)).toEqual([0, 0, 0, 0, 1])
+})
+
+test("a tool-only turn that ends without text shows no action row", () => {
+  const rows = turnRows([user, toolStep("msg_step_1", 2), toolStep("msg_step_2", 4), toolStep("msg_step_3", 6)])
+  expect(rows.map(actionRows)).toEqual([0, 0, 0, 0])
+  expect(rows.map(copyIcons)).toEqual([0, 0, 0, 0])
 })

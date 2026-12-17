@@ -61,7 +61,7 @@ Run `bun test --cwd apps/web verify/focus-inspector.integration.test.ts` with `Y
 
 Use native wheel, touch, keyboard, or jump controls to leave latest-follow before positioning a conversation reader. Do not use `scrollIntoView()` alone for this transition. Await the reader's visible navigation state before measuring hover, focus, or hit targets.
 
-## Transcript selection, copy, overlay and links
+## Transcript selection, copy, message actions and links
 
 The [runtime connector test](../runtime/README.md) can run the transcript evidence journey against a synthetic producer through a real local relay.
 

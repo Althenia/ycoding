@@ -1,12 +1,13 @@
 use std::{cell::RefCell, cmp::Ordering, collections::HashMap, ops::Range, rc::Rc, time::Duration};
 
 use gpui::{
-    AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, ClipboardItem, DispatchPhase,
-    HighlightStyle, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, ScrollHandle,
-    SharedString, StyledText, TextLayout, Window, div, prelude::*, px, rgb, rgba,
+    AnyElement, AnyWindowHandle, App, Bounds, ClipboardItem, DispatchPhase, HighlightStyle,
+    MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, ScrollHandle, SharedString,
+    StyledText, TextLayout, Window, div, prelude::*, px, rgb, rgba,
 };
 
 use crate::{
+    gpui_host::icons::{self, Icon},
     reasoning_markdown::{Link, LinkTarget, Style},
     ui::{self, Intent, PendingInputAction},
     view::ResolvedLink,
@@ -15,8 +16,6 @@ use crate::{
 const EDGE_ZONE: f32 = 32.;
 const AUTOSCROLL_TICK: Duration = Duration::from_millis(16);
 const FEEDBACK_LIFETIME: Duration = Duration::from_millis(2600);
-const CLICK_SLOP: f32 = 4.;
-const OVERLAY_OFFSET: Pixels = px(8.);
 const LAUNCHABLE_EXTENSIONS: [&str; 14] = [
     "app", "command", "sh", "zsh", "bash", "terminal", "tool", "pkg", "dmg", "workflow", "scpt",
     "jar", "action", "webloc",
@@ -45,12 +44,6 @@ struct Segment {
     cell: Option<(usize, usize)>,
 }
 
-struct Overlay {
-    message_id: String,
-    position: Point<Pixels>,
-    note: Option<&'static str>,
-}
-
 struct Withdrawal {
     message_id: String,
     edit_text: Option<String>,
@@ -75,9 +68,8 @@ struct Model {
     dragging: bool,
     autoscroll: bool,
     hover: Option<(SharedString, Range<usize>)>,
-    overlay: Option<Overlay>,
-    dismissed: Option<String>,
     withdrawal: Option<Withdrawal>,
+    still_queued: Option<String>,
     confirmed_edit: Option<String>,
     feedback: Option<Feedback>,
     feedback_sequence: u64,
@@ -104,9 +96,8 @@ impl Default for Model {
             dragging: false,
             autoscroll: false,
             hover: None,
-            overlay: None,
-            dismissed: None,
             withdrawal: None,
+            still_queued: None,
             confirmed_edit: None,
             feedback: None,
             feedback_sequence: 0,
@@ -329,7 +320,6 @@ impl Model {
         }
         self.dragging = true;
         self.pointer = Some(point);
-        self.overlay = None;
         self.hover = None;
     }
 
@@ -662,12 +652,9 @@ impl TranscriptUi {
             .map(|feedback| (feedback.text.clone(), feedback.error))
     }
 
-    pub(crate) fn close_overlay(&self) -> bool {
+    pub(crate) fn step_back(&self) -> bool {
         let (step_back, submit) = {
-            let mut model = self.model.borrow_mut();
-            if model.overlay.take().is_some() {
-                return true;
-            }
+            let model = self.model.borrow();
             (model.has_artifact, model.submit.clone())
         };
         if step_back && let Some(submit) = submit {
@@ -693,22 +680,9 @@ impl TranscriptUi {
         if !queued {
             let withdrawal = model.withdrawal.take().expect("withdrawal");
             model.confirmed_edit = withdrawal.edit_text;
-            if model
-                .overlay
-                .as_ref()
-                .is_some_and(|overlay| overlay.message_id == withdrawal.message_id)
-            {
-                model.overlay = None;
-            }
         } else if withdrawal.seen_busy && !busy {
             let withdrawal = model.withdrawal.take().expect("withdrawal");
-            if let Some(overlay) = model
-                .overlay
-                .as_mut()
-                .filter(|overlay| overlay.message_id == withdrawal.message_id)
-            {
-                overlay.note = Some("The message is still queued and was not withdrawn.");
-            }
+            model.still_queued = Some(withdrawal.message_id);
         }
     }
 
@@ -802,11 +776,9 @@ pub(crate) fn tracker(ui: &TranscriptUi) -> impl IntoElement {
                 }
             });
             let releases = model.clone();
-            window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| match phase {
-                DispatchPhase::Capture => releases.borrow_mut().dragging = false,
-                DispatchPhase::Bubble => {
-                    let releases = releases.clone();
-                    cx.defer(move |_| releases.borrow_mut().dismissed = None);
+            window.on_mouse_event(move |_: &MouseUpEvent, phase, _, _| {
+                if phase == DispatchPhase::Capture {
+                    releases.borrow_mut().dragging = false;
                 }
             });
         },
@@ -855,37 +827,6 @@ fn spawn_autoscroll(
         }
     })
     .detach();
-}
-
-pub(crate) fn bubble_click(
-    ui: &TranscriptUi,
-    message_id: String,
-) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
-    let model = ui.model.clone();
-    move |event, window, cx| {
-        let ClickEvent::Mouse(click) = event else {
-            return;
-        };
-        let travel = (f32::from(click.up.position.x - click.down.position.x))
-            .hypot(f32::from(click.up.position.y - click.down.position.y));
-        let mut state = model.borrow_mut();
-        if click.down.button != MouseButton::Left
-            || click.down.modifiers != gpui::Modifiers::default()
-            || travel > CLICK_SLOP
-            || !state.collapsed()
-            || state.dismissed.as_deref() == Some(message_id.as_str())
-        {
-            return;
-        }
-        state.overlay = Some(Overlay {
-            message_id: message_id.clone(),
-            position: click.up.position,
-            note: None,
-        });
-        drop(state);
-        window.refresh();
-        cx.stop_propagation();
-    }
 }
 
 fn check_openable(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
@@ -1275,7 +1216,7 @@ impl RenderOnce for TranscriptText {
             .on_key_down(move |event, window, cx| {
                 let modifiers = event.keystroke.modifiers;
                 if event.keystroke.key == "escape" && modifiers == gpui::Modifiers::default() {
-                    if ui.close_overlay() {
+                    if ui.step_back() {
                         window.refresh();
                         cx.stop_propagation();
                     }
@@ -1299,44 +1240,64 @@ impl RenderOnce for TranscriptText {
     }
 }
 
-fn message_source(state: &ui::State, id: &str) -> Option<String> {
-    if let ui::Read::Ready(messages) = &state.chat.transcript
-        && let Some(message) = messages.value.iter().find(|message| message.id == id)
-    {
-        return Some(crate::view::message_markdown(message));
+pub(crate) fn copy_button(
+    ui: &TranscriptUi,
+    message_id: &str,
+    markdown: String,
+    palette: crate::presentation::ShellPalette,
+) -> Option<AnyElement> {
+    if markdown.trim().is_empty() {
+        return None;
     }
-    if let Some(item) = state.chat.outbox.iter().find(|item| item.id == id) {
-        return Some(item.text.clone());
-    }
-    let (items, _) = crate::view::displayable_at(&state.chat.pending_inputs, &state.connection)?;
-    items
-        .iter()
-        .find(|item| item.id == id)
-        .map(|item| item.text.clone())
+    let ui = ui.clone();
+    Some(
+        message_icon(
+            format!("message-copy-{message_id}"),
+            Icon::Copy,
+            "Copy message",
+            palette,
+            Rc::new(move |cx| ui.copy(markdown.clone(), cx)),
+        )
+        .into_any_element(),
+    )
 }
 
-pub(crate) fn message_overlay(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Queued {
+    Undo,
+    Edit,
+}
+
+pub(crate) fn queued_actions(
     state: &ui::State,
     ui: &TranscriptUi,
     submit: &Rc<dyn Fn(Intent)>,
+    (prefix, message_id): (&str, &str),
+    offered: &[Queued],
     palette: crate::presentation::ShellPalette,
-) -> Option<AnyElement> {
-    ui.observe(state);
-    let (message_id, position, note) = {
+) -> Vec<AnyElement> {
+    let (withdrawing, still_queued) = {
         let model = ui.model.borrow();
-        let overlay = model.overlay.as_ref()?;
-        (overlay.message_id.clone(), overlay.position, overlay.note)
+        (
+            model
+                .withdrawal
+                .as_ref()
+                .is_some_and(|withdrawal| withdrawal.message_id == message_id),
+            model.still_queued.as_deref() == Some(message_id),
+        )
     };
-    let Some(markdown) = message_source(state, &message_id) else {
-        ui.close_overlay();
-        return None;
+    let note = |text: &'static str| {
+        div()
+            .id(format!("{prefix}-note-{message_id}"))
+            .text_size(px(crate::presentation::tokens::METADATA.size))
+            .text_color(rgb(palette.secondary_ink))
+            .role(Role::Status)
+            .child(text)
+            .into_any_element()
     };
-    let withdrawing = ui
-        .model
-        .borrow()
-        .withdrawal
-        .as_ref()
-        .is_some_and(|withdrawal| withdrawal.message_id == message_id);
+    if withdrawing {
+        return vec![note("Withdrawing…")];
+    }
     let queued = crate::view::displayable_at(&state.chat.pending_inputs, &state.connection)
         .and_then(|(items, revision)| {
             items
@@ -1344,75 +1305,27 @@ pub(crate) fn message_overlay(
                 .find(|item| item.id == message_id)
                 .zip(revision)
         });
-    let session = state
-        .chat
-        .session
-        .as_ref()
-        .map(|session| session.id.clone());
-    let mut menu = div()
-        .id("message-overlay")
-        .debug_selector(|| "message-overlay".into())
-        .role(Role::Group)
-        .aria_label("Message actions")
-        .occlude()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .p_1()
-        .rounded(px(8.))
-        .bg(rgb(palette.sheet))
-        .shadow(super::desk::lifted(palette))
-        .border_1()
-        .border_color(rgb(palette.subtle))
-        .text_color(rgb(palette.ink))
-        .on_mouse_down_out({
-            let ui = ui.clone();
-            let message_id = message_id.clone();
-            move |_, window, _| {
-                let mut model = ui.model.borrow_mut();
-                model.overlay = None;
-                model.dismissed = Some(message_id.clone());
-                drop(model);
-                window.refresh();
-            }
-        })
-        .on_key_down({
-            let ui = ui.clone();
-            move |event, window, cx| {
-                if event.keystroke.key == "escape" {
-                    ui.close_overlay();
-                    window.refresh();
-                    cx.stop_propagation();
-                }
-            }
-        });
-    if !markdown.trim().is_empty() {
-        let ui = ui.clone();
-        menu = menu.child(super::action_button_with_context(
-            "message-copy".into(),
-            "Copy",
-            "Copy message".into(),
-            None,
-            Rc::new(move |cx| {
-                ui.copy(markdown.clone(), cx);
-                ui.close_overlay();
-            }),
-        ));
-    }
-    if withdrawing {
-        menu = menu.child(div().px_2().py_1().child("Withdrawing…"));
-    } else if let (Some((item, revision)), Some(session_id), false) =
+    let session = state.chat.session.as_ref().map(|row| row.id.clone());
+    let (Some((item, revision)), Some(session_id), false) =
         (queued, session, state.chat.pending_input_busy)
-    {
-        for (label, edit) in [("Undo", false), ("Edit", true)] {
+    else {
+        return Vec::new();
+    };
+    let mut actions: Vec<AnyElement> = offered
+        .iter()
+        .map(|kind| match kind {
+            Queued::Undo => ("undo", Icon::Undo, "Undo queued message", false),
+            Queued::Edit => ("edit", Icon::Edit, "Edit queued message", true),
+        })
+        .map(|(name, glyph, label, edit)| {
             let (ui, submit) = (ui.clone(), submit.clone());
             let (session_id, message_id, text) =
                 (session_id.clone(), item.id.clone(), item.text.clone());
-            menu = menu.child(super::action_button_with_context(
-                format!("message-{}", label.to_lowercase()),
+            message_icon(
+                format!("{prefix}-{name}-{message_id}"),
+                glyph,
                 label,
-                format!("{label} queued message"),
-                None,
+                palette,
                 Rc::new(move |cx| {
                     let mut model = ui.model.borrow_mut();
                     model.withdrawal = Some(Withdrawal {
@@ -1420,9 +1333,7 @@ pub(crate) fn message_overlay(
                         edit_text: edit.then(|| text.clone()),
                         seen_busy: false,
                     });
-                    if let Some(overlay) = model.overlay.as_mut() {
-                        overlay.note = None;
-                    }
+                    model.still_queued = None;
                     drop(model);
                     submit(Intent::ChangePendingInput {
                         revision,
@@ -1434,29 +1345,43 @@ pub(crate) fn message_overlay(
                         cx.notify(view);
                     }
                 }),
-            ));
-        }
+            )
+            .into_any_element()
+        })
+        .collect();
+    if still_queued {
+        actions.push(note("The message is still queued and was not withdrawn."));
     }
-    if let Some(note) = note {
-        menu = menu.child(
-            div()
-                .id("message-note")
-                .role(Role::Status)
-                .px_2()
-                .py_1()
-                .child(note),
-        );
-    }
-    Some(
-        gpui::deferred(
-            gpui::anchored()
-                .position(position + gpui::point(OVERLAY_OFFSET, OVERLAY_OFFSET))
-                .snap_to_window_with_margin(px(8.))
-                .child(crate::gpui_host::motion::enter(menu, "message-menu-in")),
-        )
-        .with_priority(1)
-        .into_any_element(),
+    actions
+}
+
+fn message_icon(
+    id: String,
+    glyph: Icon,
+    label: &'static str,
+    palette: crate::presentation::ShellPalette,
+    activate: Rc<dyn Fn(&mut App)>,
+) -> gpui::Stateful<gpui::Div> {
+    super::action_button_with_context(
+        id,
+        icons::icon(
+            glyph,
+            crate::presentation::tokens::ICON_ROW,
+            palette.tertiary_ink,
+        ),
+        label.to_owned(),
+        None,
+        activate,
     )
+    .flex()
+    .flex_none()
+    .items_center()
+    .justify_center()
+    .size(px(crate::presentation::tokens::CONTROL_DENSE))
+    .p_0()
+    .rounded(px(crate::presentation::tokens::RADIUS_CONTROL))
+    .hover(move |style| style.bg(rgb(palette.hover)))
+    .tooltip(icons::hint(label, palette))
 }
 
 pub(crate) fn feedback_view(
