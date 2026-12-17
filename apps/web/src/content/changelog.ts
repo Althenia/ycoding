@@ -22,6 +22,38 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.3.5",
+    date: "2026-12-17",
+    title: "Desktop and Web parity for replies, composer and pages",
+    tags: ["Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Changed",
+        text: "Desktop copies a reply with the same copy icon as Web, instead of a click-to-copy popup.",
+      },
+      {
+        tag: "Changed",
+        text: "The composer's Send and Stop buttons are icons on Desktop and Web.",
+      },
+      {
+        tag: "Changed",
+        text: "The Session switcher and the Sessions, Team and Project pages on Desktop show icons and Session titles instead of text labels and Session IDs.",
+      },
+      {
+        tag: "Changed",
+        text: "Project due times show as UTC dates.",
+      },
+      {
+        tag: "Fixed",
+        text: "Copy, rating and regenerate appear only under a turn's final reply on Desktop and Web, not under steps that only ran a tool.",
+      },
+      {
+        tag: "Fixed",
+        text: "The Desktop Inspector keeps all five tabs on one row, and its Context tab shows plain words instead of raw JSON.",
+      },
+    ],
+  },
+  {
     version: "0.3.4",
     date: "2026-12-17",
     title: "Live control, reply ratings and updates that move together",
