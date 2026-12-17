@@ -13,7 +13,7 @@ use std::{
 };
 use support::wire::{ask, location_scope, query, refuse};
 use support::*;
-use ycoding_core::ycoding_store::{KeyPart, project, tuple_key};
+use ycoding_core::ycoding_store::{KeyPart, project, session, tuple_key};
 use ycoding_core::{
     platform::{filesystem, git, project_copy, pty, shell},
     resources::{
@@ -21,7 +21,8 @@ use ycoding_core::{
         config::{Configuration, LoadOptions, Roots},
     },
     ycoding_schema::{
-        DomainEncode, LosslessString, prompt::ManagedAttachmentContent, stringify_json,
+        DomainDecode, DomainEncode, LosslessString, parse_json, permission,
+        prompt::ManagedAttachmentContent, stringify_json,
     },
 };
 use ycoding_protocol::{connection::Outcome, v5};
@@ -1147,4 +1148,126 @@ async fn recorded_projects_keep_their_ids_and_matching_rows_take_the_filesystem_
     drop(client);
     server.shutdown().await.unwrap();
     matching.shutdown().await;
+}
+
+#[compio::test]
+async fn files_outside_the_session_directory_follow_the_session_permission_mode() {
+    let outside = std::env::temp_dir().join(format!(
+        "ycoding-resource-ops-outside-{}",
+        std::process::id()
+    ));
+    let downloads = outside.join("downloads");
+    let denied = outside.join("denied");
+    fs::create_dir_all(&downloads).unwrap();
+    fs::create_dir_all(&denied).unwrap();
+    let blueprint = downloads.join("skydive_ycoding_blueprint.md");
+    fs::write(&blueprint, "# Skydive blueprint").unwrap();
+    let secret = denied.join("secret.md");
+    fs::write(&secret, "denied notes").unwrap();
+    let fixture = Fixture::new().await;
+    let owner = fixture.owner.clone();
+    let ceiling = format!(
+        r#"[{{"action":"external_directory","resource":"{}/*","effect":"deny"}}]"#,
+        denied.display()
+    );
+    world()
+        .store
+        .submit(move |tx| {
+            let key = tuple_key(&[KeyPart::String(&owner.as_str().into())]);
+            let mut row = tx.get::<session::SessionTable>(&key)?.unwrap();
+            row.permission = Some(session::Document::from_domain(
+                &permission::Ruleset::decode(&parse_json(&ceiling).unwrap()).unwrap(),
+            )?);
+            session::SessionTable::put(tx, &row)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let (server, mut client) = fixture.open().await;
+    let read = |path: &std::path::Path| v5::SessionFileReadRequest {
+        params: v5::SessionFileReadRequestParams {
+            session_id: text(&fixture.owner),
+            path: text(path.to_str().unwrap()),
+        },
+    };
+    let _: v5::SessionAutonomySetResult = ask(
+        &mut client,
+        "session.autonomy.set",
+        session_scope(&fixture.owner),
+        v5::SessionAutonomySetRequest {
+            params: v5::SessionAutonomySetRequestParams {
+                session_id: text(&fixture.owner),
+            },
+            payload: v5::SessionAutonomySet {
+                kind: Some(v5::session_autonomy_set::Kind::Value2(
+                    v5::SessionAutonomySetValue2 {
+                        permissions: 3,
+                        guardrails: None,
+                        answers: None,
+                    },
+                )),
+            },
+        },
+    )
+    .await;
+
+    let artifact = |path: &std::path::Path| v5::SessionArtifactReadRequest {
+        params: v5::SessionArtifactReadRequestParams {
+            session_id: text(&fixture.owner),
+            path: text(path.to_str().unwrap()),
+            resource: None,
+            offset: 0,
+            length: 1024,
+            artifact_id: None,
+            expected_revision: None,
+        },
+    };
+    let external: v5::SessionArtifactReadResult = ask(
+        &mut client,
+        "session.artifact.read",
+        session_scope(&fixture.owner),
+        artifact(&blueprint),
+    )
+    .await;
+    assert_eq!(external.data, b"# Skydive blueprint");
+
+    let refused: v5::ConnectorError = refuse(
+        &mut client,
+        "session.artifact.read",
+        session_scope(&fixture.owner),
+        artifact(&secret),
+    )
+    .await;
+    assert_eq!(refused.code, 12);
+
+    let external: v5::SessionFileReadResult = ask(
+        &mut client,
+        "session.file.read",
+        session_scope(&fixture.owner),
+        read(&blueprint),
+    )
+    .await;
+    assert_eq!(external.data, b"# Skydive blueprint");
+
+    let refused: v5::ConnectorError = refuse(
+        &mut client,
+        "session.file.read",
+        session_scope(&fixture.owner),
+        read(&secret),
+    )
+    .await;
+    assert_eq!(refused.code, 12);
+
+    let inside: v5::SessionFileReadResult = ask(
+        &mut client,
+        "session.file.read",
+        session_scope(&fixture.owner),
+        read(&fixture.root.join("source/notes.txt")),
+    )
+    .await;
+    assert_eq!(inside.data, b"resource notes");
+    drop(client);
+    server.shutdown().await.unwrap();
+    fixture.shutdown().await;
+    fs::remove_dir_all(outside).unwrap();
 }

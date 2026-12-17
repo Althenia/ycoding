@@ -93,7 +93,7 @@ Use the [browser recovery driver](../../infra/cloudflare/AGENTS.md) for the othe
 
 ## Session file reads
 
-`session.file.read` resolves the Session's recorded Location and reads up to 4 MiB from a regular file under its directory. On Unix it opens each path component relative to the directory with no symlink following; non-Unix hosts return an unavailable-file error. The request cannot name a Location. See [Web transcript file previews](../../docs/runtime.md#transcript-history) for how the browser uses this fallback.
+`session.file.read` resolves the Session's recorded Location and reads up to 4 MiB from a regular file. Under its directory, on Unix, it opens each path component relative to the directory with no symlink following. An absolute path outside the directory is resolved and read only after the Session's `external_directory` permission check on both its requested and its symlink-resolved parent directory, so the Session's permission mode settles it and configured denies win; non-Unix hosts return an unavailable-file error. The request cannot name a Location. See [Web transcript file previews](../../docs/runtime.md#transcript-history) for how the browser uses this fallback.
 
 `session.artifact.resolve`, `session.artifact.list` and `session.artifact.read` serve [artifact metadata, directories and ranges](../../specs/wire-operation-inventory.md#additive-frontend-boundary-operations). Runtime checks apply to each request, including static companions. No host opener or installed browser is needed to read evidence.
 

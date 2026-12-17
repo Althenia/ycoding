@@ -443,6 +443,21 @@ describe("transcript links and tool display", () => {
     } finally { await page.close() }
   }, 60_000)
 
+  test("an absolute path outside the Session directory in a user message opens through the Session read", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page)
+      const path = "/Users/fixture/Downloads/skydive_ycoding_blueprint.md"
+      const link = `[data-message-id="msg_outside"] [data-file-ref="${path}"]`
+      await inject(page, [userRow("msg_outside", `Plan from ${path} please`, 1)], `document.querySelector('${link}') !== null`)
+      await click(page, link)
+      await wait(page, `document.querySelector('.transcript-file-preview pre') !== null || document.body.textContent.includes('Choose file on this device')`)
+      expect(decodeString(await page.evaluate(`document.querySelector('.transcript-file-preview pre')?.textContent ?? document.querySelector('.transcript-link-toast')?.textContent ?? ''`))).toBe("# Skydive blueprint")
+      expect(decodeBoolean(await page.evaluate(`document.body.textContent.includes('Choose file on this device')`))).toBe(false)
+      expect(await page.evaluate(`window.requestLog.filter(r => r.operation === 'session.file.read').map(r => r.input.path)`)).toEqual([path])
+    } finally { await page.close() }
+  }, 60_000)
+
   test("a failed Session read offers an explicitly selected browser file without executing HTML", async () => {
     const page = await browser!.openPage()
     try {

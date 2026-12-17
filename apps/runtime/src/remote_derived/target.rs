@@ -1,6 +1,7 @@
 use crate::{
     Core, convert,
     dispatch::{Failure, Invocation},
+    ids,
     locations::LocationServices,
 };
 use arc_swap::ArcSwapOption;
@@ -14,7 +15,8 @@ use ycoding_core::{
     platform::filesystem::collation::compare,
     session::index::SessionEntry,
     ycoding_schema::{
-        LosslessString, location, schema::AbsolutePath, session, workspace_id::WorkspaceId,
+        JsonObject, JsonValue, LosslessString, agent, location, permission, schema::AbsolutePath,
+        session, workspace_id::WorkspaceId,
     },
     ycoding_store::workspace_view::View,
 };
@@ -22,6 +24,55 @@ use ycoding_protocol::v5;
 
 pub fn error(code: i32, message: &'static str) -> Failure {
     Failure::Connector { code, message }
+}
+
+pub async fn authorize_outside_read(
+    invocation: &Invocation,
+    session: &session::Id,
+    agent: Option<agent::Id>,
+    path: &Path,
+    directory: &Path,
+    requested_directory: &Path,
+) -> Result<(), Failure> {
+    let resource = directory.join("*").to_string_lossy().into_owned();
+    let mut resources = vec![resource.as_str().into()];
+    if requested_directory != directory {
+        resources.push(
+            requested_directory
+                .join("*")
+                .to_string_lossy()
+                .as_ref()
+                .into(),
+        );
+    }
+    let mut metadata = JsonObject::new();
+    metadata.insert(
+        "filepath".into(),
+        JsonValue::String(path.to_string_lossy().as_ref().into()),
+    );
+    metadata.insert(
+        "parentDir".into(),
+        JsonValue::String(directory.to_string_lossy().as_ref().into()),
+    );
+    let (_, services) = invocation.core()?.locations.session_async(session).await?;
+    let request = permission::Request {
+        id: ids::prefixed("per_")
+            .and_then(permission::Id::new)
+            .map_err(|_| Failure::Unavailable("permission ID generation failed".into()))?,
+        session_id: session.clone(),
+        action: "external_directory".into(),
+        resources,
+        save: Some(vec![resource.as_str().into()]),
+        metadata: Some(metadata),
+        source: None,
+        escalation: None,
+        coordination_escalation: None,
+    };
+    services
+        .permissions
+        .assert(request, agent)
+        .await
+        .map_err(|_| error(12, "Access outside the Session directory was denied"))
 }
 
 pub fn verify(

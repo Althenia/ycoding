@@ -6,7 +6,7 @@ use crate::{
 use std::{
     fs::File,
     io::{self, Read},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 use ycoding_protocol::v5;
 
@@ -101,7 +101,7 @@ pub async fn read(
     invocation: Invocation,
     request: v5::SessionFileReadRequest,
 ) -> Result<v5::SessionFileReadResult, Failure> {
-    invocation.session(&request.params.session_id)?;
+    let session = invocation.session(&request.params.session_id)?;
     let info = target::session_recorded_async(&invocation).await?;
     let path = convert::domain(&request.params.path)?
         .to_utf8()
@@ -112,8 +112,36 @@ pub async fn read(
         .as_lossless()
         .to_utf8()
         .map_err(|_| target::error(1, "Invalid Session directory"))?;
-    let data = ycoding_core::exec::spawn_read_blocking(move || {
-        read_file(Path::new(&directory), Path::new(&path))
+    let outside = match outside_path(Path::new(&directory), Path::new(&path)) {
+        Some(candidate) => {
+            let requested_parent = candidate
+                .parent()
+                .ok_or_else(|| target::error(1, "Invalid file path"))?
+                .to_path_buf();
+            let file =
+                ycoding_core::exec::spawn_read_blocking(move || std::fs::canonicalize(candidate))
+                    .await
+                    .map_err(|_| target::error(10, "File read worker failed"))?
+                    .map_err(|_| target::error(7, "File not found"))?;
+            let parent = file
+                .parent()
+                .ok_or_else(|| target::error(1, "Invalid file path"))?;
+            target::authorize_outside_read(
+                &invocation,
+                &session,
+                info.agent.clone(),
+                &file,
+                parent,
+                &requested_parent,
+            )
+            .await?;
+            Some(file)
+        }
+        None => None,
+    };
+    let data = ycoding_core::exec::spawn_read_blocking(move || match outside {
+        Some(file) => read_outside(&file),
+        None => read_file(Path::new(&directory), Path::new(&path)),
     })
     .await
     .map_err(|_| target::error(10, "File read worker failed"))?
@@ -130,6 +158,10 @@ pub async fn read(
         _ => target::error(1, "File could not be opened"),
     })?;
     Ok(v5::SessionFileReadResult { data })
+}
+
+fn outside_path(directory: &Path, path: &Path) -> Option<PathBuf> {
+    (path.is_absolute() && !path.starts_with(directory)).then(|| path.to_owned())
 }
 
 fn relative_file<'a>(directory: &Path, path: &'a Path) -> io::Result<&'a Path> {
@@ -154,7 +186,26 @@ fn relative_file<'a>(directory: &Path, path: &'a Path) -> io::Result<&'a Path> {
 }
 
 fn read_file(directory: &Path, path: &Path) -> io::Result<Vec<u8>> {
-    let file = open_file(directory, relative_file(directory, path)?)?;
+    read_bounded(open_file(directory, relative_file(directory, path)?)?)
+}
+
+#[cfg(unix)]
+fn read_outside(file: &Path) -> io::Result<Vec<u8>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    read_bounded(
+        File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(file)?,
+    )
+}
+
+#[cfg(not(unix))]
+fn read_outside(_: &Path) -> io::Result<Vec<u8>> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+fn read_bounded(file: File) -> io::Result<Vec<u8>> {
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("Not a regular file"));
     }

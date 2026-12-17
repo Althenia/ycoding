@@ -197,6 +197,7 @@ struct ArtifactContext {
     recorded_task_owners: HashSet<String>,
     legacy_recorded_outputs: Vec<LegacyRecordedOutput>,
     core: Option<(Core, LosslessString)>,
+    outside: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -227,7 +228,7 @@ pub async fn resolve(
     if path.is_none() && artifact_id.is_none() {
         return Err(target::error(1, "Artifact path or artifactID is required"));
     }
-    let context = load_context(&invocation).await?;
+    let context = load_context(&invocation, path.as_deref(), artifact_id.as_deref()).await?;
     ycoding_core::exec::spawn_read_blocking(move || {
         resolve_blocking(
             &context,
@@ -259,7 +260,7 @@ pub async fn list(
     if path.is_none() && artifact_id.is_none() {
         return Err(target::error(1, "Artifact path or artifactID is required"));
     }
-    let context = load_context(&invocation).await?;
+    let context = load_context(&invocation, path.as_deref(), artifact_id.as_deref()).await?;
     ycoding_core::exec::spawn_read_blocking(move || {
         list_blocking(
             &context,
@@ -298,7 +299,7 @@ pub async fn read(
         .as_ref()
         .map(lossless_utf8)
         .transpose()?;
-    let context = load_context(&invocation).await?;
+    let context = load_context(&invocation, Some(&path), artifact_id.as_deref()).await?;
     ycoding_core::exec::spawn_read_blocking(move || {
         read_blocking(
             &context,
@@ -324,7 +325,11 @@ fn wire_string(value: impl Into<String>) -> v5::LosslessString {
     convert::wire(&LosslessString::from(value.into()))
 }
 
-async fn load_context(invocation: &Invocation) -> Result<ArtifactContext, Failure> {
+async fn load_context(
+    invocation: &Invocation,
+    raw_path: Option<&str>,
+    artifact_id: Option<&str>,
+) -> Result<ArtifactContext, Failure> {
     let Some(v5::scope::Target::Session(id)) = &invocation.scope.target else {
         return Err(target::error(4, "Session scope required"));
     };
@@ -363,7 +368,7 @@ async fn load_context(invocation: &Invocation) -> Result<ArtifactContext, Failur
         .as_ref()
         .map(|roots| roots.data.join("worktrees"));
     let os_home = core.roots.as_ref().map(|roots| roots.os_home.clone());
-    Ok(ArtifactContext {
+    let mut context = ArtifactContext {
         session_id: id.clone(),
         session_dir: PathBuf::from(directory),
         tasks_root,
@@ -373,6 +378,96 @@ async fn load_context(invocation: &Invocation) -> Result<ArtifactContext, Failur
         recorded_task_owners: HashSet::new(),
         legacy_recorded_outputs: Vec::new(),
         core: Some((core.clone(), info.project_id.as_lossless().clone())),
+        outside: None,
+    };
+    if let Some(candidate) = outside_candidate(&context, raw_path, artifact_id)? {
+        let requested = candidate.clone();
+        let (path, is_dir) = ycoding_core::exec::spawn_read_blocking(move || {
+            let path = std::fs::canonicalize(candidate)?;
+            let is_dir = std::fs::metadata(&path)?.is_dir();
+            Ok::<_, io::Error>((path, is_dir))
+        })
+        .await
+        .map_err(|_| target::error(10, "Artifact resolve worker failed"))?
+        .map_err(map_io_error)?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| target::error(12, "Artifact path is not allowed"))?;
+        if has_own_rules(&context, &path) {
+            return Err(target::error(12, "Artifact path is not allowed"));
+        }
+        reject_forbidden_control_files(Path::new(name))?;
+        let containing = |path: &Path| {
+            if is_dir {
+                Ok(path.to_path_buf())
+            } else {
+                path.parent()
+                    .map(Path::to_path_buf)
+                    .ok_or_else(|| target::error(12, "Artifact path is not allowed"))
+            }
+        };
+        target::authorize_outside_read(
+            invocation,
+            &session_id,
+            info.agent.clone(),
+            &path,
+            &containing(&path)?,
+            &containing(&requested)?,
+        )
+        .await?;
+        context.outside = Some(path);
+    }
+    Ok(context)
+}
+
+fn outside_candidate(
+    context: &ArtifactContext,
+    raw_path: Option<&str>,
+    artifact_id: Option<&str>,
+) -> Result<Option<PathBuf>, Failure> {
+    let raw = match (artifact_id, raw_path) {
+        (Some(id), _) => match id.strip_prefix("outside:") {
+            Some(path) => path,
+            None => return Ok(None),
+        },
+        (None, Some(path)) => path,
+        (None, None) => return Ok(None),
+    };
+    let cleaned = clean_input_path(raw)?;
+    let path = match (cleaned.strip_prefix("~/"), context.os_home.as_ref()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(cleaned),
+    };
+    Ok((path.is_absolute()
+        && !path.starts_with(&context.session_dir)
+        && !has_own_rules(context, &path))
+    .then_some(path))
+}
+
+fn has_own_rules(context: &ArtifactContext, path: &Path) -> bool {
+    [&context.tasks_root, &context.worktrees_root]
+        .into_iter()
+        .flatten()
+        .any(|root| path.starts_with(root))
+}
+
+fn outside_target(context: &ArtifactContext, path: &Path) -> Result<ResolvedTarget, Failure> {
+    let not_allowed = || target::error(12, "Artifact path is not allowed");
+    let name = path.file_name().ok_or_else(not_allowed)?;
+    let display_name = name.to_string_lossy().into_owned();
+    Ok(ResolvedTarget {
+        artifact_id: format!("outside:{}", path.display()),
+        owner_session_id: context.session_id.clone(),
+        run_id: None,
+        display_name,
+        resolved_path: path.to_string_lossy().into_owned(),
+        root_dir: path.parent().ok_or_else(not_allowed)?.to_path_buf(),
+        relative_path: PathBuf::from(name),
+        is_task_artifact: false,
+        manifest_status: None,
+        manifest_report_entry: None,
+        expired: false,
+        legacy_scope: LegacyScope::Unrestricted,
     })
 }
 
@@ -835,6 +930,9 @@ fn resolve_target(
     raw_path: Option<&str>,
     artifact_id: Option<&str>,
 ) -> Result<ResolvedTarget, Failure> {
+    if let Some(path) = &context.outside {
+        return outside_target(context, path);
+    }
     if let Some(id) = artifact_id {
         return resolve_by_id(context, id);
     }
@@ -1033,10 +1131,10 @@ fn resolve_session_relative(
         .tasks_root
         .as_ref()
         .is_some_and(|tasks| full.starts_with(tasks) || tasks.starts_with(&full))
-        || context
-            .os_home
-            .as_ref()
-            .is_some_and(|home| full.starts_with(home.join(".ycoding")))
+        || context.os_home.as_ref().is_some_and(|home| {
+            let ycoding = home.join(".ycoding");
+            full.starts_with(&ycoding) && !context.session_dir.starts_with(&ycoding)
+        })
     {
         return Err(target::error(12, "Artifact path is not allowed"));
     }
@@ -2645,6 +2743,7 @@ mod tests {
             recorded_task_owners: recorded_set,
             legacy_recorded_outputs: Vec::new(),
             core: None,
+            outside: None,
         }
     }
 
@@ -2713,6 +2812,25 @@ mod tests {
             .and_then(|name| name.to_str())
             .unwrap()
             .to_owned()
+    }
+
+    #[test]
+    fn reads_its_own_files_when_the_session_directory_is_inside_the_ycoding_home() {
+        let root = temp_root("ycoding-config");
+        let config = root.join(".ycoding").join("config");
+        std::fs::create_dir_all(config.join("agents")).unwrap();
+        std::fs::write(config.join("agents").join("god.md"), b"# god").unwrap();
+        std::fs::create_dir_all(root.join(".ycoding").join("state")).unwrap();
+        std::fs::write(root.join(".ycoding").join("state").join("auth.json"), b"{}").unwrap();
+        let ctx = worktree_context(&root, config.clone());
+        let god = config.join("agents").join("god.md");
+
+        let read = read_blocking(&ctx, god.to_str().unwrap(), None, None, None, 0, 64).unwrap();
+        assert_eq!(read.data, b"# god");
+        let home = worktree_context(&root, root.clone());
+        let state = root.join(".ycoding").join("state").join("auth.json");
+        assert!(read_blocking(&home, state.to_str().unwrap(), None, None, None, 0, 64).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -1529,9 +1529,16 @@ function createFixtureStore(): Fixture {
       const data = new TextEncoder().encode(source)
       return { status: "ok", value: { size: data.length, data: data.slice(offset, offset + length), revision: "rev_report", mime: "text/html" } }
     }
-    if (transcriptProbe && operation === "session.file.read") return input?.path === "/workspace/ycoding/docs/missing.md"
-      ? { status: "ok", value: { data: new TextEncoder().encode("Synthetic file content") } }
-      : { status: "failed", error: { code: "invalid_message", message: "File unavailable" } }
+    if (transcriptProbe && operation === "session.file.read") {
+      const files = new Map([
+        ["/workspace/ycoding/docs/missing.md", "Synthetic file content"],
+        ["/Users/fixture/Downloads/skydive_ycoding_blueprint.md", "# Skydive blueprint"],
+      ])
+      const content = typeof input?.path === "string" ? files.get(input.path) : undefined
+      return content === undefined
+        ? { status: "failed", error: { code: "invalid_message", message: "File unavailable" } }
+        : { status: "ok", value: { data: new TextEncoder().encode(content) } }
+    }
     if (transcriptProbe && operation === "session.file.open") return { status: "ok", value: { started: true } }
     if (transcriptProbe && operation === "session.todo.list") return { status: "ok", value: { data: [{ content: "Verify stable transcript", status: "in_progress", priority: "high" }] } }
     if (transcriptProbe && operation === "session.capturedChanges.list") return { status: "ok", value: { data: [{ placementMessageID: "probe_reply_4", path: "src/probe.ts", additions: 1, deletions: 1, status: "modified", files: [{ path: "src/probe.ts", diff: `@@ -1 +1 @@\n-before\n+${probeCaptured}`, additions: 1, deletions: 1, status: "modified" }] }] } }
