@@ -16,9 +16,10 @@ const runtimeExecutable = "ycoding-runtime"
 const desktopExecutable = "ycoding-desktop"
 const backendRuntime = `backend/${runtimeExecutable}`
 const backendManifest = "backend-manifest.json"
+const interactionAgent = `${interactionApplication.name}/Contents/Library/LaunchAgents/app.ycoding.interaction.agent.plist`
 const runtimeMode = /^-[r-][w-]x[r-]-[x-][r-]-[x-][+@.]?$/
 
-function payload(binary: string, withApplication: boolean, version: string) {
+function payload(binary: string, withApplication: boolean, version: string, agent: boolean) {
   const interaction = usesInteractionLayout(version)
   const app = interaction ? interactionApplication : computerUseApplication
   const extension = interaction ? interactionExtensionFiles : legacyExtensionFiles
@@ -35,6 +36,7 @@ function payload(binary: string, withApplication: boolean, version: string) {
       `${app.name}/Contents/Resources/`, `${app.name}/Contents/Resources/YCoding.icns`,
       `${app.name}/Contents/_CodeSignature/`, `${app.name}/Contents/_CodeSignature/CodeResources`,
     ] : []),
+    ...(withApplication && interaction && agent ? [`${app.name}/Contents/Library/`, `${app.name}/Contents/Library/LaunchAgents/`, interactionAgent] : []),
   ].sort()
 }
 
@@ -148,7 +150,8 @@ async function tree(directory: string, prefix = ""): Promise<string[]> {
 async function validatePayload(directory: string, target: Target, version: string) {
   const withApplication = target.startsWith("darwin")
   const app = usesInteractionLayout(version) ? interactionApplication : computerUseApplication
-  if (JSON.stringify(await tree(directory)) !== JSON.stringify(payload(executable(target), withApplication, version)))
+  const entries = await tree(directory)
+  if (JSON.stringify(entries) !== JSON.stringify(payload(executable(target), withApplication, version, entries.includes(interactionAgent))))
     throw new Error("Invalid release payload: unexpected or missing entries")
   for (const file of [target === "windows-x64" ? undefined : "ycoding", withApplication ? `${app.name}/Contents/MacOS/${app.executable}` : undefined].filter((file) => file !== undefined))
     if (((await fs.stat(path.join(directory, file))).mode & 0o111) === 0) throw new Error(`Invalid release payload: ${file} is not executable`)
@@ -166,7 +169,6 @@ async function validateArchive(file: string, target: Target, version: string) {
   const info = await fs.lstat(file)
   if (!info.isFile() || info.isSymbolicLink() || info.size === 0) throw new Error("Invalid release archive file")
   const binary = archiveExecutable(target, version)
-  const expected = payload(binary, includesApplication(target, version), version)
   const zip = target === "windows-x64"
   if (zip && process.platform === "win32") {
     const [header, listing] = run(["7z", "l", "-slt", file]).split(/\n-{10,}\n/)
@@ -178,12 +180,12 @@ async function validateArchive(file: string, target: Target, version: string) {
         !folder && !/^Size = [1-9]\d*$/m.test(entry)) throw new Error("Invalid release archive entry")
       return `${name.replaceAll("\\", "/").replace(/\/$/, "")}${folder ? "/" : ""}`
     })
-    if (JSON.stringify(entries.sort()) !== JSON.stringify(expected)) throw new Error("Invalid release archive entries")
+    if (JSON.stringify(entries.sort()) !== JSON.stringify(payload(binary, includesApplication(target, version), version, false))) throw new Error("Invalid release archive entries")
     run(["7z", "t", file])
     return
   }
   const names = run(zip ? ["unzip", "-Z1", file] : ["tar", "-tzf", file]).replace(/\n$/, "").split("\n")
-  if (JSON.stringify([...names].sort()) !== JSON.stringify(expected)) throw new Error("Invalid release archive entries")
+  if (JSON.stringify([...names].sort()) !== JSON.stringify(payload(binary, includesApplication(target, version), version, names.includes(interactionAgent)))) throw new Error("Invalid release archive entries")
   const modes = run(zip ? ["unzip", "-Z", "-l", file] : ["tar", "-tzvf", file]).split("\n").filter((line) => /^[bcdhlps-][rwx-]/.test(line))
   if (modes.length !== names.length) throw new Error("Invalid release archive modes")
   for (const [index, name] of names.entries()) {

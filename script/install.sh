@@ -1228,6 +1228,10 @@ if [ "$extension_required" = true ]; then
   })
 fi
 printf '%s\n' "$required_files" >"$temporary/required"
+login_agent="$app_name/Contents/Library/LaunchAgents/app.ycoding.interaction.agent.plist"
+if [ "$interaction_layout" = true ] && [ "$app_required" = true ] && grep -Fqx "$login_agent" "$temporary/entries"; then
+  printf '%s\n' "$login_agent" >>"$temporary/required"
+fi
 if [ "$interaction_layout" = true ]; then
   awk 'NR == FNR {
     allowed[$0] = 1

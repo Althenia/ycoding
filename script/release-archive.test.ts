@@ -286,6 +286,35 @@ test("Interaction archives use the replacement extension and reject a coexistenc
     await fs.rm(root, { recursive: true, force: true })
   }
 })
+test("Interaction archives carry the helper's login agent and reject any other launch agent", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-interaction-agent-archive-"))
+  try {
+    const source = path.join(root, "payload")
+    for (const executable of ["ycoding", "ycoding-runtime", "ycoding-chrome-host"]) {
+      await Bun.write(path.join(source, executable), "synthetic executable\n")
+      await fs.chmod(path.join(source, executable), 0o755)
+    }
+    for (const file of interactionFiles) await Bun.write(path.join(source, "ycoding-chrome-extension", file), "synthetic extension\n")
+    const application = path.join(source, "YCoding Interaction.app", "Contents")
+    await Bun.write(path.join(application, "MacOS/ycoding-interaction"), "synthetic helper\n")
+    await fs.chmod(path.join(application, "MacOS/ycoding-interaction"), 0o755)
+    await Bun.write(path.join(application, "Resources/YCoding.icns"), "synthetic icon\n")
+    await Bun.write(path.join(application, "_CodeSignature/CodeResources"), "synthetic signature\n")
+    await Bun.write(path.join(application, "Info.plist"), "<key>CFBundleIdentifier</key><string>app.ycoding.interaction</string><key>CFBundleDisplayName</key><string>YCoding Interaction</string><key>CFBundleIconFile</key><string>YCoding.icns</string>")
+    const agent = "YCoding Interaction.app/Contents/Library/LaunchAgents/app.ycoding.interaction.agent.plist"
+    await Bun.write(path.join(source, agent), "login agent\n")
+    const created = execute(root, ["create", "darwin-arm64", "0.3.4", source, "prepared"])
+    expect(created.exitCode, created.stderr.toString()).toBe(0)
+    const listing = Bun.spawnSync(["tar", "-tzf", path.join(root, "prepared", "ycoding-0.3.4-darwin-arm64.tar.gz")], { stdout: "pipe" }).stdout.toString().split("\n")
+    expect(listing).toContain(agent)
+    await Bun.write(path.join(application, "Library/LaunchAgents/other.plist"), "unexpected\n")
+    const stray = execute(root, ["create", "darwin-arm64", "0.3.4", source, "stray"])
+    expect(stray.exitCode).not.toBe(0)
+    expect(stray.stderr.toString()).toContain("unexpected or missing entries")
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
 test("Interaction archives require the panel and icons", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-interaction-panel-archive-"))
   try {

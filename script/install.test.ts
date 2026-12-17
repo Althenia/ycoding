@@ -453,6 +453,18 @@ describe("native release installer", () => {
     expect(await readdir(f.home)).toEqual([".zshrc"])
   })
 
+  test("installs the Interaction helper with its login agent and refuses any other launch agent", async () => {
+    const f = await desktopFixture("0.3.4", "login agent")
+    const result = await f.run()
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(await readFile(path.join(f.home, ".ycoding/bin/YCoding Interaction.app/Contents/Library/LaunchAgents/app.ycoding.interaction.agent.plist"), "utf8")).toBe("login agent")
+    const stray = await desktopFixture("0.3.4", "stray agent")
+    const refused = await stray.run()
+    expect(refused.exitCode).not.toBe(0)
+    expect(refused.stderr).toContain("unexpected entries")
+    expect(await readdir(stray.home)).toEqual([".zshrc"])
+  })
+
   test("0.14 installer restores the prior TUI, runtime, receipt and payload when receipt replacement fails", async () => {
     const f = await splitInstallFixture()
     const install = path.join(f.home, ".ycoding/bin")
@@ -1881,6 +1893,8 @@ async function splitInstallFixture(kind = "valid", version = "0.14.0") {
   await chmod(path.join(contents, "MacOS/ycoding-interaction"), 0o755)
   await Bun.write(path.join(contents, "Resources/YCoding.icns"), "synthetic icon")
   await Bun.write(path.join(contents, "_CodeSignature/CodeResources"), "synthetic seal")
+  if (kind === "login agent" || kind === "stray agent") await Bun.write(path.join(contents, "Library/LaunchAgents/app.ycoding.interaction.agent.plist"), "login agent")
+  if (kind === "stray agent") await Bun.write(path.join(contents, "Library/LaunchAgents/other.plist"), "unexpected")
   for (const file of interactionExtensionFiles) await Bun.write(path.join(f.fixture, "ycoding-chrome-extension", file), "synthetic extension")
   await writeExecutable(path.join(f.fixture, "ycoding-native"), nativeExecutable)
   const runtime = path.join(f.fixture, "ycoding-runtime")
@@ -1916,7 +1930,7 @@ printf '%s\\n' "$id" >> "$FIXTURE/signatures"
 }
 
 async function desktopFixture(version = "0.1.2", fault = "") {
-  const f = await splitInstallFixture("valid", version)
+  const f = await splitInstallFixture(fault.endsWith(" agent") ? fault : "valid", version)
   const script = path.join(f.fixture, "install.sh")
   if (process.platform !== "darwin") {
     await writeFile(script, (await readFile(script, "utf8")).replaceAll("/usr/bin/plutil", "fixture-plutil"))
