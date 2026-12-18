@@ -4,6 +4,7 @@ use std::fmt;
 mod gemini;
 pub mod live;
 mod openai;
+mod openai_live;
 mod transport;
 mod wire;
 
@@ -15,11 +16,19 @@ pub const FRAME_BYTES: usize = FRAME_SAMPLES * 2;
 
 pub const GEMINI_LIVE_ENDPOINT: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 pub const OPENAI_REALTIME_ENDPOINT: &str = "wss://api.openai.com/v1/realtime";
+pub const OPENAI_LIVE_ENDPOINT: &str = "wss://api.openai.com/v1/live/sessions";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
     GeminiLive,
     OpenAIRealtime,
+    OpenAILive,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranslationConfig {
+    pub target_language_code: String,
+    pub echo_target_language: bool,
 }
 
 #[derive(Clone)]
@@ -33,6 +42,7 @@ pub struct VoiceConfig {
     pub speed_percent: Option<u16>,
     pub sample: Option<String>,
     pub gemini_async_tools: bool,
+    pub translation: Option<TranslationConfig>,
 }
 
 impl VoiceConfig {
@@ -47,6 +57,7 @@ impl VoiceConfig {
             speed_percent: None,
             sample: None,
             gemini_async_tools: false,
+            translation: None,
         }
     }
 }
@@ -237,6 +248,7 @@ pub async fn connect(
     let protocol: Box<dyn wire::Protocol + Send> = match config.provider {
         Provider::GeminiLive => Box::new(gemini::State::new()),
         Provider::OpenAIRealtime => Box::new(openai::State::new()),
+        Provider::OpenAILive => Box::new(openai_live::State::new()),
     };
     transport::connect(config, credential, protocol).await
 }

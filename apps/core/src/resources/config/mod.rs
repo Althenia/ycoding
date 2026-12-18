@@ -16,11 +16,15 @@ mod roots;
 pub mod standalone;
 mod validation;
 mod variable;
+mod voice;
 pub use operations::{
     Endpoint, EndpointApi, EndpointModel, Mutation, MutationPolicy, ProviderConfiguration, Scope,
     Target, WriteError, native_package_declaration,
 };
 pub use roots::Roots;
+pub use voice::{
+    VoiceAssistantSettings, VoiceInterpreterSettings, VoiceRouteProvider, VoiceSettings,
+};
 
 pub const DEFAULT_MODEL_CONTEXT_WINDOW_TOKENS: i64 = 500_000;
 

@@ -149,6 +149,7 @@ async fn loopback_peer_rejects_non_fixture_credentials_before_connecting() {
             model: "voice".into(),
             voice: "test".into(),
             instructions: "public".into(),
+            translation: None,
         };
         let (_commands, rx) = async_channel::bounded(1);
         let (tx, events) = async_channel::bounded(1);
@@ -278,10 +279,16 @@ async fn duplex(provider: &'static str) {
         .await
         .unwrap();
     let (peer, _) = attendee::tests::peer().await;
+    let (legacy_model, legacy_voice) = if provider == "openai" {
+        ("gpt-realtime", "marin")
+    } else {
+        ("gemini-2.5-flash-native-audio-preview-12-2025", "Kore")
+    };
     let defaults = Overrides {
         provider: Some(provider.into()),
+        model: Some(legacy_model.into()),
+        voice: Some(legacy_voice.into()),
         profile: Some("live".into()),
-        ..Default::default()
     }
     .resolve(None)
     .unwrap();

@@ -72,7 +72,7 @@ export const defaultVoicePreferences: VoicePreferences = {
   persona: "direct",
   cue: "glass",
   speed: 100,
-  voices: { geminiLive: "Kore", openaiRealtime: "marin", device: "" },
+  voices: { geminiLive: voiceCatalog.geminiLive.defaultVoice, openaiRealtime: voiceCatalog.openAiRealtime.defaultVoice, device: "" },
   profiles: {},
 }
 

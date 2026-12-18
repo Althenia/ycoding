@@ -1660,7 +1660,7 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
     roots.initialize().unwrap();
     let directory = root.join("project");
     std::fs::create_dir_all(&directory).unwrap();
-    std::fs::write(directory.join("ycoding.json"),format!(r#"{{"model":{{"providerID":"openai","model":"gpt-runtime"}},"providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}}}}}}}}"#)).unwrap();
+    std::fs::write(directory.join("ycoding.json"),format!(r#"{{"model":{{"providerID":"openai","model":"gpt-runtime"}},"providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}}}}}},"voice":{{"assistant":{{"provider":"openai_realtime"}}}}}}"#)).unwrap();
     let placement = directory.to_str().unwrap().to_owned();
     store
         .submit(move |tx| {
@@ -1870,6 +1870,256 @@ fn authenticated_client_through_both_voice_adapters_to_session_result() {
             .block_on(exec::timeout(
                 Duration::from_secs(60),
                 run(&owner, &path, &store),
+            ))
+            .unwrap()
+    });
+    exec::CorePool::clear_global();
+    pool.shutdown();
+    store.shutdown().unwrap();
+    assert!(joined.cleanup.failures.is_empty());
+    if let Err(panic) = joined.body {
+        std::panic::resume_unwind(panic)
+    }
+}
+
+async fn run_openai_live(owner: &crate::Handle, root: &Path, store: &Store) {
+    let speech = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let roots = config::Roots::development(root).unwrap();
+    roots.initialize().unwrap();
+    let default_dir = root.join("default-project");
+    let custom_dir = root.join("custom-project");
+    std::fs::create_dir_all(&default_dir).unwrap();
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    std::fs::write(default_dir.join("ycoding.json"), "{}").unwrap();
+    std::fs::write(
+        custom_dir.join("ycoding.json"),
+        r#"{"voice":{"assistant":{"provider":"openai_live","model":"gpt-live-1","voice":"meridian"}}}"#,
+    )
+    .unwrap();
+    let default_path = default_dir.to_str().unwrap().to_owned();
+    let custom_path = custom_dir.to_str().unwrap().to_owned();
+    store
+        .submit(move |tx| {
+            for (pid, path, sid) in [
+                (
+                    "prj_live_default",
+                    default_path.as_str(),
+                    "ses_live_default",
+                ),
+                ("prj_live_custom", custom_path.as_str(), "ses_live_custom"),
+            ] {
+                project::ProjectTable::insert(
+                    tx,
+                    &project::Project {
+                        id: pid.into(),
+                        worktree: path.into(),
+                        vcs: None,
+                        name: None,
+                        icon_url: None,
+                        icon_url_override: None,
+                        icon_color: None,
+                        time_created: 1,
+                        time_updated: 1,
+                        time_initialized: None,
+                        sandboxes: vec![],
+                        commands: None,
+                    },
+                )?;
+                let mut row = fixture::record(sid);
+                row.project_id = pid.into();
+                row.directory = path.into();
+                row.time_created = crate::ids::now_millis();
+                row.time_updated = row.time_created;
+                SessionTable::insert(tx, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let core = Core::production(
+        owner,
+        store.client(),
+        Production {
+            analytics: roots.data.join("analytics"),
+            configuration: config::LoadOptions {
+                directory: default_dir.clone(),
+                roots: roots.clone(),
+                project: true,
+                file: None,
+                content: None,
+                env: BTreeMap::from([
+                    ("OPENAI_API_KEY".into(), "synthetic-openai".into()),
+                    (
+                        "YCODING_VOICE_TEST_PEER".into(),
+                        speech.local_addr().unwrap().to_string(),
+                    ),
+                ]),
+            },
+            catalog: models_dev::Options {
+                source: "https://models.invalid".into(),
+                cache: roots.cache.join("models.json"),
+                file: None,
+                bundled: Some(parse_json(MODELS).unwrap()),
+                fetch: false,
+                user_agent: "ycoding-test".into(),
+            },
+            steer: None,
+            ripgrep: "rg".into(),
+            meeting: false,
+        },
+    )
+    .await
+    .unwrap();
+    let server = crate::serve(
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        Services {
+            identity: Identity {
+                version: "9.9.9-test".into(),
+                pid: u64::from(std::process::id()),
+                source_epoch: "fixture".into(),
+            },
+            auth: LocalAuth::with_password("fixture"),
+            cors: vec![],
+            budgets: Default::default(),
+            core: Some(core.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    let origin = format!("http://{}", server.address());
+    let client = Client::connect(Endpoint::explicit(&origin, Some("fixture".into())).unwrap())
+        .await
+        .unwrap();
+    for (session_id, epoch, expected_model, expected_voice) in [
+        ("ses_live_default", "default_live", "gpt-live-1.1", "vesper"),
+        ("ses_live_custom", "custom_live", "gpt-live-1", "meridian"),
+    ] {
+        struct LiveHeaders;
+        impl server::Callback for LiveHeaders {
+            fn on_request(
+                self,
+                req: &server::Request,
+                response: server::Response,
+            ) -> Result<server::Response, server::ErrorResponse> {
+                assert_eq!(req.method(), "GET");
+                assert_eq!(req.uri().path_and_query().unwrap(), "/v1/live/sessions");
+                assert!(req.headers()["authorization"] == "Bearer synthetic-openai");
+                Ok(response)
+            }
+        }
+        let (stream, mut peer) = futures_util::join!(
+            async {
+                client
+                    .start_voice(VoiceStart {
+                        session_id: session_id.into(),
+                        provider: VoiceProvider::OpenAIRealtime,
+                        client_epoch: epoch.into(),
+                        options: ycoding_core::ycoding_schema::voice::VoiceOptions {
+                            preview: true,
+                            speed_percent: Some(115),
+                            ..Default::default()
+                        },
+                    })
+                    .await
+                    .unwrap()
+            },
+            async {
+                let (tcp, _) = speech.accept().await.unwrap();
+                let mut peer = accept_hdr_async(tcp, LiveHeaders).await.unwrap();
+                let start_frame = parse_json(&wire(&mut peer).await).unwrap();
+                assert_eq!(text(&start_frame, "type"), "session.start");
+                let session = field(&start_frame, "session");
+                assert_eq!(text(session, "model"), expected_model);
+                assert_eq!(
+                    text(field(field(session, "audio"), "output"), "voice"),
+                    expected_voice
+                );
+                send(
+                    &mut peer,
+                    r#"{"type":"session.started","session":{"id":"live_1"}}"#,
+                )
+                .await;
+                peer
+            }
+        );
+        let commentary = parse_json(&wire(&mut peer).await).unwrap();
+        assert_eq!(text(&commentary, "type"), "session.commentary.append");
+        send(
+            &mut peer,
+            r#"{"type":"session.output_audio.delta","delta":"NBLM7Q=="}"#,
+        )
+        .await;
+        send(&mut peer, r#"{"type":"session.output_audio.done"}"#).await;
+        assert!(matches!(
+            stream.recv().await,
+            Some(VoiceEvent::Status(VoiceStatus::Speaking))
+        ));
+        assert!(matches!(
+            stream.recv().await,
+            Some(VoiceEvent::Audio { pcm, .. }) if pcm == [0x34, 0x12, 0xcc, 0xed]
+        ));
+        assert!(matches!(stream.recv().await, Some(VoiceEvent::End)));
+    }
+    client.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+    core.shutdown().await.unwrap();
+}
+
+#[test]
+fn openai_live_default_and_configured_voice_assistant_route() {
+    const CHILD: &str = "YCODING_TEST_VOICE_LIVE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let path = std::env::temp_dir().join(format!("voice-live-fixture-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.env_clear();
+        for key in [
+            "PATH",
+            "SystemRoot",
+            "LD_LIBRARY_PATH",
+            "DYLD_LIBRARY_PATH",
+            "DYLD_FALLBACK_LIBRARY_PATH",
+            "DYLD_FRAMEWORK_PATH",
+            "DYLD_FALLBACK_FRAMEWORK_PATH",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        let status = command
+            .current_dir(&path)
+            .env("HOME", &path)
+            .env("USERPROFILE", &path)
+            .env("TMPDIR", &path)
+            .env(CHILD, "1")
+            .args([
+                "--exact",
+                "voice::tests::openai_live_default_and_configured_voice_assistant_route",
+                "--nocapture",
+            ])
+            .status()
+            .unwrap();
+        std::fs::remove_dir_all(path).unwrap();
+        assert!(status.success());
+        return;
+    }
+    let path = std::env::current_dir().unwrap();
+    let runtime = exec::build_runtime().unwrap();
+    let pool = exec::CorePool::new(3).unwrap();
+    exec::CorePool::install_global(pool.clone());
+    let store = Store::initialize(
+        path.join("voice-live.redb"),
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        Metadata::new([24; 16], 1),
+    )
+    .unwrap();
+    let joined = ProductionOwner::scope(&runtime, |owner| {
+        runtime
+            .block_on(exec::timeout(
+                Duration::from_secs(60),
+                run_openai_live(&owner, &path, &store),
             ))
             .unwrap()
     });

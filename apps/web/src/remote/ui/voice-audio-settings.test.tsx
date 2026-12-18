@@ -28,7 +28,7 @@ test("a route that honors speed offers 0.75×–1.30× in 0.05× steps, starting
   expect(html).toContain('max="130"')
   expect(html).toContain('step="5"')
   expect(html).toContain("1.00×")
-  expect(html).toContain("marin · Direct")
+  expect(html).toContain("vesper · Direct")
 })
 
 test("the Voice settings row summarizes the saved route, voice, persona and speed", async () => {
@@ -36,7 +36,7 @@ test("the Voice settings row summarizes the saved route, voice, persona and spee
   const preference = await import("../voice-preference")
   expect(module.voiceSummary(preference.defaultVoicePreferences)).toBe("Samples: Gemini Live · Kore · Direct · 1.00× · Chat: Gemini Live · Kore · cloud · Live Control: Glass sounds")
   expect(module.voiceSummary({ ...preference.defaultVoicePreferences, source: "device", chat: "device", cue: "off" })).toBe("Samples: On this device · Device voice · Direct · 1.00× · Chat: Local only · no cloud chat · Live Control: Sounds off")
-  expect(module.voiceSummary({ ...preference.defaultVoicePreferences, source: "openaiRealtime", chat: "openaiRealtime", persona: "coach", speed: 125 })).toContain("Samples: OpenAI Realtime · marin · Coach · 1.25×")
+  expect(module.voiceSummary({ ...preference.defaultVoicePreferences, source: "openaiRealtime", chat: "openaiRealtime", persona: "coach", speed: 125 })).toContain("Samples: OpenAI Realtime · vesper · Coach · 1.25×")
 })
 
 test("the panel discloses local-only device mode vs cloud voice cost in the footer before any capture", async () => {

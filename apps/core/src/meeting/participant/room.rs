@@ -263,6 +263,12 @@ where
             else {
                 return;
             };
+            let translation = (selection.provider == "google"
+                && selection.model == "gemini-4-live-translate")
+                .then(|| ycoding_ai::voice::TranslationConfig {
+                    target_language_code: "en".into(),
+                    echo_target_language: false,
+                });
             let config = live::Config {
                 provider: if selection.provider == "openai" {
                     live::Provider::OpenAi
@@ -273,6 +279,7 @@ where
                 voice: selection.voice,
                 api_key,
                 instructions: PUBLIC.into(),
+                translation,
             };
             let _ = provider(config, commands, events).await;
         });

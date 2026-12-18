@@ -577,6 +577,7 @@ The MCP shape where server names appear directly under `mcp` is also rejected. U
 | `efficiency`            | object                                | Helper-model, prompt-cache, and provider-continuation policy.                                         |
 | `image_analyzer`        | object                                | Image analysis fallback for text-only models.                                                         |
 | `live_control`          | object                                | Live control planner, speech, visual sharing and panel preferences; read from the global file only. See [Live control](#live-control). |
+| `voice`                 | object                                | Conversational voice assistant (`voice.assistant`) and live interpreter/transcription (`voice.interpreter`) defaults; see [Conversational voice providers](#conversational-voice-providers). |
 | `experimental`          | object                                | Subagent depth and resource policies.                                                                 |
 
 ### Shell sandboxing and memory limits
@@ -1369,12 +1370,18 @@ YCoding reads the `ycoding` configuration namespace only. Copy required MCP defi
 
 ## Conversational voice providers
 
-Select a voice provider and start from the selected Session. In Remote and Desktop, choose the provider, speaker and speaking style under **Settings → Voice & audio** (Gemini Live by default; Remote stores it in the browser, Desktop in `voice.json` beside its window layout); the composer microphone then only starts and ends voice. The runtime opens the provider connection. The selection does not change the Session model or its fallback chain. Configure the corresponding built-in integration with an API key or supply the listed variable in the runtime environment when there is no saved credential. Do not put keys in client settings, URLs, or prompts.
+Configure runtime defaults under the top-level `voice` key in `ycoding.json` or `ycoding.jsonc` (`apps/core/src/resources/config/voice.rs`):
+
+- `voice.assistant`: defaults to `provider: "openai_live"`, `model: "gpt-live-1.1"`, `voice: "vesper"`, `persona: "direct"`, `locale: "en-US"`, and optional `profile`. Supported providers are `openai_live` (default `gpt-live-1.1` / `vesper`), `openai_realtime` (default `gpt-realtime-2.1` / `marin`), and `gemini_live` (default `gemini-4-live` / `Kore`). Models can also be set explicitly (for example `gpt-live-1`, `gpt-realtime-2.1`, or `gemini-4-live`).
+- `voice.interpreter`: defaults to `provider: "gemini_live"`, `model: "gemini-4-live-translate"`, `voice: "Charon"`, `target_language: "en"`, `echo_target_language: false`, and optional `profile`. Supported providers are `gemini_live` (default `gemini-4-live-translate` / `Charon`), `openai_live` (default `gpt-live-1.1` / `vesper`), and `openai_realtime` (default `gpt-realtime-2.1` / `marin`). Meeting live cloud transcription inherits `voice.interpreter` when its own `settings.json` leaves those fields unset.
+
+Select a voice provider and start from the selected Session. In Remote and Desktop, choose the provider, speaker and speaking style under **Settings → Voice & audio** (Remote stores it in the browser, Desktop in `voice.json` beside its window layout); the composer microphone then only starts and ends voice. The runtime opens the provider connection. The selection does not change the Session model or its fallback chain. Configure the corresponding built-in integration with an API key or supply the listed variable in the runtime environment when there is no saved credential. Do not put keys in client settings, URLs, or prompts.
 
 | Selection | Runtime integration | API key environment variable | Speech model and default voice |
 | --- | --- | --- | --- |
-| Gemini Live | `google` (Gemini Developer API) | `GOOGLE_GENERATIVE_AI_API_KEY` | `gemini-4-live`, `Kore` |
-| OpenAI Realtime | `openai` (OpenAI API) | `OPENAI_API_KEY` | `gpt-realtime-2.1`, `marin` |
+| OpenAI Live (`openai_live`) | `openai` (OpenAI API, `/v1/live/sessions`) | `OPENAI_API_KEY` | `gpt-live-1.1`, `vesper` (also `gpt-live-1`) |
+| Gemini Live (`gemini_live`) | `google` (Gemini Developer API) | `GOOGLE_GENERATIVE_AI_API_KEY` | `gemini-4-live`, `Kore` (assistant); `gemini-4-live-translate`, `Charon` (interpreter) |
+| OpenAI Realtime (`openai_realtime`) | `openai` (OpenAI API, `/v1/realtime`) | `OPENAI_API_KEY` | `gpt-realtime-2.1`, `marin` |
 
 Desktop upgrades the provider in `voice.json`; Remote imports `ycoding.voice.provider` in the same browser. Switch sources to choose a speaker independently for each provider. Direct, Guide and Coach change spoken delivery, not the coding model or its permissions. Speed is available only where the engine supports it. Glass, Felt and Off apply to transition sounds; Off does not silence spoken replies. Reset defaults changes only the open draft. Cancel discards it, and Save & try persists it for the next connection. Never put keys or model credentials in these preferences.
 

@@ -498,8 +498,9 @@ test("selected voice, persona, locale, speed and preview reach the start packet 
 test("the shared voice catalog lists each route's default voice and speed capability", () => {
   expect(voiceCatalog.geminiLive.defaultVoice).toBe("Kore")
   expect(voiceCatalog.geminiLive.speed).toBe(false)
-  expect(voiceCatalog.openAiRealtime.defaultVoice).toBe("marin")
+  expect(voiceCatalog.openAiRealtime.defaultVoice).toBe("vesper")
   expect(voiceCatalog.openAiRealtime.speed).toBe(true)
+  expect(voiceCatalog.openAiRealtime.voices.map((voice) => voice.id)).toContain("marin")
   expect(voiceCatalog.openAiRealtime.voices.map((voice) => voice.id)).toContain("cedar")
   expect(voiceCatalog.geminiLive.locales).toEqual(["en-US", "th-TH"])
 })

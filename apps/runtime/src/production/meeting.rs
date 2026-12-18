@@ -15,9 +15,13 @@ use ycoding_core::{
         runtime::SessionFactory,
         service::{MeetingService, ServiceOptions, saved_config},
         store::MeetingDatabase,
+        transcription::create_live_provider,
     },
     platform::{git, project_identity},
-    resources::{config::Roots, credential, mcp, model},
+    resources::{
+        config::{Roots, VoiceSettings},
+        credential, mcp, model,
+    },
     session::{
         analysis::{Analysis, Generator},
         execution::Execution,
@@ -56,6 +60,8 @@ pub(super) struct Target<'a> {
     pub directory: &'a Path,
     pub mcp: Arc<mcp::Service>,
     pub models: Arc<model::Resolver>,
+    pub voice: VoiceSettings,
+    pub env: &'a BTreeMap<String, String>,
 }
 
 impl Meetings {
@@ -159,7 +165,7 @@ async fn start(
     };
     let config = saved_config(
         &directory,
-        MeetingConfig::defaults().map_err(|error| error.to_string())?,
+        MeetingConfig::defaults_with_voice(&target.voice).map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
     let analysis = Analysis::new(config.analysis.max_characters as usize);
@@ -236,7 +242,18 @@ async fn start(
             .map_err(|error| error.to_string());
         Box::pin(async move { listed })
     });
+    let live_credentials = credential::Service::new(client.clone());
+    let google_env_key = target.env.get("GOOGLE_GENERATIVE_AI_API_KEY").cloned();
+    let openai_env_key = target.env.get("OPENAI_API_KEY").cloned();
     let mut options = ServiceOptions::new(directory.clone(), config, create_session);
+    options.provider_factory = Some(Arc::new(move |transcription| {
+        let env_key = match transcription.provider.as_str() {
+            "openai" => openai_env_key.clone(),
+            "google" => google_env_key.clone(),
+            _ => None,
+        };
+        create_live_provider(transcription, live_credentials.clone(), env_key)
+    }));
     options.generator = Some(generator);
     options.analysis = Some(analysis.clone());
     options.mcp = Some(mcp.clone());
@@ -244,10 +261,11 @@ async fn start(
     let service = MeetingService::start(options)
         .await
         .map_err(|error| error.to_string())?;
-    let participant = Coordinator::new(
+    let participant = Coordinator::new_with_voice(
         service.runtime().clone(),
         directory,
         credential::Service::new(client.clone()),
+        Some(target.voice),
     )
     .await;
     Ok(Meeting {

@@ -241,8 +241,17 @@ impl Coordinator {
         directory: PathBuf,
         credentials: credential::Service,
     ) -> Arc<Self> {
+        Self::new_with_voice(runtime, directory, credentials, None).await
+    }
+
+    pub async fn new_with_voice(
+        runtime: Arc<MeetingRuntime>,
+        directory: PathBuf,
+        credentials: credential::Service,
+        voice: Option<crate::resources::config::VoiceSettings>,
+    ) -> Arc<Self> {
         let path = directory.clone();
-        let setup = exec::spawn_blocking(move || setup::load(&path))
+        let setup = exec::spawn_blocking(move || setup::load(&path, voice.as_ref()))
             .await
             .ok()
             .flatten();

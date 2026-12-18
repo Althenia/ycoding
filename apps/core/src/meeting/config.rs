@@ -1,8 +1,12 @@
+use crate::resources::config::VoiceSettings;
 use serde_json::{Map, Value, json};
 use std::fmt;
 use ycoding_schema::{DomainDecode, LosslessString, ObjectEncoder, model};
 
-pub const DEFAULT_MODEL: &str = "biodatlab/whisper-th-large-v3-combined";
+pub const DEFAULT_PROVIDER: &str = "google";
+pub const DEFAULT_MODEL: &str = "gemini-4-live-translate";
+pub const DEFAULT_LANGUAGE: &str = "en";
+pub const LEGACY_WHISPER_MODEL: &str = "biodatlab/whisper-th-large-v3-combined";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigError(pub String);
@@ -20,6 +24,9 @@ pub struct TranscriptionConfig {
     pub provider: String,
     pub model: String,
     pub language: String,
+    pub voice: Option<String>,
+    pub profile: Option<String>,
+    pub echo_target_language: bool,
     pub device: String,
     pub cache_dir: String,
     pub python_executable: String,
@@ -193,6 +200,25 @@ impl MeetingConfig {
         Self::parse(&json!({}))
     }
 
+    pub fn defaults_with_voice(voice: &VoiceSettings) -> Result<Self, ConfigError> {
+        let interpreter = &voice.interpreter;
+        let mut transcription = Map::new();
+        transcription.insert("provider".into(), json!(interpreter.provider.vendor()));
+        transcription.insert("model".into(), json!(interpreter.model));
+        transcription.insert("language".into(), json!(interpreter.target_language));
+        transcription.insert(
+            "echoTargetLanguage".into(),
+            json!(interpreter.echo_target_language),
+        );
+        if let Some(voice_name) = &interpreter.voice {
+            transcription.insert("voice".into(), json!(voice_name));
+        }
+        if let Some(profile) = &interpreter.profile {
+            transcription.insert("profile".into(), json!(profile));
+        }
+        Self::parse(&json!({ "transcription": Value::Object(transcription) }))
+    }
+
     pub fn to_value(&self) -> Value {
         json!({
             "transcription": self.transcription.to_value(),
@@ -247,6 +273,9 @@ impl TranscriptionConfig {
                 "provider",
                 "model",
                 "language",
+                "voice",
+                "profile",
+                "echoTargetLanguage",
                 "task",
                 "device",
                 "cacheDir",
@@ -274,14 +303,32 @@ impl TranscriptionConfig {
                 "Overlap must be shorter than the chunk duration",
             ));
         }
+        let provider = text(map, path, "provider", 1, usize::MAX, || {
+            Ok(DEFAULT_PROVIDER.into())
+        })?;
+        let default_model = match provider.as_str() {
+            "openai" => "gpt-live-1.1",
+            "huggingface" => LEGACY_WHISPER_MODEL,
+            _ => DEFAULT_MODEL,
+        };
+        let default_language = match provider.as_str() {
+            "huggingface" => "th",
+            _ => DEFAULT_LANGUAGE,
+        };
+        let voice = nullable_text(map, path, "voice")?;
+        let profile = nullable_text(map, path, "profile")?;
+        let echo_target_language = boolean(map, path, "echoTargetLanguage", false)?;
         Ok(Self {
-            provider: text(map, path, "provider", 1, usize::MAX, || {
-                Ok("huggingface".into())
-            })?,
+            provider,
             model: text(map, path, "model", 1, usize::MAX, || {
-                Ok(DEFAULT_MODEL.into())
+                Ok(default_model.into())
             })?,
-            language: text(map, path, "language", 2, usize::MAX, || Ok("th".into()))?,
+            language: text(map, path, "language", 2, usize::MAX, || {
+                Ok(default_language.into())
+            })?,
+            voice,
+            profile,
+            echo_target_language,
             device,
             cache_dir: text(map, path, "cacheDir", 1, usize::MAX, default_cache_dir)?,
             python_executable: text(map, path, "pythonExecutable", 1, usize::MAX, || {
@@ -308,7 +355,7 @@ impl TranscriptionConfig {
     }
 
     pub fn to_value(&self) -> Value {
-        json!({
+        let mut value = json!({
             "provider": self.provider,
             "model": self.model,
             "language": self.language,
@@ -319,7 +366,17 @@ impl TranscriptionConfig {
             "chunkSeconds": self.chunk_seconds,
             "overlapSeconds": self.overlap_seconds,
             "requestTimeoutMs": self.request_timeout_ms,
-        })
+        });
+        if let Some(voice) = &self.voice {
+            value["voice"] = json!(voice);
+        }
+        if let Some(profile) = &self.profile {
+            value["profile"] = json!(profile);
+        }
+        if self.echo_target_language {
+            value["echoTargetLanguage"] = json!(true);
+        }
+        value
     }
 }
 

@@ -225,6 +225,13 @@ async fn upgrade(config: &VoiceConfig, credential: Credential) -> Result<Socket,
                 == Some(url.path())
         }
         Provider::OpenAIRealtime => url.path() == "/v1/realtime",
+        Provider::OpenAILive => url.path() == "/v1/live/sessions",
+    };
+    let valid_bcp47 = |value: &str| {
+        (2..=35).contains(&value.len())
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     };
     if !(url.scheme() == "wss" || url.scheme() == "ws" && loopback)
         || !url.has_host()
@@ -243,11 +250,15 @@ async fn upgrade(config: &VoiceConfig, credential: Credential) -> Result<Socket,
             .voice
             .as_ref()
             .is_some_and(|value| !super::wire::valid_id(value))
-        || config.language.as_ref().is_some_and(|value| {
-            !(2..=35).contains(&value.len())
-                || !value
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || config
+            .language
+            .as_ref()
+            .is_some_and(|value| !valid_bcp47(value))
+        || config.translation.as_ref().is_some_and(|translation| {
+            config.provider != Provider::GeminiLive
+                || !valid_bcp47(&translation.target_language_code)
+                || config.gemini_async_tools
+                || config.sample.is_some()
         })
         || config
             .sample
@@ -256,7 +267,7 @@ async fn upgrade(config: &VoiceConfig, credential: Credential) -> Result<Socket,
         || config
             .speed_percent
             .is_some_and(|speed| match config.provider {
-                Provider::GeminiLive => speed != 100,
+                Provider::GeminiLive | Provider::OpenAILive => speed != 100,
                 Provider::OpenAIRealtime => !(25..=150).contains(&speed),
             })
     {
@@ -268,6 +279,7 @@ async fn upgrade(config: &VoiceConfig, credential: Credential) -> Result<Socket,
             url.query_pairs_mut().append_pair("model", &config.model);
             Auth::bearer(credential)
         }
+        Provider::OpenAILive => Auth::bearer(credential),
     };
     let mut request = url
         .as_str()
@@ -305,15 +317,24 @@ async fn upgrade(config: &VoiceConfig, credential: Credential) -> Result<Socket,
 
 fn valid_model(config: &VoiceConfig) -> bool {
     match config.provider {
-        Provider::GeminiLive => super::wire::valid_id(
-            config
+        Provider::GeminiLive => {
+            let model = config
                 .model
                 .strip_prefix("models/")
-                .unwrap_or(&config.model),
-        ),
+                .unwrap_or(&config.model);
+            let translate_ok = model != "gemini-4-live-translate"
+                || (!config.gemini_async_tools && config.sample.is_none());
+            translate_ok && super::wire::valid_id(model)
+        }
         Provider::OpenAIRealtime => {
             !config.gemini_async_tools
+                && config.translation.is_none()
                 && !config.model.starts_with("gpt-live")
+                && super::wire::valid_id(&config.model)
+        }
+        Provider::OpenAILive => {
+            !config.gemini_async_tools
+                && config.translation.is_none()
                 && super::wire::valid_id(&config.model)
         }
     }
@@ -424,6 +445,11 @@ async fn run(
                     continue;
                 }
                 if matches!(request.command, VoiceCommand::Close) {
+                    let mut close_actions = Actions::default();
+                    if config.provider == Provider::OpenAILive {
+                        let _ = protocol.command(VoiceCommand::Close, &mut close_actions);
+                        let _ = send_messages(&mut socket, close_actions.outgoing).await;
+                    }
                     let result = close(&mut socket).await;
                     let _ = request.reply.send(result);
                     return result.map(|()| VoiceClose::Client);

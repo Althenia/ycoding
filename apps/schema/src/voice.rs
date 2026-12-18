@@ -94,9 +94,15 @@ const GEMINI_LIVE: VoiceRoute = VoiceRoute {
 };
 
 const OPENAI_REALTIME: VoiceRoute = VoiceRoute {
-    model: "gpt-realtime-2.1",
-    default_voice: "marin",
+    model: "gpt-live-1.1",
+    default_voice: "vesper",
     voices: &[
+        choice("vesper", "Warm, composed, and conversational"),
+        choice("meridian", "Balanced and articulate"),
+        choice("gleam", "Bright and crisp"),
+        choice("stone", "Grounded and steady"),
+        choice("ripple", "Light and fluid"),
+        choice("halo", "Clear and calm"),
         choice("marin", "Natural and clear"),
         choice("cedar", "Natural and warm"),
         choice("alloy", "Neutral and balanced"),

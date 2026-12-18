@@ -137,6 +137,7 @@ impl Scratch {
 
     fn config(&self, mode: &str, timeout_ms: u64) -> TranscriptionConfig {
         TranscriptionConfig::parse(&json!({
+            "provider": "huggingface",
             "pythonExecutable": self.worker(mode),
             "cacheDir": self.0.join("models"),
             "requestTimeoutMs": timeout_ms,
@@ -475,9 +476,10 @@ async fn an_unresponsive_worker_times_out_within_its_bound_and_is_reaped() {
 #[compio::test]
 async fn a_missing_worker_executable_is_a_visible_start_failure_without_child_state() {
     timed(async {
-        let config = TranscriptionConfig::parse(
-            &json!({ "pythonExecutable": "/missing/transcription-python" }),
-        )
+        let config = TranscriptionConfig::parse(&json!({
+            "provider": "huggingface",
+            "pythonExecutable": "/missing/transcription-python"
+        }))
         .unwrap();
         let provider = create_provider(&config).unwrap();
         let error = provider.initialize(&config).await.unwrap_err();
@@ -675,7 +677,7 @@ async fn disposal_escalates_to_kill_for_a_worker_that_ignores_termination() {
 
 #[test]
 fn models_are_gated_by_registration_and_provider() {
-    let config = TranscriptionConfig::parse(&json!({})).unwrap();
+    let config = TranscriptionConfig::parse(&json!({ "provider": "huggingface" })).unwrap();
     assert!(model_compatibility(&config).supported);
     assert!(model_compatibility(&config.with_model("openai/whisper-large-v3")).supported);
     assert_eq!(

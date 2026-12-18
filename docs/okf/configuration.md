@@ -46,7 +46,7 @@ Any invalid `guardrails` value becomes `{ "enabled": true }` with default limits
 
 ## Terminal Commands and Runtime Store
 
-With `ycoding-runtime serve --meeting`, each Location reads its own optional `participant.json` and private `attendee.token` beside tab-capture settings. Live voice uses an API-key profile in the credential service. These files are outside project configuration.[^config-doc]
+With `ycoding-runtime serve --meeting`, each Location reads its own optional `participant.json` and private `attendee.token` beside tab-capture settings. `participant.json` live overrides inherit `voice.assistant` from `ycoding.json` when omitted, while Meeting live cloud transcription defaults to `google` / `gemini-4-live-translate` (seeded from `voice.interpreter`, also supporting `openai` / `gpt-live-1.1`) with local Hugging Face Whisper as an explicit opt-in. Live voice uses an API-key profile in the credential service. These files are outside project configuration.[^config-doc]
 
 In terminal Focus and Timeline, `panel_sessions` (F6) toggles Sessions, `panel_evidence` (F7) toggles Changes or Inspector, and `panel_menu` (F8) toggles the Panels menu.[^config-doc]
 
@@ -96,6 +96,8 @@ MCP servers declaring both the Resources capability and `io.modelcontextprotocol
 YCoding's canonical identity is the `YCoding` product name, the `ycoding` executable, the `@ycoding-ai/*` package scope, the `YCODING_*` environment prefix, the `.ycoding` directory and the `x-ycoding-directory` and `x-ycoding-workspace` location headers.[^migration]
 
 ## Conversational Voice
+
+Runtime `voice` defaults in `ycoding.json` configure `voice.assistant` (default `openai_live` / `gpt-live-1.1` / `vesper`) and `voice.interpreter` (default `gemini_live` / `gemini-4-live-translate` / `Charon` / `target_language: "en"` / `echo_target_language: false`), with models configurable to `gpt-live-1`, `gpt-realtime-2.1`, or `gemini-4-live`.[^config-doc]
 
 Settings → Voice & audio keeps speaker, persona, rate and transition cues separate from coding model selection. Desktop and Remote retain their own preferences. Live Control recognizes and speaks locally through trusted global `live_control.speech` unless a Desktop user opts in to cloud-voice progress speech; opening the floating control grants no input authority.[^config-doc]
 

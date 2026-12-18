@@ -1,6 +1,12 @@
+use compio::{net::TcpListener, time::timeout};
+use compio_ws::{accept_async, tungstenite::Message};
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use std::time::Duration;
 use ycoding_ai::{
-    live::{self, Config, Provider},
+    live::{self, Command, Config, Event, Provider},
     provider_error::Reason,
+    voice::TranslationConfig,
 };
 
 #[compio::test]
@@ -19,6 +25,7 @@ async fn rejects_endpoint_overrides_and_header_injection_before_connecting() {
                 voice: "test".into(),
                 api_key: key.into(),
                 instructions: "public fixture instructions".into(),
+                translation: None,
             };
             let (_commands, rx) = async_channel::bounded(1);
             let (tx, events) = async_channel::bounded(1);
@@ -31,4 +38,211 @@ async fn rejects_endpoint_overrides_and_header_injection_before_connecting() {
             assert!(events.is_empty());
         }
     }
+}
+
+#[compio::test]
+async fn live_routes_gpt_live_models_over_live_sessions_and_emits_transcripts() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = compio::runtime::spawn(async move {
+        let (stream, _) = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut socket = accept_async(stream).await.unwrap();
+        let start: Value =
+            serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(start["type"], "session.start");
+        assert_eq!(start["session"]["model"], "gpt-live-1.1");
+        assert_eq!(start["session"]["audio"]["output"]["voice"], "vesper");
+        assert!(start["session"].get("delegation").is_none());
+        socket
+            .send(Message::Text(
+                json!({
+                    "type": "session.started",
+                    "session": {"id": "live_meet_1", "model": "gpt-live-1.1", "status": "active"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let audio: Value =
+            serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(audio["type"], "session.input_audio.append");
+        socket
+            .send(Message::Text(
+                json!({
+                    "type": "session.input_transcript.delta",
+                    "delta": "Deploy Friday at noon",
+                    "start_ms": 0,
+                    "end_ms": 800
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        socket
+            .send(Message::Text(
+                json!({
+                    "type": "session.output_audio.delta",
+                    "delta": "A".repeat(1280)
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        socket
+            .send(Message::Text(
+                json!({"type": "session.output_audio.done"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let _ = timeout(Duration::from_secs(2), socket.next()).await;
+    });
+
+    let (cmd_tx, cmd_rx) = async_channel::bounded(8);
+    let (evt_tx, evt_rx) = async_channel::bounded(16);
+    let task = compio::runtime::spawn(live::run_loopback(
+        Config {
+            provider: Provider::OpenAi,
+            model: "gpt-live-1.1".into(),
+            voice: "vesper".into(),
+            api_key: "synthetic-live".into(),
+            instructions: "Listen cleanly.".into(),
+            translation: None,
+        },
+        cmd_rx,
+        evt_tx,
+        port,
+    ));
+
+    assert!(matches!(
+        timeout(Duration::from_secs(5), evt_rx.recv())
+            .await
+            .unwrap(),
+        Ok(Event::Ready)
+    ));
+    cmd_tx.send(Command::Audio(vec![100; 320])).await.unwrap();
+    let mut saw_transcript = false;
+    let mut saw_audio = false;
+    let mut saw_end = false;
+    for _ in 0..8 {
+        match timeout(Duration::from_secs(5), evt_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Event::SpeechStarted => {}
+            Event::Transcript { text, .. } => {
+                assert_eq!(text, "Deploy Friday at noon");
+                saw_transcript = true;
+            }
+            Event::Audio { pcm, .. } => {
+                assert!(!pcm.is_empty());
+                saw_audio = true;
+            }
+            Event::TurnEnd { .. } => {
+                saw_end = true;
+                break;
+            }
+            other => panic!(
+                "unexpected live event: {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+    }
+    assert!(saw_transcript && saw_audio && saw_end);
+    cmd_tx.send(Command::Cancel).await.unwrap();
+    let _ = timeout(Duration::from_secs(5), task).await;
+    let _ = timeout(Duration::from_secs(5), server).await;
+}
+
+#[compio::test]
+async fn live_routes_gemini_translate_and_emits_translated_transcript() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = compio::runtime::spawn(async move {
+        let (stream, _) = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut socket = accept_async(stream).await.unwrap();
+        let setup: Value =
+            serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(setup["setup"]["model"], "models/gemini-4-live-translate");
+        assert_eq!(
+            setup["setup"]["generationConfig"]["translationConfig"],
+            json!({"targetLanguageCode": "en", "echoTargetLanguage": false})
+        );
+        socket
+            .send(Message::Text(
+                json!({"setupComplete": {}}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let _ = socket.next().await.unwrap().unwrap();
+        socket
+            .send(Message::Text(
+                json!({
+                    "serverContent": {
+                        "inputTranscription": {"text": "สวัสดีครับ", "finished": true},
+                        "outputTranscription": {"text": "Hello everyone", "finished": true},
+                        "turnComplete": true
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let _ = timeout(Duration::from_secs(2), socket.next()).await;
+    });
+
+    let (cmd_tx, cmd_rx) = async_channel::bounded(8);
+    let (evt_tx, evt_rx) = async_channel::bounded(16);
+    let task = compio::runtime::spawn(live::run_loopback(
+        Config {
+            provider: Provider::Gemini,
+            model: "gemini-4-live-translate".into(),
+            voice: "Charon".into(),
+            api_key: "synthetic-live".into(),
+            instructions: "Translate Thai meeting speech to English.".into(),
+            translation: Some(TranslationConfig {
+                target_language_code: "en".into(),
+                echo_target_language: false,
+            }),
+        },
+        cmd_rx,
+        evt_tx,
+        port,
+    ));
+
+    assert!(matches!(
+        timeout(Duration::from_secs(5), evt_rx.recv())
+            .await
+            .unwrap(),
+        Ok(Event::Ready)
+    ));
+    cmd_tx.send(Command::Audio(vec![42; 320])).await.unwrap();
+    let mut final_text = String::new();
+    for _ in 0..8 {
+        match timeout(Duration::from_secs(5), evt_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Event::Transcript { text, finalized } if finalized => final_text = text,
+            Event::TurnEnd { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(final_text.contains("Hello everyone") || final_text.contains("สวัสดีครับ"));
+    cmd_tx.send(Command::Cancel).await.unwrap();
+    let _ = timeout(Duration::from_secs(5), task).await;
+    let _ = timeout(Duration::from_secs(5), server).await;
 }

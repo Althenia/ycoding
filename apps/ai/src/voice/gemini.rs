@@ -182,6 +182,10 @@ impl Protocol for State {
             .model
             .strip_prefix("models/")
             .unwrap_or(&config.model);
+        let translate = model == "gemini-4-live-translate" || config.translation.is_some();
+        if translate && (config.gemini_async_tools || config.sample.is_some()) {
+            return Err(VoiceError::InvalidConfig);
+        }
         let behavior = match (model, config.gemini_async_tools) {
             ("gemini-4-live" | "gemini-3.8-live", false) => Some("BLOCKING"),
             ("gemini-3.8-live-extended-thinking", false) => return Err(VoiceError::InvalidConfig),
@@ -199,7 +203,22 @@ impl Protocol for State {
             "model":format!("models/{model}"),
             "generationConfig":{"responseModalities":["AUDIO"]},
         });
-        if config.sample.is_none() {
+        if translate {
+            let target = config
+                .translation
+                .as_ref()
+                .map_or("en", |t| t.target_language_code.as_str());
+            let echo = config
+                .translation
+                .as_ref()
+                .is_some_and(|t| t.echo_target_language);
+            setup["generationConfig"]["translationConfig"] = json!({
+                "targetLanguageCode": target,
+                "echoTargetLanguage": echo,
+            });
+            setup["inputAudioTranscription"] = json!({});
+            setup["outputAudioTranscription"] = json!({});
+        } else if config.sample.is_none() {
             let declarations = tool_definitions().into_iter().map(|tool| {
                 let mut declaration = json!({
                     "name":tool["name"], "description":tool["description"], "parametersJsonSchema":tool["parameters"],
@@ -222,7 +241,7 @@ impl Protocol for State {
             setup["generationConfig"]["speechConfig"]["voiceConfig"] =
                 json!({"prebuiltVoiceConfig":{"voiceName":voice}});
         }
-        if let Some(language) = &config.language {
+        if !translate && let Some(language) = &config.language {
             setup["generationConfig"]["speechConfig"]["languageCode"] = json!(language);
         }
         actions.send(json!({"setup":setup}));

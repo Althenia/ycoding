@@ -317,6 +317,32 @@ const LIVE_CONTROL: Shape = Shape::Object(&[
     optional("login_agent", Shape::Bool),
     optional("instructions", Shape::String),
 ]);
+const VOICE_PROVIDER: Shape = Shape::Enum(&["openai_live", "openai_realtime", "gemini_live"]);
+const VOICE_PERSONA: Shape = Shape::Enum(&["direct", "guide", "coach"]);
+const VOICE: Shape = Shape::Object(&[
+    optional(
+        "assistant",
+        Shape::Object(&[
+            optional("provider", VOICE_PROVIDER),
+            optional("model", Shape::Nonblank),
+            optional("voice", Shape::Nonblank),
+            optional("persona", VOICE_PERSONA),
+            optional("locale", Shape::Nonblank),
+            optional("profile", Shape::Nonblank),
+        ]),
+    ),
+    optional(
+        "interpreter",
+        Shape::Object(&[
+            optional("provider", VOICE_PROVIDER),
+            optional("model", Shape::Nonblank),
+            optional("voice", Shape::Nonblank),
+            optional("target_language", Shape::Nonblank),
+            optional("echo_target_language", Shape::Bool),
+            optional("profile", Shape::Nonblank),
+        ]),
+    ),
+]);
 const AUTONOMY_MODE: Shape = Shape::Enum(&["manual", "approve_for_me", "auto"]);
 const SANDBOX: Shape = Shape::Object(&[
     optional("writable_paths", Shape::Array(&Shape::SandboxPath)),
@@ -367,6 +393,7 @@ const ROOT: Shape = Shape::Object(&[
     optional("coordination", COORDINATION),
     optional("autonomy", AUTONOMY),
     optional("live_control", LIVE_CONTROL),
+    optional("voice", VOICE),
     optional("watcher", Shape::Object(&[optional("ignore", STRINGS)])),
     optional(
         "formatter",

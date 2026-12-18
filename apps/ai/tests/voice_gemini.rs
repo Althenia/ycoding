@@ -788,3 +788,57 @@ async fn speed_other_than_normal_is_an_invalid_gemini_config() {
         Err(VoiceError::InvalidConfig)
     ));
 }
+
+#[compio::test]
+async fn gemini_live_translate_sends_translation_config_without_tools() {
+    let (listener, addr) = listener().await;
+    let server = compio::runtime::spawn(async move {
+        let mut peer = peer(&listener).await;
+        assert_eq!(
+            wire(&mut peer).await,
+            json!({"setup":{
+                "model":"models/gemini-4-live-translate",
+                "generationConfig":{
+                    "responseModalities":["AUDIO"],
+                    "translationConfig":{
+                        "targetLanguageCode":"en",
+                        "echoTargetLanguage":false
+                    },
+                    "speechConfig":{
+                        "voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"Charon"}}
+                    }
+                },
+                "inputAudioTranscription":{},
+                "outputAudioTranscription":{},
+                "systemInstruction":{"parts":[{"text":"Keep product names untranslated."}]}
+            }})
+        );
+        ready(&mut peer).await;
+        let audio = pcm(0x0222, FRAME_SAMPLES);
+        send_json(&mut peer, audio_out(&audio)).await;
+        send_json(&mut peer, json!({"serverContent":{"turnComplete":true}})).await;
+        let _ = timeout(WAIT, peer.next()).await;
+    });
+
+    let mut cfg = config(addr, "gemini-4-live-translate");
+    cfg.voice = Some("Charon".into());
+    cfg.instructions = Some("Keep product names untranslated.".into());
+    cfg.translation = Some(ycoding_ai::voice::TranslationConfig {
+        target_language_code: "en".into(),
+        echo_target_language: false,
+    });
+    let connection = open(cfg).await;
+    assert!(matches!(event(&connection).await, VoiceEvent::Audio { .. }));
+    send(&connection, VoiceCommand::Close).await;
+    let _ = timeout(WAIT, server).await;
+
+    let mut with_sample = config(addr, "gemini-4-live-translate");
+    with_sample.sample = Some("text".into());
+    assert_eq!(
+        timeout(WAIT, connect(with_sample, Credential::value(KEY)))
+            .await
+            .unwrap()
+            .err(),
+        Some(VoiceError::InvalidConfig)
+    );
+}

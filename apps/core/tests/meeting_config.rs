@@ -7,14 +7,11 @@ fn parse(value: Value) -> Result<MeetingConfig, String> {
 }
 
 #[test]
-fn defaults_retain_thai_locally_and_require_human_knowledge_approval() {
+fn defaults_use_gemini_live_translate_and_require_human_knowledge_approval() {
     let config = parse(json!({})).unwrap();
-    assert_eq!(
-        config.transcription.model,
-        "biodatlab/whisper-th-large-v3-combined"
-    );
-    assert_eq!(config.transcription.language, "th");
-    assert_eq!(config.transcription.provider, "huggingface");
+    assert_eq!(config.transcription.model, "gemini-4-live-translate");
+    assert_eq!(config.transcription.language, "en");
+    assert_eq!(config.transcription.provider, "google");
     assert_eq!(config.transcription.device, "auto");
     assert_eq!(config.transcription.python_executable, "python3");
     assert_eq!(
@@ -43,6 +40,22 @@ fn defaults_retain_thai_locally_and_require_human_knowledge_approval() {
     assert_eq!(value["storage"]["provider"], "sqlite");
     assert_eq!(value["streaming"]["maxBufferedSeconds"], 60);
     assert_eq!(MeetingConfig::parse(&value).unwrap(), config);
+
+    let openai = parse(json!({
+        "transcription": {
+            "provider": "openai",
+            "model": "gpt-live-1.1",
+            "language": "th",
+            "voice": "vesper",
+            "profile": "team-audio"
+        }
+    }))
+    .unwrap();
+    assert_eq!(openai.transcription.provider, "openai");
+    assert_eq!(openai.transcription.model, "gpt-live-1.1");
+    assert_eq!(openai.transcription.voice.as_deref(), Some("vesper"));
+    assert_eq!(openai.transcription.profile.as_deref(), Some("team-audio"));
+    assert_eq!(MeetingConfig::parse(&openai.to_value()).unwrap(), openai);
 }
 
 #[test]

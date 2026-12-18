@@ -34,7 +34,7 @@ fn missing_voice_settings_start_with_gemini_kore_direct_glass_at_normal_speed() 
     let prefs = Prefs::load(&fixture.file()).unwrap();
     assert_eq!(prefs.source, Source::GeminiLive);
     assert_eq!(prefs.chat_voice(), "Kore");
-    assert_eq!(prefs.openai_voice, "marin");
+    assert_eq!(prefs.openai_voice, "vesper");
     assert_eq!(prefs.persona, Persona::Direct);
     assert_eq!(prefs.cue, Cue::Glass);
     assert_eq!(prefs.speed.label(), "1.00×");
@@ -47,7 +47,7 @@ fn a_saved_v1_provider_choice_migrates_to_the_same_provider_with_its_default_voi
     let prefs = Prefs::load(&fixture.file()).unwrap();
     assert_eq!(prefs.source, Source::OpenaiRealtime);
     assert_eq!(prefs.chat, Cloud::OpenaiRealtime);
-    assert_eq!(prefs.chat_voice(), "marin");
+    assert_eq!(prefs.chat_voice(), "vesper");
     fs::write(fixture.file(), b"{\"provider\":\"geminiLive\"}").unwrap();
     assert_eq!(Prefs::load(&fixture.file()).unwrap().chat_voice(), "Kore");
 }
@@ -151,7 +151,7 @@ fn the_saved_session_selection_carries_voice_persona_locale_and_only_honored_spe
     let openai = prefs.selection().options();
     assert_eq!(
         (openai.voice.as_deref(), openai.speed_percent),
-        (Some("marin"), Some(110))
+        (Some("vesper"), Some(110))
     );
     assert_eq!(openai.check(prefs.selection().provider), Ok(()));
 }

@@ -131,9 +131,33 @@
     "speed": false
   },
   "openAiRealtime": {
-    "model": "gpt-realtime-2.1",
-    "defaultVoice": "marin",
+    "model": "gpt-live-1.1",
+    "defaultVoice": "vesper",
     "voices": [
+      {
+        "id": "vesper",
+        "description": "Warm, composed, and conversational"
+      },
+      {
+        "id": "meridian",
+        "description": "Balanced and articulate"
+      },
+      {
+        "id": "gleam",
+        "description": "Bright and crisp"
+      },
+      {
+        "id": "stone",
+        "description": "Grounded and steady"
+      },
+      {
+        "id": "ripple",
+        "description": "Light and fluid"
+      },
+      {
+        "id": "halo",
+        "description": "Clear and calm"
+      },
       {
         "id": "marin",
         "description": "Natural and clear"

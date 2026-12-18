@@ -1,6 +1,6 @@
 use super::{
-    GEMINI_LIVE_ENDPOINT, OPENAI_REALTIME_ENDPOINT, VoiceCommand, VoiceConfig, VoiceError,
-    VoiceEvent, gemini, openai,
+    GEMINI_LIVE_ENDPOINT, OPENAI_LIVE_ENDPOINT, OPENAI_REALTIME_ENDPOINT, TranslationConfig,
+    VoiceCommand, VoiceConfig, VoiceError, VoiceEvent, gemini, openai, openai_live,
     transport::{self, Incoming},
     wire::{Actions, Protocol, valid_id},
 };
@@ -22,6 +22,7 @@ pub struct Config {
     pub voice: String,
     pub api_key: String,
     pub instructions: String,
+    pub translation: Option<TranslationConfig>,
 }
 
 impl fmt::Debug for Config {
@@ -98,14 +99,22 @@ async fn run_at(
     {
         return Err(VoiceError::InvalidConfig);
     }
+    let openai_live = config.provider == Provider::OpenAi && config.model.starts_with("gpt-live");
+    let gemini_translate = config.provider == Provider::Gemini
+        && (config.model == "gemini-4-live-translate" || config.translation.is_some());
     let (provider, url, protocol): (super::Provider, _, Box<dyn Protocol + Send>) =
-        match config.provider {
-            Provider::Gemini => (
+        match (config.provider, openai_live) {
+            (Provider::Gemini, _) => (
                 super::Provider::GeminiLive,
                 GEMINI_LIVE_ENDPOINT,
                 Box::new(gemini::State::new()),
             ),
-            Provider::OpenAi => (
+            (Provider::OpenAi, true) => (
+                super::Provider::OpenAILive,
+                OPENAI_LIVE_ENDPOINT,
+                Box::new(openai_live::State::new()),
+            ),
+            (Provider::OpenAi, false) => (
                 super::Provider::OpenAIRealtime,
                 OPENAI_REALTIME_ENDPOINT,
                 Box::new(openai::State::new()),
@@ -123,11 +132,14 @@ async fn run_at(
     let mut settings = VoiceConfig::new(provider, endpoint, config.model);
     settings.instructions = Some(config.instructions);
     settings.voice = Some(config.voice);
+    settings.translation = config.translation;
     let disconnected = events.closed().fuse();
     futures_util::pin_mut!(disconnected);
     let mut session = Session {
         protocol,
         provider: config.provider,
+        openai_live,
+        gemini_translate,
         events: events.clone(),
         turn: Turn::default(),
         input: Resampler::default(),
@@ -190,6 +202,7 @@ struct Turn {
     generation: u64,
     input_id: Option<String>,
     transcript: String,
+    translated: String,
     finalized: bool,
     started: bool,
     committed: Option<Value>,
@@ -198,6 +211,8 @@ struct Turn {
 struct Session {
     protocol: Box<dyn Protocol + Send>,
     provider: Provider,
+    openai_live: bool,
+    gemini_translate: bool,
     events: Sender<Event>,
     input: Resampler,
     turn: Turn,
@@ -219,12 +234,21 @@ impl Session {
             return Err(VoiceError::InvalidAudio);
         }
         self.received_input = true;
-        match self.provider {
-            Provider::Gemini => {
+        match (self.provider, self.openai_live) {
+            (Provider::Gemini, _) => {
                 let bytes: Vec<_> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
                 actions.send(json!({"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":crate::media::encode(&bytes)}}}));
             }
-            Provider::OpenAi => {
+            (Provider::OpenAi, true) => {
+                let bytes = self.input.upsample(pcm);
+                if !bytes.is_empty() {
+                    actions.send(json!({
+                        "type": "session.input_audio.append",
+                        "audio": crate::media::encode(&bytes),
+                    }));
+                }
+            }
+            (Provider::OpenAi, false) => {
                 let bytes = self.input.upsample(pcm);
                 self.command(VoiceCommand::Audio(bytes), actions)?;
             }
@@ -251,9 +275,16 @@ impl Session {
             "Speak exactly the following reviewed statement, without additions: {}",
             json!(text)
         );
-        match self.provider {
-            Provider::Gemini => actions.send(json!({"realtimeInput":{"text":text}})),
-            Provider::OpenAi => {
+        match (self.provider, self.openai_live) {
+            (Provider::Gemini, _) => actions.send(json!({"realtimeInput":{"text":text}})),
+            (Provider::OpenAi, true) => {
+                actions.send(json!({
+                    "type": "session.commentary.append",
+                    "delegation_id": Value::Null,
+                    "content": text,
+                }));
+            }
+            (Provider::OpenAi, false) => {
                 self.requested = true;
                 actions.send(json!({"type":"response.create","response":{"conversation":"none","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}]}}));
             }
@@ -386,6 +417,27 @@ impl Session {
         self.protocol.receive(config, message, actions)
     }
 
+    fn openai_live_msg(
+        &mut self,
+        config: &VoiceConfig,
+        message: &Value,
+        actions: &mut Actions,
+    ) -> Result<(), VoiceError> {
+        let kind = message["type"].as_str().ok_or(VoiceError::Protocol)?;
+        match kind {
+            "session.input_transcript.delta" => {
+                let delta = message["delta"].as_str().ok_or(VoiceError::Protocol)?;
+                if !delta.is_empty() {
+                    self.transcript(delta, false)?;
+                }
+                return Ok(());
+            }
+            "session.delegation.created" => return Err(VoiceError::Protocol),
+            _ => {}
+        }
+        self.protocol.receive(config, message, actions)
+    }
+
     fn gemini(
         &mut self,
         config: &VoiceConfig,
@@ -407,7 +459,27 @@ impl Session {
             let finished = input
                 .get("finished")
                 .map_or(Ok(false), |v| v.as_bool().ok_or(VoiceError::Protocol))?;
-            self.transcript(text, finished)?;
+            self.transcript(text, finished && !self.gemini_translate)?;
+        }
+        if self.gemini_translate
+            && let Some(output) = content.get("outputTranscription")
+        {
+            let text = output
+                .get("text")
+                .map_or(Ok(""), |v| v.as_str().ok_or(VoiceError::Protocol))?;
+            let finished = output
+                .get("finished")
+                .map_or(Ok(false), |v| v.as_bool().ok_or(VoiceError::Protocol))?;
+            if self.turn.translated.len() + text.len() <= 65536 {
+                self.turn.translated.push_str(text);
+            }
+            if finished && !self.turn.translated.trim().is_empty() {
+                self.turn.finalized = true;
+                self.emit(Event::Transcript {
+                    text: self.turn.translated.clone(),
+                    finalized: true,
+                })?;
+            }
         }
         self.protocol.receive(config, message, actions)
     }
@@ -423,7 +495,16 @@ impl Protocol for Session {
                 .and_then(|m| m["setup"].as_object_mut())
                 .ok_or(VoiceError::Protocol)?;
             setup.remove("tools");
-            setup.insert("inputAudioTranscription".into(), json!({}));
+            setup
+                .entry("inputAudioTranscription".to_owned())
+                .or_insert_with(|| json!({}));
+        } else if self.openai_live
+            && let Some(session) = actions
+                .outgoing
+                .first_mut()
+                .and_then(|m| m["session"].as_object_mut())
+        {
+            session.remove("delegation");
         }
         Ok(())
     }
@@ -441,21 +522,24 @@ impl Protocol for Session {
     ) -> Result<(), VoiceError> {
         if !self.ready() {
             self.protocol.receive(config, message, actions)?;
-            for outgoing in &mut actions.outgoing {
-                if outgoing["type"] != "session.update" {
-                    return Err(VoiceError::Protocol);
+            if !self.openai_live {
+                for outgoing in &mut actions.outgoing {
+                    if outgoing["type"] != "session.update" {
+                        return Err(VoiceError::Protocol);
+                    }
+                    let update = &mut outgoing["session"];
+                    update["tools"] = json!([]);
+                    update["tool_choice"] = json!("none");
+                    update["audio"]["input"]["transcription"] =
+                        json!({"model":"gpt-4o-mini-transcribe"});
                 }
-                let update = &mut outgoing["session"];
-                update["tools"] = json!([]);
-                update["tool_choice"] = json!("none");
-                update["audio"]["input"]["transcription"] =
-                    json!({"model":"gpt-4o-mini-transcribe"});
             }
             return Ok(());
         }
-        match self.provider {
-            Provider::OpenAi => self.openai(config, message, actions)?,
-            Provider::Gemini => self.gemini(config, message, actions)?,
+        match (self.provider, self.openai_live) {
+            (Provider::OpenAi, true) => self.openai_live_msg(config, message, actions)?,
+            (Provider::OpenAi, false) => self.openai(config, message, actions)?,
+            (Provider::Gemini, _) => self.gemini(config, message, actions)?,
         }
         if actions
             .outgoing
@@ -501,9 +585,39 @@ impl Protocol for Session {
             })?;
         }
         if self.provider == Provider::Gemini && message["serverContent"]["turnComplete"] == true {
+            if self.gemini_translate && !self.turn.finalized {
+                let text = if !self.turn.translated.trim().is_empty() {
+                    self.turn.translated.clone()
+                } else {
+                    self.turn.transcript.clone()
+                };
+                if !text.trim().is_empty() {
+                    self.turn.finalized = true;
+                    self.emit(Event::Transcript {
+                        text,
+                        finalized: true,
+                    })?;
+                }
+            }
+            self.end()?;
+        }
+        if self.openai_live
+            && matches!(
+                message["type"].as_str(),
+                Some("session.output_audio.done" | "session.output_transcript.done")
+            )
+        {
+            if !self.turn.finalized && !self.turn.transcript.trim().is_empty() {
+                self.turn.finalized = true;
+                self.emit(Event::Transcript {
+                    text: self.turn.transcript.clone(),
+                    finalized: true,
+                })?;
+            }
             self.end()?;
         }
         if self.provider == Provider::OpenAi
+            && !self.openai_live
             && message["type"] == "response.done"
             && self.responding.as_deref() == message["response"]["id"].as_str()
         {

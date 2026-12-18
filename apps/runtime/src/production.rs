@@ -1977,6 +1977,8 @@ impl Factory {
                         directory: &directory,
                         mcp: mcp.clone(),
                         models: prepared.models.clone(),
+                        voice: prepared.disk.voice(),
+                        env: &self.options.env,
                     },
                 )
                 .await;

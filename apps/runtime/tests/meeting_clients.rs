@@ -50,7 +50,7 @@ async fn packaged_runtime_serves_the_existing_meeting_clients_without_adjacent_a
         std::fs::write(
             meeting.join("settings.json"),
             format!(
-                r#"{{"transcription":{{"pythonExecutable":{},"requestTimeoutMs":3000}}}}"#,
+                r#"{{"transcription":{{"provider":"huggingface","pythonExecutable":{},"requestTimeoutMs":3000}}}}"#,
                 stringify_json(&JsonValue::String(python.to_str().unwrap().into()))
             ),
         )

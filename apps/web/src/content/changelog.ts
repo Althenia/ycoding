@@ -22,6 +22,42 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.3.7",
+    date: "2026-12-18",
+    title: "Configurable live voice models (GPT-Live 1.1 & Gemini 4 Live Translate) and cloud Meeting transcription",
+    tags: ["Added", "Changed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "Added a top-level `voice` configuration section in `ycoding.json` with `assistant` and `interpreter` profiles so you can choose the live voice provider, model, voice, persona, locale, API key profile, and translation target language without recompiling.",
+      },
+      {
+        tag: "Added",
+        text: "Added OpenAI Live API support (`/v1/live/sessions`) with `gpt-live-1.1` as the default assistant model (configurable to `gpt-live-1` or `gpt-realtime-2.1`) and GPT-Live voices (`vesper`, `meridian`, `gleam`, `stone`, `ripple`, `halo`).",
+      },
+      {
+        tag: "Added",
+        text: "Added Google Gemini 4 Live Translate (`gemini-4-live-translate`) support with configurable target language and echo control for real-time speech translation and transcription.",
+      },
+      {
+        tag: "Added",
+        text: "Meeting live capture and transcription now support live cloud providers (`google` with `gemini-4-live-translate` and `openai` with `gpt-live-1.1`) using your configured API key or provider profile.",
+      },
+      {
+        tag: "Changed",
+        text: "Meeting transcription now defaults to Google `gemini-4-live-translate` (inheriting `voice.interpreter` settings from `ycoding.json`) instead of the local Hugging Face Whisper pipeline, which remains available as an opt-in backend.",
+      },
+      {
+        tag: "Changed",
+        text: "Meeting participant voice defaults now inherit `voice.assistant` settings from `ycoding.json`, with optional per-workspace overrides in `participant.json`.",
+      },
+      {
+        tag: "Changed",
+        text: "OpenAI voice defaults across Desktop, Web, and runtime now select `gpt-live-1.1` with the `vesper` voice while keeping earlier OpenAI Realtime voices available.",
+      },
+    ],
+  },
+  {
     version: "0.3.6",
     date: "2026-12-18",
     title: "Interactive answers, Live Control pill, Voice & audio and Desktop parity",

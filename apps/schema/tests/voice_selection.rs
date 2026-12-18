@@ -26,15 +26,20 @@ fn default_options_keep_each_route_default_voice() {
             .is_ok()
     );
     assert_eq!(route(VoiceProvider::GeminiLive).default_voice, "Kore");
-    assert_eq!(route(VoiceProvider::OpenAIRealtime).default_voice, "marin");
+    assert_eq!(route(VoiceProvider::OpenAIRealtime).model, "gpt-live-1.1");
+    assert_eq!(route(VoiceProvider::OpenAIRealtime).default_voice, "vesper");
 }
 
 #[test]
 fn listed_voice_locale_and_speed_are_accepted_per_route() {
-    assert_eq!(
-        options("cedar", "th-TH", 125).check(VoiceProvider::OpenAIRealtime),
-        Ok(())
-    );
+    for voice in [
+        "vesper", "meridian", "gleam", "stone", "ripple", "halo", "marin", "cedar",
+    ] {
+        assert_eq!(
+            options(voice, "th-TH", 125).check(VoiceProvider::OpenAIRealtime),
+            Ok(())
+        );
+    }
     assert_eq!(
         options("Puck", "th-TH", 100).check(VoiceProvider::GeminiLive),
         Ok(())

@@ -11,14 +11,14 @@ const memory = (entries: Record<string, string> = {}) => ({
 test("a browser with no saved voice settings starts with Gemini Live Kore, Direct, Glass and 1.00×", () => {
   expect(readVoicePreferences(memory())).toEqual(defaultVoicePreferences)
   expect(defaultVoicePreferences).toMatchObject({ version: 2, source: "geminiLive", persona: "direct", cue: "glass", speed: 100, locale: "en" })
-  expect(defaultVoicePreferences.voices).toEqual({ geminiLive: "Kore", openaiRealtime: "marin", device: "" })
+  expect(defaultVoicePreferences.voices).toEqual({ geminiLive: "Kore", openaiRealtime: "vesper", device: "" })
 })
 
 test("an existing provider choice upgrades to the same provider with its default voice", () => {
   const upgraded = readVoicePreferences(memory({ "ycoding.voice.provider": "openaiRealtime" }))
   expect(upgraded.source).toBe("openaiRealtime")
   expect(upgraded.provider).toBe("openaiRealtime")
-  expect(upgraded.voices.openaiRealtime).toBe("marin")
+  expect(upgraded.voices.openaiRealtime).toBe("vesper")
   expect(readVoicePreferences(memory({ "ycoding.voice.provider": "elevenLabs" })).source).toBe("geminiLive")
 })
 
@@ -72,6 +72,7 @@ test("voice chat sends the saved voice, persona and locale, and speed only where
 test("the offered cloud voices are the shared catalog for each route", () => {
   expect(voiceRoute("geminiLive").voices).toEqual(voiceCatalog.geminiLive.voices)
   expect(voiceRoute("openaiRealtime").voices).toEqual(voiceCatalog.openAiRealtime.voices)
+  expect(voiceRoute("openaiRealtime").voices.map((voice) => voice.id)).toContain("marin")
 })
 
 const integrations = [
@@ -103,7 +104,7 @@ test("voice chat names only the profile saved for the provider it starts and nev
   const preferences = { ...defaultVoicePreferences, profiles: { geminiLive: "studio", openaiRealtime: "personal" } }
   expect(voiceSelection(preferences)).toEqual({ voice: "Kore", persona: "direct", locale: "en-US", profile: "studio" })
   const openai = { ...preferences, source: "openaiRealtime" as const, chat: "openaiRealtime" as const, provider: "openaiRealtime" as const }
-  expect(voiceSelection(openai)).toMatchObject({ voice: "marin", speedPercent: 100, profile: "personal" })
+  expect(voiceSelection(openai)).toMatchObject({ voice: "vesper", speedPercent: 100, profile: "personal" })
   expect(voiceSelection({ ...openai, profiles: { geminiLive: "studio" } })).not.toHaveProperty("profile")
 })
 
@@ -200,7 +201,7 @@ test("the chat route, not the sample source, decides the provider, voice and pro
   const plan = voiceChatPlan(preferences, "Studio Mac")
   expect(plan).toMatchObject({ kind: "cloud", provider: "openaiRealtime" })
   if (plan.kind !== "cloud") throw new Error("expected a cloud plan")
-  for (const part of ["OpenAI Realtime", "marin", "Studio Mac", "personal", "charged", "microphone"]) expect(plan.disclosure).toContain(part)
+  for (const part of ["OpenAI Realtime", "vesper", "Studio Mac", "personal", "charged", "microphone"]) expect(plan.disclosure).toContain(part)
   expect(voiceChatPlan({ ...preferences, profiles: {} }, undefined)).toMatchObject({ kind: "cloud", disclosure: expect.stringContaining("active profile") })
   expect(voiceChatPlan({ ...preferences, chat: "geminiLive", provider: "geminiLive" }, "Studio Mac")).toMatchObject({ provider: "geminiLive", key: expect.not.stringContaining("openaiRealtime") })
 })

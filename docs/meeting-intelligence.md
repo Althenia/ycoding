@@ -14,7 +14,9 @@ ycoding-runtime serve --meeting
 
 `--meeting` combines with `--service` and `--stdio` (`apps/runtime/src/launch.rs:39`, `apps/runtime/tests/cutover_rehearsal.rs:141`). The runtime builds a Meeting service for each Location it composes and shuts every service down when the runtime stops (`apps/runtime/src/production/meeting.rs:112`).
 
-Speech recognition needs a Python executable with `torch`, `transformers`, `numpy` and `huggingface_hub`. The runtime starts the executable named by `transcription.pythonExecutable` (default `python3`) with the embedded worker source passed through `-c`, and it installs no packages (`apps/core/src/meeting/config.rs:287`, `apps/core/src/meeting/transcription.rs:606`). The default model is `biodatlab/whisper-th-large-v3-combined`; `openai/whisper-large-v3` is the other registered Hugging Face model (`apps/core/src/meeting/config.rs:5`, `apps/core/src/meeting/transcription.rs:40`). Model weights download only through the `model-install` control action with `authorized: true`; plugin startup downloads nothing (`apps/core/src/meeting/runtime.rs:341`). Weights live in `transcription.cacheDir`, which defaults to `HF_HUB_CACHE` or `~/.cache/huggingface/hub` (`apps/core/src/meeting/config.rs:536`).
+Live cloud transcription is the default: `transcription.provider` defaults to `google` with `gemini-4-live-translate` (`language: "en"`, seeded from `voice.interpreter` in `ycoding.json`), and also supports `openai` with `gpt-live-1.1` (configurable to models such as `gpt-live-1`, `gpt-realtime-2.1`, or `gemini-4-live`) (`apps/core/src/meeting/config.rs:5`, `apps/core/src/meeting/transcription.rs:50`). Live cloud transcription uses the runtime's saved API-key credential (or `GOOGLE_GENERATIVE_AI_API_KEY` / `OPENAI_API_KEY` fallback).
+
+Local Hugging Face Whisper (`transcription.provider: "huggingface"`) is an explicit opt-in. It needs a Python executable with `torch`, `transformers`, `numpy` and `huggingface_hub`. The runtime starts the executable named by `transcription.pythonExecutable` (default `python3`) with the embedded worker source passed through `-c`, and it installs no packages (`apps/core/src/meeting/config.rs`, `apps/core/src/meeting/transcription.rs`). The default Hugging Face model is `biodatlab/whisper-th-large-v3-combined` (`language: "th"`); `openai/whisper-large-v3` is the other registered Hugging Face model (`apps/core/src/meeting/transcription.rs:36`). Model weights download only through the `model-install` control action with `authorized: true`; plugin startup downloads nothing (`apps/core/src/meeting/runtime.rs:341`). Weights live in `transcription.cacheDir`, which defaults to `HF_HUB_CACHE` or `~/.cache/huggingface/hub` (`apps/core/src/meeting/config.rs`).
 
 ## Google Meet participant
 
@@ -33,15 +35,15 @@ Use this path for a **separate visible participant**, not for capturing a tab. T
   "callbackUrl": "wss://audio.example.test/meet",
   "callbackPort": 8788,
   "liveProvider": "openai",
-  "liveModel": "gpt-realtime",
+  "liveModel": "gpt-live-1.1",
   "liveProfile": "meeting-voice",
-  "voice": "marin"
+  "voice": "vesper"
 }
 ```
 
-Replace the example origins and label. `callbackPort` is optional (default 8788); other fields are required. `meeting.capabilities.enabled` indicates that the Location service started; `configured` means the local participant files validated, not that a provider or bot was contacted. The runtime checks the selected key profile before starting a bot. An absent or invalid setup does not disable private Session work or tab capture.
+Replace the example origins and label. `attendeeUrl` and `callbackUrl` are required; `callbackPort` (default `8788`), `liveProvider`, `liveModel`, `liveProfile`, and `voice` are optional overrides (`apps/core/src/meeting/participant/setup.rs`). When omitted, `participant.json` inherits `voice.assistant` from `ycoding.json` (which defaults to `openai` / `gpt-live-1.1` / `vesper` with profile `"default"`; setting `liveProvider` to `google` without `liveModel` or `voice` defaults to `gemini-4-live` / `Charon`). `meeting.capabilities.enabled` indicates that the Location service started; `configured` means the local participant files validated, not that a provider or bot was contacted. The runtime checks the selected key profile before starting a bot. An absent or invalid setup does not disable private Session work or tab capture.
 
-For Gemini Live, set `liveProvider` to `google`, `liveModel` to `gemini-2.5-flash-native-audio-preview-12-2025` (or another available native-audio Live model), and `voice` to `Kore` with a matching Google API-key profile. Gemini receives 16 kHz PCM and uses input audio transcription. For OpenAI Realtime, verify access to `gpt-4o-mini-transcribe` as well as the selected realtime model. The runtime resamples input to 24 kHz, uses server voice detection and requests a response after the committed input has a final transcript. Both paths require 24 kHz mono PCM16 output and a working outbound TLS WebSocket connection. The client cannot set a provider endpoint.
+For OpenAI Live, use `liveProvider: "openai"`, `liveModel: "gpt-live-1.1"` (or `gpt-live-1` / `gpt-realtime-2.1`), and `voice: "vesper"` (or `marin` for Realtime). For Gemini Live, set `liveProvider` to `google`, `liveModel` to `gemini-4-live`, and `voice` to `Charon` (or `Kore`) with a matching Google API-key profile. Gemini receives 16 kHz PCM and uses input audio transcription; OpenAI Live and Realtime use 24 kHz PCM. Both paths require 24 kHz mono PCM16 output and a working outbound TLS WebSocket connection. The client cannot set a provider endpoint.
 
 ### Joining and operating
 
@@ -103,14 +105,16 @@ Owner settings use `Authorization: Bearer <owner-key>` with the same host and or
 
 ## Configuration
 
-The service reads `settings.json` from its meeting directory and falls back to the built-in defaults when the file is absent; there is no top-level `meeting` key in `ycoding.json` (`apps/core/src/meeting/service.rs:334`, `apps/runtime/src/production/meeting.rs:153`). The configuration uses camelCase keys:
+The service reads `settings.json` from its meeting directory and falls back to defaults seeded from `voice.interpreter` in `ycoding.json` when the file is absent; there is no top-level `meeting` key in `ycoding.json` (`apps/core/src/meeting/config.rs`, `apps/core/src/meeting/service.rs:334`, `apps/runtime/src/production/meeting.rs:153`). The configuration uses camelCase keys:
 
 ```json
 {
   "transcription": {
-    "provider": "huggingface",
-    "model": "biodatlab/whisper-th-large-v3-combined",
-    "language": "th",
+    "provider": "google",
+    "model": "gemini-4-live-translate",
+    "language": "en",
+    "voice": "Charon",
+    "echoTargetLanguage": false,
     "task": "transcribe",
     "device": "auto",
     "chunkSeconds": 15,
@@ -125,7 +129,7 @@ The service reads `settings.json` from its meeting directory and falls back to t
 }
 ```
 
-`transcription` also accepts `cacheDir`, `pythonExecutable` and `requestTimeoutMs` (default 10 minutes, at most 20 minutes). `chunkSeconds` is 1–30 and `overlapSeconds` is 0–10 and shorter than the chunk. `storage.provider` must be the literal `sqlite`, and `storage.retainAudio` must be `false` (`apps/core/src/meeting/config.rs:260`, `apps/core/src/meeting/config.rs:486`). `knowledge.retrievalTTL` bounds the retrieval cache in milliseconds (default 300,000) (`apps/core/src/meeting/config.rs:475`). Put no credentials in this file.
+`transcription` defaults to live cloud transcription (`provider: "google"`, `model: "gemini-4-live-translate"`, `language: "en"`), and also supports `provider: "openai"` (default `gpt-live-1.1`), optional `voice`, `profile`, and `echoTargetLanguage`, or explicit local opt-in with `provider: "huggingface"` (default `biodatlab/whisper-th-large-v3-combined`, `language: "th"`). `transcription` also accepts `cacheDir`, `pythonExecutable` and `requestTimeoutMs` (default 10 minutes, at most 20 minutes). `chunkSeconds` is 1–30 and `overlapSeconds` is 0–10 and shorter than the chunk. `storage.provider` must be the literal `sqlite`, and `storage.retainAudio` must be `false` (`apps/core/src/meeting/config.rs`). `knowledge.retrievalTTL` bounds the retrieval cache in milliseconds (default 300,000) (`apps/core/src/meeting/config.rs`). Put no credentials in this file.
 
 `device` accepts `auto`, `cuda`, `mps` or `cpu`; an unavailable explicit device fails. The speech path is windowed chunk inference, not token-level streaming. Disabling `streaming.enabled` prevents live capture. Voice activity detection is an energy threshold, and the service performs no diarization.
 
@@ -155,7 +159,7 @@ Each canonical Location has an owner-only directory at `$XDG_DATA_HOME/ycoding/m
 
 Raw audio is not stored. A packet acknowledgement means bounded volatile admission, not durable audio recovery. A crash can lose untranscribed audio while preserving completed transcripts and partial analysis. Recovery marks formerly recording meetings interrupted, and a new capture needs re-arming and fresh consent in the page. A failed window can be retried only while the process retains it.
 
-The bridge binds numeric loopback, checks the exact host and same-origin page requests, bounds payloads, and separates controller, view and owner authority. With local tab capture and the Hugging Face backend, no audio leaves the machine. The separate participant path sends meeting audio to the selected live provider. Transcript-derived analysis text goes to the selected AI provider under its privacy terms. `retentionDays` removes expired inactive meetings, and null keeps history until explicit deletion. Model weights are independent of meeting retention.
+The bridge binds numeric loopback, checks the exact host and same-origin page requests, bounds payloads, and separates controller, view and owner authority. With the default live cloud transcription (`google` or `openai`) or the separate participant path, meeting audio is sent to the selected live provider; opting into local tab capture with the `huggingface` backend keeps audio on the machine. Transcript-derived analysis text goes to the selected AI provider under its privacy terms. `retentionDays` removes expired inactive meetings, and null keeps history until explicit deletion. Model weights are independent of meeting retention.
 
 ## Limitations
 

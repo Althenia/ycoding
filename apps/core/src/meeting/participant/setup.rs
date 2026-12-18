@@ -1,4 +1,5 @@
 use super::{Error, attendee, credential};
+use crate::resources::config::VoiceSettings;
 use serde::Deserialize;
 use std::path::Path;
 use ycoding_schema::credential::Value;
@@ -14,10 +15,10 @@ struct Settings {
     attendee_url: String,
     callback_url: String,
     callback_port: Option<u16>,
-    live_provider: String,
-    live_model: String,
-    live_profile: String,
-    voice: String,
+    live_provider: Option<String>,
+    live_model: Option<String>,
+    live_profile: Option<String>,
+    voice: Option<String>,
 }
 
 pub(super) struct Setup {
@@ -48,8 +49,8 @@ impl Overrides {
             .or_else(|| defaults.map(|d| d.provider.clone()))
             .unwrap_or_else(|| "openai".into());
         let (model, voice) = match provider.as_str() {
-            "openai" => ("gpt-realtime", "marin"),
-            "google" => ("gemini-2.5-flash-native-audio-preview-12-2025", "Kore"),
+            "openai" => ("gpt-live-1.1", "vesper"),
+            "google" => ("gemini-4-live", "Charon"),
             _ => return Err(Error::Invalid("Select openai or google for live voice")),
         };
         let matching = defaults.filter(|d| d.provider == provider);
@@ -133,7 +134,7 @@ pub(super) fn key(
     Ok(key)
 }
 
-pub(super) fn load(directory: &Path) -> Option<Setup> {
+pub(super) fn load(directory: &Path, voice: Option<&VoiceSettings>) -> Option<Setup> {
     let file = |name: &str, limit: u64| {
         let path = directory.join(name);
         let metadata = std::fs::symlink_metadata(&path).ok()?;
@@ -161,13 +162,23 @@ pub(super) fn load(directory: &Path) -> Option<Setup> {
         Some(port) => connector.with_callback_port(port).ok()?,
         None => connector,
     };
+    let voice_defaults = voice.map(|settings| Selection {
+        provider: settings.assistant.provider.vendor().into(),
+        model: settings.assistant.model.clone(),
+        profile: settings
+            .assistant
+            .profile
+            .clone()
+            .unwrap_or_else(|| "default".into()),
+        voice: settings.assistant.voice.clone(),
+    });
     let defaults = Overrides {
-        provider: Some(settings.live_provider),
-        model: Some(settings.live_model),
-        profile: Some(settings.live_profile),
-        voice: Some(settings.voice),
+        provider: settings.live_provider,
+        model: settings.live_model,
+        profile: settings.live_profile,
+        voice: settings.voice,
     }
-    .resolve(None)
+    .resolve(voice_defaults.as_ref())
     .ok()?;
     Some(Setup {
         defaults,
@@ -210,6 +221,8 @@ fn public_live_labels_cannot_echo_keys_or_private_endpoints() {
     .resolve(None)
     .unwrap();
     assert_eq!(defaults.profile, "Team audio");
+    assert_eq!(defaults.model, "gpt-live-1.1");
+    assert_eq!(defaults.voice, "vesper");
     let other = Overrides {
         provider: Some("google".into()),
         ..Default::default()
@@ -217,6 +230,6 @@ fn public_live_labels_cannot_echo_keys_or_private_endpoints() {
     .resolve(Some(&defaults))
     .unwrap();
     assert_eq!(other.profile, "default");
-    assert_eq!(other.voice, "Kore");
+    assert_eq!(other.voice, "Charon");
     assert_ne!(other.model, defaults.model);
 }

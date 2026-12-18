@@ -18,8 +18,8 @@ use ycoding_core::meeting::transcription::{
     ErrorKind, Health, TranscribeContext, Transcript, TranscriptionError, TranscriptionProvider,
 };
 
-const DEFAULT_MODEL: &str = "biodatlab/whisper-th-large-v3-combined";
-const ALTERNATE_MODEL: &str = "openai/whisper-large-v3";
+const DEFAULT_MODEL: &str = "gemini-4-live-translate";
+const ALTERNATE_MODEL: &str = "gemini-4-live";
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 async fn bounded<T>(work: impl Future<Output = T>) -> T {

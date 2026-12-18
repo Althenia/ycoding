@@ -13,6 +13,7 @@ use std::{
 use ycoding_core::{
     exec,
     platform::interaction::{Value, planner::SpeechOutput},
+    resources::config::VoiceRouteProvider,
     session::{
         store::Service,
         voice::{Binding, Error, Receipt},
@@ -109,6 +110,7 @@ type Prepared = (
     Option<Lease>,
     live::VoiceConfig,
     Option<Credential>,
+    Option<String>,
     &'static str,
 );
 impl Drop for Lease {
@@ -150,36 +152,85 @@ impl Coordinator {
         {
             return Err(VoiceError::Invalid);
         }
-        let (provider, endpoint, key, vendor) = match start.provider {
-            VoiceProvider::GeminiLive => (
-                live::Provider::GeminiLive,
-                live::GEMINI_LIVE_ENDPOINT,
-                &self.gemini,
-                "google",
-            ),
-            VoiceProvider::OpenAIRealtime => (
-                live::Provider::OpenAIRealtime,
-                live::OPENAI_REALTIME_ENDPOINT,
-                &self.openai,
-                "openai",
-            ),
-        };
+        let configured = context
+            .services
+            .production
+            .as_ref()
+            .map(|services| services.configuration.voice().assistant)
+            .unwrap_or_default();
         start.options.check(start.provider)?;
         let options = &start.options;
         let route = route(start.provider);
-        let mut config = live::VoiceConfig::new(provider, endpoint, route.model);
+        let (provider, endpoint, key, vendor, model, default_voice, profile) = match start.provider
+        {
+            VoiceProvider::GeminiLive => {
+                let matched = configured.provider == VoiceRouteProvider::GeminiLive;
+                (
+                    live::Provider::GeminiLive,
+                    live::GEMINI_LIVE_ENDPOINT,
+                    &self.gemini,
+                    "google",
+                    if matched {
+                        configured.model
+                    } else {
+                        route.model.into()
+                    },
+                    if matched {
+                        configured.voice
+                    } else {
+                        route.default_voice.into()
+                    },
+                    options
+                        .profile
+                        .clone()
+                        .or_else(|| matched.then_some(configured.profile).flatten()),
+                )
+            }
+            VoiceProvider::OpenAIRealtime => match configured.provider {
+                VoiceRouteProvider::OpenAiRealtime => (
+                    live::Provider::OpenAIRealtime,
+                    live::OPENAI_REALTIME_ENDPOINT,
+                    &self.openai,
+                    "openai",
+                    configured.model,
+                    configured.voice,
+                    options.profile.clone().or(configured.profile),
+                ),
+                VoiceRouteProvider::OpenAiLive => (
+                    live::Provider::OpenAILive,
+                    live::OPENAI_LIVE_ENDPOINT,
+                    &self.openai,
+                    "openai",
+                    configured.model,
+                    configured.voice,
+                    options.profile.clone().or(configured.profile),
+                ),
+                VoiceRouteProvider::GeminiLive => (
+                    live::Provider::OpenAILive,
+                    live::OPENAI_LIVE_ENDPOINT,
+                    &self.openai,
+                    "openai",
+                    route.model.into(),
+                    route.default_voice.into(),
+                    options.profile.clone(),
+                ),
+            },
+        };
+        let mut config = live::VoiceConfig::new(provider, endpoint, model);
         config.voice = Some(
             options
                 .voice
                 .as_deref()
-                .unwrap_or(route.default_voice)
-                .into(),
+                .map(str::to_owned)
+                .unwrap_or(default_voice),
         );
         config.language = options
             .locale
             .clone()
             .filter(|_| provider == live::Provider::GeminiLive);
-        config.speed_percent = options.speed_percent.filter(|speed| *speed != 100);
+        config.speed_percent = options
+            .speed_percent
+            .filter(|speed| *speed != 100 && provider == live::Provider::OpenAIRealtime);
         if options.preview || options.live() {
             let mut text = String::from(PREVIEW_INSTRUCTIONS);
             if let Some(locale) = &options.locale {
@@ -211,7 +262,7 @@ impl Coordinator {
         } else {
             return Err(VoiceError::Denied);
         };
-        Ok((lease, config, key.clone(), vendor))
+        Ok((lease, config, key.clone(), profile, vendor))
     }
 }
 
@@ -246,7 +297,7 @@ impl VoiceHandler for Coordinator {
                     return Err(VoiceError::Denied);
                 }
             }
-            let (_lease, mut config, env, vendor) = route?;
+            let (_lease, mut config, env, profile, vendor) = route?;
             let source = context.core.interaction.clone().map(LiveStatus::Authority);
             #[cfg(test)]
             let source = file.map(LiveStatus::File).or(source);
@@ -289,7 +340,6 @@ impl VoiceHandler for Coordinator {
                 return Err(VoiceError::Denied);
             }
             let credentials = context.core.credentials.clone();
-            let profile = options.profile.clone();
             let key = exec::spawn_blocking(move || {
                 let selected = match &profile {
                     Some(name) => {
