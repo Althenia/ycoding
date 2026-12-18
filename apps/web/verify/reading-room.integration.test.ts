@@ -721,3 +721,72 @@ for (const reduce of [false, true]) {
     } finally { await page.close() }
   }, 60_000)
 }
+
+for (const reduce of [false, true]) {
+  test(`Daedalus continuity: rapid view switching and mid-transition reversal settle on the last tab without stale entrances or moved boxes${reduce ? " (reduced motion)" : ""}`, async () => {
+    const page = await browser.openPage()
+    try {
+      await page.setViewport(1440, 1000)
+      await page.setReducedMotion(reduce)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=reading-room-1440&sessionView=focus&details=folded&theme=dark`)
+      await until(page, `!!document.querySelector('.conversation-pane[data-session-view="focus"] .transcript-message')`, "focus")
+      await settle(page)
+      const boxes = `(() => ['.conversation-pane', '.top-bar', '.atelier-tabs', '.composer--footer .composer__body'].map(selector => { const b = document.querySelector(selector).getBoundingClientRect(); return [b.x, b.y, b.width, b.height].map(Math.round).join() }).join(' / '))()`
+      const before = await page.evaluate(boxes, decodeString)
+      const draft = "keep this draft"
+      await page.evaluate(`(() => { const input = document.querySelector('.composer__input'); input.focus(); document.execCommand('insertText', false, ${JSON.stringify(draft)}) })()`)
+      const sequence = ["timeline", "board", "focus", "timeline", "focus", "board", "timeline"]
+      const trail: string[] = []
+      for (const view of sequence) {
+        await page.evaluate(`document.querySelector('#atelier-tab-${view}').click()`)
+        await Bun.sleep(40)
+        trail.push(await page.evaluate(`(() => { const animations = document.getAnimations().filter(a => a.playState === 'running'); const chrome = ['.top-bar', '.atelier-tabs'].map(selector => { const b = document.querySelector(selector).getBoundingClientRect(); return [b.x, b.y, b.width, b.height].map(Math.round).join() }).join(' / '); return chrome })()`, decodeString))
+      }
+      expect(trail.join("\n")).toBe(trail.map(() => trail[0]).join("\n"))
+      await until(page, `document.querySelector('#atelier-tab-timeline')?.getAttribute('aria-selected') === 'true' && !!document.querySelector('.conversation-pane[data-session-view="timeline"] .swimlanes__row')`, "final timeline")
+      await settle(page)
+      expect(await page.evaluate(`document.querySelectorAll('.conversation-pane').length`, decodeNumber)).toBe(1)
+      expect(await page.evaluate(`['board', 'focus'].some(view => document.querySelector('.conversation-pane[data-session-view="' + view + '"]'))`)).toBe(false)
+      expect(await page.evaluate(`document.querySelector('.composer__input').value ?? document.querySelector('.composer__input').textContent`, decodeString)).toContain(draft)
+      const settled = await page.evaluate(`(() => { const rows = [...document.querySelectorAll('.timeline-view .swimlanes__row')]; return rows.length > 0 && rows.every(row => getComputedStyle(row).opacity === '1' && getComputedStyle(row).translate === 'none') && document.getAnimations().filter(a => a.effect.getTiming().iterations === 1 && a.playState === 'running').length === 0 })()`)
+      expect(settled).toBe(true)
+      await page.evaluate(`document.querySelector('#atelier-tab-focus').click()`)
+      await until(page, `!!document.querySelector('.conversation-pane[data-session-view="focus"] .transcript-message')`, "focus restored")
+      await settle(page)
+      expect(await page.evaluate(boxes, decodeString)).toBe(before)
+      expect(await page.evaluate(`document.querySelectorAll('.transcript-navigation__item.motion-enter').length`, decodeNumber)).toBe(0)
+    } finally { await page.close() }
+  }, 60_000)
+}
+
+test("Daedalus continuity: a panel divider follows the pointer directly through a drag reversal and restores width exactly", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.setViewport(1440, 1000)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=reading-room-1440&sessionView=focus&details=folded&theme=dark`)
+    await until(page, `!!document.querySelector('.conversation-pane[data-session-view="focus"] .transcript-message')`, "focus")
+    await page.evaluate(`document.querySelector('[aria-controls="reader-sessions"]').click()`)
+    await until(page, `!!document.querySelector('#reader-sessions [data-resize="divider"]')`, "sessions divider")
+    await settle(page)
+    const width = () => page.evaluate(`document.querySelector('#reader-sessions').getBoundingClientRect().width`, decodeNumber)
+    const handle = await page.evaluate(`(() => { const b = document.querySelector('#reader-sessions [data-resize="divider"]').getBoundingClientRect(); const edge = document.querySelector('#reader-sessions').dataset.edge; return { x: b.x + b.width / 2, y: b.y + b.height / 2, edge } })()`, (value) => { const r = decodeRecord(value); return { x: decodeNumber(r["x"]), y: decodeNumber(r["y"]), edge: decodeString(r["edge"]) } })
+    const sign = handle.edge === "right" ? -1 : 1
+    const start = await width()
+    await page.mouse("mouseMoved", handle.x, handle.y)
+    await page.mouse("mousePressed", handle.x, handle.y)
+    const samples: number[] = []
+    for (const offset of [20, 40, 60, 30, 0, -20, 0]) {
+      await page.mouse("mouseMoved", handle.x + offset, handle.y, true)
+      await Bun.sleep(30)
+      samples.push(Math.round(await width()))
+    }
+    await page.mouse("mouseReleased", handle.x, handle.y)
+    expect(samples[0]).toBe(Math.round(start + sign * 20))
+    expect(samples[1]).toBe(Math.round(start + sign * 40))
+    expect(samples[2]).toBe(Math.round(start + sign * 60))
+    expect(samples[3]).toBe(Math.round(start + sign * 30))
+    expect(samples[4]).toBe(Math.round(start))
+    expect(samples[6]).toBe(Math.round(start))
+    expect(await page.evaluate(`document.getAnimations().filter(a => a.playState === 'running' && a.effect?.target?.closest?.('#reader-sessions')).length`, decodeNumber)).toBe(0)
+  } finally { await page.close() }
+}, 60_000)

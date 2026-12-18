@@ -4184,4 +4184,85 @@ mod pure_read_tests {
             store.shutdown().unwrap();
         });
     }
+
+    #[compio::test]
+    async fn a_location_publishes_while_another_is_held_in_provider_or_auxiliary_work() {
+        for stalled_in in ["provider work", "auxiliary work"] {
+            let store = Store::disposable(
+                Options::core(),
+                native::catalog(native::DatabaseKind::Core),
+                Metadata::new([79; 16], 1),
+            )
+            .unwrap();
+            let credentials = crate::resources::credential::Service::new(store.client());
+            let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}", silent.local_addr().unwrap());
+            let mut service = Service::new(
+                credentials.clone(),
+                Endpoints(std::collections::BTreeMap::from([
+                    ("openai".to_owned(), endpoint.clone()),
+                    ("codex".to_owned(), endpoint),
+                ])),
+            )
+            .unwrap()
+            .with_store(store.client());
+            let provider = if stalled_in == "provider work" {
+                credentials
+                    .create(
+                        "first".into(),
+                        "openai".into(),
+                        Some("first".into()),
+                        ycoding_store::resources::Secret::new(
+                            parse_json(r#"{"type":"oauth","methodID":"chatgpt-browser","access":"synthetic-access","refresh":"synthetic-refresh","expires":9007199254740000,"metadata":{"accountID":"synthetic-account"}}"#).unwrap(),
+                        )
+                        .unwrap(),
+                        1,
+                    )
+                    .await
+                    .unwrap();
+                provider::Id("openai".into())
+            } else {
+                service.app_server = Some(super::super::AppServerCommand {
+                    command: "sleep".into(),
+                    args: vec!["30".into()],
+                    timeout_ms: Some(30_000.0),
+                    cwd: None,
+                });
+                provider::Id("openai".into())
+            };
+            let views = crate::usage_view::Service::new(
+                crate::session::store::Service::new(store.client()),
+                None,
+            );
+            let location = |directory: &str| {
+                location::Ref::decode(
+                    &parse_json(&format!(r#"{{"directory":"{directory}"}}"#)).unwrap(),
+                )
+                .unwrap()
+            };
+            let (a, b) = (location("/location-a"), location("/location-b"));
+            let held = compio::runtime::spawn({
+                let (service, views, a) = (service.clone(), views.clone(), a.clone());
+                async move {
+                    service
+                        .publish(&views, &a, 1, &[provider], observed(1_000))
+                        .await
+                }
+            });
+            crate::exec::sleep(std::time::Duration::from_millis(200)).await;
+            if held.is_finished() {
+                panic!("{stalled_in}: a finished early: {:?}", held.await);
+            }
+            let published = crate::exec::timeout(
+                std::time::Duration::from_secs(5),
+                service.publish(&views, &b, 1, &[], observed(1_000)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{stalled_in}: b waited for a"))
+            .unwrap();
+            assert!(published, "{stalled_in}");
+            assert!(service.read_prepared(&b, 1).unwrap().is_some());
+            assert!(!held.is_finished(), "{stalled_in}: a stays held");
+        }
+    }
 }

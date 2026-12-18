@@ -67,10 +67,20 @@ final class FrameSlot: @unchecked Sendable {
     private var sequence: UInt64 = 0
     private var newest: (sequence: UInt64, width: Int, height: Int, capturedAt: UInt64, encode: () -> Data?)?
     private var read = true
+    private var closed = false
+    private var delivered: UInt64 = 0
     private(set) var dropped: UInt64 = 0
+
+    func close() {
+        lock.withLock {
+            closed = true
+            newest = nil
+        }
+    }
 
     func publish(width: Int, height: Int, capturedAt: UInt64, encode: @escaping () -> Data?) {
         lock.withLock {
+            guard !closed else { return }
             if !read { dropped += 1 }
             sequence += 1
             newest = (sequence, width, height, capturedAt, encode)
@@ -80,8 +90,10 @@ final class FrameSlot: @unchecked Sendable {
 
     func latest(after: UInt64?) -> StreamFrame? {
         guard let frame = lock.withLock({ () -> (UInt64, Int, Int, UInt64, () -> Data?)? in
-            guard let newest, after.map({ newest.sequence > $0 }) ?? true else { return nil }
+            let cursor = after.flatMap { $0 <= delivered ? $0 : nil }
+            guard let newest, cursor.map({ newest.sequence > $0 }) ?? true else { return nil }
             read = true
+            delivered = newest.sequence
             return newest
         }), let jpeg = frame.4() else { return nil }
         let age = Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) &- frame.3) / 1_000_000
@@ -158,6 +170,7 @@ final class FrameStream: NSObject, SCStreamOutput, @unchecked Sendable {
     }
 
     func stop() {
+        slot.close()
         let capture = queue.sync { () -> SCStream? in
             timer?.cancel()
             timer = nil

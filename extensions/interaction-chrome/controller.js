@@ -68,6 +68,19 @@ export function sameTab(tab, target) {
     tab.groupId === target.groupId && tab.url === target.url && tab.index === target.index
 }
 
+function expectation(value, action) {
+  if (value === undefined) return undefined
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  const keys = Object.keys(value)
+  if (!keys.length || keys.some((key) => !["elementID", "role", "label", "value", "absent"].includes(key))) return null
+  if (!action.elementID || (value.elementID !== undefined && value.elementID !== action.elementID)) return undefined
+  if (value.absent !== undefined && value.absent !== true) return null
+  if (["role", "label", "value"].some((key) => value[key] !== undefined &&
+    (typeof value[key] !== "string" || value[key].length > 256 || /[\u0000-\u001f\u007f]/u.test(value[key])))) return null
+  const verify = Object.fromEntries(["role", "label", "value", "absent"].filter((key) => value[key] !== undefined).map((key) => [key, value[key]]))
+  return Object.keys(verify).length ? verify : undefined
+}
+
 export function chromeAction(value) {
   if (!value || value.platform !== "chrome" || (value.destructive !== undefined && value.destructive !== true)) return undefined
   const keys = value.type === "click" ? ["elementID"] : value.type === "fill" ? ["elementID", "text"] :
@@ -401,7 +414,12 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
       }
       lease.refs = new Set(observation.elements.map((element) => element.id))
       lease.awaitingObservation = false
-      return { ...observation, revision: ++lease.revision }
+      const verification = lease.verification
+      lease.verification = undefined
+      const settled = verification && observation.postcondition?.callID === verification
+        ? { postcondition: observation.postcondition.outcome === "verified" ? "verified" : "unverified" }
+        : verification ? { postcondition: "unverified" } : {}
+      return { elements: observation.elements, pathname: observation.pathname, ...settled, revision: ++lease.revision }
     }),
 
     perform: async (input) => {
@@ -413,6 +431,8 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
         if (!action) throw new ChromeFault("invalid")
         if (lease.awaitingObservation) throw new ChromeFault("stale")
         if (input.action.elementID !== undefined && !lease.refs.has(input.action.elementID)) throw new ChromeFault("stale")
+        const verify = expectation(input.expect, input.action)
+        if (verify === null) throw new ChromeFault("invalid")
         if (!uuid.test(input.callID ?? "") || lease.calls.has(input.callID) || lease.calls.size >= maxCalls) throw new ChromeFault("stale")
         if (input.permission !== undefined && (input.permission !== "session" || input.consent !== undefined)) throw new ChromeFault("consent")
         const permitted = input.permission === "session"
@@ -425,9 +445,11 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
           clearPending(request)
         }
         lease.calls.add(input.callID)
+        lease.verification = undefined
         let dispatched = false
         try {
-          const approved = input.consent || permitted ? { ...input.action, destructive: true } : input.action
+          const action = input.consent || permitted ? { ...input.action, destructive: true } : input.action
+          const approved = verify ? { ...action, verify: { ...verify, callID: input.callID } } : action
           const result = await platform.perform(lease.target, approved, fence, () => {
             dispatched = true
             if (input.action.type === "navigate") lease.awaitingObservation = true
@@ -441,6 +463,7 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
           if (result.refusal) return { outcome: "refused", reason: result.refusal }
           lease.refs.clear()
           lease.awaitingObservation = true
+          if (verify) lease.verification = input.callID
           return { outcome: "applied" }
         } catch (cause) {
           if (!dispatched) throw cause

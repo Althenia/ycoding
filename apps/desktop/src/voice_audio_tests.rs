@@ -526,3 +526,112 @@ fn key_profiles_list_only_the_provider_integrations_uniquely_named_api_keys() {
     );
     assert!(key_profiles(Cloud::GeminiLive, &[]).is_empty());
 }
+
+fn keys(label: &str, status: &str) -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({"id":"google","name":"Google","methods":[],"connections":[
+            {"type":"credential","id":"crd_a","label":label,"active":false,"kind":"key","status":status},
+        ]}),
+    ]
+}
+
+#[test]
+fn a_device_choice_never_starts_cloud_chat_and_keeps_the_saved_cloud_route() {
+    let mut prefs = Prefs::default();
+    prefs.set_source(Source::Device);
+    assert_eq!(
+        prefs.chat,
+        Cloud::GeminiLive,
+        "the saved cloud route is preserved"
+    );
+    assert_eq!(
+        prefs.chat_gate("this Mac", Lookup::Ready(&[]), None),
+        Gate::Local
+    );
+}
+
+#[test]
+fn cloud_chat_discloses_provider_voice_profile_machine_and_charges_until_confirmed() {
+    let mut prefs = Prefs::default();
+    prefs.set_voice("Puck");
+    let Gate::Confirm(destination) = prefs.chat_gate("this Mac", Lookup::Pending, None) else {
+        panic!("an unconfirmed destination must be disclosed before capture");
+    };
+    let text = destination.disclosure();
+    for part in [
+        "Gemini Live",
+        "Puck",
+        "active profile",
+        "this Mac",
+        "charges",
+    ] {
+        assert!(text.contains(part), "{part} missing from {text}");
+    }
+    assert_eq!(
+        prefs.chat_gate("this Mac", Lookup::Pending, Some(&destination)),
+        Gate::Start(destination.clone())
+    );
+    let mut other = prefs.clone();
+    other.set_source(Source::OpenaiRealtime);
+    assert!(matches!(
+        other.chat_gate("this Mac", Lookup::Pending, Some(&destination)),
+        Gate::Confirm(_)
+    ));
+    assert!(matches!(
+        prefs.chat_gate("the shared runtime", Lookup::Pending, Some(&destination)),
+        Gate::Confirm(_)
+    ));
+}
+
+#[test]
+fn a_named_profile_must_resolve_before_the_microphone_and_never_falls_back_to_the_active_account() {
+    let mut prefs = Prefs::default();
+    prefs.set_profile(Some("studio".into()));
+    assert_eq!(
+        prefs.chat_gate("this Mac", Lookup::Pending, None),
+        Gate::Wait
+    );
+    for (lookup, reason) in [
+        (Lookup::Failed("offline"), "offline"),
+        (Lookup::Ready(&[]), "not in Integrations"),
+    ] {
+        let Gate::Blocked(message) = prefs.chat_gate("this Mac", lookup, None) else {
+            panic!("an unresolved profile must block capture");
+        };
+        assert!(
+            message.contains("studio") && message.contains(reason),
+            "{message}"
+        );
+    }
+    let expired = keys("studio", "expired");
+    let Gate::Blocked(message) = prefs.chat_gate("this Mac", Lookup::Ready(&expired), None) else {
+        panic!("an expired key must block capture");
+    };
+    assert!(message.contains("expired"), "{message}");
+    let ready = keys("studio", "connected");
+    let Gate::Confirm(destination) = prefs.chat_gate("this Mac", Lookup::Ready(&ready), None)
+    else {
+        panic!("a resolved profile reaches the disclosure");
+    };
+    assert_eq!(destination.profile.as_deref(), Some("studio"));
+}
+
+#[test]
+fn an_interrupted_preview_settles_so_the_next_play_starts_on_the_first_click() {
+    let mut lab = Lab::new(Prefs::default());
+    let Effect::Play { generation, .. } = lab.toggle_preview() else {
+        panic!("play");
+    };
+    assert!(lab.started(generation, vec![0.5; BARS], 2.0));
+    assert_eq!(lab.interrupt(), Effect::Stop);
+    assert_eq!(lab.playback, Playback::Idle);
+    assert!(!lab.advanced(generation, 1.0), "late progress is ignored");
+    assert!(
+        !lab.finished(generation, Some("late".into())),
+        "late settlement is ignored"
+    );
+    assert_eq!(lab.error, None);
+    assert!(matches!(lab.toggle_preview(), Effect::Play { .. }));
+    assert_eq!(lab.interrupt(), Effect::Stop);
+    assert_eq!(lab.interrupt(), Effect::None, "settling twice is harmless");
+}

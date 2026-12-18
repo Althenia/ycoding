@@ -1439,6 +1439,59 @@ async fn profiles_and_live_summary(
     }
     std::fs::remove_file(file).unwrap();
     assert_eq!(active(core).as_str(), Some("voice-oauth"));
+    core.credentials
+        .create(
+            "credential_voice_gone".into(),
+            "openai".into(),
+            Some("voice-gone".into()),
+            Secret::new(parse_json(r#"{"type":"key","key":"synthetic-openai"}"#).unwrap()).unwrap(),
+            2,
+        )
+        .await
+        .unwrap();
+    core.credentials
+        .remove("credential_voice_gone".into(), 3)
+        .await
+        .unwrap();
+    core.credentials
+        .activate("credential_voice_key".into(), 4)
+        .await
+        .unwrap();
+    assert_eq!(active(core).as_str(), Some("voice-key"));
+    for (index, name) in ["voice-gone", "VOICE-KEY", "voice-missing"]
+        .into_iter()
+        .enumerate()
+    {
+        let refused = client
+            .start_voice(start(
+                &format!("profile_unresolved_{index}"),
+                preview(Some(name)),
+            ))
+            .await
+            .unwrap();
+        let event = refused.recv().await;
+        assert!(
+            matches!(event, Some(VoiceEvent::Error(VoiceError::Unavailable))),
+            "named profile {name} fell back instead of being refused: {}",
+            match &event {
+                Some(VoiceEvent::Error(error)) => format!("error {error:?}"),
+                Some(VoiceEvent::End) => "end".into(),
+                Some(_) => "stream event".into(),
+                None => "closed".into(),
+            }
+        );
+        assert!(
+            exec::timeout(Duration::from_millis(200), speech.accept())
+                .await
+                .is_err(),
+            "named profile {name} reached the provider through the active account"
+        );
+    }
+    core.credentials
+        .activate("credential_voice_oauth".into(), 6)
+        .await
+        .unwrap();
+    assert_eq!(active(core).as_str(), Some("voice-oauth"));
 }
 
 async fn live_summary_reaches_the_provider_and_is_cut(

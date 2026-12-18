@@ -2,7 +2,7 @@
   "segments": [
     [
       "text",
-      "Raising concurrency adds capacity until it exceeds the arrival rate.\n\n"
+      "Raising concurrency adds capacity; a burst only queues work when it outpaces that capacity.\n\n"
     ],
     [
       "block",
@@ -10,7 +10,7 @@
     ],
     [
       "text",
-      "\nThis is a constant-rate approximation; bursts are not modelled.\n"
+      "\nThis is a bounded fluid estimate with constant rates and no randomness; it is not observed telemetry. When arrivals after the burst reach capacity the backlog never drains, so no steady-state latency is shown.\n"
     ]
   ],
   "blocks": [
@@ -19,7 +19,8 @@
       "revision": 1,
       "state": "open",
       "kind": "simulator",
-      "parts": 0
+      "parts": 0,
+      "title": "Worker queue during a burst"
     }
   ],
   "issues": [],
@@ -28,46 +29,99 @@
       "block": "queue",
       "set": [],
       "expect": {
+        "plan": "Baseline",
         "capacity": "80 items/s",
-        "depth": "1,200 items",
-        "stable": "no",
-        "growth": "20 items/s",
-        "utilisation": "125 %"
+        "surge": "40 items/s",
+        "peak": "1,200 items",
+        "latency": "15,050 ms",
+        "drains": "yes",
+        "clear": "90 s",
+        "depth": "600 items"
       }
     },
     {
       "block": "queue",
       "set": [
         [
-          "workers",
-          6
+          "plan",
+          1
         ]
       ],
       "expect": {
+        "plan": "Six workers",
+        "workers": "6",
         "capacity": "120 items/s",
-        "depth": "0 items",
-        "stable": "yes",
-        "utilisation": "83 %"
+        "peak": "0 items",
+        "latency": "50 ms",
+        "clear": "30 s",
+        "depth": "0 items"
       }
     },
     {
       "block": "queue",
       "set": [
         [
-          "workers",
-          6
-        ],
-        [
-          "backlog",
-          500
-        ],
-        [
-          "elapsed",
-          10
+          "plan",
+          2
         ]
       ],
       "expect": {
-        "depth": "300 items"
+        "plan": "Faster service",
+        "service": "30 ms",
+        "capacity": "133 items/s",
+        "peak": "0 items",
+        "latency": "30 ms"
+      }
+    },
+    {
+      "block": "queue",
+      "set": [
+        [
+          "base",
+          100
+        ]
+      ],
+      "expect": {
+        "drains": "no",
+        "clear": "unavailable",
+        "peak": "1,200 items",
+        "latency": "15,050 ms",
+        "depth": "1,800 items"
+      }
+    }
+  ],
+  "failures": [
+    {
+      "block": "queue",
+      "set": [
+        [
+          "base",
+          100
+        ]
+      ],
+      "expect": {
+        "clear": "domain"
+      }
+    }
+  ],
+  "checks": [
+    {
+      "block": "queue",
+      "set": [],
+      "expect": {
+        "overload": true
+      }
+    },
+    {
+      "block": "queue",
+      "set": [
+        [
+          "base",
+          100
+        ]
+      ],
+      "expect": {
+        "overload": false
       }
     }
   ],
@@ -76,7 +130,18 @@
       "block": "queue",
       "view": "story",
       "set": [],
-      "expect": "With 4 workers capacity is 80 items/s; after 60 s, 1,200 items are waiting."
+      "expect": "Baseline: 4 workers serve 80 items/s; the burst peaks at 1,200 items, worst latency 15,050 ms, clear at 90 s."
+    },
+    {
+      "block": "queue",
+      "view": "story",
+      "set": [
+        [
+          "base",
+          100
+        ]
+      ],
+      "expect": "Baseline: 4 workers serve 80 items/s; the burst peaks at 1,200 items, worst latency 15,050 ms, clear at unavailable."
     }
   ],
   "charts": [
@@ -92,14 +157,19 @@
           "0"
         ],
         [
-          12,
-          "60",
+          3,
+          "30",
           "1,200"
         ],
         [
-          60,
-          "300",
-          "6,000"
+          6,
+          "60",
+          "600"
+        ],
+        [
+          9,
+          "90",
+          "0"
         ]
       ]
     },
@@ -108,21 +178,21 @@
       "view": "depth-curve",
       "set": [
         [
-          "workers",
-          6
+          "base",
+          100
         ]
       ],
       "points": 61,
       "samples": [
         [
-          0,
-          "0",
-          "0"
+          6,
+          "60",
+          "1,800"
         ],
         [
           60,
-          "300",
-          "0"
+          "600",
+          "12,600"
         ]
       ]
     }

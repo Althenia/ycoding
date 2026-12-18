@@ -600,3 +600,37 @@ fn listening_that_starts_mid_task_never_reads_the_summary_already_shown() {
         }]
     );
 }
+
+#[test]
+fn a_correction_draft_clears_only_when_unchanged_and_confirmed() {
+    use crate::interaction::Mutation;
+    let settle = |edit: Option<&str>, notice: bool, interrupted: bool| {
+        let mut draft = Draft::default();
+        draft.submit("Find the build settings");
+        assert!(!draft.observe(None, false, "Find the build settings"));
+        assert!(!draft.observe(Some(Mutation::Steer), false, "Find the build settings"));
+        let current = edit.unwrap_or("Find the build settings");
+        if interrupted {
+            assert!(!draft.observe(Some(Mutation::Pause), false, current));
+        }
+        let cleared = draft.observe(None, notice, current);
+        assert!(!draft.observe(None, false, current), "a draft clears once");
+        cleared
+    };
+    assert!(
+        settle(None, false, false),
+        "an unchanged draft clears on confirmed success"
+    );
+    assert!(
+        !settle(Some("Find the build settings now"), false, false),
+        "text typed while sending survives acceptance"
+    );
+    assert!(
+        !settle(None, true, false),
+        "a rejected correction keeps the draft"
+    );
+    assert!(
+        !settle(None, false, true),
+        "an interrupt abandons the submission"
+    );
+}

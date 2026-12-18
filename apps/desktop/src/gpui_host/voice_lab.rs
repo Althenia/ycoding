@@ -427,9 +427,7 @@ impl Desktop {
             self.pill_audio("idle", "", None);
         }
         if let Some(host) = &mut self.voice.lab {
-            if let Some((generation, _)) = host.job.take() {
-                host.lab.finished(generation, None);
-            }
+            host.lab.interrupt();
             host.stop();
             host.allowed.clear();
             host.disclosure = None;
@@ -460,7 +458,7 @@ impl Desktop {
         )
     }
 
-    fn load_voice_integrations(&mut self) {
+    pub(super) fn load_voice_integrations(&mut self) {
         if self.state.connection.revision().is_some() {
             let source = self.voice_integration_source();
             self.dispatch(Intent::LoadVoiceIntegrations(source));

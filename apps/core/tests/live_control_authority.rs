@@ -768,3 +768,95 @@ async fn steering_under_signal_pressure_is_refused_busy_and_still_supersedes_inp
     let _ = fixture.window.gate.0.try_send(());
     fixture.authority.shutdown().await.unwrap();
 }
+
+#[compio::test]
+async fn pause_stop_action_and_stop_interrupt_a_steer_stalled_in_admission_and_late_acks_cannot_undo_them()
+ {
+    for interrupt in ["pause", "stop_action", "stop"] {
+        let (provider, planner) = planner_with(
+            vec![Reply::Revised(set_eight()), Reply::Offline],
+            TEXT,
+            Visual::Off,
+        );
+        let fixture = Fixture::new(Window::new(Perform::Apply), Some(planner), "off");
+        let generation = fixture.grant(Control::Attended).await;
+        let authority = &fixture.authority;
+        let intent = reserved(authority.reserve_steer(
+            SESSION,
+            &generation,
+            FIRST,
+            SET_EIGHT,
+            Source::Typed,
+        ));
+        let live = match interrupt {
+            "pause" => {
+                assert!(authority.pause(SESSION, &generation, "user_takeover"));
+                assert_eq!(authority.status(SESSION)["state"], "paused");
+                generation.clone()
+            }
+            "stop_action" => {
+                assert_eq!(
+                    authority.stop_action(SESSION, &generation)["state"],
+                    "active"
+                );
+                generation.clone()
+            }
+            _ => {
+                assert!(authority.stop(SESSION, &generation));
+                assert_eq!(authority.status(SESSION)["state"], "stopped");
+                generation.clone()
+            }
+        };
+        assert_eq!(
+            authority
+                .commit_steer(SESSION, &generation, FIRST, "msg_first")
+                .unwrap_err(),
+            Error("stale"),
+            "{interrupt}"
+        );
+        assert!(
+            authority
+                .reserve_steer(SESSION, &generation, FIRST, SET_EIGHT, Source::Typed)
+                .is_err(),
+            "{interrupt}"
+        );
+        if interrupt == "pause" {
+            assert!(authority.resume(SESSION, &generation).await);
+        }
+        compio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(fixture.window.performed(), 0, "{interrupt}");
+        assert_eq!(fixture.instructions(), 0, "{interrupt}");
+        assert!(provider.bodies().is_empty(), "{interrupt}");
+        if matches!(interrupt, "pause" | "stop_action") {
+            assert!(
+                fixture.task()["intent"].as_u64().unwrap() > intent,
+                "{interrupt}"
+            );
+            assert_eq!(authority.status(SESSION)["generation"], live.as_str());
+            assert_eq!(authority.status(SESSION)["state"], "active", "{interrupt}");
+        }
+        fixture.authority.shutdown().await.unwrap();
+    }
+}
+
+#[compio::test]
+async fn stop_action_after_commit_fences_the_stalled_dispatch_and_keeps_the_grant() {
+    let (_provider, planner) = planner_with(vec![Reply::Revised(set_eight())], TEXT, Visual::Off);
+    let fixture = Fixture::new(Window::new(Perform::Hold), Some(planner), "off");
+    let generation = fixture.grant(Control::Attended).await;
+    let authority = &fixture.authority;
+    authority
+        .steer(SESSION, &generation, SET_EIGHT, Source::Typed)
+        .unwrap();
+    eventually(|| fixture.window.performed() == 1).await;
+    let before = fixture.task()["intent"].as_u64().unwrap();
+    let view = authority.stop_action(SESSION, &generation);
+    assert_eq!(view["state"], "active");
+    assert!(fixture.task()["intent"].as_u64().unwrap() > before);
+    let _ = fixture.window.gate.0.try_send(());
+    compio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fixture.window.performed(), 1);
+    assert_eq!(authority.status(SESSION)["state"], "active");
+    assert_eq!(authority.status(SESSION)["generation"], generation.as_str());
+    fixture.authority.shutdown().await.unwrap();
+}

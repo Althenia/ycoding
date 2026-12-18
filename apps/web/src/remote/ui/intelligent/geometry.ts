@@ -120,10 +120,20 @@ export function entries(scene: RenderScene): readonly Entry[] {
   const owner = (id: string) => scene.parts.find(part => part.id === id)?.group ?? id
   return [...seen].map(([id, members]) => ({
     id,
-    label: members.length === 1 && members[0]!.id === id ? members[0]!.label : id.slice(0, 1).toUpperCase() + id.slice(1).replace(/[-_.]/g, " "),
+    label: members.length === 1 && members[0]!.id === id ? members[0]!.label : title(id),
     description: members.length === 1 ? members[0]!.description : members.map(part => part.description ? `${part.label}: ${part.description}` : part.label).join(" "),
     connects: [...new Set(members.flatMap(part => part.connects.map(owner)))].filter(other => other !== id),
     members,
+  }))
+}
+
+export type PartRow = { readonly id: string; readonly label: string; readonly group: string; readonly state: string; readonly value: string }
+
+const title = (id: string) => id.slice(0, 1).toUpperCase() + id.slice(1).replace(/[-_.]/g, " ")
+
+export function partRows(scene: RenderScene, visibility: Visibility): readonly PartRow[] {
+  return scene.parts.filter(part => shown(part, visibility)).map(part => ({
+    id: part.id, label: part.label, group: part.group ? title(part.group) : "", state: part.highlighted ? "Highlighted" : "", value: part.value ?? "",
   }))
 }
 

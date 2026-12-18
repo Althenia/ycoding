@@ -124,6 +124,10 @@ impl Driver for Helper {
     fn frame(&self, input: Value, _: watch::Receiver<bool>) -> Future<'_, Result<Value, Error>> {
         self.events.lock().unwrap().push(Event::Frame(input));
         Box::pin(async {
+            if self.hold.load(Ordering::SeqCst) {
+                self.entered.wake_all();
+                let _ = self.release.wait().await;
+            }
             Ok(
                 json!({"frame":{"sequence":3,"capturedAt":777_000,"capturedAtMs":now_ms(),"width":4,"height":4,"jpeg":"AAAA"},"dropped":0,"pictureRequiredAfter":1}),
             )
@@ -1424,4 +1428,64 @@ fn the_login_agent_registers_only_after_an_explicit_opt_in() {
         "--login-agent register\n"
     );
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[compio::test]
+async fn absence_missing_from_an_observation_is_not_positive_removal_evidence() {
+    let live = live(true);
+    let generation = grant(&live, Control::Attended).await;
+    let revision = observed(&live, &generation).await;
+    assert_eq!(
+        live.authority
+            .propose(
+                SESSION,
+                &generation,
+                revision,
+                CALL,
+                drag(80),
+                None,
+                Some(json!({"label":"Remove row","absent":true})),
+            )
+            .await,
+        json!({"outcome":"applied"})
+    );
+    assert_eq!(live.helper.count(Operation::Perform), 1);
+    let observed = live.authority.observe(SESSION, &generation).await.unwrap();
+    assert_eq!(observed["postcondition"], "unverified");
+    assert_eq!(
+        live.authority.status(SESSION)["task"]["outcome"],
+        "unverified"
+    );
+    assert_eq!(live.helper.count(Operation::Perform), 1);
+    live.authority.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn a_frame_requested_before_pause_and_resume_is_discarded_when_it_arrives_late() {
+    let live = live_with(
+        true,
+        Options {
+            destinations: Arc::new(
+                |_| json!({"planner":{"kind":"local","name":"session"},"visual":{"kind":"planner"}}),
+            ),
+            ..Options::default()
+        },
+    );
+    let generation = grant(&live, Control::Attended).await;
+    live.helper.hold.store(true, Ordering::SeqCst);
+    let entered = live.helper.entered.wait();
+    let late = ycoding_core::exec::spawn({
+        let authority = live.authority.clone();
+        let generation = generation.clone();
+        async move { authority.frame(SESSION, &generation, Some(120)).await }
+    });
+    entered.await.unwrap();
+    assert!(live.authority.pause(SESSION, &generation, "user_takeover"));
+    assert!(live.authority.resume(SESSION, &generation).await);
+    live.helper.hold.store(false, Ordering::SeqCst);
+    live.helper.release.wake_all();
+    assert_eq!(late.await.unwrap(), None);
+    let fresh = live.authority.frame(SESSION, &generation, None).await;
+    assert_eq!(fresh.unwrap()["sequence"], 3);
+    live.authority.shutdown().await.unwrap();
 }

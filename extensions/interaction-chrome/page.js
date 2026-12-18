@@ -92,6 +92,28 @@ export function pageOperation(input) {
   const label = (element) => String(element.getAttribute("aria-label") || Array.from(element.labels ?? [], (item) => item.textContent).join(" ") ||
     element.getAttribute("title") || (editable(element) ? element.getAttribute("placeholder") : element.textContent) || "")
     .replace(/[\u0000-\u001f\u007f]/gu, " ").trim().slice(0, 256)
+  const roleOf = (element) => (element.getAttribute("role") || (editable(element) ? "textbox" : element.tagName.toLowerCase()))
+    .replace(/[\u0000-\u001f\u007f]/gu, " ").slice(0, 256)
+  const twins = (element) => {
+    const candidates = [...document.querySelectorAll(selector)]
+    if (candidates.length > 4096) return undefined
+    return new Set(candidates.filter((candidate) => candidate !== element && label(candidate) === label(element) && roleOf(candidate) === roleOf(element)))
+  }
+  const settle = (verification) => {
+    const element = verification.element
+    const wanted = verification.expect
+    if (element.ownerDocument !== document || location.href !== verification.href) return "unverified"
+    if (wanted.absent) {
+      const after = twins(element)
+      if (element.isConnected || !verification.twins || !after) return "unverified"
+      return [...after].some((candidate) => !verification.twins.has(candidate)) ? "unverified" : "verified"
+    }
+    if (!isVisible(element) || protectedField(element)) return "unverified"
+    if (wanted.label !== undefined && label(element) !== wanted.label) return "unverified"
+    if (wanted.role !== undefined && roleOf(element) !== wanted.role) return "unverified"
+    if (wanted.value !== undefined && String(element.value ?? element.textContent ?? "") !== wanted.value) return "unverified"
+    return "verified"
+  }
   const repeatedActivation = (element) => element.closest("[disabled],[aria-disabled=true]") || protectedField(element) ||
     captcha.test(attributes(element))
   if (input.operation === "sensitiveBoxes") {
@@ -137,8 +159,13 @@ export function pageOperation(input) {
   }
   if (input.operation === "observe") {
     state.refs.clear()
+    const verification = state.verification
+    state.verification = undefined
+    const settled = (observation) => verification
+      ? { ...observation, postcondition: { callID: verification.callID, outcome: settle(verification) } }
+      : observation
     const elements = []
-    if (hasCaptcha) return { elements }
+    if (hasCaptcha) return settled({ elements })
     const maxObservationBytes = 240 * 1024
     const encoder = new TextEncoder()
     let encodedBytes = encoder.encode('{"elements":[]}').byteLength
@@ -148,15 +175,14 @@ export function pageOperation(input) {
       const name = label(element)
       if (!name || sensitive.test(name) || captcha.test(name)) continue
       const id = randomID()
-      const role = (element.getAttribute("role") || (editable(element) ? "textbox" : element.tagName.toLowerCase()))
-        .replace(/[\u0000-\u001f\u007f]/gu, " ").slice(0, 256)
+      const role = roleOf(element)
       const row = { id, role, label: name, editable: editable(element) }
       encodedBytes += encoder.encode(JSON.stringify(row)).byteLength + Number(elements.length > 0)
       if (encodedBytes > maxObservationBytes) break
       state.refs.set(id, { element, name, role })
       elements.push(row)
     }
-    return { elements }
+    return settled({ elements })
   }
   if (input.operation === "watch") {
     const notify = globalThis[input.binding]
@@ -402,6 +428,7 @@ export function pageOperation(input) {
     state.preview = preview
     return { safe: true, ticket: preview.ticket }
   }
+  state.verification = undefined
   if (hasCaptcha) return { refusal: "captcha" }
   state.overlay?.remove()
   if (input.operation === "scroll") {
@@ -414,6 +441,7 @@ export function pageOperation(input) {
   if (!element || !isVisible(element) || label(element) !== ref.name) return { refusal: "stale" }
   if (protectedField(element)) return { refusal: "sensitive" }
   if (repeatedActivation(element)) return { refusal: "policy" }
+  const arm = input.verify && { callID: input.verify.callID, expect: input.verify, element, href: location.href, twins: twins(element) }
   if (input.operation === "click") {
     const link = element.closest("a[href]")
     if (!element.matches("button,a[href],summary,input[type=checkbox],input[type=radio],[role=button],[role=checkbox],[role=radio],[role=option]"))
@@ -424,6 +452,7 @@ export function pageOperation(input) {
       (element instanceof HTMLInputElement && element.form))) return { refusal: "confirmation_required" }
     state.refs.clear()
     HTMLElement.prototype.click.call(element)
+    state.verification = arm
     return { applied: true }
   }
   if (input.operation !== "fill" || !element.matches('input:not([type]),input[type="text" i],input[type="search" i],textarea') ||
@@ -435,6 +464,7 @@ export function pageOperation(input) {
   if (!Reflect.set(field, "value", input.text, element)) return { refusal: "unsupported" }
   element.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertReplacementText" }))
   element.dispatchEvent(new Event("change", { bubbles: true }))
+  state.verification = arm
   return { applied: true }
 }
 

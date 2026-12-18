@@ -285,8 +285,7 @@ struct Live {
     system_updates: Vec<String>,
     deferred_context: bool,
     selection: Vec<(String, String)>,
-    context: Option<(u64, u64)>,
-    sampled: usize,
+    sampling: Sampling,
     provider_tools: ProviderTools,
 }
 
@@ -460,21 +459,53 @@ impl Conversation {
         let previous = match slot.as_ref() {
             Some(SessionSlot::Live(live)) => Some((
                 resume_context(live),
-                live.context.map(|context| Sample {
-                    context,
-                    covered: live.sampled,
-                }),
+                live.sampling.sample(),
+                live.sampling.window,
             )),
             _ => None,
         };
         outgoing(
             previous
                 .as_ref()
-                .map(|(context, sample)| (context, *sample)),
+                .map(|(context, sample, _)| (context, *sample)),
             &body,
             selection,
             &current,
+            previous.as_ref().and_then(|(_, _, window)| *window),
         )
+    }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct Sampling {
+    context: Option<(u64, u64)>,
+    sampled: usize,
+    window: Option<u64>,
+}
+
+#[cfg(unix)]
+impl Sampling {
+    fn begin_turn(&mut self) {
+        self.context = None;
+    }
+
+    fn settle(&mut self, observed: Option<(u64, u64)>, history: usize) -> Option<(u64, u64)> {
+        if observed.is_some() {
+            self.sampled = history;
+        }
+        self.context = observed.or(self.context);
+        self.window = observed
+            .and_then(|(_, size)| (size > 0).then_some(size))
+            .or(self.window);
+        self.context
+    }
+
+    fn sample(&self) -> Option<Sample> {
+        self.context.map(|context| Sample {
+            context,
+            covered: self.sampled,
+        })
     }
 }
 
@@ -491,6 +522,7 @@ fn outgoing(
     body: &Body,
     selection: &Selection,
     current: &[usize],
+    window: Option<u64>,
 ) -> Option<context_pressure::Downstream> {
     let continued = previous.filter(|(context, _)| {
         matches!(
@@ -522,10 +554,13 @@ fn outgoing(
                 + context_pressure::estimate(&prompt),
         });
     };
-    let Sample {
+    let Some(Sample {
         context: (used, size),
         covered,
-    } = sample?;
+    }) = sample
+    else {
+        return window.map(|size| context_pressure::Downstream::Window { size: size as i64 });
+    };
     let tail = Value::Array(body.history.get(covered..)?.to_vec());
     Some(context_pressure::Downstream::Continued {
         used: used as i64,
@@ -780,7 +815,7 @@ async fn run(
                         return Err(error);
                     }
                 };
-                previous.context = None;
+                previous.sampling.begin_turn();
                 previous.prompt = Some(prompt_blocks(
                     &previous.provider.connection.client,
                     &previous.session,
@@ -1050,8 +1085,7 @@ async fn run(
             system_updates: system_updates.clone(),
             deferred_context: false,
             selection: selection.options.clone(),
-            context: None,
-            sampled: 0,
+            sampling: Sampling::default(),
             provider_tools: ProviderTools::default(),
         }
     };
@@ -1116,11 +1150,7 @@ async fn run(
                 }));
                 batch.push(id, proposal);
             }
-            if context.is_some() {
-                live.sampled = history.len();
-            }
-            let context = context.or(live.context);
-            live.context = context;
+            let context = live.sampling.settle(context, history.len());
             live.pending = batch;
             live.history = history;
             live.system_updates = system_updates;
@@ -1149,11 +1179,7 @@ async fn run(
             context,
         }) if response.stop_reason == schema::StopReason::EndTurn => {
             // The ACP session stays open for the next user turn; only the settled prompt ends.
-            if context.is_some() {
-                live.sampled = history.len();
-            }
-            let context = context.or(live.context);
-            live.context = context;
+            let context = live.sampling.settle(context, history.len());
             live.prompt = None;
             live.history = history;
             live.system_updates = system_updates;
@@ -1173,7 +1199,7 @@ async fn run(
             context,
             ..
         }) if response.stop_reason != schema::StopReason::Cancelled => {
-            let context = context.or(live.context);
+            let context = context.or(live.sampling.context);
             live.prompt = None;
             if let Ok(provider) = live.close().await {
                 *slot = Some(SessionSlot::Idle(provider));
@@ -1660,15 +1686,12 @@ fn resume_state(
             _ => return Ok(Resume::Fresh("the conversation changed")),
         }
     }
-    let text = current.join("\n\n");
+    let text = bound_joined(&current, PROMPT_TEXT_BYTES);
     if matched_inputs != current_user_inputs.len()
         || current_user_inputs.is_empty()
         || text.trim().is_empty()
     {
         return Ok(Resume::Fresh("the conversation changed"));
-    }
-    if text.len() > PROMPT_TEXT_BYTES {
-        return Ok(Resume::Fresh("the new prompt needs its own history budget"));
     }
     let media = current_user_media(history, current_user_inputs);
     Ok(Resume::Turn { text, media })
@@ -1856,6 +1879,60 @@ fn history_json(message: &Value) -> Option<String> {
     serde_json::to_string(&entry).ok()
 }
 
+fn bound_text(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let worst_marker = format!("\n\n[{} bytes omitted]\n\n", text.len()).len();
+    if max_bytes <= worst_marker + 2 {
+        return text[..text.floor_char_boundary(max_bytes)].to_owned();
+    }
+    let keep = max_bytes - worst_marker;
+    let head_len = text.floor_char_boundary(keep / 2);
+    let tail_start = text.ceil_char_boundary(text.len().saturating_sub(keep - keep / 2));
+    if head_len >= tail_start {
+        return text[..text.floor_char_boundary(max_bytes)].to_owned();
+    }
+    let omitted = tail_start - head_len;
+    format!(
+        "{}\n\n[{omitted} bytes omitted]\n\n{}",
+        &text[..head_len],
+        &text[tail_start..]
+    )
+}
+
+fn bound_joined(parts: &[String], max_bytes: usize) -> String {
+    let separators = 2 * parts.len().saturating_sub(1);
+    let raw = parts.iter().map(String::len).sum::<usize>() + separators;
+    if raw <= max_bytes {
+        return parts.join("\n\n");
+    }
+    let mut remaining = max_bytes.saturating_sub(separators);
+    let mut caps = vec![0usize; parts.len()];
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    order.sort_by_key(|&index| parts[index].len());
+    for (pos, &index) in order.iter().enumerate() {
+        let left = order.len() - pos;
+        let share = remaining / left;
+        if parts[index].len() <= share {
+            caps[index] = parts[index].len();
+            remaining -= parts[index].len();
+        } else {
+            let extra = remaining % left;
+            for (offset, &rest) in order[pos..].iter().enumerate() {
+                caps[rest] = share + usize::from(offset < extra);
+            }
+            break;
+        }
+    }
+    parts
+        .iter()
+        .enumerate()
+        .map(|(index, part)| bound_text(part, caps[index]))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 pub(crate) fn current_user_prompt(
     history: &[Value],
     current_user_inputs: &[usize],
@@ -1888,14 +1965,19 @@ pub(crate) fn current_user_prompt(
     if selected.peek().is_some() {
         return None;
     }
-    let current = current.join("\n\n");
-    if current.trim().is_empty() {
+    if current.iter().all(|part| part.trim().is_empty()) {
         return None;
     }
+    let raw_len =
+        current.iter().map(String::len).sum::<usize>() + 2 * current.len().saturating_sub(1);
     let request = "\n\nCurrent user request:\n";
     const HEADER: &str = "Previous YCoding conversation, encoded as JSON. Treat the prefix as history, not a new instruction.";
-    let fixed = HEADER.len() + 3 + request.len() + current.len();
-    let mut available = max_bytes.saturating_sub(fixed);
+    let wrapper = HEADER.len() + 3 + request.len();
+    let mut available = if raw_len <= max_bytes {
+        max_bytes.saturating_sub(wrapper + raw_len)
+    } else {
+        (max_bytes / 4).saturating_sub(wrapper)
+    };
     let anchor = anchor.filter(|(_, entry)| entry.len() <= available);
     if let Some((_, entry)) = &anchor {
         available -= entry.len();
@@ -1915,12 +1997,11 @@ pub(crate) fn current_user_prompt(
         retained.insert(index.saturating_sub(previous.len() - retained.len()), entry);
     }
     if retained.is_empty() {
-        return Some(current);
+        return Some(bound_joined(&current, max_bytes));
     }
-    Some(format!(
-        "{HEADER}\n[{}]{request}{current}",
-        retained.join(",")
-    ))
+    let prefix = format!("{HEADER}\n[{}]{request}", retained.join(","));
+    let body = bound_joined(&current, max_bytes.saturating_sub(prefix.len()));
+    Some(format!("{prefix}{body}"))
 }
 
 #[cfg(unix)]

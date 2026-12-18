@@ -5,8 +5,9 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     net::{Ipv4Addr, Ipv6Addr},
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 use url::{Host, Url};
@@ -15,6 +16,22 @@ pub use ycoding_schema::interaction::{
 };
 use ycoding_schema::interaction::{Frame, Preview};
 use ycoding_schema::{DomainDecode, parse_json};
+
+pub(crate) const STEER_UNSENT: &str = "The correction was not sent. Check the reported status.";
+const STEER_UNCONFIRMED: &str =
+    "The correction was not confirmed. Sending it again reuses the same request.";
+
+type SteerKey = (String, String, String);
+
+fn generation_id(generation: &Generation) -> String {
+    generation.0.as_str().unwrap_or_default().to_owned()
+}
+
+static STEER_IDS: LazyLock<Mutex<HashMap<SteerKey, String>>> = LazyLock::new(Mutex::default);
+
+fn steer_ids() -> MutexGuard<'static, HashMap<SteerKey, String>> {
+    STEER_IDS.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Owner {
@@ -167,6 +184,7 @@ pub(crate) struct Flow {
     mutation: Option<Command>,
     audio: Option<Command>,
     inhibit: Option<Generation>,
+    steering: Option<SteerKey>,
 }
 
 impl Flow {
@@ -190,6 +208,21 @@ impl Flow {
             mutation: None,
             audio: None,
             inhibit: None,
+            steering: None,
+        }
+    }
+
+    fn steer_key(&self, generation: &Generation, text: &str) -> SteerKey {
+        (
+            self.view.owner.session.id.clone(),
+            generation_id(generation),
+            text.to_owned(),
+        )
+    }
+
+    fn retire_steer(&mut self) {
+        if let Some(key) = self.steering.take() {
+            steer_ids().remove(&key);
         }
     }
 
@@ -297,12 +330,23 @@ impl Flow {
                 && !text.trim().is_empty()
                 && self.view.controlled() == Some(generation) =>
             {
+                let key = self.steer_key(generation, text);
+                if self.steering.as_ref() != Some(&key) {
+                    let Ok(id) = crate::application::new_id("steer_") else {
+                        self.view.notice = Some(STEER_UNSENT);
+                        return;
+                    };
+                    self.retire_steer();
+                    steer_ids().insert(key.clone(), id);
+                    self.steering = Some(key);
+                }
                 self.view.notice = None;
                 self.view.busy = Some(Mutation::Steer);
                 self.mutation = Some(command);
             }
             Command::Pause(generation)
-                if self.view.busy.is_none() && self.view.active() == Some(generation) =>
+                if matches!(self.view.busy, None | Some(Mutation::Steer))
+                    && self.view.active() == Some(generation) =>
             {
                 self.mutate(command, Mutation::Pause)
             }
@@ -330,8 +374,10 @@ impl Flow {
         if mutation == Mutation::Request {
             self.capabilities = false;
         }
-        if matches!(mutation, Mutation::Stop | Mutation::StopAction)
-            && let Some((_, call, job)) = self.flight.take()
+        if matches!(
+            mutation,
+            Mutation::Stop | Mutation::Pause | Mutation::StopAction
+        ) && let Some((_, call, job)) = self.flight.take()
             && !matches!(call, Call::Mutation(_))
         {
             job.abort();
@@ -376,6 +422,17 @@ impl Flow {
     }
 
     pub fn finish(&mut self, call: Call, result: Output) {
+        if let (
+            Call::Mutation(Command::Steer {
+                generation, text, ..
+            }),
+            Output::Mutation(outcome),
+        ) = (&call, &result)
+            && matches!(outcome, Ok(()) | Err(STEER_UNSENT))
+            && self.steering.as_ref() == Some(&self.steer_key(generation, text))
+        {
+            self.retire_steer();
+        }
         match (call, result) {
             (Call::Status, Output::Status(result)) if !self.refresh && self.mutation.is_none() => {
                 let (status, live) = match result {
@@ -396,6 +453,11 @@ impl Flow {
                 }
                 self.view.status = status;
                 self.view.live = live;
+                if self.steering.as_ref().is_some_and(|(_, generation, _)| {
+                    self.view.controlled().map(generation_id).as_ref() != Some(generation)
+                }) {
+                    self.retire_steer();
+                }
                 if self.view.revealed.as_ref() != self.view.active() {
                     self.view.revealed = None;
                 }
@@ -425,12 +487,18 @@ impl Flow {
         }
     }
 
-    pub fn cancel(self) {
-        if let Some((_, call, job)) = self.flight
+    pub fn cancel(mut self) {
+        if let Some((_, call, job)) = self.flight.take()
             && !matches!(call, Call::Mutation(_))
         {
             job.abort();
         }
+    }
+}
+
+impl Drop for Flow {
+    fn drop(&mut self) {
+        self.retire_steer();
     }
 }
 
@@ -639,10 +707,16 @@ pub(crate) async fn execute(workspace: &Workspace, owner: &Owner, call: Call) ->
                     text,
                     spoken,
                 } => {
-                    let Ok(key) = crate::application::new_id("steer_") else {
-                        return Output::Mutation(Err(
-                            "The correction was not sent. Check the reported status.",
-                        ));
+                    let key = steer_ids()
+                        .get(&(
+                            owner.session.id.clone(),
+                            generation_id(generation),
+                            text.clone(),
+                        ))
+                        .cloned();
+                    let Some(key) = key.or_else(|| crate::application::new_id("steer_").ok())
+                    else {
+                        return Output::Mutation(Err(STEER_UNSENT));
                     };
                     (
                         "session.interaction.control",
@@ -684,9 +758,8 @@ pub(crate) async fn execute(workspace: &Workspace, owner: &Owner, call: Call) ->
                     | Command::StopAction(expected),
                     Ok(Status::Active { generation, .. } | Status::Paused { generation, .. }),
                 ) if expected == generation => Ok(()),
-                (Command::Steer { .. }, _) => {
-                    Err("The correction was not confirmed. Check the reported status.")
-                }
+                (Command::Steer { .. }, Err(WorkspaceError::NotSent(_))) => Err(STEER_UNSENT),
+                (Command::Steer { .. }, _) => Err(STEER_UNCONFIRMED),
                 (Command::Pause(_), _) => {
                     Err("Pause was not confirmed. Check the reported status.")
                 }

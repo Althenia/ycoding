@@ -26,6 +26,26 @@ struct LiveStreamTests {
         check(FrameStream.cadence(0.1) == 0.2 && FrameStream.cadence(240) == 60 && FrameStream.cadence(.nan) == nil,
               "Cadence must clamp to 0.2…60 fps")
 
+        let encoded: () -> Data? = { Data([1]) }
+        let old = FrameSlot()
+        for index in 1...120 { old.publish(width: 10, height: 10, capturedAt: UInt64(index) * 1_000, encode: encoded) }
+        let consumed = old.latest(after: nil)
+        check(consumed?.sequence == 120, "The first stream did not reach sequence 120: \(String(describing: consumed?.sequence))")
+        let restarted = FrameSlot()
+        old.close()
+        old.publish(width: 99, height: 99, capturedAt: 999_000, encode: encoded)
+        check(old.latest(after: nil) == nil, "A closed stream still served a frame")
+        check(restarted.latest(after: 120) == nil, "A stream with no frame served one")
+        restarted.publish(width: 20, height: 20, capturedAt: 5_000, encode: encoded)
+        let fresh = restarted.latest(after: 120)
+        check(fresh?.sequence == 1 && fresh?.width == 20 && fresh?.capturedAt == 5_000,
+              "Sequence 1 after a restart was hidden behind the old cursor 120: \(String(describing: fresh?.sequence))")
+        check(restarted.latest(after: 1) == nil, "A consumed frame was served twice")
+        restarted.publish(width: 20, height: 20, capturedAt: 6_000, encode: encoded)
+        check(restarted.latest(after: 1)?.sequence == 2, "The next frame after the restart was not served")
+        restarted.close()
+        check(restarted.latest(after: nil) == nil && restarted.latest(after: 0) == nil, "Teardown left a frame readable")
+
         let interval: UInt64 = 100_000_000
         var cadence = VideoCadence(interval: interval, early: 5_000_000)
         check(cadence.offer(at: 1_000_000_000) == .deliver, "The first frame must go out at once")

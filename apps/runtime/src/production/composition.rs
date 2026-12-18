@@ -1032,7 +1032,7 @@ fn maintain_quota(
     incoming: Receiver,
     runtime: CompositionHandle,
 ) {
-    let mut lanes = Lanes::default();
+    let scheduler = Scheduler::default();
     loop {
         if wake.stopped.load(Ordering::Acquire) {
             break;
@@ -1048,7 +1048,7 @@ fn maintain_quota(
             continue;
         };
         let needs_retry = contained("provider limit publication", || {
-            publish_quotas(&source, wake, &runtime, &mut lanes)
+            publish_quotas(&source, wake, &runtime, &scheduler)
         })
         .unwrap_or(true);
         let due = source
@@ -1090,18 +1090,26 @@ struct Lanes {
 }
 
 impl Lanes {
-    fn schedule(&mut self, keys: Vec<String>, now: Instant) -> (Vec<String>, bool) {
+    fn schedule(
+        &mut self,
+        keys: Vec<String>,
+        now: Instant,
+        busy: impl Fn(&str) -> bool,
+    ) -> (Vec<String>, bool) {
         self.backoff.retain(|key, _| keys.contains(key));
         let total = keys.len();
-        let mut ready = keys
+        let eligible = keys
             .into_iter()
             .filter(|key| self.backoff.get(key).is_none_or(|(_, until)| *until <= now))
             .collect::<Vec<_>>();
-        let waiting = ready.len() < total;
+        let waiting = eligible.len() < total;
+        let mut ready = eligible
+            .into_iter()
+            .filter(|key| !busy(key))
+            .collect::<Vec<_>>();
         if !ready.is_empty() {
             let shift = self.cursor % ready.len();
             ready.rotate_left(shift);
-            self.cursor = self.cursor.wrapping_add(LOCATION_SLOTS);
         }
         (ready, waiting)
     }
@@ -1122,37 +1130,97 @@ impl Lanes {
     }
 }
 
-async fn fan_out<J, F, Fut>(
-    jobs: Vec<(String, J)>,
-    slots: usize,
-    budget: Duration,
-    publish: F,
-) -> Vec<(String, Settled)>
-where
-    F: Fn(J) -> Fut,
-    Fut: Future<Output = Settled>,
-{
-    use futures_util::StreamExt as _;
-    futures_util::stream::iter(jobs)
-        .map(|(key, job)| {
-            let work = publish(job);
-            async move {
-                let settled = ycoding_core::exec::timeout(budget, work)
-                    .await
-                    .unwrap_or(Settled::Failed);
-                (key, settled)
+#[derive(Default)]
+struct Admission {
+    running: std::collections::BTreeMap<String, Option<oneshot::Sender<()>>>,
+    lanes: Lanes,
+}
+
+#[derive(Clone, Default)]
+struct Scheduler(Arc<Mutex<Admission>>);
+
+impl Scheduler {
+    fn state(&self) -> std::sync::MutexGuard<'_, Admission> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn admit(
+        &self,
+        demand: Vec<String>,
+        live: &std::collections::BTreeSet<String>,
+        slots: usize,
+        now: Instant,
+    ) -> (Vec<(String, oneshot::Receiver<()>)>, bool) {
+        let mut state = self.state();
+        for (key, cancel) in state.running.iter_mut() {
+            if !live.contains(key) {
+                *cancel = None;
             }
-        })
-        .buffer_unordered(slots)
-        .collect()
-        .await
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let demand = demand
+            .into_iter()
+            .filter(|key| seen.insert(key.clone()))
+            .collect();
+        let Admission { running, lanes } = &mut *state;
+        let (ready, backed_off) = lanes.schedule(demand, now, |key| running.contains_key(key));
+        let free = slots.saturating_sub(running.len());
+        let ready = ready.into_iter().take(free).collect::<Vec<_>>();
+        lanes.cursor = lanes.cursor.wrapping_add(ready.len());
+        let admitted = ready
+            .into_iter()
+            .map(|key| {
+                let (cancel, cancelled) = oneshot::channel();
+                state.running.insert(key.clone(), Some(cancel));
+                (key, cancelled)
+            })
+            .collect();
+        (admitted, backed_off)
+    }
+
+    fn settle(&self, key: &str, settled: Option<Settled>, now: Instant) {
+        let mut state = self.state();
+        state.running.remove(key);
+        if let Some(settled) = settled {
+            state.lanes.settle(key.to_owned(), settled, now);
+        }
+    }
+
+    #[cfg(test)]
+    fn running(&self) -> usize {
+        self.state().running.len()
+    }
+
+    #[cfg(test)]
+    fn backed_off(&self) -> Vec<String> {
+        self.state().lanes.backoff.keys().cloned().collect()
+    }
+}
+
+async fn run_job(
+    scheduler: &Scheduler,
+    key: String,
+    cancelled: oneshot::Receiver<()>,
+    stop: impl Future<Output = ()>,
+    budget: Duration,
+    work: impl Future<Output = Settled>,
+) {
+    use futures_util::future::{Either, select};
+    let work = std::pin::pin!(ycoding_core::exec::timeout(budget, work));
+    let stop = std::pin::pin!(stop);
+    let ended = std::pin::pin!(select(cancelled, stop));
+    let settled = match select(work, ended).await {
+        Either::Left((result, _)) => Some(result.unwrap_or(Settled::Failed)),
+        Either::Right(_) => None,
+    };
+    scheduler.settle(&key, settled, Instant::now());
 }
 
 fn publish_quotas(
     source: &Inputs,
     wake: &Wake,
     runtime: &CompositionHandle,
-    lanes: &mut Lanes,
+    scheduler: &Scheduler,
 ) -> bool {
     let Some(locations) = source
         .locations
@@ -1248,32 +1316,40 @@ fn publish_quotas(
             },
         );
     }
-    let (ready, waiting) = lanes.schedule(table.keys().cloned().collect(), Instant::now());
-    let jobs = ready
+    let live = loaded(&locations)
         .into_iter()
-        .filter_map(|key| table.remove(&key).map(|job| (key, job)))
+        .map(|(reference, generation)| format!("{reference:?}#{generation}"))
+        .collect::<std::collections::BTreeSet<_>>();
+    if wake.stopped.load(Ordering::Acquire) {
+        return false;
+    }
+    let (admitted, waiting) = scheduler.admit(
+        table.keys().cloned().collect(),
+        &live,
+        LOCATION_SLOTS,
+        Instant::now(),
+    );
+    let jobs = admitted
+        .into_iter()
+        .filter_map(|(key, cancelled)| table.remove(&key).map(|job| (key, job, cancelled)))
         .collect::<Vec<_>>();
-    let settled = runtime
-        .block_on(async {
-            let mut stopped = std::pin::pin!(wake.shutdown.wait());
-            let _ = stopped.as_mut().subscribe();
-            if wake.stopped.load(Ordering::Acquire) {
-                return None;
-            }
-            let publish = std::pin::pin!(fan_out(
-                jobs,
-                LOCATION_SLOTS,
-                LOCATION_BUDGET,
-                |job: Job| async move {
+    let launched = runtime.block_on(async {
+        for (key, job, cancelled) in jobs {
+            let scheduler = scheduler.clone();
+            let wake = wake.clone();
+            let views = source.views.clone();
+            compio::runtime::spawn(async move {
+                let stop = async {
+                    let mut stopped = std::pin::pin!(wake.shutdown.wait());
+                    let _ = stopped.as_mut().subscribe();
+                    if !wake.stopped.load(Ordering::Acquire) {
+                        let _ = stopped.await;
+                    }
+                };
+                run_job(&scheduler, key, cancelled, stop, LOCATION_BUDGET, async {
                     match job
                         .quota
-                        .publish(
-                            &source.views,
-                            &job.reference,
-                            job.generation,
-                            &job.providers,
-                            now,
-                        )
+                        .publish(&views, &job.reference, job.generation, &job.providers, now)
                         .await
                     {
                         Ok(_) => Settled::Published,
@@ -1282,27 +1358,14 @@ fn publish_quotas(
                             Settled::Failed
                         }
                     }
-                },
-            ));
-            match futures_util::future::select(stopped, publish).await {
-                futures_util::future::Either::Left(_) => None,
-                futures_util::future::Either::Right((settled, _)) => Some(settled),
-            }
-        })
-        .ok()
-        .flatten();
-    source.quota.retain_publications(&loaded(&locations));
-    let Some(settled) = settled else {
-        return false;
-    };
-    let finished = Instant::now();
-    let failed = settled
-        .iter()
-        .any(|(_, settled)| *settled == Settled::Failed);
-    for (key, settled) in settled {
-        lanes.settle(key, settled, finished);
-    }
-    failed || waiting
+                })
+                .await;
+                wake.notify_quota();
+            })
+            .detach();
+        }
+    });
+    launched.is_err() || waiting
 }
 
 fn capacity_error(error: &ycoding_core::ycoding_store::Error) -> bool {
@@ -1576,126 +1639,189 @@ mod tests {
         );
     }
 
-    #[compio::test]
-    async fn an_independent_location_settles_while_another_is_stalled() {
-        let (release, gate) = futures_channel::oneshot::channel::<()>();
-        let release = std::cell::RefCell::new(Some(release));
-        let gate = std::cell::RefCell::new(Some(gate));
-        let settled = ycoding_core::exec::timeout(
-            Duration::from_secs(2),
-            fan_out(
-                vec![("a".to_owned(), "a"), ("b".to_owned(), "b")],
-                LOCATION_SLOTS,
-                Duration::from_secs(5),
-                |name| {
-                    let release = release.borrow_mut().take_if(|_| name == "b");
-                    let gate = gate.borrow_mut().take_if(|_| name == "a");
-                    async move {
-                        if let Some(release) = release {
-                            let _ = release.send(());
-                        }
-                        if let Some(gate) = gate {
-                            let _ = gate.await;
-                        }
-                        Settled::Published
-                    }
-                },
-            ),
-        )
-        .await;
-        let mut settled = settled.expect("b must settle without waiting for a");
-        settled.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(
-            settled,
-            vec![
-                ("a".to_owned(), Settled::Published),
-                ("b".to_owned(), Settled::Published)
-            ]
-        );
+    fn live(keys: &[&str]) -> std::collections::BTreeSet<String> {
+        keys.iter().map(|key| (*key).to_owned()).collect()
     }
 
-    #[compio::test]
-    async fn a_stalled_location_is_failed_at_its_budget_and_frees_its_slot() {
-        let started = Instant::now();
-        let mut settled = fan_out(
-            vec![("a".to_owned(), true), ("b".to_owned(), false)],
-            1,
-            Duration::from_millis(50),
-            |stalls| async move {
-                if stalls {
-                    std::future::pending::<()>().await;
-                }
-                Settled::Published
-            },
-        )
-        .await;
-        settled.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(
-            settled,
-            vec![
-                ("a".to_owned(), Settled::Failed),
-                ("b".to_owned(), Settled::Published)
-            ]
-        );
-        assert!(started.elapsed() < Duration::from_secs(2));
+    fn demand(keys: &[&str]) -> Vec<String> {
+        keys.iter().map(|key| (*key).to_owned()).collect()
     }
 
-    #[compio::test]
-    async fn location_publication_concurrency_is_bounded_by_its_slots() {
-        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let jobs = (0..10).map(|n| (n.to_string(), ())).collect::<Vec<_>>();
-        let settled = fan_out(jobs, 3, Duration::from_secs(5), |()| {
-            let (active, peak) = (active.clone(), peak.clone());
-            async move {
-                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
-                peak.fetch_max(now, Ordering::SeqCst);
-                ycoding_core::exec::sleep(Duration::from_millis(20)).await;
-                active.fetch_sub(1, Ordering::SeqCst);
-                Settled::Published
-            }
+    fn admitted(
+        scheduler: &Scheduler,
+        keys: &[&str],
+        slots: usize,
+        now: Instant,
+    ) -> Vec<(String, oneshot::Receiver<()>)> {
+        scheduler.admit(demand(keys), &live(keys), slots, now).0
+    }
+
+    fn names(admitted: &[(String, oneshot::Receiver<()>)]) -> Vec<&str> {
+        admitted.iter().map(|(key, _)| key.as_str()).collect()
+    }
+
+    async fn held() -> (oneshot::Sender<()>, impl Future<Output = Settled>) {
+        let (release, gate) = oneshot::channel::<()>();
+        (release, async move {
+            let _ = gate.await;
+            Settled::Published
         })
-        .await;
-        assert_eq!(settled.len(), 10);
-        assert_eq!(peak.load(Ordering::SeqCst), 3);
     }
 
     #[compio::test]
-    async fn dropping_the_fan_out_cancels_every_running_location() {
-        struct Guard(Arc<std::sync::atomic::AtomicUsize>);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let jobs = (0..LOCATION_SLOTS + 2)
-            .map(|n| (n.to_string(), ()))
-            .collect::<Vec<_>>();
-        let outcome = ycoding_core::exec::timeout(
-            Duration::from_millis(50),
-            fan_out(jobs, LOCATION_SLOTS, Duration::from_secs(30), |()| {
-                started.fetch_add(1, Ordering::SeqCst);
-                let guard = Guard(dropped.clone());
+    async fn demand_arriving_while_a_job_runs_publishes_without_waiting_for_it() {
+        for stalled_in in ["provider work", "auxiliary work"] {
+            let scheduler = Scheduler::default();
+            let now = Instant::now();
+            let mut first = admitted(&scheduler, &["a"], LOCATION_SLOTS, now);
+            assert_eq!(names(&first), ["a"], "{stalled_in}");
+            let (release, work) = held().await;
+            let a = compio::runtime::spawn({
+                let scheduler = scheduler.clone();
+                let (key, cancel) = first.remove(0);
                 async move {
-                    let _guard = guard;
-                    std::future::pending::<Settled>().await
+                    run_job(
+                        &scheduler,
+                        key,
+                        cancel,
+                        std::future::pending(),
+                        LOCATION_BUDGET,
+                        work,
+                    )
+                    .await
                 }
-            }),
+            });
+            let mut second = admitted(&scheduler, &["a", "b"], LOCATION_SLOTS, now);
+            assert_eq!(
+                names(&second),
+                ["b"],
+                "{stalled_in}: a is not admitted twice"
+            );
+            let (key, cancel) = second.remove(0);
+            ycoding_core::exec::timeout(
+                Duration::from_secs(2),
+                run_job(
+                    &scheduler,
+                    key,
+                    cancel,
+                    std::future::pending(),
+                    LOCATION_BUDGET,
+                    async { Settled::Published },
+                ),
+            )
+            .await
+            .expect("b publishes while a is held");
+            assert_eq!(scheduler.running(), 1, "{stalled_in}");
+            let _ = release.send(());
+            a.await.unwrap();
+            assert_eq!(scheduler.running(), 0, "{stalled_in}");
+        }
+    }
+
+    #[test]
+    fn the_first_free_slot_admits_the_next_eligible_job() {
+        let scheduler = Scheduler::default();
+        let now = Instant::now();
+        let mut first = admitted(&scheduler, &["a", "b", "c"], 2, now);
+        assert_eq!(first.len(), 2);
+        let (_, waiting) =
+            scheduler.admit(demand(&["a", "b", "c"]), &live(&["a", "b", "c"]), 2, now);
+        assert!(!waiting);
+        let (key, _) = first.remove(0);
+        scheduler.settle(&key, Some(Settled::Published), now);
+        let next = scheduler
+            .admit(demand(&["a", "b", "c"]), &live(&["a", "b", "c"]), 2, now)
+            .0;
+        assert_eq!(next.len(), 1);
+        assert_eq!(scheduler.running(), 2);
+        assert!(!first.iter().any(|(running, _)| *running == next[0].0));
+    }
+
+    #[test]
+    fn duplicate_demand_for_a_running_key_is_never_admitted_twice() {
+        let scheduler = Scheduler::default();
+        let now = Instant::now();
+        assert_eq!(admitted(&scheduler, &["a", "a"], 4, now).len(), 1);
+        assert!(admitted(&scheduler, &["a"], 4, now).is_empty());
+    }
+
+    #[compio::test]
+    async fn a_superseded_owner_is_cancelled_without_backoff() {
+        let scheduler = Scheduler::default();
+        let now = Instant::now();
+        let (key, cancel) = admitted(&scheduler, &["a#1"], 4, now).remove(0);
+        let (_release, work) = held().await;
+        let job = compio::runtime::spawn({
+            let scheduler = scheduler.clone();
+            async move {
+                run_job(
+                    &scheduler,
+                    key,
+                    cancel,
+                    std::future::pending(),
+                    LOCATION_BUDGET,
+                    work,
+                )
+                .await
+            }
+        });
+        let next = scheduler.admit(demand(&["a#2"]), &live(&["a#2"]), 4, now).0;
+        assert_eq!(names(&next), ["a#2"]);
+        ycoding_core::exec::timeout(Duration::from_secs(2), job)
+            .await
+            .expect("the stale job ends")
+            .unwrap();
+        assert_eq!(scheduler.running(), 1);
+        assert!(scheduler.backed_off().is_empty());
+    }
+
+    #[compio::test]
+    async fn a_stalled_job_fails_at_its_budget_backs_off_and_frees_its_slot() {
+        let scheduler = Scheduler::default();
+        let now = Instant::now();
+        let (key, cancel) = admitted(&scheduler, &["a"], 1, now).remove(0);
+        run_job(
+            &scheduler,
+            key,
+            cancel,
+            std::future::pending(),
+            Duration::from_millis(50),
+            std::future::pending::<Settled>(),
         )
         .await;
-        assert!(outcome.is_err());
-        assert_eq!(
-            started.load(Ordering::SeqCst),
-            LOCATION_SLOTS,
-            "jobs beyond the slots never start while the slots are held"
+        assert_eq!(scheduler.running(), 0);
+        assert_eq!(scheduler.backed_off(), ["a"]);
+        let (ready, waiting) = scheduler.admit(demand(&["a"]), &live(&["a"]), 1, Instant::now());
+        assert!(
+            ready.is_empty() && waiting,
+            "a failed key waits out its backoff"
         );
-        assert_eq!(
-            dropped.load(Ordering::SeqCst),
-            LOCATION_SLOTS,
-            "dropping the fan-out cancels every location that was running"
+        let (ready, waiting) = scheduler.admit(
+            demand(&["a"]),
+            &live(&["a"]),
+            1,
+            Instant::now() + BACKOFF_FLOOR + Duration::from_secs(1),
         );
+        assert_eq!(names(&ready), ["a"]);
+        assert!(!waiting);
+    }
+
+    #[compio::test]
+    async fn shutdown_ends_running_jobs_without_backoff() {
+        let scheduler = Scheduler::default();
+        let now = Instant::now();
+        let (key, cancel) = admitted(&scheduler, &["a"], 1, now).remove(0);
+        run_job(
+            &scheduler,
+            key,
+            cancel,
+            std::future::ready(()),
+            LOCATION_BUDGET,
+            std::future::pending::<Settled>(),
+        )
+        .await;
+        assert_eq!(scheduler.running(), 0);
+        assert!(scheduler.backed_off().is_empty());
     }
 
     #[test]
@@ -1703,24 +1829,24 @@ mod tests {
         let mut lanes = Lanes::default();
         let now = Instant::now();
         let keys = || ["a", "b", "c"].map(str::to_owned).to_vec();
-        let (first, waiting) = lanes.schedule(keys(), now);
+        let (first, waiting) = lanes.schedule(keys(), now, |_| false);
         assert_eq!((first, waiting), (keys(), false));
         lanes.settle("a".into(), Settled::Failed, now);
-        let (ready, waiting) = lanes.schedule(keys(), now + Duration::from_secs(1));
+        let (ready, waiting) = lanes.schedule(keys(), now + Duration::from_secs(1), |_| false);
         assert!(waiting && !ready.contains(&"a".to_owned()) && ready.len() == 2);
-        let (ready, waiting) = lanes.schedule(keys(), now + BACKOFF_FLOOR);
+        let (ready, waiting) = lanes.schedule(keys(), now + BACKOFF_FLOOR, |_| false);
         assert!(!waiting && ready.contains(&"a".to_owned()));
         lanes.settle("a".into(), Settled::Failed, now + BACKOFF_FLOOR);
-        let (_, waiting) = lanes.schedule(keys(), now + BACKOFF_FLOOR + BACKOFF_FLOOR);
+        let (_, waiting) = lanes.schedule(keys(), now + BACKOFF_FLOOR + BACKOFF_FLOOR, |_| false);
         assert!(waiting, "the second failure doubles the wait");
         for _ in 0..12 {
             lanes.settle("a".into(), Settled::Failed, now);
         }
-        let (_, waiting) = lanes.schedule(keys(), now + BACKOFF_CEILING);
+        let (_, waiting) = lanes.schedule(keys(), now + BACKOFF_CEILING, |_| false);
         assert!(!waiting, "the wait never exceeds the ceiling");
         lanes.settle("a".into(), Settled::Published, now);
         assert!(lanes.backoff.is_empty());
-        let (retired, _) = lanes.schedule(vec!["b".to_owned()], now);
+        let (retired, _) = lanes.schedule(vec!["b".to_owned()], now, |_| false);
         assert_eq!(retired, vec!["b".to_owned()]);
     }
 
@@ -1730,8 +1856,32 @@ mod tests {
         let keys = (0..8).map(|n| n.to_string()).collect::<Vec<_>>();
         let now = Instant::now();
         let firsts = (0..2)
-            .map(|_| lanes.schedule(keys.clone(), now).0.remove(0))
+            .map(|_| {
+                let first = lanes.schedule(keys.clone(), now, |_| false).0.remove(0);
+                lanes.cursor += 1;
+                first
+            })
             .collect::<Vec<_>>();
         assert_ne!(firsts[0], firsts[1]);
+    }
+
+    #[test]
+    fn full_slots_neither_rotate_nor_advance_the_fairness_cursor() {
+        let scheduler = Scheduler::default();
+        let now = Instant::now();
+        let all = ["a", "b", "c", "d"];
+        let first = admitted(&scheduler, &all, 2, now);
+        assert_eq!(first.len(), 2);
+        let cursor = scheduler.state().lanes.cursor;
+        assert!(admitted(&scheduler, &all, 2, now).is_empty());
+        assert_eq!(scheduler.state().lanes.cursor, cursor);
+        let running = first.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
+        scheduler.settle(&running[0], Some(Settled::Published), now);
+        let next = admitted(&scheduler, &all, 2, now);
+        assert_eq!(next.len(), 1);
+        assert!(
+            !running.contains(&next[0].0),
+            "a running key is never rotated into a slot"
+        );
     }
 }

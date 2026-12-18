@@ -366,7 +366,7 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
       const result = await run(target, fence, { operation: "observe" })
       if (!Array.isArray(result.elements)) throw new ChromeFault(result.refusal ?? "target_lost")
       if (!await verify(target, fence)) throw new ChromeFault("target_lost")
-      return { elements: result.elements, pathname: target.pathname }
+      return { elements: result.elements, pathname: target.pathname, postcondition: result.postcondition }
     },
     async perform(target, action, fence, dispatched) {
       const url = action.type === "navigate" ? pageURL(action.url) : undefined

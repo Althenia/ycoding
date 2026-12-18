@@ -1780,3 +1780,175 @@ test("packaged extension announces protocol 3, routes attended offers, overlays,
       await tick()
       expect(socket().readyState).toBe(3)
     }))
+
+function verificationPage(rows) {
+  const location = new URL(page.url)
+  const dispatched = []
+  const nodes = []
+  const document = { activeElement: null, querySelector: () => null,
+    querySelectorAll: (selector) => selector.startsWith("button,") || selector.startsWith("iframe,frame,form,") ? nodes.filter((node) => node.isConnected) : [] }
+  document.body = document
+  document.activeElement = document
+  class Node {
+    isConnected = true
+    hidden = false
+    ownerDocument = document
+    constructor(row) {
+      this.row = row
+      this.tagName = row.editable ? "INPUT" : "BUTTON"
+      this.current = row.value ?? ""
+    }
+    get value() { return this.current }
+    getAttribute(name) { return name === "aria-label" ? this.row.label : name === "role" ? this.row.role : null }
+    closest() { return null }
+    matches(selector) {
+      if (selector === "textarea,input,[contenteditable]") return Boolean(this.row.editable)
+      if (selector.startsWith("input:not([type])")) return Boolean(this.row.editable)
+      return selector.startsWith("button,") && !this.row.editable
+    }
+    checkVisibility() { return !this.hidden }
+    getBoundingClientRect() { return { width: 1, height: 1 } }
+    dispatchEvent(event) { if (event.type === "input") this.row.onInput?.(this) }
+  }
+  class HTMLElement extends Node { click() { dispatched.push(this.row.label); this.row.onClick?.(this) } }
+  class HTMLInputElement extends HTMLElement {}
+  Object.defineProperty(HTMLInputElement.prototype, "value", {
+    get() { return this.current },
+    set(text) { dispatched.push(text); this.current = text },
+  })
+  const add = (row) => {
+    const node = row.editable ? new HTMLInputElement(row) : new HTMLElement(row)
+    nodes.push(node)
+    return node
+  }
+  for (const row of rows) add(row)
+  function Signal(type) { this.type = type }
+  let nextID = 0
+  const context = {
+    location, document, window: { frames: [] }, HTMLElement, HTMLButtonElement: HTMLElement, HTMLInputElement,
+    HTMLTextAreaElement: class extends Node {}, InputEvent: Signal, Event: Signal, TextEncoder,
+    crypto: { getRandomValues(bytes) { bytes[14] = ++nextID >> 8; bytes[15] = nextID & 255; return bytes } },
+  }
+  let operate
+  return { dispatched, nodes, add, location, operate(input) {
+    operate ??= runInNewContext(`(${pageOperation.toString()})`, context)
+    return operate({ origin: location.origin, pathname: location.pathname, ...input, isolated: true })
+  } }
+}
+
+const labelled = (browser, label) => browser.operate({ operation: "observe" }).elements.find((element) => element.label === label)
+
+test("a fill from 4 to 8 verifies the same node locally and never reports field contents", () => {
+  const browser = verificationPage([{ role: "textbox", label: "Parallel jobs", editable: true, value: "4" }])
+  const field = labelled(browser, "Parallel jobs")
+  expect(browser.operate({ operation: "fill", elementID: field.id, text: "8", verify: { callID: ref, value: "8" } })).toEqual({ applied: true })
+  const next = browser.operate({ operation: "observe" })
+  expect(next.postcondition).toEqual({ callID: ref, outcome: "verified" })
+  expect(JSON.stringify(next)).not.toContain("\"8\"")
+  expect(next.elements[0].id).not.toBe(field.id)
+  expect(browser.operate({ operation: "observe" }).postcondition).toBeUndefined()
+  expect(browser.dispatched).toEqual(["8"])
+})
+
+test("a field the page resets to 4 is not verified as 8", () => {
+  const browser = verificationPage([{ role: "textbox", label: "Parallel jobs", editable: true, value: "4", onInput: (node) => { node.current = "4" } }])
+  const field = labelled(browser, "Parallel jobs")
+  browser.operate({ operation: "fill", elementID: field.id, text: "8", verify: { callID: ref, value: "8" } })
+  expect(browser.operate({ operation: "observe" }).postcondition).toEqual({ callID: ref, outcome: "unverified" })
+  expect(browser.dispatched).toEqual(["8"])
+})
+
+test.each([
+  ["a surviving node with a rotated ID", () => {}, "unverified"],
+  ["a hidden node that is still attached", (node) => { node.hidden = true }, "unverified"],
+  ["an actual removal", (node) => { node.isConnected = false }, "verified"],
+])("absent requires positive removal evidence: %s", (_, effect, outcome) => {
+  const browser = verificationPage([{ role: "button", label: "Dismiss", onClick: effect }])
+  const button = labelled(browser, "Dismiss")
+  expect(browser.operate({ operation: "click", elementID: button.id, verify: { callID: ref, absent: true } })).toEqual({ applied: true })
+  expect(browser.operate({ operation: "observe" }).postcondition).toEqual({ callID: ref, outcome })
+  expect(browser.dispatched).toEqual(["Dismiss"])
+})
+
+test("a removed node replaced by a new node with the same label stays unverified, while a pre-existing duplicate label does not block removal", () => {
+  const replaced = verificationPage([{ role: "button", label: "Remove row", onClick: (node) => {
+    node.isConnected = false
+    replaced.add({ role: "button", label: "Remove row" })
+  } }])
+  replaced.operate({ operation: "click", elementID: labelled(replaced, "Remove row").id, verify: { callID: ref, absent: true } })
+  expect(replaced.operate({ operation: "observe" }).postcondition).toEqual({ callID: ref, outcome: "unverified" })
+
+  const duplicates = verificationPage([
+    { role: "button", label: "Remove row", onClick: (node) => { node.isConnected = false } },
+    { role: "button", label: "Remove row" },
+  ])
+  const [first] = duplicates.operate({ operation: "observe" }).elements
+  duplicates.operate({ operation: "click", elementID: first.id, verify: { callID: ref, absent: true } })
+  expect(duplicates.operate({ operation: "observe" }).postcondition).toEqual({ callID: ref, outcome: "verified" })
+  expect(duplicates.dispatched).toEqual(["Remove row"])
+})
+
+test("a node omitted from a truncated observation is not proof of removal", () => {
+  const rows = Array.from({ length: 201 }, (_, index) => ({ role: "button", label: `Row ${index}` }))
+  rows[0].onClick = () => { browser.nodes.push(browser.nodes.shift()) }
+  const browser = verificationPage(rows)
+  browser.operate({ operation: "click", elementID: labelled(browser, "Row 0").id, verify: { callID: ref, absent: true } })
+  const next = browser.operate({ operation: "observe" })
+  expect(next.elements.some((element) => element.label === "Row 0")).toBe(false)
+  expect(next.postcondition).toEqual({ callID: ref, outcome: "unverified" })
+})
+
+test("a refused or stale action arms no verification and dispatches nothing", () => {
+  const browser = verificationPage([{ role: "textbox", label: "Parallel jobs", editable: true, value: "4" }])
+  const field = labelled(browser, "Parallel jobs")
+  browser.operate({ operation: "observe" })
+  expect(browser.operate({ operation: "fill", elementID: field.id, text: "8", verify: { callID: ref, value: "8" } })).toEqual({ refusal: "stale" })
+  expect(browser.operate({ operation: "observe" }).postcondition).toBeUndefined()
+  expect(browser.dispatched).toEqual([])
+})
+
+test("a document change after dispatch leaves the outcome unverified", () => {
+  const browser = verificationPage([{ role: "textbox", label: "Parallel jobs", editable: true, value: "4" }])
+  const field = labelled(browser, "Parallel jobs")
+  browser.operate({ operation: "fill", elementID: field.id, text: "8", verify: { callID: ref, value: "8" } })
+  browser.location.href = "https://example.test/form?next"
+  expect(browser.operate({ operation: "observe" }).postcondition).toEqual({ callID: ref, outcome: "unverified" })
+  expect(browser.dispatched).toEqual(["8"])
+})
+
+test("the controller arms verification only for its confirmed call and reports the page outcome once", async () => {
+  const browser = verificationPage([{ role: "textbox", label: "Parallel jobs", editable: true, value: "4" }])
+  let fail = false
+  const f = fixture({
+    observe: async (target, fence) => {
+      fence()
+      const result = browser.operate({ operation: "observe" })
+      return { pathname: "/form", elements: result.elements, postcondition: result.postcondition }
+    },
+    perform: async (target, action, fence, dispatched) => {
+      fence()
+      dispatched()
+      if (fail) throw new Error("debugger detached")
+      return browser.operate({ ...action, operation: action.type })
+    },
+  })
+  const attached = await lease(f)
+  const observed = await f.controller.observe(attached)
+  const field = observed.elements[0].id
+  const call = { ...attached, revision: observed.revision, callID: crypto.randomUUID(),
+    action: { platform: "chrome", type: "fill", elementID: field, text: "8" }, expect: { elementID: field, value: "8" } }
+  await rejectsWith(f.controller.perform({ ...call, expect: { value: 8 } }), "invalid")
+  expect(await f.controller.perform(call)).toEqual({ outcome: "applied" })
+  const verified = await f.controller.observe({ ...attached, revision: observed.revision })
+  expect(verified.postcondition).toBe("verified")
+  expect(JSON.stringify(verified)).not.toContain("\"8\"")
+  const again = await f.controller.observe({ ...attached, revision: verified.revision })
+  expect(again.postcondition).toBeUndefined()
+  expect(browser.dispatched).toEqual(["8"])
+
+  fail = true
+  const uncertain = { ...call, revision: again.revision, callID: crypto.randomUUID(), action: { ...call.action, elementID: again.elements[0].id }, expect: { value: "9" } }
+  expect(await f.controller.perform(uncertain)).toEqual({ outcome: "uncertain" })
+  await rejectsWith(f.controller.observe({ ...attached, revision: again.revision }), "ownership")
+  expect(browser.dispatched).toEqual(["8"])
+})

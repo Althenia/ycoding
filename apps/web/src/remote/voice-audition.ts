@@ -11,6 +11,7 @@ export type PlaybackEvents = {
   readonly levels?: (pcm: Float32Array) => void
   readonly position: (progress: number, duration: number) => void
   readonly ended: () => void
+  readonly interrupted: () => void
   readonly failed: (message: string) => void
 }
 
@@ -23,6 +24,8 @@ export type AuditionState =
   | { readonly kind: "loading"; readonly key: string }
   | { readonly kind: "playing"; readonly key: string; readonly progress: number; readonly duration: number }
   | { readonly kind: "error"; readonly key: string; readonly message: string }
+
+let playbackOwner: { readonly stop: () => void } | undefined
 
 export function createAudition(engine: AuditionEngine, onState: (state: AuditionState) => void, onLevels?: (pcm: Float32Array) => void) {
   let generation = 0
@@ -43,7 +46,10 @@ export function createAudition(engine: AuditionEngine, onState: (state: Audition
     halt()
     update({ kind: "idle" })
   }
+  const self = { stop: () => { if (current) stop() } }
   const play = (request: AuditionRequest) => {
+    if (playbackOwner && playbackOwner !== self) playbackOwner.stop()
+    playbackOwner = self
     const repeat = current?.key === request.key
     halt()
     if (repeat) {
@@ -57,6 +63,7 @@ export function createAudition(engine: AuditionEngine, onState: (state: Audition
       levels: (pcm) => { if (live()) onLevels?.(pcm) },
       position: (progress, duration) => { if (live()) update({ kind: "playing", key: request.key, progress: Math.min(1, Math.max(0, progress)), duration }) },
       ended: () => { if (live()) { current = undefined; generation++; update({ kind: "idle" }) } },
+      interrupted: () => { if (live()) stop() },
       failed: (message) => { if (live()) { halt(); update({ kind: "error", key: request.key, message }) } },
     }
     try {
@@ -162,7 +169,10 @@ function speakLocally(request: SpeechRequest, events: PlaybackEvents) {
   utterance.onstart = () => events.position(0, 0)
   utterance.onboundary = (event) => events.position(event.charIndex / request.text.length, 0)
   utterance.onend = () => events.ended()
-  utterance.onerror = (event) => { if (event.error !== "interrupted" && event.error !== "canceled") events.failed("This device voice could not speak. Choose another voice.") }
+  utterance.onerror = (event) => {
+    if (event.error === "interrupted" || event.error === "canceled") events.interrupted()
+    else events.failed("This device voice could not speak. Choose another voice.")
+  }
   synth.cancel()
   synth.speak(utterance)
   return { stop: () => { utterance.onstart = utterance.onboundary = utterance.onend = utterance.onerror = null; synth.cancel() } }
@@ -185,5 +195,5 @@ export function playCue(cue: "glass" | "felt" | "off", moment: CueMoment) {
   activeCue?.stop()
   activeCue = undefined
   if (cue === "off" || typeof OfflineAudioContext === "undefined") return
-  activeCue = playBuffer(renderCue(cue, moment), { position: () => undefined, ended: () => undefined, failed: () => undefined }, 0.5)
+  activeCue = playBuffer(renderCue(cue, moment), { position: () => undefined, ended: () => undefined, interrupted: () => undefined, failed: () => undefined }, 0.5)
 }

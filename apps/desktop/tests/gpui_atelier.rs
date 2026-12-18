@@ -920,8 +920,8 @@ fn only_the_active_view_page_and_open_overlays_are_built() {
     assert!(settings.has("toggle-monitoring"));
     assert!(!settings.has("monitoring-log"));
     assert!(
-        settings.has("voice-provider-gemini") && settings.has("voice-provider-openai"),
-        "Settings offers the voice provider choice"
+        settings.has("settings-voice-summary") && settings.has("voice-lab-open"),
+        "Settings offers the Voice & audio summary and dialog"
     );
     for absent in [
         "landing",

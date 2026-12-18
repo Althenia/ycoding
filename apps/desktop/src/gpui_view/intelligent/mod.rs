@@ -16,8 +16,9 @@ use std::{
 };
 
 use ycoding_client::atelier::{
+    Block,
     eval::{self, State},
-    spec::{Spec, Value},
+    spec::{Control, Spec, Value, ViewBody},
 };
 
 use crate::atelier::result_summary;
@@ -52,6 +53,16 @@ pub(crate) struct Blocks {
     disk: Option<persist::Disk>,
     runtime: Option<String>,
     dirty: HashSet<String>,
+    expanded: HashSet<String>,
+    asks: Vec<Ask>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Ask {
+    pub key: String,
+    pub block: String,
+    pub label: String,
+    pub text: String,
 }
 
 #[derive(Default)]
@@ -139,6 +150,8 @@ impl Blocks {
         self.surfaces.clear();
         self.drags.clear();
         self.entries.clear();
+        self.expanded.clear();
+        self.asks.clear();
         let previous = std::mem::replace(&mut self.session, session.to_owned());
         if !leaving.order.is_empty() {
             self.parked.push_back((previous, leaving));
@@ -211,6 +224,115 @@ impl Store {
             blocks.parked.len() + 1,
             blocks.built.len(),
         )
+    }
+
+    pub(crate) fn expanded(&self, key: &str) -> bool {
+        self.0.borrow().expanded.contains(key)
+    }
+
+    pub(crate) fn toggle_expanded(&self, key: &str) {
+        let mut blocks = self.0.borrow_mut();
+        if !blocks.expanded.remove(key) {
+            blocks.expanded.insert(key.to_owned());
+        }
+    }
+
+    fn attach_ask(&self, key: &str, block: &Block, kind: &str, label: String, detail: String) {
+        let text = format!(
+            "From the interactive answer \"{}\" (block {}, revision {}; illustrative model calculation, not a measurement)\n{detail}",
+            block.spec.title, block.id, block.revision
+        );
+        let ask = Ask {
+            key: format!("{key}/{kind}"),
+            block: key.to_owned(),
+            label,
+            text,
+        };
+        let mut blocks = self.0.borrow_mut();
+        blocks.asks.retain(|item| item.key != ask.key);
+        blocks.asks.push(ask);
+    }
+
+    pub(crate) fn ask_scenario(&self, key: &str, block: &Block) {
+        let spec = &block.spec;
+        let (values, _) = self.values(key);
+        let evaluation = eval::evaluate(spec, &values);
+        let inputs: Vec<String> = spec
+            .inputs
+            .iter()
+            .filter(|input| !matches!(input.control, Control::Scenario { .. }))
+            .filter_map(|input| {
+                let shown = eval::display(spec, &values, &evaluation, &input.id)?;
+                Some(format!("{} {shown}", input.label))
+            })
+            .collect();
+        let reading = spec
+            .views
+            .iter()
+            .find_map(|view| match &view.body {
+                ViewBody::Values { items } => items.first(),
+                _ => None,
+            })
+            .and_then(|id| {
+                let node = spec.nodes.iter().find(|node| &node.id == id)?;
+                let shown = eval::display(spec, &values, &evaluation, id)?;
+                Some(format!("{} {shown}", node.label))
+            });
+        let label = format!(
+            "Scenario · {}",
+            reading.as_deref().unwrap_or(spec.title.as_str())
+        );
+        let detail = format!(
+            "- Scenario: {}{}",
+            inputs.join(", "),
+            reading.map(|text| format!(" → {text}")).unwrap_or_default()
+        );
+        self.attach_ask(key, block, "scenario", label, detail);
+    }
+
+    pub(crate) fn ask_part(&self, key: &str, block: &Block, part: &str) {
+        let Some(found) = block
+            .spec
+            .scene
+            .as_ref()
+            .and_then(|scene| scene.parts.iter().find(|item| item.id == part))
+        else {
+            return;
+        };
+        let about = found
+            .text
+            .as_deref()
+            .map(|text| format!(" — {text}"))
+            .unwrap_or_default();
+        self.attach_ask(
+            key,
+            block,
+            "part",
+            format!("Part · {}", found.label),
+            format!("- Selected part: {}{about}", found.label),
+        );
+    }
+
+    pub(crate) fn asks(&self) -> Vec<Ask> {
+        self.0.borrow().asks.clone()
+    }
+
+    pub(crate) fn remove_ask(&self, ask: &str) {
+        self.0.borrow_mut().asks.retain(|item| item.key != ask);
+    }
+
+    pub(crate) fn clear_asks(&self) {
+        self.0.borrow_mut().asks.clear();
+    }
+
+    pub(crate) fn answer_context(&self) -> String {
+        self.0
+            .borrow()
+            .asks
+            .iter()
+            .map(|ask| ask.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     pub(crate) fn entry(&self, key: &str, input: &str) -> Entry {
@@ -980,5 +1102,67 @@ mod tests {
             store.board_line(&answer("msg_b", COOLER)),
             "Tower cooler under load · 60.5 °C · 60 W · 60 % · 60 s · Build preset"
         );
+    }
+
+    #[test]
+    fn ask_about_this_previews_the_live_scenario_and_part_without_storing_or_sending() {
+        let block = compile(BICYCLE).block("bike").unwrap().clone();
+        let store = Store::default();
+        store.prepare("k", &block.spec, block.revision);
+        store.set("k", &block.spec, "gear", Value::Number(7.));
+        store.flush();
+        let provenance = "From the interactive answer \"Seven-speed drivetrain\" (block bike, revision 1; illustrative model calculation, not a measurement)";
+        store.ask_scenario("k", &block);
+        store.ask_part("k", &block, "sprocket-7");
+        store.ask_part("k", &block, "missing");
+        let asks = store.asks();
+        assert_eq!(
+            asks.iter()
+                .map(|ask| ask.label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Scenario · Ideal speed 30.24 km/h",
+                "Part · Sprocket 7 (14 teeth)"
+            ]
+        );
+        assert_eq!(
+            asks[0].text,
+            format!(
+                "{provenance}\n- Scenario: Gear 7, Cadence 80 rpm, Chainring 42 teeth, Wheel circumference 2.10 m → Ideal speed 30.24 km/h"
+            )
+        );
+        assert_eq!(
+            asks[1].text,
+            format!("{provenance}\n- Selected part: Sprocket 7 (14 teeth)")
+        );
+        assert!(store.0.borrow().dirty.is_empty());
+        store.set("k", &block.spec, "gear", Value::Number(1.));
+        store.ask_scenario("k", &block);
+        let asks = store.asks();
+        assert_eq!(asks.len(), 2);
+        assert_eq!(asks[1].label, "Scenario · Ideal speed 13.23 km/h");
+        assert_eq!(
+            store.answer_context(),
+            format!("{}\n{}", asks[0].text, asks[1].text)
+        );
+        store.remove_ask(&asks[0].key);
+        assert_eq!(store.asks().len(), 1);
+        store.clear_asks();
+        assert!(store.asks().is_empty() && store.answer_context().is_empty());
+    }
+
+    #[test]
+    fn expand_is_a_per_block_view_state_that_survives_rerenders_but_not_a_session_switch() {
+        let store = Store::default();
+        store.enter("ses_a");
+        assert!(!store.expanded("k"));
+        store.toggle_expanded("k");
+        assert!(store.expanded("k") && !store.expanded("other"));
+        store.enter("ses_b");
+        assert!(!store.expanded("k"));
+        store.enter("ses_a");
+        store.toggle_expanded("k");
+        store.toggle_expanded("k");
+        assert!(!store.expanded("k"));
     }
 }

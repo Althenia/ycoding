@@ -345,3 +345,110 @@ async fn speech_inhibits_chrome_input_for_its_lease_until_the_quiet_window_ends(
     assert_ne!(proposing.await.unwrap()["outcome"], "refused");
     transport.close();
 }
+
+async fn settle(
+    authority: &Arc<Authority>,
+    extension: &Extension,
+    generation: &str,
+    call: &str,
+    action: Value,
+    expect: Value,
+    observation: Value,
+) -> (Value, Value) {
+    let revision = observation["revision"].as_u64().unwrap() - 1;
+    let proposing = ycoding_core::exec::spawn({
+        let authority = authority.clone();
+        let generation = generation.to_owned();
+        let call = call.to_owned();
+        async move {
+            authority
+                .propose(
+                    SESSION,
+                    &generation,
+                    revision,
+                    &call,
+                    action,
+                    None,
+                    Some(expect),
+                )
+                .await
+        }
+    });
+    let perform = extension.next("request").await;
+    assert_eq!(perform["op"], "perform");
+    extension
+        .reply(&perform, json!({"outcome":"applied"}))
+        .await;
+    assert_eq!(proposing.await.unwrap(), json!({"outcome":"applied"}));
+    let observing = ycoding_core::exec::spawn({
+        let authority = authority.clone();
+        let generation = generation.to_owned();
+        async move { authority.observe(SESSION, &generation).await }
+    });
+    let request = extension.next("request").await;
+    assert_eq!(request["op"], "observe");
+    extension.reply(&request, observation).await;
+    (perform, observing.await.unwrap().unwrap())
+}
+
+#[compio::test]
+async fn chrome_postconditions_come_from_the_extension_for_the_dispatched_call_only() {
+    let (authority, transport, extension, _) = enrolled(3).await;
+    let (generation, _) = attach(&authority, &extension, Control::Background).await;
+    observe(&authority, &extension, &generation, 2).await;
+    let rotated = "10000000-0000-4000-8000-0000000000c1";
+    let row = json!({"id":rotated,"role":"textbox","label":"Parallel jobs","editable":true});
+    let fill = json!({"platform":"chrome","type":"fill","elementID":ELEMENT,"text":"8"});
+    let (perform, observed) = settle(
+        &authority,
+        &extension,
+        &generation,
+        "10000000-0000-4000-8000-0000000000c2",
+        fill,
+        json!({"elementID":ELEMENT,"value":"8"}),
+        json!({"revision":3,"pathname":"/settings","elements":[row],"postcondition":"verified"}),
+    )
+    .await;
+    assert_eq!(
+        perform["input"]["expect"],
+        json!({"elementID":ELEMENT,"value":"8"}),
+        "{perform}"
+    );
+    assert_eq!(observed["postcondition"], "verified");
+    assert!(observed["elements"][0].get("value").is_none());
+
+    let click = json!({"platform":"chrome","type":"click","elementID":rotated});
+    let (_, observed) = settle(
+        &authority,
+        &extension,
+        &generation,
+        "10000000-0000-4000-8000-0000000000c3",
+        click.clone(),
+        json!({"elementID":rotated,"absent":true}),
+        json!({"revision":4,"pathname":"/settings","elements":[]}),
+    )
+    .await;
+    assert_eq!(observed["postcondition"], "unverified");
+
+    let survivor = json!({"id":"10000000-0000-4000-8000-0000000000c4","role":"button","label":"Dismiss","editable":false});
+    observe(&authority, &extension, &generation, 5).await;
+    let (_, observed) = settle(
+        &authority,
+        &extension,
+        &generation,
+        "10000000-0000-4000-8000-0000000000c5",
+        json!({"platform":"chrome","type":"click","elementID":ELEMENT}),
+        json!({"elementID":ELEMENT,"absent":true}),
+        json!({"revision":6,"pathname":"/settings","elements":[survivor],"postcondition":"unverified"}),
+    )
+    .await;
+    assert_eq!(observed["postcondition"], "unverified");
+    let performs = extension
+        .silent()
+        .await
+        .iter()
+        .filter(|frame| frame["op"] == "perform")
+        .count();
+    assert_eq!(performs, 0);
+    transport.close();
+}

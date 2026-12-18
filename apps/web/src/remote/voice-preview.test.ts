@@ -19,7 +19,7 @@ function fixture(events: readonly VoiceEvent[]) {
     return { play: (pcm) => log.push(`play ${pcm.byteLength}`), close: () => log.push("output closed") }
   }, () => "epoch_preview")
   const outcome: string[] = []
-  const reported = { position: (progress: number, duration: number) => outcome.push(`position ${progress} ${duration}`), ended: () => outcome.push("ended"), failed: (message: string) => outcome.push(`failed ${message}`) }
+  const reported = { position: (progress: number, duration: number) => outcome.push(`position ${progress} ${duration}`), ended: () => outcome.push("ended"), interrupted: () => outcome.push("interrupted"), failed: (message: string) => outcome.push(`failed ${message}`) }
   return { engine, starts, log, outcome, reported, handlers: () => handlers! }
 }
 

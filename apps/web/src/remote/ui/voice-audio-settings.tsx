@@ -1,8 +1,7 @@
-import type { ProviderAuthInfo } from "@ycoding-ai/remote"
 import { createEffect, createSignal, For, on, onCleanup, onMount, Show, type JSX } from "solid-js"
 import { browserAuditionEngine, createAudition, cueLevels, localVoices, renderCue, type AuditionRequest, type AuditionState, type CueMoment } from "../voice-audition"
 import { cloudPreviewEngine, openPcmOutput } from "../voice-preview"
-import { voiceBusy, chooseVoicePreferences, voicePreviewRoute, cues, defaultVoicePreferences, locales, personas, sampleLine, setVoiceProfileDirectory, setVoiceSettingsOpen, voicePreferences, voiceProfileChoices, voiceProfileDirectory, voiceProfileProblem, voiceRoute, voiceSettingsOpen, voiceSources, type VoicePreferences } from "../voice-preference"
+import { voiceBusy, chooseVoicePreferences, voicePreviewRoute, cues, defaultVoicePreferences, locales, personas, sampleLine, setVoiceSettingsOpen, voiceConnection, voicePreferences, voiceProfileChoices, voiceProfileProblem, voiceProfileReady, voiceProfileScope, voiceProfiles, voiceRoute, voiceSummaries, voiceSettingsOpen, voiceSources, type VoicePreferences } from "../voice-preference"
 import "./voice-audio-settings.css"
 
 type Tab = "voice" | "persona" | "sounds"
@@ -32,11 +31,20 @@ function Glyph(props: { readonly name: "wave" | "play" | "stop" | "mute" | "chec
 
 const providerNames = { geminiLive: "Gemini Live", openaiRealtime: "OpenAI Realtime" } as const
 
+const previewScope = () => {
+  const connection = voiceConnection()
+  const route = voicePreviewRoute()
+  return connection && route ? voiceProfileScope(connection, route.sessionID) : ""
+}
+
 const previewEngine = () => browserAuditionEngine((request, events) => {
   const route = voicePreviewRoute()
   if (!route) throw new Error(`${providerNames[request.route]} previews play from the machine behind an open Session. Open a Session on a connected machine, or choose On this device.`)
-  const problem = voiceProfileProblem(voiceProfileDirectory(), request.route, request.profile)
-  if (problem) throw new Error(problem)
+  const scope = previewScope()
+  if (!voiceProfileReady(voiceProfiles.directory(), scope, request.route, request.profile)) {
+    void voiceProfiles.resolve(route.sessionID)
+    throw new Error(voiceProfileProblem(voiceProfiles.directory(), scope, request.route, request.profile) ?? `The API key profile “${request.profile}” is still being checked on this machine. Play again in a moment.`)
+  }
   return cloudPreviewEngine(route, openPcmOutput)(request, events)
 })
 
@@ -78,8 +86,10 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
   }
   const cloudSource = () => { const source = draft().source; return source === "device" ? undefined : source }
   const profile = () => { const source = cloudSource(); return source ? draft().profiles[source] : undefined }
-  const profileChoices = () => { const source = cloudSource(); return source ? voiceProfileChoices(voiceProfileDirectory().integrations, source) : [] }
-  const profileProblem = () => { const source = cloudSource(); return source ? voiceProfileProblem(voiceProfileDirectory(), source, profile()) : undefined }
+  const profileChoices = () => { const source = cloudSource(); return source && voiceProfiles.directory().scope === previewScope() ? voiceProfileChoices(voiceProfiles.directory().integrations, source) : [] }
+  const profileProblem = () => { const source = cloudSource(); return source ? voiceProfileProblem(voiceProfiles.directory(), previewScope(), source, profile()) : undefined }
+  const lookupFailed = () => voiceProfiles.directory().phase === "failed" && voiceProfiles.directory().scope === previewScope()
+  const retryLookup = () => { const route = voicePreviewRoute(); if (route) void voiceProfiles.resolve(route.sessionID, { refresh: true }) }
   const chooseProfile = (name: string) => {
     const source = cloudSource()
     if (!source) return
@@ -166,7 +176,7 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
     : route().voices.map((voice) => ({ id: voice.id, label: voice.id, detail: voice.description }))
   const error = () => { const state = audition(); return profileProblem() ?? (state.kind === "error" ? state.message : "") }
   const note = () => {
-    if (draft().source === "device") return deviceVoices().length === 0 ? "No local voices for this language are available in this browser. Choose another language or a provider voice." : "Only voices your browser marks as local are listed. Speech stays on this device."
+    if (draft().source === "device") return `${deviceVoices().length === 0 ? "No local voices for this language are available in this browser. Choose another language or a provider voice. " : ""}Device samples play in this browser only and open no microphone, provider, Session or tool. Session voice chat is local only and will not start.`
     const provider = route().label
     return `Voices play from the connected machine through your ${provider} account${profile() ? ` (API key profile “${profile()}”)` : ""}, which may charge for audio.`
   }
@@ -200,7 +210,7 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
         </section>
       </div>
       <div class="voice-lab__body">
-        <Show when={error()}><p class="voice-lab__error" role="alert">{error()}</p></Show>
+        <Show when={error()}><p class="voice-lab__error" role="alert">{error()}<Show when={lookupFailed()}> <button type="button" class="voice-lab__retry" onClick={retryLookup}>Retry</button></Show></p></Show>
         <nav class="voice-lab__tabs" aria-label="Audio settings">
           <button type="button" aria-pressed={tab() === "voice"} onClick={() => switchTab("voice")}><Glyph name="wave" />Voice</button>
           <button type="button" aria-pressed={tab() === "persona"} onClick={() => switchTab("persona")}><Glyph name="persona" />Persona</button>
@@ -209,8 +219,8 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
         <Show when={tab() === "voice"}>
           <section>
             <div class="voice-lab__sources">
-              <div class="voice-lab__source"><label for="voice-lab-source">Voice source</label>
-                <select id="voice-lab-source" value={draft().source} onChange={(event) => { player.stop(); update({ source: event.currentTarget.value as VoicePreferences["source"] }); refreshDevices() }}>
+              <div class="voice-lab__source"><label for="voice-lab-source">Source</label>
+                <select id="voice-lab-source" value={draft().source} onChange={(event) => { const next = event.currentTarget.value as VoicePreferences["source"]; player.stop(); update({ source: next, chat: next }); refreshDevices() }}>
                   <For each={voiceSources}>{(source) => <option value={source.id}>{source.label}</option>}</For>
                 </select>
               </div>
@@ -277,21 +287,15 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
 }
 
 export function voiceSummary(preferences: VoicePreferences) {
-  const route = voiceRoute(preferences.source)
-  const voice = preferences.source === "device" ? "Device voice" : preferences.voices[preferences.source]
-  const persona = personas.find((item) => item.id === preferences.persona)!.label
-  return `${route.label} · ${voice} · ${persona} · ${((route.speed ? preferences.speed : 100) / 100).toFixed(2)}×`
+  const lines = voiceSummaries(preferences)
+  return `Samples: ${lines.samples} · Chat: ${lines.chat} · Live Control: ${lines.live}`
 }
 
-export function VoiceAudioDialog(props: { readonly loadProfiles?: (sessionID: string) => Promise<readonly ProviderAuthInfo[] | undefined> }): JSX.Element {
+export function VoiceAudioDialog(): JSX.Element {
   const [notice, setNotice] = createSignal("")
-  let loads = 0
-  createEffect(on(voicePreviewRoute, () => { loads++; setVoiceProfileDirectory({ phase: "unknown", integrations: [] }) }))
   createEffect(() => {
     const route = voicePreviewRoute()
-    if (!voiceSettingsOpen() || !route || !props.loadProfiles) return
-    const mine = ++loads
-    void props.loadProfiles(route.sessionID).then((integrations) => { if (mine === loads && integrations) setVoiceProfileDirectory({ phase: "ready", integrations }) }, () => undefined)
+    if (voiceSettingsOpen() && route) void voiceProfiles.resolve(route.sessionID, { refresh: true })
   })
   const tryout = createAudition(previewEngine(), (state) => { if (state.kind === "error") setNotice((current) => `${current}. ${state.message}`) })
   onCleanup(() => tryout.stop())

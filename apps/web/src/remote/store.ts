@@ -92,7 +92,7 @@ import type {
 } from "./transport"
 import { createLatencyDiagnostics, outcomeCause } from "./latency"
 import { boundPlacement, childQuestionBlocked, hasWaitingSession, heldSend, liveCauseText, relayCloseText, sessionActivityGroup, sessionListRefreshNotice, standalonePlacement, type RemoteConnectionState } from "./view-model"
-import { createInteractionControl, interactionEventGeneration, readInteractionStatus, type InteractionView } from "./interaction-control"
+import { createInteractionControl, InteractionRejected, interactionEventGeneration, readInteractionStatus, type InteractionView } from "./interaction-control"
 import type { QueryClient } from "@tanstack/solid-query"
 import { Store, batch } from "@tanstack/solid-store"
 import { describeOutcome } from "./outcome"
@@ -914,9 +914,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         const result = await owner.request("session.interaction.resume", { sessionID, input: { generation } })
         if (result.status !== "ok") throw new Error("Interaction Resume was not confirmed")
       },
-      control: async (generation, action, text, requestID) => {
+      control: async (generation, action, text, requestID, signal) => {
         const input = text === undefined ? { generation, action } : { generation, action, text, source: "typed", requestID }
-        const result = await owner.request("session.interaction.control", { sessionID, input })
+        const result = await owner.request("session.interaction.control", { sessionID, input, signal })
+        if (result.status === "failed") throw new InteractionRejected()
         if (result.status !== "ok") throw new Error("Interaction control was not confirmed")
       },
     }, { preserve: sameTarget })

@@ -448,6 +448,8 @@ pub mod tokens {
         ambient: shadow(8., 24., -4., 0.12),
     };
 
+    pub const QUICK_MS: u64 = 140;
+    pub const BASE_MS: u64 = 220;
     pub const SPRING_MS: u64 = 320;
     pub const STAGGER_MS: u64 = 30;
     pub const STAGGER_LIMIT: usize = 8;
@@ -642,6 +644,8 @@ mod tests {
                 .to_owned()
         };
         for (key, value) in [
+            ("quick", tokens::QUICK_MS),
+            ("base", tokens::BASE_MS),
             ("spring", tokens::SPRING_MS),
             ("stagger", tokens::STAGGER_MS),
             ("settle", tokens::SETTLE_MS),

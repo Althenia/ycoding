@@ -903,8 +903,6 @@ impl RenderOnce for InkChip {
             .min_w_0()
             .rounded(px(8.))
             .bg(rgb(palette.recess))
-            .border_1()
-            .border_color(rgb(palette.divider))
             .when(failed, |chip| {
                 chip.border_l_2().border_color(rgb(palette.danger_graphic))
             })

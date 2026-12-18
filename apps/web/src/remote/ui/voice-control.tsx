@@ -3,28 +3,62 @@ import { createEffect, createMemo, createSignal, on, onCleanup, onMount, Show } 
 import { Icon } from "../../ui/icon"
 import { openVoiceAudio } from "../voice-audio"
 import { playCue } from "../voice-audition"
-import { setVoiceBusy, setVoicePreviewRoute, setVoiceSettingsOpen, voicePreferences, voiceProfileDirectory, voiceProfileProblem, voiceProvider, voiceSelection } from "../voice-preference"
+import { createVoiceDisclosureGate, setVoiceBusy, setVoicePreviewRoute, setVoiceSettingsOpen, voiceChatPlan, voiceConnection, voicePreferences, voiceProfileProblem, voiceProfileReady, voiceProfileScope, voiceProfiles, voiceSelection } from "../voice-preference"
 import { createVoiceSession, type VoiceSessionState } from "../voice-session"
 import { openRemoteVoice, remoteVoiceError } from "../voice-remote"
 import "./voice-control.css"
 
 export function VoiceControl(props: { readonly sessionID?: string; readonly owner?: string; readonly suspended?: boolean; readonly start: (input: VoiceOptions) => Promise<VoiceStream>; readonly onStatus?: (status: VoiceStatus | undefined) => void }) {
   const [state, setState] = createSignal<VoiceSessionState>({ kind: "idle" })
+  const [notice, setNotice] = createSignal<VoiceStatus>()
+  const gate = createVoiceDisclosureGate()
+  const plan = () => voiceChatPlan(voicePreferences(), voiceConnection()?.machine)
   const voice = createVoiceSession({
     onState: setState,
     openAudio: (events, signal) => openVoiceAudio(events.frame, events.lost, events.playback, signal),
     openStream: (input, receive, signal) => openRemoteVoice(props.start, input, receive, signal),
     streamError: remoteVoiceError,
-    refuse: (provider, selection) => voiceProfileProblem(voiceProfileDirectory(), provider, selection.profile),
+    refuse: async (provider, selection, sessionID) => {
+      const profile = selection.profile
+      const connection = voiceConnection()
+      if (!connection) return "This browser is not connected to a machine. Reconnect, then press the microphone again."
+      if (profile === undefined) return undefined
+      const scope = voiceProfileScope(connection, sessionID)
+      const directory = await voiceProfiles.resolve(sessionID)
+      if (voiceConnection()?.key !== connection.key) return "The connection changed while the API key profile was being checked. Press the microphone to try again."
+      if (voiceProfileReady(directory, scope, provider, profile)) return undefined
+      return voiceProfileProblem(directory, scope, provider, profile) ?? `The API key profile “${profile}” could not be checked on this machine. Press the microphone to retry, or choose another profile in Voice & audio.`
+    },
   })
   const busy = () => { const kind = state().kind; return kind === "live" || kind === "connecting" || kind === "permission" }
   const connected = () => props.owner !== undefined && props.sessionID !== undefined && !props.suspended
+  const routeDescription = () => { const current = plan(); return current.kind === "cloud" ? `Cloud voice chat through ${current.provider === "geminiLive" ? "Gemini Live" : "OpenAI Realtime"} on ${voiceConnection()?.machine ?? "the connected machine"}` : "Voice chat is local only and will not start" }
   const live = () => { const current = state(); return current.kind === "live" ? current : undefined }
   const toggle = () => {
     if (busy()) return voice.stop()
-    if (connected() && props.sessionID) void voice.start(props.sessionID, voiceProvider(), voiceSelection(voicePreferences()))
+    if (!connected() || !props.sessionID) return
+    const current = plan()
+    if (current.kind === "local") {
+      setNotice({ text: current.message, error: true })
+      setVoiceSettingsOpen(true)
+      return
+    }
+    if (gate.press(current.key) === "disclose") {
+      setNotice({ text: current.disclosure, error: false })
+      return
+    }
+    setNotice(undefined)
+    void voice.start(props.sessionID, current.provider, voiceSelection(voicePreferences(), current.provider))
   }
-  createEffect(() => props.onStatus?.(voiceStatus(state())))
+  createEffect(() => props.onStatus?.(notice() ?? voiceStatus(state())))
+  createEffect(on(() => { const current = plan(); return current.kind === "cloud" ? current.key : "local" }, () => setNotice(undefined), { defer: true }))
+  createEffect(() => {
+    const sessionID = props.sessionID
+    const current = plan()
+    if (!connected() || sessionID === undefined || voiceConnection() === undefined || current.kind !== "cloud" || voicePreferences().profiles[current.provider] === undefined) return
+    void voiceProfiles.resolve(sessionID)
+  })
+  createEffect(on(() => voiceConnection()?.key, () => voice.stop(), { defer: true }))
   createEffect(() => setVoiceBusy(busy()))
   onCleanup(() => setVoiceBusy(false))
   createEffect(() => {
@@ -56,7 +90,7 @@ export function VoiceControl(props: { readonly sessionID?: string; readonly owne
       <button type="button" class="composer__voice-mute" aria-label={current().muted ? "Unmute microphone" : "Mute microphone"} aria-pressed={current().muted} onClick={() => voice.mute(!current().muted)} data-tooltip={current().muted ? "Unmute microphone" : "Mute microphone"}><Icon name="microphone-off" size={16} /></button>
       <Show when={current().playing}><button type="button" class="composer__voice-interrupt" aria-label="Interrupt playback" onClick={voice.interrupt} data-tooltip="Interrupt playback"><Icon name="stop" size={16} /></button></Show>
     </>}</Show>
-    <button type="button" class="composer__voice" data-voice={state().kind} aria-label={busy() ? "End voice chat" : "Start voice chat"} aria-pressed={busy()} aria-disabled={!busy() && !connected()} aria-description={connected() ? undefined : "Connect to this Session to start voice chat."} onClick={toggle} onContextMenu={(event) => { event.preventDefault(); setVoiceSettingsOpen(true) }} data-tooltip={busy() ? "End voice chat" : "Start voice chat"}><Icon name="microphone" size={16} /></button>
+    <button type="button" class="composer__voice" data-voice={state().kind} aria-label={busy() ? "End voice chat" : "Start voice chat"} aria-pressed={busy()} aria-disabled={!busy() && !connected()} aria-description={connected() ? routeDescription() : "Connect to this Session to start voice chat."} onClick={toggle} onContextMenu={(event) => { event.preventDefault(); setVoiceSettingsOpen(true) }} data-tooltip={busy() ? "End voice chat" : `Start voice chat · ${routeDescription()}`}><Icon name="microphone" size={16} /></button>
   </>
 }
 

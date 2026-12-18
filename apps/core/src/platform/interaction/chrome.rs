@@ -981,7 +981,10 @@ impl Driver for ChromeDriver {
                 return c.invoke("detach", wire, cancel, timeout).await;
             }
             if op == Operation::Observe {
-                let observed = c.invoke("observe", wire.clone(), cancel, timeout).await?;
+                let mut observed = c.invoke("observe", wire.clone(), cancel, timeout).await?;
+                let evidence = observed
+                    .as_object_mut()
+                    .and_then(|observation| observation.remove("postcondition"));
                 if !valid("Observation", &observed)
                     || observed["revision"].as_u64() <= wire["revision"].as_u64()
                     || observed["pathname"] != wire["pathname"]
@@ -996,6 +999,9 @@ impl Driver for ChromeDriver {
                 {
                     lease.input["revision"] = observed["revision"].clone();
                     lease.awaiting = false;
+                }
+                if let Some(evidence) = evidence {
+                    observed["postcondition"] = evidence;
                 }
                 return Ok(observed);
             }

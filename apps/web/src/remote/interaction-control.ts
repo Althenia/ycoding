@@ -12,7 +12,7 @@ type Source = {
   preview: (generation: string, signal: AbortSignal) => Promise<unknown>
   stop: (generation: string) => Promise<unknown>
   resume?: (generation: string) => Promise<unknown>
-  control?: (generation: string, action: InteractionControlAction, text?: string, requestID?: string) => Promise<unknown>
+  control?: (generation: string, action: InteractionControlAction, text?: string, requestID?: string, signal?: AbortSignal) => Promise<unknown>
   request?: (proposal: Request) => Promise<unknown>
 }
 
@@ -56,6 +56,69 @@ const outcomeLabels: Record<InteractionTaskOutcome, string> = {
 export const isInteractionOutcome = (value: unknown): value is InteractionTaskOutcome => typeof value === "string" && Object.hasOwn(outcomeLabels, value)
 export const interactionOutcomeLabel = (outcome: InteractionTaskOutcome) => outcomeLabels[outcome]
 const invalid = Symbol("invalid")
+
+export class InteractionRejected extends Error {
+  constructor() {
+    super("Interaction control was rejected")
+    this.name = "InteractionRejected"
+  }
+}
+
+const digest = (text: string) => {
+  let a = 0xdeadbeef, b = 0x41c6ce57
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index)
+    a = Math.imul(a ^ code, 2654435761)
+    b = Math.imul(b ^ code, 1597334677)
+  }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909)
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909)
+  return `${String(text.length)}:${String(4294967296 * (2097151 & b) + (a >>> 0))}`
+}
+
+export function createSteerField(options: {
+  readonly current: () => { readonly generation: string; readonly scope: string } | undefined
+  readonly send: (generation: string, text: string) => Promise<boolean>
+  readonly show: (text: string) => void
+}) {
+  const draft = createSteerDraft()
+  return {
+    text: draft.text,
+    input: (text: string) => {
+      draft.edit(text)
+      options.show(text)
+    },
+    submit: async () => {
+      const target = options.current()
+      if (!target) return false
+      const ticket = draft.begin(target.scope)
+      const confirmed = await options.send(target.generation, draft.text())
+      const now = options.current()
+      const cleared = draft.settle(ticket, now?.scope ?? "", confirmed)
+      if (cleared) options.show("")
+      return cleared
+    },
+  }
+}
+
+export function createSteerDraft() {
+  let revision = 0
+  let text = ""
+  return {
+    text: () => text,
+    edit: (next: string) => {
+      text = next
+      revision++
+    },
+    begin: (scope: string) => ({ revision, scope }),
+    settle: (ticket: { readonly revision: number; readonly scope: string }, scope: string, confirmed: boolean) => {
+      if (!confirmed || ticket.revision !== revision || ticket.scope !== scope) return false
+      text = ""
+      revision++
+      return true
+    },
+  }
+}
 
 function readTask(value: unknown): InteractionTask | typeof invalid {
   const task = record(value)
@@ -208,6 +271,8 @@ export function createInteractionControl(publish: (view: InteractionView | undef
   let statusAgain = false
   let previewAgain = false
   let mutationRevision = 0
+  let steerFlight: { readonly generation: string; readonly key: string; readonly abort: AbortController; readonly result: Promise<boolean> } | undefined
+  let steerPending: { readonly generation: string; readonly key: string; readonly requestID: string } | undefined
 
   const update = (patch: Partial<InteractionView>) => {
     view = { ...view, ...patch }
@@ -263,6 +328,7 @@ export function createInteractionControl(publish: (view: InteractionView | undef
     }
     const next = active(status)
     if (!next || next.generation !== active(view.status)?.generation) clearPreview()
+    if (steerPending && typeof status !== "string" && !((status.state === "active" || status.state === "paused") && status.generation === steerPending.generation)) steerPending = undefined
     update({ status, revealed: !!next && view.revealed })
     void loadPreview()
   }
@@ -275,6 +341,9 @@ export function createInteractionControl(publish: (view: InteractionView | undef
     statusAgain = false
     previewAgain = false
     owner = source ? { source, signal: new AbortController() } : undefined
+    steerFlight?.abort.abort()
+    steerFlight = undefined
+    if (!options?.preserve) steerPending = undefined
     if (options?.preserve) {
       if (view.readingFrame || view.busy !== undefined || view.revealed || view.frame) update({ readingFrame: false, busy: undefined, revealed: false, frame: undefined })
       if (owner) void refresh()
@@ -304,20 +373,26 @@ export function createInteractionControl(publish: (view: InteractionView | undef
     stop: "Stop control was not confirmed. Check the reported status.",
     resume: "Resume was not confirmed. Check the reported status.",
     request: "The request was not confirmed. Check the reported status.",
-    steer: "The correction was not confirmed. It was not resent.",
+    steer: "The correction was not confirmed. Sending it again reuses the same request.",
     pause: "Pause was not confirmed. Check the reported status.",
     stop_action: "Stop action was not confirmed. Check the reported status.",
   }
 
+  const interrupted = "Correction interrupted. Whether it arrived is unknown and it will not be resent automatically."
+
   const mutate = async (kind: NonNullable<InteractionView["busy"]>, send: () => Promise<unknown>) => {
     const scope = owner
-    if (!scope || view.busy === "stop" || (kind !== "stop" && view.busy)) return false
+    const steering = view.busy === "steer"
+    if (!scope || view.busy === "stop" || (kind !== "stop" && view.busy && !(steering && kind !== "steer"))) return false
+    const supersedes = steering && steerFlight !== undefined
+    if (supersedes) steerFlight?.abort.abort()
     const revision = ++mutationRevision
     const current = () => owner === scope && revision === mutationRevision
     clearPreview()
-    update({ busy: kind, revealed: false, notice: undefined })
+    update({ busy: kind, revealed: false, notice: supersedes ? interrupted : undefined })
     const confirmed = await send().then(() => true, () => false)
     if (!confirmed && current()) update({ notice: unconfirmed[kind] })
+    if (!current() && kind === "steer") return confirmed
     if (!current()) return confirmed
     update({ busy: undefined, status: "checking" })
     void refresh()
@@ -335,12 +410,28 @@ export function createInteractionControl(publish: (view: InteractionView | undef
       const scope = owner
       if (scope && stoppableGeneration(view.status) === generation) void mutate("stop", () => scope.source.stop(generation))
     },
-    steer: async (generation: string, text: string) => {
+    steer: (generation: string, text: string) => {
       const control = owner?.source.control
       const instruction = text.trim()
-      if (!control || instruction === "" || instruction.length > steerLimit || !live(generation, ["active", "paused"])) return false
-      const requestID = crypto.randomUUID()
-      return mutate("steer", () => control(generation, "steer", instruction, requestID))
+      if (!control || instruction === "" || instruction.length > steerLimit || !live(generation, ["active", "paused"])) return Promise.resolve(false)
+      const key = digest(instruction)
+      if (steerFlight) return steerFlight.generation === generation && steerFlight.key === key ? steerFlight.result : Promise.resolve(false)
+      if (view.busy) return Promise.resolve(false)
+      const requestID = steerPending?.generation === generation && steerPending.key === key ? steerPending.requestID : crypto.randomUUID()
+      steerPending = { generation, key, requestID }
+      const abort = new AbortController()
+      const flight = {
+        generation, key, abort,
+        result: mutate("steer", () => control(generation, "steer", instruction, requestID, abort.signal).then(
+          () => { if (steerPending?.requestID === requestID) steerPending = undefined },
+          (error: unknown) => {
+            if (error instanceof InteractionRejected && steerPending?.requestID === requestID) steerPending = undefined
+            throw error
+          },
+        )).finally(() => { if (steerFlight === flight) steerFlight = undefined }),
+      }
+      steerFlight = flight
+      return flight.result
     },
     pause: (generation: string) => {
       const control = owner?.source.control

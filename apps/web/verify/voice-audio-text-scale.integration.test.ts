@@ -115,6 +115,8 @@ for (const [label, width, height] of [["100%", 1440, 757], ["200%", 720, 378]] a
       await waitFor(page, `!!${mic} && !!document.querySelector('.composer__input:not(:disabled)')`)
       await page.evaluate(`${mic}.focus()`)
       await page.pressKey("Enter", "Enter", 13, "\r")
+      await waitFor(page, `(document.querySelector('.composer__voice-status')?.textContent ?? '').includes('Press the microphone again to start')`)
+      await page.pressKey("Enter", "Enter", 13, "\r")
       await waitFor(page, `voiceFixture.report().nonzero`)
       await page.evaluate(`${mic}.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))`)
       await waitFor(page, `document.querySelector('dialog.voice-lab')?.open === true`)

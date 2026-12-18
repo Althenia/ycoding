@@ -468,8 +468,11 @@ fn observable(mut expect: Value, elements: &HashSet<String>) -> Value {
     }
     expect
 }
-fn satisfied(expect: &Value, observation: &Value) -> bool {
-    if expect["unverifiable"] == true {
+fn satisfied(expect: &Value, observation: &Value, evidence: Option<&str>) -> bool {
+    if let Some(evidence) = evidence {
+        return evidence == "verified";
+    }
+    if expect["unverifiable"] == true || expect["absent"] == true {
         return false;
     }
     let matches = |element: &Value| {
@@ -480,10 +483,9 @@ fn satisfied(expect: &Value, observation: &Value) -> bool {
                 .is_none_or(|wanted| element.get(field) == Some(wanted))
         })
     };
-    let found = observation["elements"]
+    observation["elements"]
         .as_array()
-        .is_some_and(|elements| elements.iter().any(matches));
-    found != (expect["absent"] == true)
+        .is_some_and(|elements| elements.iter().any(matches))
 }
 impl Drop for Entry {
     fn drop(&mut self) {
@@ -1420,13 +1422,19 @@ impl Authority {
             entry.revision = None;
             entry.candidate = None;
         }
-        let result = call
+        let mut result = call
             .invoke(
                 Operation::Observe,
                 json!({"id":call.lease}),
                 self.options.timeout,
             )
             .await;
+        let evidence = result
+            .as_mut()
+            .ok()
+            .and_then(Value::as_object_mut)
+            .and_then(|observation| observation.remove("postcondition"))
+            .filter(|evidence| evidence == "verified" || evidence == "unverified");
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = state.entries.get_mut(session).ok_or(Error("stale"))?;
         if !call.live(entry) {
@@ -1461,7 +1469,8 @@ impl Authority {
         let mut result = result;
         result["intent"] = json!(entry.intent());
         let fact = entry.task.expect.take().and_then(|expect| {
-            let outcome = if satisfied(&expect, &result) {
+            let outcome = if satisfied(&expect, &result, evidence.as_ref().and_then(Value::as_str))
+            {
                 "verified"
             } else {
                 "unverified"
@@ -1693,6 +1702,13 @@ impl Authority {
             Some(consent) => input["consent"] = consent,
             None => {}
         }
+        if let Some(expect) = &expect
+            && call.target["kind"] == "chrome-tab"
+            && action.get("elementID").is_some()
+            && expect["unverifiable"] != true
+        {
+            input["expect"] = expect.clone();
+        }
         if let Some((intent, control)) = live {
             input["intent"] = json!(intent);
             input["control"] = json!(control);
@@ -1903,18 +1919,20 @@ impl Authority {
         generation: &str,
         after: Option<u64>,
     ) -> Option<Value> {
-        let (driver, lease, cancel, frames) = {
+        let streaming = |e: &&Entry| {
+            e.current(generation)
+                && e.status["state"] == "active"
+                && e.control != Control::Background
+        };
+        let (driver, lease, cancel, frames, intent) = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = state.entries.get(session).filter(|e| {
-                e.current(generation)
-                    && e.status["state"] == "active"
-                    && e.control != Control::Background
-            })?;
+            let entry = state.entries.get(session).filter(streaming)?;
             (
                 entry.driver.clone(),
                 entry.lease.clone()?,
                 entry.cancel.subscribe(),
                 entry.frames,
+                entry.intent(),
             )
         };
         let shared = frames.unwrap_or_else(|| {
@@ -1935,8 +1953,17 @@ impl Authority {
             .await
             .ok()?
             .ok()?;
+        let unchanged = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .get(session)
+            .filter(streaming)
+            .is_some_and(|e| e.lease.as_ref() == Some(&lease) && e.intent() == intent);
         let frame = &reply["frame"];
-        (frame["sequence"].as_u64().is_some()
+        (unchanged
+            && frame["sequence"].as_u64().is_some()
             && frame["capturedAt"].as_u64().is_some()
             && frame["capturedAtMs"].as_u64().is_some()
             && frame["jpeg"].as_str().is_some())

@@ -1,6 +1,6 @@
 import type { ProviderAuthInfo, VoiceEvent, VoiceOptions, VoiceStream } from "@ycoding-ai/remote"
 import { render } from "solid-js/web"
-import { setVoicePreviewRoute, setVoiceSettingsOpen, voicePreferences } from "../src/remote/voice-preference"
+import { setVoiceConnection, setVoicePreviewRoute, setVoiceSettingsOpen, voicePreferences } from "../src/remote/voice-preference"
 import { VoiceAudioDialog } from "../src/remote/ui/voice-audio-settings"
 import "../src/styles/tokens.css"
 import "../src/styles/base.css"
@@ -38,6 +38,8 @@ function machineStart(input: VoiceOptions): Promise<VoiceStream> {
   })
 }
 
+setVoiceConnection({ key: "fixture:1", machine: "Fixture Mac", loadProfiles: (sessionID) => { loads.push(sessionID); return Promise.resolve(offered) } })
+
 Object.assign(window, {
   voiceOpen: () => setVoiceSettingsOpen(true),
   voiceSaved: () => voicePreferences(),
@@ -47,4 +49,4 @@ Object.assign(window, {
   voiceProfilesSet: (names: Record<string, readonly string[]> | undefined) => { offered = names === undefined ? undefined : integrations.map((item) => ({ ...item, profiles: item.profiles.filter((profile) => names[item.id]?.includes(profile.name)) })) },
   voiceProfileLoads: () => loads,
 })
-render(() => <main style={{ "min-height": "100dvh" }}><button type="button" id="opener" onClick={() => setVoiceSettingsOpen(true)}>Voice &amp; audio</button><VoiceAudioDialog loadProfiles={(sessionID) => { loads.push(sessionID); return Promise.resolve(offered) }} /></main>, document.getElementById("root")!)
+render(() => <main style={{ "min-height": "100dvh" }}><button type="button" id="opener" onClick={() => setVoiceSettingsOpen(true)}>Voice &amp; audio</button><VoiceAudioDialog /></main>, document.getElementById("root")!)

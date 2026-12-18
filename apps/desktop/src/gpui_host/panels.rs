@@ -521,11 +521,14 @@ impl Desktop {
                         .hover(move |style| style.bg(rgb(palette.hover))),
                     )
                     .child(hint(
-                        format!(
-                            "Session voice chat uses {} with {}. Previews play on this Mac; cloud previews ask first and send only a fixed sample line.",
-                            saved.chat.label(),
-                            saved.chat_voice()
-                        ),
+                        match saved.source.cloud() {
+                            Some(cloud) => format!(
+                                "Session voice chat uses {} with {}. Previews play on this Mac; cloud previews ask first and send only a fixed sample line.",
+                                cloud.label(),
+                                saved.chat_voice()
+                            ),
+                            None => crate::voice_audio::LOCAL_ONLY_CHAT.to_owned(),
+                        },
                         palette,
                     )),
             ),

@@ -1,5 +1,6 @@
 import { isSessionID, noticeSequence } from "@ycoding-ai/remote"
 import { VoiceAudioDialog } from "./voice-audio-settings"
+import { setVoiceConnection } from "../voice-preference"
 import { For, Show, createEffect, createMemo, createRenderEffect, createSignal, on, onCleanup, onMount, untrack, type JSX } from "solid-js"
 import { Portal } from "solid-js/web"
 import { createThrottler } from "@tanstack/solid-pacer"
@@ -242,6 +243,20 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     const device = state().devices.find((entry) => entry.id === state().activeDeviceID)
     return device === undefined ? summarizeConnection(state().connection).label : remote.deviceName(device)
   }
+  createEffect(() => {
+    const scope = remote.scope()
+    if (!scope) return setVoiceConnection(undefined)
+    setVoiceConnection({
+      key: `${scope.deviceID}:${scope.generation}`,
+      machine: activeDeviceName(),
+      loadProfiles: async (sessionID) => {
+        const outcome = await remote.store.link.request(scope, "provider.auth.list", { input: { target: { sessionID } } })
+        const current = remote.scope()
+        return outcome.status === "ok" && current?.deviceID === scope.deviceID && current.generation === scope.generation ? readProviderAuthList(outcome.value) : undefined
+      },
+    })
+  })
+  onCleanup(() => setVoiceConnection(undefined))
   const view = (): RemoteView => views.find((entry) => entry === props.path()) ?? "/remote"
   let scrollHost: HTMLDivElement | undefined
   const [composerMetadataMount, setComposerMetadataMount] = createSignal<HTMLDivElement>()
@@ -762,13 +777,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
               <Show when={sessionStatusShown() ? companionSummary() : undefined}>{(summary) => <Show when={summary().executionLabel}>{(execution) => <button type="button" class="top-bar__mode" data-execution={summary().execution} aria-label={`${summary().autonomyLabel ?? "Approval: Unknown"} · Execution: ${execution()}`} data-tooltip={`${summary().autonomyLabel ?? "Approval: Unknown"} · Execution: ${execution()}`} aria-controls="session-companion-panel" aria-expanded={teamOpen() && companionTab() === "activity"} onClick={() => { setCompanionTab("activity"); openTeam() }}><Show when={reader.enabled() && phoneLayout()} fallback={execution().toLowerCase()}><Icon name="shield" size={18} /></Show></button>}</Show>}</Show>
               <Show when={projectContext()}>{(context) => <button ref={projectContextTrigger} type="button" class="button button--ghost button--icon project-context-toggle" aria-label="Project" data-tooltip="Project" aria-expanded={projectOpen()} aria-controls={projectDocked() && projectSheet() === undefined ? "project-context-panel" : undefined} aria-haspopup={projectDocked() && projectSheet() === undefined ? undefined : "dialog"} data-stale={projects.freshness().stale} aria-description={`${liveCounts(context().detail).waiting} waiting${projects.freshness().stale ? ` · ${projects.freshness().text}` : ""}`} onClick={openProjectContext} onKeyDown={dismissProjectContext}><Icon name="team" size={18} /></button>}</Show>
               <RemoteConnection />
-              <VoiceAudioDialog loadProfiles={async (sessionID) => {
-                const scope = remote.scope()
-                if (!scope) return undefined
-                const outcome = await remote.store.link.request(scope, "provider.auth.list", { input: { target: { sessionID } } })
-                const current = remote.scope()
-                return outcome.status === "ok" && current?.deviceID === scope.deviceID && current.generation === scope.generation ? readProviderAuthList(outcome.value) : undefined
-              }} />
+              <VoiceAudioDialog />
               <CommandPalette view={view()} canCreateSession={canCreateSession()} sessionSelected={paletteSessionSelected()} managedChild={managedChild()} workspaceID={newSessionWorkspaceID()} modelBinding={paletteModel()} hasTeam={sessionStatusShown()} atelierView={sessionStatusShown() && !officeShown() ? atelier.view() : undefined} handlers={{ ...paletteHandlers, openTeam }} />
               <NotificationCenter onOpenSession={openSession} onOpenUsage={openUsage} />
               <Show when={reader.enabled()}><ReaderSwitch room={reader} /></Show>

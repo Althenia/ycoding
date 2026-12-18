@@ -410,7 +410,7 @@ test("with a connected machine, choosing a provider voice auditions that voice a
     const starts = await page.evaluate(`window.voiceStarts().map((start) => [start.voice, start.persona, start.preview])`)
     expect(starts).toEqual([["cedar", "direct", true], ["cedar", "guide", true], ["cedar", "guide", true]])
     expect(await page.evaluate(`window.voiceSent()`)).toEqual([])
-    expect(await page.evaluate(`document.querySelector('.voice-lab__toast').textContent`)).toBe("Saved in this browser · OpenAI Realtime · cedar · Guide · 1.00×")
+    expect(await page.evaluate(`document.querySelector('.voice-lab__toast').textContent`)).toBe("Saved in this browser · Samples: OpenAI Realtime · cedar · Guide · 1.00× · Chat: OpenAI Realtime · cedar · cloud · Live Control: Glass sounds")
   } finally { await page.close() }
 }, 30_000)
 

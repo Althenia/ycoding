@@ -21,7 +21,7 @@ Usage: ycoding update [--version <version>] [--force]
 
 Install the newest stable YCoding release when it is newer than the installed one, or the
 release named by --version, which may be older. The terminal client, the runtime and an
-installed YCoding Desktop (in /Applications, ~/Applications or YCODING_DESKTOP_APP) are
+installed YCoding Desktop (in ~/Applications or YCODING_DESKTOP_APP) are
 replaced together with the same release. The archive checksums, their entries and the macOS
 code signatures are verified before anything is replaced, and a failed replacement restores
 the previous installation. A running background server without Session work is then
@@ -121,19 +121,13 @@ struct Desktop {
 
 impl Desktop {
     fn installed() -> Option<Self> {
-        let candidates = match std::env::var_os("YCODING_DESKTOP_APP") {
-            Some(app) => vec![PathBuf::from(app)],
-            None => {
-                let home = std::env::var_os("HOME").map(PathBuf::from)?;
-                vec![
-                    Path::new("/Applications").join(DESKTOP_APP),
-                    home.join("Applications").join(DESKTOP_APP),
-                ]
-            }
-        };
-        let app = candidates
-            .into_iter()
-            .find(|app| app.is_absolute() && app.join("Contents/Info.plist").is_file())?;
+        let app = Self::location(
+            std::env::var_os("YCODING_DESKTOP_APP").map(PathBuf::from),
+            std::env::var_os("HOME").map(PathBuf::from),
+        )?;
+        if !app.is_absolute() || !app.join("Contents/Info.plist").is_file() {
+            return None;
+        }
         let version = Command::new("/usr/bin/plutil")
             .args(["-extract", "YCodingReleaseVersion", "raw", "-o", "-"])
             .arg(app.join("Contents/Info.plist"))
@@ -145,6 +139,10 @@ impl Desktop {
             .and_then(|output| String::from_utf8(output.stdout).ok())
             .map(|version| version.trim().to_owned());
         Some(Self { app, version })
+    }
+
+    fn location(explicit: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+        explicit.or_else(|| Some(home?.join("Applications").join(DESKTOP_APP)))
     }
 
     fn behind(&self, target: &str) -> bool {
@@ -629,6 +627,20 @@ async fn running_sessions(directory: &Path) -> io::Result<Option<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_lives_in_the_home_applications_unless_overridden() {
+        let home = Some(PathBuf::from("/home/me"));
+        assert_eq!(
+            Desktop::location(None, home.clone()),
+            Some(PathBuf::from("/home/me/Applications/YCoding Desktop.app"))
+        );
+        assert_eq!(
+            Desktop::location(Some(PathBuf::from("/x/YCoding Desktop.app")), home),
+            Some(PathBuf::from("/x/YCoding Desktop.app"))
+        );
+        assert_eq!(Desktop::location(None, None), None);
+    }
 
     #[test]
     fn in_app_update_checks_again_and_only_installs_the_confirmed_version() {

@@ -439,8 +439,11 @@ final class OverlayCanvas: NSView {
 @MainActor
 final class LiveOverlay {
     private let target: InteractionTarget
+    private let placement: (InteractionTarget) -> WindowPlacement?
     private let panel: NSPanel
     private let canvas = OverlayCanvas()
+    private var announcedPen = false
+    var penChanged: ((Bool) -> Void)?
     private var anchor: OverlayAnchor?
     private var penPlacement: WindowPlacement?
     private var observer: AXObserver?
@@ -448,8 +451,9 @@ final class LiveOverlay {
     private var ticker: Timer?
     private var expiry: Timer?
 
-    init(target: InteractionTarget) {
+    init(target: InteractionTarget, placement: @escaping (InteractionTarget) -> WindowPlacement? = WindowHost.placement) {
         self.target = target
+        self.placement = placement
         panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
         panel.level = .floating
         panel.ignoresMouseEvents = true
@@ -495,11 +499,12 @@ final class LiveOverlay {
 
     @discardableResult
     func beginPen() -> Bool {
-        guard let placement = WindowHost.placement(target) else { return false }
+        guard let placement = placement(target) else { return false }
         if let penPlacement, !Self.same(penPlacement, placement) { canvas.model.clear() }
         penPlacement = placement
         canvas.model.beginPen(in: placement.bounds.size)
         panel.ignoresMouseEvents = false
+        announcePen()
         watch()
         return reproject()
     }
@@ -507,7 +512,15 @@ final class LiveOverlay {
     func endPen() {
         canvas.model.endPen()
         panel.ignoresMouseEvents = true
+        announcePen()
         hideIfEmpty()
+    }
+
+    private func announcePen() {
+        let active = canvas.model.penActive
+        guard active != announcedPen else { return }
+        announcedPen = active
+        penChanged?(active)
     }
 
     func undo() {
@@ -517,7 +530,7 @@ final class LiveOverlay {
 
     @discardableResult
     func reproject() -> Bool {
-        guard let current = WindowHost.placement(target), let primary = NSScreen.screens.first?.frame else {
+        guard let current = placement(target), let primary = NSScreen.screens.first?.frame else {
             clear()
             return false
         }
@@ -565,6 +578,7 @@ final class LiveOverlay {
         penPlacement = nil
         canvas.model.clear()
         panel.ignoresMouseEvents = true
+        announcePen()
         panel.orderOut(nil)
         stopTimers()
         if let observer { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) }

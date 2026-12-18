@@ -23,8 +23,8 @@ export type ReleaseEntry = {
 export const RELEASES: readonly ReleaseEntry[] = [
   {
     version: "0.3.6",
-    date: "2026-12-17",
-    title: "Live Control pill, Voice & audio and compaction fixes",
+    date: "2026-12-18",
+    title: "Interactive answers, Live Control pill, Voice & audio and Desktop parity",
     tags: ["Added", "Changed", "Fixed"],
     changes: [
       {
@@ -48,6 +48,26 @@ export const RELEASES: readonly ReleaseEntry[] = [
         text: "On Web, Voice & audio lists the connected machine's API key profiles by name for Gemini Live and OpenAI Realtime, remembers one choice per provider and sends it with samples and voice chat. A saved profile the machine no longer offers is marked unavailable and is never replaced by the active one.",
       },
       {
+        tag: "Added",
+        text: "Answers in chat can now be interactive on Desktop and Web. Ask in plain language and YCoding streams the explanation and places working charts, tables, sliders, scenario presets and explorable 3D models between the paragraphs, with exact numeric entry, baseline and compare, Undo, Reset and saved scenarios.",
+      },
+      {
+        tag: "Added",
+        text: "Interactive answers have Expand to work on them at full size without leaving the conversation, and Ask about this to send the selected part or scenario as a follow-up after previewing exactly what will be sent.",
+      },
+      {
+        tag: "Added",
+        text: "When 3D cannot run, an interactive answer falls back to a linked diagram and a data table instead of an empty frame.",
+      },
+      {
+        tag: "Added",
+        text: "Focus, Board and Timeline show the same interactive answer and its saved scenarios. Switching views keeps your draft, selection and reading position, and saved scenarios return after a restart.",
+      },
+      {
+        tag: "Added",
+        text: "Desktop now matches the Web workbench across Home, Sessions, Projects, Board, Focus, Timeline, Usage, Settings and the inspectors, with the same content, ordering and controls in each.",
+      },
+      {
         tag: "Changed",
         text: "Voice & audio states the cloud destination and possible cost before the first sample and next to Save, including on short screens.",
       },
@@ -58,6 +78,26 @@ export const RELEASES: readonly ReleaseEntry[] = [
       {
         tag: "Changed",
         text: "Antigravity uses your saved OAuth profile when one exists and the connected ACP agent otherwise.",
+      },
+      {
+        tag: "Changed",
+        text: "Desktop has a richer visual identity: layered surfaces with lit edges and soft shadows, a clearer type hierarchy with tabular numbers, and consistent icons, menus, fields, sliders and empty and error states in light and dark.",
+      },
+      {
+        tag: "Changed",
+        text: "Motion on Desktop and Web is smooth and interruptible. Hover, panel and tab transitions reverse from where they are, Send and Stop swap in place, new answer blocks appear once, and reduced motion or Animations off removes the movement.",
+      },
+      {
+        tag: "Changed",
+        text: "Voice & audio shows the provider, machine and profile that voice chat will use, and the cloud cost notice, before the microphone opens. A local-only choice never starts a cloud voice.",
+      },
+      {
+        tag: "Changed",
+        text: "Pause and Stop work immediately even while a correction is still being sent.",
+      },
+      {
+        tag: "Changed",
+        text: "Live Control reports an action as done only after it is confirmed on the page, and says so when it cannot tell.",
       },
       {
         tag: "Fixed",
@@ -98,6 +138,38 @@ export const RELEASES: readonly ReleaseEntry[] = [
       {
         tag: "Fixed",
         text: "Large Session index updates no longer interrupt active chats while recovery is making progress.",
+      },
+      {
+        tag: "Fixed",
+        text: "Desktop updates, including the `/update` command, now install to `~/Applications/YCoding Desktop.app` like the install script, not into `/Applications`.",
+      },
+      {
+        tag: "Fixed",
+        text: "Fixed \"ACP provider session failed: the user message exceeds the provider prompt limit\" for oversized messages in ACP sessions.",
+      },
+      {
+        tag: "Fixed",
+        text: "The goal command now works with Antigravity ACP models instead of failing with a model unavailable error.",
+      },
+      {
+        tag: "Fixed",
+        text: "After Pause and Resume, Live Control no longer plans from stale screen images.",
+      },
+      {
+        tag: "Fixed",
+        text: "A correction whose reply was lost is recorded once when you retry, and text you type while it is sending is kept.",
+      },
+      {
+        tag: "Fixed",
+        text: "Named voice profiles are checked before the microphone opens, and a missing profile is never replaced by the active one.",
+      },
+      {
+        tag: "Fixed",
+        text: "Voice samples that are interrupted or cancelled play again on the first click.",
+      },
+      {
+        tag: "Fixed",
+        text: "The Live Control drawing pen, menu and Undo stay in step after you clear, pause or stop.",
       },
     ],
   },

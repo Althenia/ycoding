@@ -1438,4 +1438,288 @@ mod runner {
         );
         coordinator.shutdown().await.unwrap();
     }
+
+    #[compio::test]
+    async fn antigravity_goal_synthesis_and_start_use_the_session_route_and_leave_no_process() {
+        use std::os::unix::fs::PermissionsExt;
+        use ycoding_core::{
+            process::guardrails::{Guardrails, Limits, Settings},
+            resources::{agent as agents, domain_state::DomainState},
+            session::{
+                autonomy::{ExecutionMode, Goal, Service as AutonomyService, SteerDecision},
+                goal,
+                runner::AntigravityHost,
+            },
+            tools::{
+                builtin::antigravity::CatalogSource,
+                code_mode::Cancellation,
+                context::policy::LeafPolicy,
+                policy::{
+                    Authority,
+                    helper::{ModelSelection, Role},
+                    permissions::Permissions,
+                },
+            },
+        };
+        use ycoding_schema::{model::Ref, permission, project_id::ProjectId};
+
+        let fixture = delegation_filesystem_fixture::Fixture::new();
+        let script = include_str!("fixtures/antigravity/acp.sh")
+            .replace(
+                "'{\"modelProvider\":\"\",\"useG1Credits\":false}') ;;",
+                "'{\"modelProvider\":\"\",\"useG1Credits\":false}') ;;\n*'\"agentMode\":\"\"'*'\"allowNonWorkspaceAccess\":false'*'\"modelProvider\":\"\"'*'\"deny\":['*'\"read_file(*)\"'*'\"write_file(*)\"'*'\"command(*)\"'*'\"unsandboxed(*)\"'*'\"read_url(*)\"'*'\"execute_url(*)\"'*'\"download_url(*)\"'*'\"subagent(*)\"'*'\"mcp(*)\"]'*'\"toolPermission\":\"strict\"'*'\"useG1Credits\":false'*) ;;",
+            )
+            .replace(
+                "    *'\"configId\":\"thought_level\"'*'\"value\":\"low\"'*) thought=low; printf '%s\\n' low >> \"$marker_dir/variant\" ;;",
+                "    *'\"configId\":\"thought_level\"'*'\"value\":\"low\"'*) thought=low; printf '%s\\n' low >> \"$marker_dir/variant\" ;;\n    *'\"configId\":\"thought_level\"'*'\"value\":\"high\"'*) thought=high; printf '%s\\n' high >> \"$marker_dir/variant\" ;;",
+            )
+            .replace(
+                "    case \"$line\" in *'\"text\":\".\"'*|*'Current user request:\\n.\"'*|*'\\\"text\\\":\\\".\\\"'*) ;; *) exit 9 ;; esac",
+                "    printf '%s\\n' \"$line\" >> \"$marker_dir/prompts\"",
+            )
+            .replace("    [ -f \"$marker_dir/instructions\" ] || exit 9\n", "");
+        assert!(script.contains("*'\"mcp(*)\"]'*"));
+        assert!(script.contains("*'\"value\":\"high\"'*"));
+        assert!(script.contains("$marker_dir/prompts"));
+        assert!(!script.contains("instructions\" ] || exit 9"));
+        let executable = fixture.write("agy", &script);
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = support::store();
+        let directory = fixture.0.to_str().unwrap();
+        let mut record = support::record("ses_agy_goal");
+        record.directory = directory.into();
+        record.agent = Some("build".into());
+        store
+            .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+            .unwrap()
+            .await
+            .unwrap();
+        let services = |goal_model: Option<&str>| {
+            let mut services = recovery_services(
+                &store,
+                "http://127.0.0.1:1",
+                &fixture.0,
+                Vec::new(),
+                false,
+                registry(),
+            );
+            if let Some(goal_model) = goal_model {
+                services.helpers.models.insert(
+                    Role::Goal,
+                    ModelSelection::Model(
+                        Ref::decode(
+                            &parse_json(&format!(
+                                r#"{{"providerID":"openai","id":"{goal_model}"}}"#
+                            ))
+                            .unwrap(),
+                        )
+                        .unwrap(),
+                    ),
+                );
+            }
+            services
+        };
+        let build_rules = Arc::new(std::sync::Mutex::new(
+            permission::Ruleset::decode(
+                &parse_json(r#"[{"action":"shell","resource":"*","effect":"allow"}]"#).unwrap(),
+            )
+            .unwrap(),
+        ));
+        let authority = Authority {
+            store: store.client(),
+            agents: Arc::new({
+                let build_rules = build_rules.clone();
+                move |agent| match agent.and_then(|agent| agent.as_str()) {
+                    Some("goal") => Some(("goal".into(), goal::agent().permissions)),
+                    _ => Some(("build".into(), build_rules.lock().unwrap().clone())),
+                }
+            }),
+        };
+        let (requests, events) = async_channel::unbounded();
+        let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
+            if matches!(event.type_, "permission.asked" | "guardrail.asked") {
+                requests
+                    .try_send(event)
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        });
+        let permissions = Permissions::new(
+            authority.clone(),
+            ProjectId::new("prj_one").unwrap(),
+            publish.clone(),
+        );
+        let guardrails = Guardrails::new(
+            authority,
+            Settings {
+                workdir: directory.into(),
+                custom: Arc::new(Vec::new),
+                enabled: true,
+                limits: Limits::default(),
+            },
+            publish,
+        );
+        let autonomy = AutonomyService::new(store.client());
+        let host = || {
+            AntigravityHost::new(
+                CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone())),
+                Some(executable.clone()),
+                LeafPolicy {
+                    permissions: permissions.clone(),
+                    guardrails: guardrails.clone(),
+                },
+                autonomy.clone(),
+            )
+        };
+        let runner = Arc::new(Local::new(services(None)).with_antigravity(host()));
+        let coordinator = Coordinator::new(runner.clone());
+        let id = session::Id::new("ses_agy_goal").unwrap();
+        autonomy
+            .set_execution(&id, ExecutionMode::FullAccess)
+            .await
+            .unwrap();
+        let selected = Ref::decode(
+            &parse_json(r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"high"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        runner
+            .switch_model(&coordinator, &id, &selected, None)
+            .await
+            .unwrap();
+        let sessions = ycoding_core::session::store::Service::new(store.client());
+        let location = sessions.get(&id).unwrap().unwrap().location;
+        let goal_service = |generate: Arc<Local>| {
+            let agents = DomainState::new(agents::Service::new(vec![goal::agent()]));
+            let location = location.clone();
+            goal::Service::new(
+                sessions.clone(),
+                Arc::new(move |requested| {
+                    (requested == &location).then(|| goal::Environment {
+                        location: location.clone(),
+                        agents: agents.clone(),
+                        generate: generate.clone(),
+                    })
+                }),
+            )
+        };
+        let prompts = || {
+            std::fs::read_to_string(fixture.0.join("prompts"))
+                .map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        let launches = || {
+            std::fs::read_to_string(fixture.0.join("launches"))
+                .map(|text| text.lines().count())
+                .unwrap_or_default()
+        };
+        let running = || {
+            String::from_utf8(
+                std::process::Command::new("pgrep")
+                    .arg("-f")
+                    .arg(&executable)
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap()
+            .lines()
+            .count()
+        };
+        let settled = || async {
+            for _ in 0..50 {
+                if running() == 0 {
+                    return 0;
+                }
+                ycoding_core::exec::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            running()
+        };
+        async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
+            ycoding_core::exec::timeout(std::time::Duration::from_secs(30), future)
+                .await
+                .expect("goal helper settles")
+        }
+        let session = sessions.get(&id).unwrap().unwrap();
+        let service = goal_service(runner.clone());
+        let cancellation = Cancellation::default();
+
+        let synthesized =
+            within(service.synthesize(&session, "Fix the migration", &cancellation)).await;
+        assert_eq!(synthesized, Ok("Antigravity fixture reply.".to_owned()));
+        let started = within(service.start(
+            &session,
+            &Goal::new("Fix the migration", None, None),
+            &cancellation,
+        ))
+        .await;
+        assert_eq!(
+            started,
+            Ok(SteerDecision::continue_with("Antigravity fixture reply.").unwrap())
+        );
+        let sent = prompts();
+        assert_eq!(sent.len(), 2, "one ACP prompt per goal helper call");
+        assert!(sent[0].contains("Goal synthesis request:\\nFix the migration"));
+        assert!(sent[1].contains("Goal steer request:"));
+        assert!(
+            events.try_recv().is_err(),
+            "an allowed launch asks for no review"
+        );
+        assert_eq!(
+            settled().await,
+            0,
+            "each goal helper closes its agy acp process"
+        );
+        let reached = launches();
+
+        let cancelled = Cancellation::default();
+        cancelled.cancel();
+        assert_eq!(
+            within(service.synthesize(&session, "Fix the migration", &cancelled)).await,
+            Err(goal::Error::Interrupted)
+        );
+        assert_eq!(
+            prompts().len(),
+            2,
+            "a cancelled goal helper sends no prompt"
+        );
+        assert_eq!(settled().await, 0);
+
+        *build_rules.lock().unwrap() = permission::Ruleset::decode(
+            &parse_json(r#"[{"action":"shell","resource":"*","effect":"deny"}]"#).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            within(service.synthesize(&session, "Fix the migration", &cancellation))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            prompts().len(),
+            2,
+            "a configured shell deny blocks the goal helper launch"
+        );
+        assert_eq!(launches(), reached, "a denied launch never starts agy");
+        assert_eq!(settled().await, 0);
+
+        *build_rules.lock().unwrap() = permission::Ruleset::decode(
+            &parse_json(r#"[{"action":"shell","resource":"*","effect":"allow"}]"#).unwrap(),
+        )
+        .unwrap();
+        let overridden =
+            Arc::new(Local::new(services(Some("gpt-reasoning"))).with_antigravity(host()));
+        let _ = within(goal_service(overridden).synthesize(
+            &session,
+            "Fix the migration",
+            &cancellation,
+        ))
+        .await;
+        assert_eq!(
+            prompts().len(),
+            2,
+            "helper_models.goal overrides the Antigravity Session model"
+        );
+        assert_eq!(launches(), reached);
+        coordinator.shutdown().await.unwrap();
+    }
 }

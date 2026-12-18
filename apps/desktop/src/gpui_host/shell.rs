@@ -113,6 +113,16 @@ pub(super) fn raised(palette: ShellPalette) -> Vec<BoxShadow> {
     elevation(palette, palette.raised(), false)
 }
 
+pub(super) fn lit_edge(palette: ShellPalette) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: alpha(0xffffff, palette.raised().highlight),
+        offset: point(px(0.), px(1.)),
+        blur_radius: px(0.),
+        spread_radius: px(0.),
+        inset: true,
+    }]
+}
+
 pub(super) const GLASS_ALPHA: f32 = 0.88;
 
 pub(super) fn glass_fill(palette: ShellPalette) -> Hsla {
@@ -540,7 +550,7 @@ impl Desktop {
         .focus_visible(move |style| style.shadow(glow(palette)))
     }
 
-    fn view_tabs(&self, palette: ShellPalette, animate: bool) -> Stateful<Div> {
+    fn view_tabs(&self, palette: ShellPalette) -> Stateful<Div> {
         let mut starts = [0.; 3];
         let mut cursor = 0.;
         for (index, width) in TAB_WIDTHS.iter().enumerate() {
@@ -552,9 +562,15 @@ impl Desktop {
             .iter()
             .position(|view| *view == self.atelier_view)
             .unwrap_or_default();
-        let (from, to, generation) = self.tab_slide;
-        let (from_x, to_x) = (starts[from], starts[to]);
-        let (from_w, to_w) = (TAB_WIDTHS[from], TAB_WIDTHS[to]);
+        let place = move |position: f32| {
+            let low = (position.floor() as usize).min(2);
+            let high = (low + 1).min(2);
+            let part = position - low as f32;
+            (
+                starts[low] + (starts[high] - starts[low]) * part,
+                TAB_WIDTHS[low] + (TAB_WIDTHS[high] - TAB_WIDTHS[low]) * part,
+            )
+        };
         let indicator = div()
             .shadow(vec![
                 BoxShadow::new(px(0.), px(0.), alpha(palette.accent_graphic, 0.32))
@@ -565,26 +581,15 @@ impl Desktop {
             .h(px(2.))
             .rounded_full()
             .bg(rgb(palette.accent_graphic));
-        let indicator = if animate && from != to && to == current {
-            indicator
-                .left(px(from_x))
-                .w(px(from_w))
-                .with_animation(
-                    ElementId::NamedInteger("atelier-tab-slide".into(), generation as u64),
-                    Animation::new(motion::QUICK).with_easing(ease_out_quint()),
-                    move |element, delta| {
-                        element
-                            .left(px(from_x + (to_x - from_x) * delta))
-                            .w(px(from_w + (to_w - from_w) * delta))
-                    },
-                )
-                .into_any_element()
-        } else {
-            indicator
-                .left(px(starts[current]))
-                .w(px(TAB_WIDTHS[current]))
-                .into_any_element()
-        };
+        let indicator = self.tab_glide.toward(current as f32).apply(
+            indicator.debug_selector(|| "atelier-tab-indicator".into()),
+            "atelier-tab-slide",
+            motion::QUICK,
+            move |element, position| {
+                let (left, width) = place(position);
+                element.left(px(left)).w(px(width))
+            },
+        );
         let handles = self.atelier_tabs.clone();
         let tx = self.sender.clone();
         let mut tabs = div()
@@ -928,6 +933,7 @@ impl Desktop {
             }))
             .relative()
             .bg(rgb(palette.chrome))
+            .shadow(lit_edge(palette))
             .child(
                 div()
                     .absolute()
@@ -960,7 +966,7 @@ impl Desktop {
                 tabs_fit
                     && (session.is_some()
                         || (chat && state.dot_thread.is_none() && !state.chat.outbox.is_empty())),
-                |bar| bar.child(self.view_tabs(palette, animate)),
+                |bar| bar.child(self.view_tabs(palette)),
             )
             .child(
                 side()

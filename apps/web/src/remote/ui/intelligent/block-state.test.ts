@@ -2,11 +2,13 @@ import { beforeEach, expect, test } from "bun:test"
 
 const stored = new Map<string, string>()
 const refusing = { value: false }
+const writes = { count: 0 }
 Object.assign(globalThis, {
   localStorage: {
     getItem: (key: string) => stored.get(key) ?? null,
     setItem: (key: string, value: string) => {
       if (refusing.value) throw new Error("QuotaExceededError")
+      writes.count++
       stored.set(key, value)
     },
   },
@@ -43,4 +45,14 @@ test("the count budget applies before the byte budget and a refused write keeps 
   refusing.value = true
   expect(state.saveScenario(other, entry(1, 0))).toBe("storage")
   expect(state.blockState(other).saved).toEqual([])
+})
+
+test("a 60-tick slider drag stores nothing per tick and writes once after it settles", async () => {
+  const scope = "acct/dev/ses/msg_drag/0/cooler"
+  writes.count = 0
+  for (let tick = 0; tick < 60; tick++) state.updateBlock(scope, { values: { power: tick } }, true)
+  expect(writes.count).toBe(0)
+  await Bun.sleep(300)
+  expect(writes.count).toBe(1)
+  expect(JSON.parse(stored.get("ycoding.remote.answer-state.v1")!)[scope].values).toEqual({ power: 59 })
 })

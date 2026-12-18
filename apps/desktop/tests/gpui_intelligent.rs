@@ -265,6 +265,40 @@ fn bicycle_gear_choice_snaps_and_updates_speed(cx: &mut TestAppContext) {
     assert!(shows(cx, "readout-msg_a-bike-speed=20.16 km/h"));
 }
 
+#[gpui::test]
+fn expand_inline_and_ask_about_this_preview_context_without_sending(cx: &mut TestAppContext) {
+    let (sheet, cx) = open(cx, BICYCLE, false);
+    let inline = cx.debug_bounds("scene-msg_a-bike").unwrap();
+    let prose = cx.debug_bounds("segment-msg_a-0").unwrap();
+    click(cx, "expand-msg_a-bike");
+    let expanded = cx.debug_bounds("scene-msg_a-bike").unwrap();
+    assert!(expanded.size.height > inline.size.height);
+    assert!(expanded.size.width >= inline.size.width);
+    assert_eq!(cx.debug_bounds("segment-msg_a-0").unwrap(), prose);
+    click(cx, "option-msg_a-bike-gear-7");
+    assert!(shows(cx, "readout-msg_a-bike-speed=30.24 km/h"));
+    click(cx, "expand-msg_a-bike");
+    assert_eq!(
+        cx.debug_bounds("scene-msg_a-bike").unwrap().size,
+        inline.size
+    );
+    assert!(shows(cx, "readout-msg_a-bike-speed=30.24 km/h"));
+
+    assert!(!shows(cx, "ask-preview-msg_a-bike"));
+    click(cx, "ask-msg_a-bike");
+    assert!(shows(cx, "ask-preview-msg_a-bike"));
+    assert!(shows(cx, "ask-chip-msg_a-bike/scenario"));
+    click(cx, "part-msg_a-bike-sprocket-7");
+    click(cx, "ask-part-msg_a-bike");
+    assert!(shows(cx, "ask-chip-msg_a-bike/part"));
+    click(cx, "ask-remove-msg_a-bike/part");
+    assert!(!shows(cx, "ask-chip-msg_a-bike/part"));
+    assert!(shows(cx, "ask-chip-msg_a-bike/scenario"));
+    click(cx, "ask-clear-msg_a-bike");
+    assert!(!shows(cx, "ask-preview-msg_a-bike"));
+    assert_eq!(sheet.read_with(cx, |sheet, _| sheet.outbound.get()), 0);
+}
+
 #[test]
 fn saved_scenario_reads_on_board_and_timeline_and_reopens_in_focus() {
     let fixture = std::env::current_exe()

@@ -63,7 +63,7 @@ test("repeated scene switches dispose each replaced mesh geometry and keep one d
   for (let round = 0; round < switches; round++) {
     await show(round % 2 ? "a" : "b")
     expect(renderer.geometries()).toBe(1)
-    expect(meshUsage().session).toBe((round % 2 ? 40 : 50) * 36)
+    expect(meshUsage().session).toBe((round % 2 ? 40 : 50) * 36 * 4)
   }
   expect(disposeGeometry.mock.calls.length).toBe(2 * (switches - 1))
   releaseMeshes(holder)

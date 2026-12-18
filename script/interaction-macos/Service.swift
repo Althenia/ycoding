@@ -438,7 +438,9 @@ final class Service {
                 try fence.check(lease, target: active.target, whilePaused: true)
                 let after = command.after
                 let route = active.visual
-                let frame = meter.deliver(await Task.detached(priority: .userInitiated) { stream.slot.latest(after: after) }.value, route: route)
+                let image = await Task.detached(priority: .userInitiated) { stream.slot.latest(after: after) }.value
+                guard binding?.lease == lease, binding?.stream === stream else { throw Refusal.stopped }
+                let frame = meter.deliver(image, route: route)
                 output.send(Response(id: command.id, generation: command.generation, state: "ok", lease: lease, frame: frame,
                                      dropped: stream.slot.dropped, pictureRequiredAfter: active.inputGuard.pictureRequiredAfter)) { [fence] in
                     (try? fence.check(lease, target: active.target, whilePaused: true)) != nil
@@ -534,11 +536,9 @@ final class Service {
         guard [.authorize, .observe, .perform].contains(operation), let active = binding, active.lease == lease,
               (try? fence.pause(lease, target: active.target, reason: reason)) != nil else { return false }
         confirmation = nil
-        active.overlay?.endPen()
         active.overlay?.clear()
         active.stream?.stop()
         binding?.stream = nil
-        pill?.penChanged(false)
         pill?.pause(reason)
         return true
     }
@@ -636,8 +636,6 @@ final class Service {
         } else {
             overlay.endPen()
         }
-        pill?.penChanged(overlay.penActive)
-        notice("pen", enabled: overlay.penActive)
     }
 
     private func clearDrawing() {
@@ -731,6 +729,10 @@ final class Service {
             let (intents, barrier) = gate.bind(lease)
             await worker.gate(intents)
             let overlay = mode == .background ? nil : LiveOverlay(target: target)
+            overlay?.penChanged = { [weak self] enabled in
+                self?.pill?.penChanged(enabled)
+                self?.notice("pen", enabled: enabled)
+            }
             let ycoding = Set(NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier?.hasPrefix("app.ycoding.") == true }
                 .map(\.processIdentifier)).union([getpid(), ownerPID])
             let inputGuard = InputGuard()
@@ -832,6 +834,7 @@ final class Service {
         active.input?.stop()
         active.stream?.stop()
         active.inputGuard.trip()
+        active.overlay?.penChanged = nil
         active.overlay?.close()
         pill?.unbind(announce: announce || report)
         if report { output.send(Response(generation: active.generation, state: "stopped", lease: lease)) }

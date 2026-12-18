@@ -664,3 +664,91 @@ async fn the_newest_correction_reaches_the_planner_whole_after_a_long_task() {
     assert!(body.contains(middle));
     assert!(body.contains("Set parallel jobs carefully."));
 }
+
+#[compio::test]
+async fn resume_after_a_restarted_stream_never_plans_from_old_frames_and_uses_frame_one_at_once() {
+    let provider = Provider::with(vec![
+        Reply::Frames(reply("drag", Some(2), 7)),
+        Reply::Frames(reply("drag", Some(2), 9)),
+        Reply::Frames(reply("drag", Some(2), 10)),
+    ]);
+    let settings = Settings {
+        visual: Visual::Planner,
+        ..Settings::default()
+    };
+    let old = |id: &str| Frame {
+        id: id.into(),
+        captured_ms: 1_234,
+        ..frame()
+    };
+    run(&provider, settings, false, |session| async move {
+        session.send(Signal::Frame(old("frame-120"))).await;
+        session.send(instruction(TASK, 1)).await;
+        session.send(Signal::Observation(observation())).await;
+        assert!(matches!(
+            session.next().await,
+            Event::Begin {
+                captured_ms: Some(1_234),
+                ..
+            }
+        ));
+        session.next().await;
+        assert!(ready(&session.next().await).is_some());
+        session
+            .send(Signal::Pause {
+                reason: "user_takeover".into(),
+            })
+            .await;
+        session.send(Signal::Frame(old("frame-121"))).await;
+        session.send(Signal::Resume { intent: 2 }).await;
+        session.send(instruction(TASK, 2)).await;
+        let mut fresh = observation();
+        fresh.revision = 9;
+        session.send(Signal::Observation(fresh)).await;
+        assert_eq!(
+            session.next().await,
+            Event::Begin {
+                proposal: 2,
+                intent: 2,
+                revision: 9,
+                captured_ms: None,
+            }
+        );
+        session.next().await;
+        assert!(ready(&session.next().await).is_some());
+        session
+            .send(Signal::Frame(Frame {
+                id: "frame-1".into(),
+                captured_ms: 9_000,
+                ..frame()
+            }))
+            .await;
+        let mut next = observation();
+        next.revision = 10;
+        session.send(Signal::Observation(next)).await;
+        assert!(matches!(
+            session.next().await,
+            Event::Begin {
+                proposal: 3,
+                captured_ms: Some(9_000),
+                ..
+            }
+        ));
+        session.next().await;
+        assert!(ready(&session.next().await).is_some());
+        session.send(Signal::Stop).await;
+        assert!(session.rest().await.is_empty());
+    })
+    .await;
+    let bodies = provider
+        .bodies()
+        .iter()
+        .map(stringify_json)
+        .collect::<Vec<_>>();
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[0].contains("frame-120"));
+    assert!(!bodies[1].contains("frame-12"), "{}", bodies[1]);
+    assert!(!bodies[1].contains(PNG));
+    assert!(bodies[2].contains("frame-1"));
+    assert!(!bodies[2].contains("frame-12"));
+}

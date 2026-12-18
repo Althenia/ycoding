@@ -611,7 +611,7 @@ impl ShellTool {
                 settled.is_err() && shell.retain_until_exit(&watch.id, lease).unwrap_or(false);
             let (state, text) = match settled {
                 Ok(outcome) if outcome.killed => ("cancelled", "Command cancelled".into()),
-                Ok(outcome) => ("completed", outcome.output),
+                Ok(outcome) => ("completed", completion_text(outcome.output, &watch.file)),
                 Err(error) if !running && error.kind() == io::ErrorKind::NotFound => {
                     ("cancelled", "Command cancelled".into())
                 }
@@ -865,6 +865,30 @@ async fn capture(
     Ok((format!("{output}{notice}"), truncated))
 }
 
+fn completion_text(output: String, file: &str) -> String {
+    let limit = crate::resources::tool_output_store::MAX_BYTES;
+    if output.len() <= limit {
+        return output;
+    }
+    let worst_marker = format!(
+        "\n\n[{} bytes omitted; full output saved to: {file}]\n\n",
+        output.len()
+    )
+    .len();
+    let keep = limit.saturating_sub(worst_marker);
+    let head_len = output.floor_char_boundary(keep / 2);
+    let tail_start = output.ceil_char_boundary(output.len().saturating_sub(keep - keep / 2));
+    if head_len >= tail_start {
+        return output;
+    }
+    let omitted = tail_start - head_len;
+    format!(
+        "{}\n\n[{omitted} bytes omitted; full output saved to: {file}]\n\n{}",
+        &output[..head_len],
+        &output[tail_start..]
+    )
+}
+
 fn output_digest(text: &str) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
     for byte in text.as_bytes() {
@@ -934,7 +958,7 @@ async fn settle_shell(shell: &platform::shell::Shell, watch: &Watch) -> io::Resu
 
 #[cfg(test)]
 mod tests {
-    use super::unconfinable;
+    use super::{completion_text, unconfinable};
     use crate::platform::sandbox::Unavailable;
     use std::io;
 
@@ -958,5 +982,26 @@ mod tests {
             "Shell process-tree memory limits are unavailable on Windows",
         );
         assert_eq!(unconfinable(&memory), None);
+    }
+
+    #[test]
+    fn a_large_background_completion_notice_is_bounded_and_names_the_output_file() {
+        let file = "/data/shell/shell_1.log";
+        let short = "Finished dev profile\n".to_owned();
+        assert_eq!(completion_text(short.clone(), file), short);
+
+        let output = format!("FIRST{}LAST", "é".repeat(400_000));
+        let notice = completion_text(output.clone(), file);
+        let limit = crate::resources::tool_output_store::MAX_BYTES;
+        assert!(notice.len() <= limit + 256, "{}", notice.len());
+        assert!(notice.starts_with("FIRSTé"));
+        assert!(notice.ends_with("éLAST"));
+        assert!(notice.contains(file));
+        let (head, rest) = notice.split_once("\n\n[").unwrap();
+        let (_, tail) = rest.rsplit_once("]\n\n").unwrap();
+        assert!(notice.contains(&format!(
+            "{} bytes omitted",
+            output.len() - head.len() - tail.len()
+        )));
     }
 }

@@ -1042,7 +1042,7 @@ case "$*" in
         [ -z "${YCODING_PASSWORD+x}" ]
         fixture-mcp-server
         printf '{}' > "$MCP_STATE/service.json" ;;
-    'serve --stdio --hostname 127.0.0.1 --port 0')
+    'serve --stdio --hostname 127.0.0.1 --port 0 --frontend-executable '*/Desktop.app/Contents/MacOS/ycoding-desktop)
         [ "${#YCODING_PASSWORD}" = 64 ]
         fixture-mcp-server
         printf '%s\n' '{"url":"http://127.0.0.1:43210"}'
@@ -1088,9 +1088,14 @@ esac
         let executable = fixture.resources().join(EXECUTABLE);
         let script = br#"#!/bin/sh
 set -eu
-[ "$#" -eq 6 ]
+[ "$#" -eq 8 ]
 [ "$1" = serve ] && [ "$2" = --stdio ] && [ "$3" = --hostname ] &&
-    [ "$4" = 127.0.0.1 ] && [ "$5" = --port ] && [ "$6" = 0 ] || exit 1
+    [ "$4" = 127.0.0.1 ] && [ "$5" = --port ] && [ "$6" = 0 ] &&
+    [ "$7" = --frontend-executable ] || exit 1
+case "$8" in
+    */Desktop.app/Contents/MacOS/ycoding-desktop) ;;
+    *) exit 1 ;;
+esac
 printf '%s\n' '{"url":"http://127.0.0.1:43210"}'
 input=
 if IFS= read -r input || [ -n "$input" ]; then

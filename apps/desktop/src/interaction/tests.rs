@@ -759,3 +759,134 @@ fn a_local_active_pill_accepts_only_current_actions_and_stale_status_cannot_star
     assert_eq!(flow.view.pill_action, Some((1, "settings".to_owned())));
     assert!(flow.next().is_none());
 }
+
+fn stalled_correction(
+    flow: &mut Flow,
+    generation: &Generation,
+    text: &str,
+) -> crate::runtime::TaskHandle<()> {
+    flow.command(steer(generation, text));
+    let call = flow.next().unwrap();
+    assert!(matches!(&call, Call::Mutation(Command::Steer { .. })));
+    let stall = crate::runtime::spawn(std::future::pending::<()>());
+    flow.flight = Some((1, call, stall.abort_handle()));
+    stall
+}
+
+#[compio::test]
+async fn pause_and_stop_action_reach_the_input_barrier_while_a_correction_is_in_flight() {
+    let generation = Generation(GENERATION.into());
+    for interrupt in [
+        Command::Pause(generation.clone()),
+        Command::StopAction(generation.clone()),
+    ] {
+        let mut flow = ready(active(generation.clone()));
+        let stall = stalled_correction(&mut flow, &generation, "Find the build settings");
+        flow.command(interrupt.clone());
+        assert_eq!(
+            flow.next()
+                .map(|call| matches!(call, Call::Mutation(sent) if sent == interrupt)),
+            Some(true),
+            "the interrupt is dispatched before the stalled correction is released"
+        );
+        stall.abort();
+    }
+}
+
+#[test]
+fn an_interrupt_replaces_a_queued_correction_and_blocks_later_ones_until_it_settles() {
+    let generation = Generation(GENERATION.into());
+    let mut flow = ready(active(generation.clone()));
+    flow.command(steer(&generation, "queued before admission"));
+    flow.command(Command::Pause(generation.clone()));
+    let call = flow.next().unwrap();
+    assert!(matches!(&call, Call::Mutation(Command::Pause(_))));
+    assert_eq!(flow.view.busy, Some(Mutation::Pause));
+    flow.command(steer(&generation, "after the interrupt"));
+    assert_eq!(
+        flow.view.busy,
+        Some(Mutation::Pause),
+        "a correction cannot undo the interrupt"
+    );
+    flow.finish(call, Output::Mutation(Ok(())));
+    assert!(flow.view.busy.is_none());
+    assert!(matches!(flow.next(), Some(Call::Status)));
+    assert!(
+        flow.next().is_none(),
+        "no correction survives the interrupt"
+    );
+}
+
+async fn sent_request_ids(client: &ClientFixture) -> Vec<String> {
+    client
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|call| {
+            let op = OPERATIONS
+                .iter()
+                .find(|op| op.operation_id == call.operation_id)
+                .unwrap();
+            let sent: Value = serde_json::from_str(&ycoding_schema::stringify_json(
+                &ycoding_client::to_json(
+                    domain_json::decode(&op.request_type, &call.payload).unwrap(),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+            sent["payload"]["requestID"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+#[compio::test]
+async fn a_correction_retried_after_a_lost_reply_keeps_one_request_id_until_it_settles() {
+    let client = Arc::new(ClientFixture {
+        endpoint: "http://127.0.0.1:1234".parse().unwrap(),
+        calls: Mutex::new(vec![]),
+    });
+    let workspace = Workspace::default();
+    workspace.connect(7, client.clone()).unwrap();
+    let generation = Generation(GENERATION.into());
+    let mut flow = ready(active(generation.clone()));
+    let mut submit = async |text: &str, reply: Result<(), &'static str>| {
+        flow.command(steer(&generation, text));
+        let call = flow.next().unwrap();
+        let sent = execute(&workspace, &owner(), call.clone()).await;
+        assert!(matches!(sent, Output::Mutation(Ok(()))));
+        flow.finish(call, Output::Mutation(reply));
+        let status = assert_status(flow.next());
+        flow.finish(
+            status,
+            Output::Status(Ok((active(generation.clone()), None))),
+        );
+    };
+    submit("Retry me exactly", Err(STEER_UNCONFIRMED)).await;
+    submit("Retry me exactly", Err(STEER_UNCONFIRMED)).await;
+    submit("A different instruction", Err(STEER_UNSENT)).await;
+    submit("A different instruction", Ok(())).await;
+    submit("A different instruction", Ok(())).await;
+    let ids = sent_request_ids(&client).await;
+    assert_eq!(
+        ids[0], ids[1],
+        "a retry of the pending submission reuses its ID"
+    );
+    assert_ne!(ids[1], ids[2], "a changed payload names a new request");
+    assert_ne!(ids[2], ids[3], "a rejected submission is not reused");
+    assert_ne!(
+        ids[3], ids[4],
+        "an intentional repeat after success is a new command"
+    );
+}
+
+#[test]
+fn dropping_a_flow_forgets_its_pending_correction_id() {
+    let generation = Generation(GENERATION.into());
+    let mut flow = ready(active(generation.clone()));
+    flow.command(steer(&generation, "never confirmed"));
+    let key = flow.steer_key(&generation, "never confirmed");
+    assert!(steer_ids().contains_key(&key));
+    drop(flow);
+    assert!(!steer_ids().contains_key(&key));
+}

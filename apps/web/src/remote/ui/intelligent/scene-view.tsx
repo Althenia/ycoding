@@ -1,7 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js"
 import { Icon } from "../../../ui/icon"
 import { blockState, updateBlock } from "./block-state"
-import { entries, framing, member, partBounds, sceneBounds, scaled, shown, type Camera, type RenderScene, type Visibility } from "./geometry"
+import { entries, framing, member, partBounds, partRows, sceneBounds, scaled, shown, type Camera, type RenderScene, type Visibility } from "./geometry"
 import type { Label, SceneRenderer } from "./scene-three"
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value))
@@ -192,7 +192,17 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
         <span class="scene-view__hint">{active() ? "Scroll to zoom · Shift-drag to pan" : "Drag to rotate · Select the scene to zoom with scroll"}</span>
       </Show>
     </div>
-    <Show when={fallback()}>{reason => <p class="scene-view__notice" role="status">{reason()}</p>}</Show>
+    <Show when={fallback()}>{reason => <>
+      <p class="scene-view__notice" role="status">{reason()}</p>
+      <table class="scene-view__data" data-fallback="parts" aria-label={`Parts of ${props.title} as data`}>
+        <thead><tr><th scope="col">Part</th><th scope="col">Group</th><th scope="col">State</th><th scope="col">Value</th></tr></thead>
+        <tbody><For each={partRows(props.scene, visibility())}>{row =>
+          <tr data-part={row.id} data-selected={member(props.scene.parts.find(part => part.id === row.id)!, state().selected) || undefined}>
+            <th scope="row"><button type="button" class="scene-view__link" onClick={() => select(owner(row.id))}>{row.label}</button></th><td>{row.group}</td><td>{row.state}</td><td>{row.value}</td>
+          </tr>}
+        </For></tbody>
+      </table>
+    </>}</Show>
     <For each={missing()}>{part => <p class="scene-view__notice" role="status">{part.label}: {part.missing}</p>}</For>
     <div class="scene-view__detail" id={`${props.scope}-detail`} aria-live="polite">
       <Show when={selected()} fallback={<p>{props.scene.illustrative ? "Illustrative reconstruction from the answer's description, not measured geometry. " : ""}Select a part to see what it does.</p>}>{part => <>

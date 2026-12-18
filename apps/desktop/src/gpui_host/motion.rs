@@ -15,9 +15,9 @@ use gpui::prelude::FluentBuilder as _;
 
 use crate::presentation::{ShellPalette, spring, tokens};
 
-pub(crate) const QUICK: Duration = Duration::from_millis(140);
+pub(crate) const QUICK: Duration = Duration::from_millis(tokens::QUICK_MS);
 pub(crate) const TRAVEL: f32 = 4.;
-pub(crate) const BASE: Duration = Duration::from_millis(220);
+pub(crate) const BASE: Duration = Duration::from_millis(tokens::BASE_MS);
 pub(crate) const VIEW_TRAVEL: f32 = 12.;
 pub(crate) const PANEL_TRAVEL: f32 = 16.;
 
@@ -550,10 +550,334 @@ pub(crate) fn breath(delta: f32) -> f32 {
     0.5 - 0.5 * (delta * std::f32::consts::TAU).cos()
 }
 
+pub(crate) struct Glide {
+    shown: Rc<Cell<f32>>,
+    from: Cell<f32>,
+    target: Cell<f32>,
+    generation: Cell<u64>,
+}
+
+pub(crate) struct GlideFrame {
+    shown: Rc<Cell<f32>>,
+    from: f32,
+    target: f32,
+    generation: u64,
+    moving: bool,
+}
+
+impl Glide {
+    pub(crate) fn new(value: f32) -> Self {
+        Self {
+            shown: Rc::new(Cell::new(value)),
+            from: Cell::new(value),
+            target: Cell::new(value),
+            generation: Cell::new(0),
+        }
+    }
+
+    pub(crate) fn toward(&self, target: f32) -> GlideFrame {
+        let motion = crate::gpui_view::frame_motion();
+        if target != self.target.get() {
+            self.from.set(self.shown.get());
+            self.target.set(target);
+            self.generation.set(self.generation.get() + 1);
+        }
+        if !motion {
+            self.shown.set(target);
+        }
+        GlideFrame {
+            shown: self.shown.clone(),
+            from: self.from.get(),
+            target,
+            generation: self.generation.get(),
+            moving: motion && self.shown.get() != target,
+        }
+    }
+}
+
+impl GlideFrame {
+    pub(crate) fn moving(&self) -> bool {
+        self.moving
+    }
+
+    pub(crate) fn apply<E: IntoElement + 'static>(
+        &self,
+        element: E,
+        id: &'static str,
+        span: Duration,
+        frame: impl Fn(E, f32) -> E + 'static,
+    ) -> AnyElement {
+        if !self.moving {
+            return frame(element, self.target).into_any_element();
+        }
+        let (from, target, shown) = (self.from, self.target, self.shown.clone());
+        element
+            .with_animation(
+                ElementId::NamedInteger(id.into(), self.generation),
+                Animation::new(span).with_easing(ease_out_quint()),
+                move |element, delta| {
+                    let value = if delta >= 1. {
+                        target
+                    } else {
+                        count();
+                        from + (target - from) * delta
+                    };
+                    shown.set(value);
+                    frame(element, value)
+                },
+            )
+            .into_any_element()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Reveals {
+    scope: std::cell::RefCell<Option<String>>,
+    seen: std::cell::RefCell<std::collections::HashSet<String>>,
+    landing: Rc<std::cell::RefCell<std::collections::HashSet<String>>>,
+}
+
+impl Reveals {
+    pub(crate) fn settle_scope<'a>(&self, scope: &str, ids: impl IntoIterator<Item = &'a str>) {
+        if self.scope.borrow().as_deref() == Some(scope) {
+            return;
+        }
+        self.scope.replace(Some(scope.to_owned()));
+        self.landing.borrow_mut().clear();
+        self.seen
+            .replace(ids.into_iter().map(str::to_owned).collect());
+    }
+
+    pub(crate) fn reveal(
+        &self,
+        element: impl IntoElement + gpui::Styled + 'static,
+        id: &str,
+        index: usize,
+    ) -> AnyElement {
+        let fresh = self.seen.borrow_mut().insert(id.to_owned());
+        if fresh {
+            self.landing.borrow_mut().insert(id.to_owned());
+        }
+        if !self.landing.borrow().contains(id) || !crate::gpui_view::frame_motion() {
+            self.landing.borrow_mut().remove(id);
+            return element.into_any_element();
+        }
+        let landing = self.landing.clone();
+        let key = id.to_owned();
+        let total = SPRING + stagger(index);
+        let lead = stagger(index).as_secs_f32() / total.as_secs_f32();
+        element
+            .with_animation(
+                ElementId::Name(format!("reveal-{id}").into()),
+                Animation::new(total),
+                move |element, delta| {
+                    if delta < 1. {
+                        count();
+                    } else {
+                        landing.borrow_mut().remove(&key);
+                    }
+                    let local = ((delta - lead) / (1. - lead)).clamp(0., 1.);
+                    element
+                        .relative()
+                        .top(px(RISE * (1. - spring(local))))
+                        .opacity((local * 2.5).min(1.))
+                },
+            )
+            .into_any_element()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::{Context, Render, Window, div, prelude::*, px, size};
     use std::{cell::Cell, rc::Rc, time::Duration};
+
+    struct Slider {
+        glide: super::Glide,
+        target: f32,
+        motion: bool,
+    }
+
+    impl Render for Slider {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            crate::gpui_view::begin_frame(
+                crate::presentation::shell_palette("dark", true),
+                self.motion,
+            );
+            super::begin_frame();
+            div().relative().size(px(300.)).child(
+                self.glide.toward(self.target).apply(
+                    div()
+                        .debug_selector(|| "knob".into())
+                        .absolute()
+                        .top_0()
+                        .size(px(10.)),
+                    "knob",
+                    super::BASE,
+                    |knob, value| knob.left(px(value)),
+                ),
+            )
+        }
+    }
+
+    fn slider(cx: &mut gpui::TestAppContext, motion: bool) -> gpui::WindowHandle<Slider> {
+        let window = cx.open_window(size(px(320.), px(320.)), |_, _| Slider {
+            glide: super::Glide::new(0.),
+            target: 0.,
+            motion,
+        });
+        cx.run_until_parked();
+        window
+    }
+
+    fn knob(window: &gpui::WindowHandle<Slider>, cx: &mut gpui::TestAppContext) -> f32 {
+        let mut visual = gpui::VisualTestContext::from_window((*window).into(), cx);
+        f32::from(visual.debug_bounds("knob").expect("knob").left())
+    }
+
+    fn aim(window: &gpui::WindowHandle<Slider>, cx: &mut gpui::TestAppContext, target: f32) {
+        window
+            .update(cx, |view, _, cx| {
+                view.target = target;
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn tick(window: &gpui::WindowHandle<Slider>, cx: &mut gpui::TestAppContext, ms: u64) {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        window
+            .update(cx, |_, window, cx| window.simulate_next_frame(cx))
+            .ok();
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn glide_reversal_mid_flight_starts_from_the_presented_value(cx: &mut gpui::TestAppContext) {
+        let window = slider(cx, true);
+        aim(&window, cx, 200.);
+        tick(&window, cx, 20);
+        tick(&window, cx, 40);
+        let middle = knob(&window, cx);
+        assert!(
+            middle > 20. && middle < 200.,
+            "the knob is mid-flight at 60 ms: {middle}"
+        );
+        aim(&window, cx, 0.);
+        let resumed = knob(&window, cx);
+        assert!(
+            (resumed - middle).abs() < 1.,
+            "a reversal starts where the knob was ({middle}), not at an end: {resumed}"
+        );
+        let mut previous = resumed;
+        for _ in 0..14 {
+            tick(&window, cx, 20);
+            let now = knob(&window, cx);
+            assert!(
+                now <= previous,
+                "the reversal never turns back: {previous} → {now}"
+            );
+            previous = now;
+        }
+        assert_eq!(previous, 0., "the reversal settles at its new target");
+        aim(&window, cx, 0.);
+        tick(&window, cx, 300);
+        assert_eq!(super::running(), 0, "a settled glide asks for no frames");
+    }
+
+    #[gpui::test]
+    fn glide_with_animations_off_jumps_to_the_target_at_once(cx: &mut gpui::TestAppContext) {
+        let window = slider(cx, false);
+        aim(&window, cx, 120.);
+        assert_eq!(knob(&window, cx), 120.);
+        aim(&window, cx, 40.);
+        assert_eq!(knob(&window, cx), 40.);
+        assert_eq!(super::running(), 0);
+    }
+
+    struct Revealing {
+        reveals: super::Reveals,
+        scope: &'static str,
+        rows: Vec<&'static str>,
+        shown: bool,
+        animating: Rc<Cell<usize>>,
+    }
+
+    impl Render for Revealing {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            crate::gpui_view::begin_frame(crate::presentation::shell_palette("dark", true), true);
+            super::begin_frame();
+            self.reveals
+                .settle_scope(self.scope, self.rows.iter().copied());
+            let animating = self.animating.clone();
+            let rows = self.rows.clone();
+            div()
+                .size(px(200.))
+                .when(self.shown, |page| {
+                    page.children(rows.iter().enumerate().map(|(index, id)| {
+                        self.reveals.reveal(div().h(px(10.)).w(px(40.)), id, index)
+                    }))
+                })
+                .child(gpui::canvas(
+                    |_, _, _| (),
+                    move |_, (), _, _| animating.set(super::running()),
+                ))
+        }
+    }
+
+    fn update(
+        window: &gpui::WindowHandle<Revealing>,
+        cx: &mut gpui::TestAppContext,
+        change: impl FnOnce(&mut Revealing),
+    ) -> usize {
+        window
+            .update(cx, |view, _, cx| {
+                change(view);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| view.animating.get())
+            .unwrap()
+    }
+
+    #[gpui::test]
+    fn reveal_plays_once_for_new_blocks_and_never_for_restored_history(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let animating = Rc::new(Cell::new(usize::MAX));
+        let window = cx.open_window(size(px(240.), px(240.)), |_, _| Revealing {
+            reveals: super::Reveals::default(),
+            scope: "ses_a",
+            rows: vec!["old-1", "old-2"],
+            shown: true,
+            animating: animating.clone(),
+        });
+        cx.run_until_parked();
+        assert_eq!(animating.get(), 0, "restored history appears settled");
+        assert!(
+            update(&window, cx, |view| view.rows.push("new")) > 0,
+            "a newly committed block rises in"
+        );
+        cx.executor().advance_clock(Duration::from_millis(1000));
+        assert_eq!(update(&window, cx, |_| {}), 0, "the reveal settles");
+        assert_eq!(update(&window, cx, |view| view.shown = false), 0);
+        assert_eq!(
+            update(&window, cx, |view| view.shown = true),
+            0,
+            "returning to the view never replays a revealed block"
+        );
+        assert_eq!(
+            update(&window, cx, |view| {
+                view.scope = "ses_b";
+                view.rows = vec!["other-1", "other-2"];
+            }),
+            0,
+            "opening another Session restores its history without motion"
+        );
+    }
 
     struct Stage {
         frames: Rc<Cell<usize>>,

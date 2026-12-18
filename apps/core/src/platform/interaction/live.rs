@@ -61,6 +61,10 @@ impl Pilot {
             loop {
                 match select(pin!(inbox.recv()), pin!(events.recv())).await {
                     Either::Left((Ok(signal), _)) => {
+                        if matches!(signal, Signal::Pause { .. } | Signal::Resume { .. }) {
+                            self.frame = None;
+                            self.commands.clear();
+                        }
                         let fresh =
                             matches!(signal, Signal::Resume { .. } | Signal::Instruction { .. });
                         let _ = signals.send(signal).await;

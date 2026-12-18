@@ -3,7 +3,7 @@ import type { createVoiceSession } from "./voice-session"
 
 const load = import("./voice-session").then((module) => module.createVoiceSession, () => undefined)
 
-async function fixture(refuse?: (provider: "geminiLive" | "openaiRealtime", selection: { readonly profile?: string }) => string | undefined) {
+async function fixture(refuse?: (provider: "geminiLive" | "openaiRealtime", selection: { readonly profile?: string }) => string | undefined | Promise<string | undefined>) {
   const create = await load
   expect(create).toBeFunction()
   if (!create) throw new Error("Voice session is not wired")
@@ -137,4 +137,39 @@ test("a refused selection fails closed before the microphone or the machine is t
   await f.voice.start("ses_1", "openaiRealtime", { profile: "gone" })
   expect(f.wireOpens).toHaveLength(1)
   expect(f.voice.state().kind).toBe("live")
+})
+
+test("a pending profile check opens neither the microphone nor the machine, and a clean result starts each exactly once", async () => {
+  let settle: (refusal: string | undefined) => void = () => undefined
+  const f = await fixture(() => new Promise((resolve) => { settle = resolve }))
+  const starting = f.voice.start("ses_1", "openaiRealtime", { profile: "work" })
+  await Promise.resolve()
+  expect(f.audioOpens).toHaveLength(0)
+  expect(f.wireOpens).toHaveLength(0)
+  expect(f.voice.state().kind).toBe("connecting")
+  settle(undefined)
+  await starting
+  expect(f.audioOpens).toHaveLength(1)
+  expect(f.wireOpens).toHaveLength(1)
+  expect(f.voice.state().kind).toBe("live")
+})
+
+test("a profile check that fails keeps the microphone closed and reports why", async () => {
+  const f = await fixture(() => Promise.resolve("The profile could not be checked."))
+  await f.voice.start("ses_1", "openaiRealtime", { profile: "work" })
+  expect(f.audioOpens).toHaveLength(0)
+  expect(f.wireOpens).toHaveLength(0)
+  expect(f.voice.state()).toEqual({ kind: "error", message: "The profile could not be checked." })
+})
+
+test("stopping while the profile check is pending leaves recording off when the check later succeeds", async () => {
+  let settle: (refusal: string | undefined) => void = () => undefined
+  const f = await fixture(() => new Promise((resolve) => { settle = resolve }))
+  const starting = f.voice.start("ses_1", "openaiRealtime", { profile: "work" })
+  f.voice.stop()
+  settle(undefined)
+  await starting
+  expect(f.audioOpens).toHaveLength(0)
+  expect(f.wireOpens).toHaveLength(0)
+  expect(f.voice.state().kind).toBe("idle")
 })

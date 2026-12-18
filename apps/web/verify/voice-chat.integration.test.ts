@@ -88,6 +88,9 @@ for (const scene of [{ width: 1440, theme: "dark", provider: "geminiLive" }, { w
 
       await page.evaluate(`${mic}.focus()`)
       await activateFocusedButton(page)
+      await waitFor(page, `${status}.includes(${JSON.stringify(providerLabels[scene.provider])}) && ${status}.includes('Press the microphone again to start')`)
+      expect(await page.evaluate(`[syntheticMic.requests, voiceFixture.report().starts.length]`)).toEqual([0, 0])
+      await activateFocusedButton(page)
       await waitFor(page, `${mic}.dataset.voice === 'error' && ${status}.includes('permission was denied')`)
       expect(await page.evaluate(`[syntheticMic.requests, voiceFixture.report().starts.length, ${mic}.getAttribute('aria-label')]`)).toEqual([1, 0, "Start voice chat"])
 

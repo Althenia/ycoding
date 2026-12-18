@@ -181,7 +181,7 @@
 .timeline-view .swimlanes__card[aria-pressed="true"] { background:var(--yc-accent-tonal); box-shadow:inset 3px 0 var(--yc-accent-graphic); color:var(--yc-accent-ink); }
 @media (max-width:1599px) {
   .top-bar:has(.reader-switch) { gap:0 var(--yc-space-3); }
-  .top-bar:has(.reader-switch) .atelier-tabs { gap:var(--yc-space-5); }
+  .top-bar .atelier-tabs { gap:var(--yc-space-5); }
   .top-bar:has(.reader-switch) .top-bar__end { gap:var(--yc-space-2); }
 }
 @media (min-width:768px) {

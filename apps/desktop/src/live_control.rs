@@ -832,5 +832,50 @@ pub fn fact(metadata: &Value) -> Option<(String, String)> {
     Some((format!("Live control · {kind}"), line))
 }
 
+#[derive(Default)]
+pub struct Draft {
+    sent: Option<String>,
+    sending: bool,
+}
+
+impl Draft {
+    pub fn submit(&mut self, text: &str) {
+        self.sent = Some(text.trim().to_owned());
+        self.sending = false;
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn observe(
+        &mut self,
+        busy: Option<crate::interaction::Mutation>,
+        failed: bool,
+        current: &str,
+    ) -> bool {
+        use crate::interaction::Mutation;
+        let Some(sent) = &self.sent else {
+            return false;
+        };
+        match busy {
+            Some(Mutation::Steer) => {
+                self.sending = true;
+                false
+            }
+            Some(_) => {
+                self.reset();
+                false
+            }
+            None if self.sending => {
+                let clear = !failed && current.trim() == sent;
+                self.reset();
+                clear
+            }
+            None => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -294,6 +294,48 @@ pub fn key_profiles(cloud: Cloud, integrations: &[serde_json::Value]) -> Vec<Key
         .collect()
 }
 
+pub const LOCAL_ONLY_CHAT: &str = "Voice chat runs in the cloud. Your device voice only plays samples and speaks Live control. Choose Gemini Live or OpenAI Realtime to talk to this Session.";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Destination {
+    pub cloud: Cloud,
+    pub voice: String,
+    pub profile: Option<String>,
+    pub machine: &'static str,
+}
+
+impl Destination {
+    pub fn disclosure(&self) -> String {
+        format!(
+            "Voice chat sends your microphone audio to {} with the {} voice, using {} on {}. This is a cloud service and may incur provider charges.",
+            self.cloud.label(),
+            self.voice,
+            self.profile
+                .as_deref()
+                .map_or("the active profile".to_owned(), |name| format!(
+                    "the {name} profile"
+                )),
+            self.machine,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Lookup<'a> {
+    Pending,
+    Failed(&'a str),
+    Ready(&'a [serde_json::Value]),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Gate {
+    Wait,
+    Local,
+    Blocked(String),
+    Confirm(Destination),
+    Start(Destination),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Prefs {
@@ -464,6 +506,59 @@ impl Prefs {
 
     pub fn sample(&self) -> &'static str {
         self.persona.sample(self.locale)
+    }
+
+    pub fn chat_gate(
+        &self,
+        machine: &'static str,
+        lookup: Lookup,
+        confirmed: Option<&Destination>,
+    ) -> Gate {
+        let Some(cloud) = self.source.cloud() else {
+            return Gate::Local;
+        };
+        let profile = self.profile();
+        if let Some(name) = profile {
+            let blocked = |reason: String| {
+                Gate::Blocked(format!(
+                    "The API key profile {name} {reason}. Retry, or choose another profile in Voice & audio."
+                ))
+            };
+            match lookup {
+                Lookup::Pending => return Gate::Wait,
+                Lookup::Failed(error) => {
+                    return blocked(format!("could not be checked: {error}"));
+                }
+                Lookup::Ready(items) => {
+                    match key_profiles(cloud, items)
+                        .iter()
+                        .find(|key| key.name == name)
+                    {
+                        None => {
+                            return blocked(format!(
+                                "is missing or ambiguous in Integrations on {machine}: not in Integrations"
+                            ));
+                        }
+                        Some(key) => {
+                            if let Some(status) = &key.status {
+                                return blocked(format!("is {status}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let destination = Destination {
+            cloud,
+            voice: self.chat_voice().to_owned(),
+            profile: profile.map(str::to_owned),
+            machine,
+        };
+        if confirmed == Some(&destination) {
+            Gate::Start(destination)
+        } else {
+            Gate::Confirm(destination)
+        }
     }
 
     pub fn selection(&self) -> Selection {
@@ -643,6 +738,10 @@ impl Lab {
                 .then_some(Audition::Cue(self.draft.cue, CueKind::Listen)),
             Tab::Voice | Tab::Persona => Some(self.voice_audition()),
         }
+    }
+
+    pub fn interrupt(&mut self) -> Effect {
+        self.stop()
     }
 
     fn stop(&mut self) -> Effect {

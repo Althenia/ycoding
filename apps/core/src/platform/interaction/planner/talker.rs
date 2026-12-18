@@ -173,7 +173,11 @@ impl Talker {
                 self.observation = Some(observation);
                 self.propose().await;
             }
-            Signal::Frame(frame) => self.frame = Some(frame),
+            Signal::Frame(frame) => {
+                if !self.paused {
+                    self.frame = Some(frame);
+                }
+            }
             Signal::Outcome(outcome) => {
                 if self.recent.len() == MAX_RECENT {
                     self.recent.pop_front();
@@ -183,10 +187,12 @@ impl Talker {
             Signal::Pause { reason } => {
                 self.cancel(&reason).await;
                 self.paused = true;
+                self.frame = None;
             }
             Signal::Resume { intent } => {
                 self.paused = false;
                 self.observation = None;
+                self.frame = None;
                 if let Some(task) = &mut self.task {
                     task.intent = intent;
                     task.planned = None;

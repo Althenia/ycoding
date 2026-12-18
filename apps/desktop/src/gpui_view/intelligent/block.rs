@@ -11,7 +11,7 @@ use ycoding_client::atelier::{
 };
 
 use super::{
-    Store,
+    Ask, Store,
     controls::{Step, Track, track},
     scene::{self, Built},
     viewport::{inspect, viewport},
@@ -238,6 +238,20 @@ impl BlockView {
             )
             .when_some(state, |d, (word, ink)| d.child(mono(word, ink)))
             .when(self.stale, |d| d.child(mono("Stale", p.warning_ink)));
+        let expanded = self.store.expanded(&self.key);
+        let verb = if expanded { "Collapse" } else { "Expand" };
+        let (store, key) = (self.store.clone(), self.key.clone());
+        header = header.child(button(
+            self.id("expand"),
+            verb,
+            format!("{verb} {}", safe_text(&spec.title)),
+            Some(expanded),
+            p,
+            move |cx| {
+                store.toggle_expanded(&key);
+                cx.refresh_windows();
+            },
+        ));
         if let Some(number) = live_view {
             let (store, key) = (self.store.clone(), self.key.clone());
             header = header
@@ -443,6 +457,25 @@ impl BlockView {
                             &format!("Connected: {}", related.join(", ")),
                             p.secondary_ink,
                         ))
+                    })
+                    .child({
+                        let (store, key, block, id) = (
+                            self.store.clone(),
+                            self.key.clone(),
+                            self.block.clone(),
+                            part.id.clone(),
+                        );
+                        button(
+                            format!("ask-part-{}", self.key),
+                            &format!("Ask about {}", safe_text(&part.name)),
+                            format!("Ask about {}", safe_text(&part.name)),
+                            None,
+                            p,
+                            move |cx| {
+                                store.ask_part(&key, &block, &id);
+                                cx.refresh_windows();
+                            },
+                        )
                     })
             });
         let mut column = div()
@@ -1134,7 +1167,25 @@ impl BlockView {
                 }))
                 .child(act("save", "Save scenario", None, |s, k, _| s.save(k)))
                 .child(act("undo", "Undo", None, |s, k, _| s.undo(k)))
-                .child(act("reset", "Reset", None, |s, k, spec| s.reset(k, spec)));
+                .child(act("reset", "Reset", None, |s, k, spec| s.reset(k, spec)))
+                .child({
+                    let (store, key, block) =
+                        (self.store.clone(), self.key.clone(), self.block.clone());
+                    button(
+                        self.id("ask"),
+                        "Ask about this",
+                        format!(
+                            "Ask about this scenario: {}",
+                            safe_text(&self.block.spec.title)
+                        ),
+                        None,
+                        p,
+                        move |cx| {
+                            store.ask_scenario(&key, &block);
+                            cx.refresh_windows();
+                        },
+                    )
+                });
         }
         let saves = saved.into_iter().map(|(number, revision, summary)| {
             let (store, key) = (self.store.clone(), self.key.clone());
@@ -1177,7 +1228,81 @@ impl BlockView {
                     },
                 ))
         });
-        div().flex().flex_col().gap_1().child(row).children(saves)
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(row)
+            .children(saves)
+            .children(self.asks())
+    }
+
+    fn asks(&self) -> Option<Stateful<Div>> {
+        let p = self.palette;
+        let asks: Vec<Ask> = self
+            .store
+            .asks()
+            .into_iter()
+            .filter(|ask| ask.block == self.key)
+            .collect();
+        if asks.is_empty() {
+            return None;
+        }
+        let chips = asks.into_iter().map(|ask| {
+            let (store, remove) = (self.store.clone(), ask.key.clone());
+            probe(format!("ask-chip-{}", ask.key))
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .rounded(px(6.))
+                .bg(rgb(p.recess))
+                .child(mono(&safe_text(&ask.label), p.ink))
+                .child(button(
+                    format!("ask-remove-{}", ask.key),
+                    "Remove",
+                    format!("Remove {}", safe_text(&ask.label)),
+                    None,
+                    p,
+                    move |cx| {
+                        store.remove_ask(&remove);
+                        cx.refresh_windows();
+                    },
+                ))
+        });
+        let store = self.store.clone();
+        Some(
+            probe(format!("ask-preview-{}", self.key))
+                .role(Role::Group)
+                .aria_label("Context for your next message")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(p.divider))
+                .child(mono(
+                    "Context for your next message · nothing is sent until you send it",
+                    p.secondary_ink,
+                ))
+                .child(div().flex().flex_wrap().gap_1().children(chips))
+                .child(
+                    probe(format!("ask-text-{}", self.key))
+                        .child(mono(&self.store.answer_context(), p.ink)),
+                )
+                .child(button(
+                    format!("ask-clear-{}", self.key),
+                    "Clear context",
+                    "Clear the context for your next message".into(),
+                    None,
+                    p,
+                    move |cx| {
+                        store.clear_asks();
+                        cx.refresh_windows();
+                    },
+                )),
+        )
     }
 
     fn draw(self, window: &mut Window, cx: &mut App) -> AnyElement {
@@ -1207,11 +1332,24 @@ impl BlockView {
         });
         let width =
             f32::from(window.viewport_size().width).min(crate::gpui_view::FOCUS_WIDTH) - 100.;
-        let wide = width >= 760. && matches!(spec.layout, Layout::Wide | Layout::Split);
+        let expanded = self.store.expanded(&self.key);
+        let wide =
+            !expanded && width >= 760. && matches!(spec.layout, Layout::Wide | Layout::Split);
         let mut primary = div().flex().flex_col().gap_3().min_w_0();
         let mut secondary = div().flex().flex_col().gap_3().min_w_0();
         if let Some(built) = built.clone() {
-            primary = primary.child(self.scene(built, if wide { 360. } else { 280. }, window, cx));
+            primary = primary.child(self.scene(
+                built,
+                if expanded {
+                    560.
+                } else if wide {
+                    360.
+                } else {
+                    280.
+                },
+                window,
+                cx,
+            ));
         }
         if !spec.inputs.is_empty() {
             let inputs = spec

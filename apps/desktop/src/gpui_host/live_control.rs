@@ -51,6 +51,7 @@ pub(super) struct Panel {
     pub(super) voice: Voice,
     pub(super) transcript: Transcript,
     escapes: Escapes,
+    draft: crate::live_control::Draft,
     active: Option<Active>,
     generation: u64,
     voice_request: Option<bool>,
@@ -69,6 +70,7 @@ impl Panel {
             voice: Voice::Off,
             transcript: Transcript::default(),
             escapes: Escapes::default(),
+            draft: crate::live_control::Draft::default(),
             active: None,
             generation: 0,
             voice_request: None,
@@ -292,6 +294,19 @@ impl Desktop {
                 let _ = self.sender.try_send(action);
             }
         }
+        let current = self
+            .inputs
+            .get(CORRECTION)
+            .map(|field| field.text())
+            .unwrap_or_default();
+        if self
+            .live
+            .draft
+            .observe(view.busy, view.notice.is_some(), &current)
+            && let Some(field) = self.inputs.get(CORRECTION)
+        {
+            field.set_text("");
+        }
         if view.controlled().is_some() {
             if !self.inputs.contains_key(CORRECTION) {
                 self.field(
@@ -305,6 +320,7 @@ impl Desktop {
             }
         } else {
             self.inputs.remove(CORRECTION);
+            self.live.draft.reset();
             if self.live.active.is_some() && matches!(view.status, Read::Failed(_)) {
                 self.live.end_voice();
             }
@@ -378,6 +394,7 @@ impl Desktop {
                         active.listening.cut();
                         active.narrator.cut();
                     }
+                    self.live.draft.submit(&text);
                     self.dispatch(Intent::Interaction(
                         view.owner.clone(),
                         Command::Steer {
@@ -386,9 +403,6 @@ impl Desktop {
                             spoken: false,
                         },
                     ));
-                    if let Some(field) = self.inputs.get(CORRECTION) {
-                        field.set_text("");
-                    }
                 }
             }
             Action::EditHeard => {
@@ -462,6 +476,28 @@ impl Desktop {
                 },
             ));
             return;
+        }
+        if self.voice.prefs.live_selection().is_some() {
+            let blocked = match self.gate_for(false) {
+                crate::voice_audio::Gate::Wait => {
+                    self.load_voice_integrations();
+                    Some("Checking the API key profile. Start listening again in a moment.".into())
+                }
+                crate::voice_audio::Gate::Blocked(message) => Some(message),
+                _ => None,
+            };
+            if let Some(error) = blocked {
+                self.live.voice = Voice::Failed(error.clone());
+                self.dispatch(Intent::Interaction(
+                    owner,
+                    Command::PillAudio {
+                        phase: "failed".into(),
+                        text: view::safe_text(&error),
+                        level: None,
+                    },
+                ));
+                return;
+            }
         }
         let listening = match self.application.start_live_voice(&scope, &self.voice.prefs) {
             Ok(listening) => listening,

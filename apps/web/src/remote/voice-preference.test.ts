@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { voiceCatalog } from "@ycoding-ai/remote"
-import { defaultVoicePreferences, readVoicePreferences, saveVoicePreferences, sampleLine, stepSpeed, voiceProfileChoices, voiceProfileProblem, voiceRoute, voiceSelection } from "./voice-preference"
+import { createVoiceDisclosureGate, createVoiceProfileResolver, defaultVoicePreferences, readVoicePreferences, saveVoicePreferences, sampleLine, stepSpeed, voiceChatPlan, voiceProfileChoices, voiceProfileProblem, voiceProfileReady, voiceRoute, voiceSelection, voiceSummaries, type VoiceConnection } from "./voice-preference"
 
 const memory = (entries: Record<string, string> = {}) => ({
   values: new Map(Object.entries(entries)),
@@ -24,7 +24,7 @@ test("an existing provider choice upgrades to the same provider with its default
 
 test("saved settings round-trip and each provider keeps its last valid voice", () => {
   const storage = memory()
-  const saved = { ...defaultVoicePreferences, source: "openaiRealtime" as const, provider: "openaiRealtime" as const, persona: "coach" as const, cue: "off" as const, speed: 125, voices: { geminiLive: "Puck", openaiRealtime: "cedar", device: "" } }
+  const saved = { ...defaultVoicePreferences, source: "openaiRealtime" as const, chat: "openaiRealtime" as const, provider: "openaiRealtime" as const, persona: "coach" as const, cue: "off" as const, speed: 125, voices: { geminiLive: "Puck", openaiRealtime: "cedar", device: "" } }
   expect(saveVoicePreferences(storage, saved)).toBe(true)
   expect(readVoicePreferences(storage)).toEqual(saved)
   expect(storage.values.get("ycoding.voice.provider")).toBe("openaiRealtime")
@@ -64,7 +64,7 @@ test("each persona has its own fixed sample line in English and Thai", () => {
 
 test("voice chat sends the saved voice, persona and locale, and speed only where the route honors it", () => {
   expect(voiceSelection(defaultVoicePreferences)).toEqual({ voice: "Kore", persona: "direct", locale: "en-US" })
-  const openai = { ...defaultVoicePreferences, source: "openaiRealtime" as const, provider: "openaiRealtime" as const, persona: "guide" as const, locale: "th" as const, speed: 120, voices: { ...defaultVoicePreferences.voices, openaiRealtime: "cedar" } }
+  const openai = { ...defaultVoicePreferences, source: "openaiRealtime" as const, chat: "openaiRealtime" as const, provider: "openaiRealtime" as const, persona: "guide" as const, locale: "th" as const, speed: 120, voices: { ...defaultVoicePreferences.voices, openaiRealtime: "cedar" } }
   expect(voiceSelection(openai)).toEqual({ voice: "cedar", persona: "guide", locale: "th-TH", speedPercent: 120 })
   expect(voiceSelection({ ...openai, source: "device" })).toEqual({ voice: "cedar", persona: "guide", locale: "th-TH", speedPercent: 120 })
 })
@@ -102,7 +102,7 @@ test("each provider keeps its own profile name and invalid stored names are drop
 test("voice chat names only the profile saved for the provider it starts and never a key or ID", () => {
   const preferences = { ...defaultVoicePreferences, profiles: { geminiLive: "studio", openaiRealtime: "personal" } }
   expect(voiceSelection(preferences)).toEqual({ voice: "Kore", persona: "direct", locale: "en-US", profile: "studio" })
-  const openai = { ...preferences, source: "openaiRealtime" as const, provider: "openaiRealtime" as const }
+  const openai = { ...preferences, source: "openaiRealtime" as const, chat: "openaiRealtime" as const, provider: "openaiRealtime" as const }
   expect(voiceSelection(openai)).toMatchObject({ voice: "marin", speedPercent: 100, profile: "personal" })
   expect(voiceSelection({ ...openai, profiles: { geminiLive: "studio" } })).not.toHaveProperty("profile")
 })
@@ -113,12 +113,110 @@ test("only connected API-key profiles of the matching integration are offered by
   expect(voiceProfileChoices([], "geminiLive")).toEqual([])
 })
 
-test("an explicitly selected profile that the machine does not offer fails closed, and a profile never loaded is left to the machine", () => {
-  const ready = { phase: "ready" as const, integrations }
-  expect(voiceProfileProblem(ready, "openaiRealtime", "work")).toBeUndefined()
-  expect(voiceProfileProblem(ready, "openaiRealtime", undefined)).toBeUndefined()
-  expect(voiceProfileProblem(ready, "openaiRealtime", "old")).toContain("old")
-  expect(voiceProfileProblem(ready, "openaiRealtime", "chatgpt")).toContain("chatgpt")
-  expect(voiceProfileProblem(ready, "geminiLive", "work")).toContain("work")
-  expect(voiceProfileProblem({ phase: "unknown", integrations: [] }, "openaiRealtime", "work")).toBeUndefined()
+const scope = "device-1:7|ses_1"
+const ready = { phase: "ready" as const, scope, integrations }
+
+test("an explicitly selected profile the machine does not offer fails closed with the reason, and the active profile is never substituted", () => {
+  expect(voiceProfileProblem(ready, scope, "openaiRealtime", "work")).toBeUndefined()
+  expect(voiceProfileProblem(ready, scope, "openaiRealtime", undefined)).toBeUndefined()
+  expect(voiceProfileProblem(ready, scope, "openaiRealtime", "old")).toContain("expired")
+  expect(voiceProfileProblem(ready, scope, "openaiRealtime", "chatgpt")).toContain("chatgpt")
+  expect(voiceProfileProblem(ready, scope, "geminiLive", "work")).toContain("not available")
+  const twice = [...integrations, { id: "openai", name: "OpenAI again", providers: ["openai"], methods: [], profiles: [{ name: "work", active: false, kind: "key" as const, status: "connected" as const }] }]
+  expect(voiceProfileProblem({ ...ready, integrations: twice }, scope, "openaiRealtime", "work")).toContain("More than one")
+  expect(voiceProfileProblem({ phase: "failed", scope, integrations: [] }, scope, "openaiRealtime", "work")).toContain("could not be checked")
+})
+
+test("a named profile is ready only from a finished lookup for this machine, Session and generation", () => {
+  expect(voiceProfileReady(ready, scope, "openaiRealtime", "work")).toBe(true)
+  expect(voiceProfileReady(ready, scope, "openaiRealtime", undefined)).toBe(true)
+  expect(voiceProfileReady({ phase: "unknown", scope: "", integrations: [] }, scope, "openaiRealtime", "work")).toBe(false)
+  expect(voiceProfileReady({ phase: "loading", scope, integrations: [] }, scope, "openaiRealtime", "work")).toBe(false)
+  expect(voiceProfileReady(ready, "device-1:8|ses_1", "openaiRealtime", "work")).toBe(false)
+  expect(voiceProfileReady(ready, scope, "openaiRealtime", "old")).toBe(false)
+})
+
+function connection(key: string, loads: { sessionID: string }[], load: () => Promise<readonly typeof integrations[number][] | undefined>): VoiceConnection {
+  return { key, machine: "Studio Mac", loadProfiles: (sessionID) => { loads.push({ sessionID }); return load() } }
+}
+
+test("concurrent checks share one lookup and a finished lookup is reused for the same scope", async () => {
+  const loads: { sessionID: string }[] = []
+  const gate = Promise.withResolvers<typeof integrations>()
+  const current = connection("device-1:7", loads, () => gate.promise)
+  const resolver = createVoiceProfileResolver(() => current)
+  const first = resolver.resolve("ses_1")
+  const second = resolver.resolve("ses_1")
+  expect(loads).toHaveLength(1)
+  expect(resolver.directory().phase).toBe("loading")
+  gate.resolve(integrations)
+  expect((await first).phase).toBe("ready")
+  expect((await second).scope).toBe(scope)
+  await resolver.resolve("ses_1")
+  expect(loads).toHaveLength(1)
+  expect(voiceProfileReady(resolver.directory(), scope, "openaiRealtime", "work")).toBe(true)
+  await resolver.resolve("ses_1", { refresh: true })
+  expect(loads).toHaveLength(2)
+})
+
+test("a lookup that finishes after the machine or generation changed is discarded", async () => {
+  const loads: { sessionID: string }[] = []
+  const gate = Promise.withResolvers<typeof integrations>()
+  let current = connection("device-1:7", loads, () => gate.promise)
+  const resolver = createVoiceProfileResolver(() => current)
+  const stale = resolver.resolve("ses_1")
+  current = connection("device-2:1", loads, () => Promise.resolve([]))
+  gate.resolve(integrations)
+  expect((await stale).phase).toBe("failed")
+  expect(voiceProfileReady(resolver.directory(), scope, "openaiRealtime", "work")).toBe(false)
+  expect(resolver.directory().phase).not.toBe("ready")
+})
+
+test("a failed, missing or unreadable lookup is never cached so a retry asks again", async () => {
+  const loads: { sessionID: string }[] = []
+  let outcome: "none" | "throw" | "ok" = "none"
+  const current = connection("device-1:7", loads, () => outcome === "throw" ? Promise.reject(new Error("offline")) : Promise.resolve(outcome === "ok" ? integrations : undefined))
+  const resolver = createVoiceProfileResolver(() => current)
+  expect((await resolver.resolve("ses_1")).phase).toBe("failed")
+  outcome = "throw"
+  expect((await resolver.resolve("ses_1")).phase).toBe("failed")
+  outcome = "ok"
+  expect((await resolver.resolve("ses_1")).phase).toBe("ready")
+  expect(loads).toHaveLength(3)
+  expect((await createVoiceProfileResolver(() => undefined).resolve("ses_1")).phase).toBe("failed")
+})
+
+test("the saved device choice never starts cloud chat and says so before any capture", () => {
+  const saved = readVoicePreferences(memory({ "ycoding.voice.v2": JSON.stringify({ version: 2, source: "device", provider: "openaiRealtime", voices: { device: "Samantha" } }) }))
+  expect(saved.source).toBe("device")
+  expect(saved.chat).toBe("device")
+  const plan = voiceChatPlan(saved, "Studio Mac")
+  expect(plan.kind).toBe("local")
+  if (plan.kind === "local") expect(plan.message).toContain("no microphone was opened")
+})
+
+test("the chat route, not the sample source, decides the provider, voice and profile for Session chat", () => {
+  const preferences = { ...defaultVoicePreferences, source: "device" as const, chat: "openaiRealtime" as const, provider: "openaiRealtime" as const, profiles: { openaiRealtime: "personal" } }
+  const plan = voiceChatPlan(preferences, "Studio Mac")
+  expect(plan).toMatchObject({ kind: "cloud", provider: "openaiRealtime" })
+  if (plan.kind !== "cloud") throw new Error("expected a cloud plan")
+  for (const part of ["OpenAI Realtime", "marin", "Studio Mac", "personal", "charged", "microphone"]) expect(plan.disclosure).toContain(part)
+  expect(voiceChatPlan({ ...preferences, profiles: {} }, undefined)).toMatchObject({ kind: "cloud", disclosure: expect.stringContaining("active profile") })
+  expect(voiceChatPlan({ ...preferences, chat: "geminiLive", provider: "geminiLive" }, "Studio Mac")).toMatchObject({ provider: "geminiLive", key: expect.not.stringContaining("openaiRealtime") })
+})
+
+test("device samples, Session chat and Live Control sounds are summarized separately", () => {
+  const lines = voiceSummaries({ ...defaultVoicePreferences, source: "device", chat: "geminiLive", cue: "felt" })
+  expect(lines.samples).toContain("On this device")
+  expect(lines.chat).toBe("Gemini Live · Kore · cloud")
+  expect(lines.live).toBe("Felt sounds")
+  expect(voiceSummaries({ ...defaultVoicePreferences, chat: "device" }).chat).toBe("Local only · no cloud chat")
+})
+
+test("a route is disclosed on the first press and starts only on the next press of the same route", () => {
+  const gate = createVoiceDisclosureGate()
+  expect(gate.press("a")).toBe("disclose")
+  expect(gate.press("a")).toBe("start")
+  expect(gate.press("b")).toBe("disclose")
+  expect(gate.press("a")).toBe("disclose")
 })

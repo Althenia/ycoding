@@ -305,6 +305,28 @@ impl Journey {
         Ok(geometry)
     }
 
+    async fn confirm_gate(&self, cx: &mut gpui::AsyncApp, calls: usize) -> Result<(), String> {
+        let before = self.fixture.calls.borrow().len();
+        self.until(cx, "voice cloud disclosure", |_, _| {
+            probe("voice-gate-confirm").is_some()
+        })
+        .await
+        .or_else(|_| {
+            draw_scene(self.window.into(), cx)?;
+            check(probe("voice-gate-confirm").is_some(), || {
+                "Voice chat opened microphone without explicit cloud disclosure".into()
+            })
+        })?;
+        check(self.fixture.calls.borrow().len() == before, || {
+            "Voice chat opened audio before cloud confirmation".into()
+        })?;
+        self.click(cx, "voice-gate-confirm")?;
+        self.until(cx, "confirmed microphone start", |_, _| {
+            self.fixture.calls.borrow().len() == calls
+        })
+        .await
+    }
+
     async fn toggle(&self, cx: &mut gpui::AsyncApp, calls: usize) -> Result<(), String> {
         self.click(cx, "voice-entry")?;
         self.until(cx, "microphone toggle", |_, _| {
@@ -913,7 +935,19 @@ impl Journey {
         self.choose(cx, Provider::OpenAIRealtime, "openaiRealtime")?;
         self.fixture.check_calls(&[])?;
         let open_ai = || Call::Start(SESSION_ID.into(), "OpenAI Realtime");
-        self.toggle(cx, 1).await?;
+        self.click(cx, "voice-entry")?;
+        self.until(cx, "voice cloud disclosure", |_, _| {
+            probe("voice-gate-confirm").is_some()
+        })
+        .await
+        .or_else(|_| {
+            draw_scene(self.window.into(), cx)?;
+            check(probe("voice-gate-confirm").is_some(), || {
+                "Voice chat opened microphone without explicit cloud disclosure".into()
+            })
+        })?;
+        self.capture(cx, "01b-cloud-disclosure", Some(&base))?;
+        self.confirm_gate(cx, 1).await?;
         self.fixture.check_calls(&[open_ai()])?;
         self.status(cx, "Connecting…").await?;
         self.capture(cx, "02-connecting", Some(&base))?;
@@ -1011,10 +1045,7 @@ impl Journey {
             window.focus(&desktop.voice.entry_focus, cx)
         })?;
         self.press(cx, "enter")?;
-        self.until(cx, "keyboard toggle", |_, _| {
-            self.fixture.calls.borrow().len() == 10
-        })
-        .await?;
+        self.confirm_gate(cx, 10).await?;
         self.status(cx, "Connecting…").await?;
         self.press(cx, "escape")?;
         self.until(cx, "escape and entry focus return", |desktop, window| {
@@ -1023,7 +1054,24 @@ impl Journey {
         .await?;
         self.capture(cx, "07-keyboard-dismissal", None)?;
         self.voice_lab(cx).await?;
-        self.toggle(cx, 12).await?;
+        self.click(cx, "voice-entry")?;
+        self.until(cx, "local-only voice gate", |_, _| {
+            probe("voice-gate-gemini").is_some() && probe("voice-gate-openai").is_some()
+        })
+        .await
+        .or_else(|_| {
+            draw_scene(self.window.into(), cx)?;
+            check(
+                probe("voice-gate-gemini").is_some() && probe("voice-gate-openai").is_some(),
+                || "Device voice did not explain local-only chat before microphone access".into(),
+            )
+        })?;
+        check(self.fixture.calls.borrow().len() == 11, || {
+            "Device voice initiated cloud speech without explicit cloud selection".into()
+        })?;
+        self.capture(cx, "15-local-only-gate", None)?;
+        self.click(cx, "voice-gate-gemini")?;
+        self.confirm_gate(cx, 12).await?;
         self.status(cx, "Connecting…").await?;
         self.update(cx, |_, window, _| window.remove_window())?;
         let end = std::time::Instant::now() + Duration::from_secs(2);

@@ -1,7 +1,8 @@
 use super::{
     AcpProtocol, Body, Bridge, Client, PermissionAction, PromptOutcome, PromptResponse, Proposal,
-    Resume, ResumeContext, Sample, Selection, build_session_request, close_blocks, emit, finish,
-    finish_prompt, outgoing, prompt_rejection, pump, resume_state, send_prompt, tool_results,
+    Resume, ResumeContext, Sample, Sampling, Selection, build_session_request, close_blocks, emit,
+    finish, finish_prompt, outgoing, prompt_rejection, pump, resume_state, send_prompt,
+    tool_results,
 };
 use crate::exec::CancellationToken;
 use crate::resources::downstream::{
@@ -1731,6 +1732,84 @@ async fn v1_prompt_sends_a_full_size_user_message_without_optional_replay_contex
     client.close().await.unwrap();
 }
 
+#[compio::test]
+async fn v1_prompt_bounds_an_oversized_single_user_message_within_the_provider_limit() {
+    let (client, mut peer) = Peer::connect().await;
+    let text = format!(
+        "HEAD{}TAIL",
+        "é".repeat(super::PROMPT_TEXT_BYTES / 2 + 25_000)
+    );
+    let history = [json!({"role":"user","content":[{"type":"text","text":text}]})];
+    let prompt = send_prompt(&client, &"fixture-session".into(), &history, &[0]).unwrap();
+    let agent = async {
+        let request = peer.read().await;
+        let sent = request["params"]["prompt"][0]["text"].as_str().unwrap();
+        assert!(sent.len() <= super::PROMPT_TEXT_BYTES, "{}", sent.len());
+        assert!(sent.starts_with("HEADé"));
+        assert!(sent.ends_with("éTAIL"));
+        assert!(sent.contains("bytes omitted"));
+        peer.respond(&request, json!({"stopReason":"end_turn"}))
+            .await;
+    };
+    let (response, ()) = futures_util::join!(prompt, agent);
+    assert_eq!(response.unwrap().stop_reason, schema::StopReason::EndTurn);
+    client.close().await.unwrap();
+}
+
+#[test]
+fn a_huge_shell_notice_batched_with_a_short_request_keeps_the_request_intact() {
+    let notice = format!(
+        "<shell id=\"shell_1\" state=\"completed\" command=\"cargo build\">\n{}\n</shell>",
+        "compiling crate\n".repeat(30_000)
+    );
+    let request = "Summarize why the build failed.";
+    let history = vec![
+        json!({"role":"user","content":[{"type":"text","text":"Build the workspace"}]}),
+        json!({"role":"assistant","content":[{"type":"text","text":"Started in the background."}]}),
+        json!({"role":"user","content":[{"type":"text","text":notice}]}),
+        json!({"role":"user","content":[{"type":"text","text":request}]}),
+    ];
+
+    let prompt = super::current_user_prompt(
+        &history,
+        &[1, 2],
+        super::user_prompt_text,
+        super::PROMPT_TEXT_BYTES,
+    )
+    .unwrap();
+
+    assert!(prompt.len() <= super::PROMPT_TEXT_BYTES, "{}", prompt.len());
+    assert!(prompt.ends_with(&format!("\n\n{request}")));
+    assert!(prompt.contains("<shell id=\"shell_1\" state=\"completed\""));
+    assert!(prompt.contains("bytes omitted"));
+    assert!(prompt.contains("Build the workspace"));
+}
+
+#[test]
+fn a_fresh_bootstrap_with_an_oversized_request_keeps_the_replay_checkpoint() {
+    let mut checkpoint = json!({"role":"user","content":[{"type":"text","text":"Retained user task: check the routing configuration."}]});
+    checkpoint[super::REPLAY_ANCHOR] = json!(true);
+    let history = vec![
+        checkpoint,
+        json!({"role":"assistant","content":[{"type":"text","text":"Checked."}]}),
+        json!({"role":"user","content":[{"type":"text","text":format!("{}END", "z".repeat(super::PROMPT_TEXT_BYTES * 2))}]}),
+    ];
+
+    let prompt = super::current_user_prompt(
+        &history,
+        &[1],
+        super::user_prompt_text,
+        super::PROMPT_TEXT_BYTES,
+    )
+    .unwrap();
+
+    assert!(prompt.len() <= super::PROMPT_TEXT_BYTES, "{}", prompt.len());
+    assert!(prompt.contains("Retained user task: check the routing configuration."));
+    assert!(!prompt.contains(super::REPLAY_ANCHOR));
+    assert!(prompt.contains("bytes omitted"));
+    assert!(prompt.ends_with("zEND"));
+}
+
 #[test]
 fn prompt_text_over_the_provider_limit_is_refused_instead_of_truncated() {
     let limit = super::PROMPT_TEXT_BYTES;
@@ -3171,10 +3250,15 @@ fn v1_resume_turn_reuses_live_session_with_synthetic_recall_or_skill_user_messag
 
     let mut oversized = recall_history.clone();
     oversized[2]["content"][0]["text"] = json!("x".repeat(super::PROMPT_TEXT_BYTES));
-    assert!(matches!(
-        resume_state(&ctx, "sys", &[], &tools, None, &selection, &oversized, &[2]).unwrap(),
-        Resume::Fresh(_)
-    ));
+    match resume_state(&ctx, "sys", &[], &tools, None, &selection, &oversized, &[2]).unwrap() {
+        Resume::Turn { text, .. } => {
+            assert!(text.len() <= super::PROMPT_TEXT_BYTES, "{}", text.len());
+            assert!(text.ends_with("\n\nsecond question"));
+            assert!(text.contains("bytes omitted"));
+        }
+        Resume::Fresh(reason) => panic!("expected a bounded Resume::Turn, got Fresh({reason})"),
+        Resume::Tool { .. } => panic!("expected a bounded Resume::Turn, got Resume::Tool"),
+    }
     let replay = super::current_user_prompt(
         &oversized,
         &[2],
@@ -4514,6 +4598,9 @@ fn downstream_budget_follows_only_the_live_conversation_it_continues() {
         tool_payloads: None,
         history: history.clone(),
     };
+    let outgoing = |previous, body: &Body, selection: &Selection, current: &[usize]| {
+        outgoing(previous, body, selection, current, None)
+    };
     let selection = Selection::default();
     let pending = PendingBatch::default();
     let name_map = NameMap::default();
@@ -4645,4 +4732,152 @@ fn downstream_budget_follows_only_the_live_conversation_it_continues() {
             "a tool change opens a fresh conversation whatever the old count was"
         );
     }
+}
+
+#[test]
+fn downstream_window_survives_a_turn_without_usage_and_dies_with_the_conversation() {
+    use crate::session::context_pressure::Downstream;
+    let user = |text: &str| json!({"role":"user","content":[{"type":"text","text":text}]});
+    let assistant =
+        |text: &str| json!({"role":"assistant","content":[{"type":"text","text":text}]});
+    let tools = vec![json!({"name":"read"})];
+    let covered = vec![user("One"), assistant("Two")];
+    let mut history = covered.clone();
+    history.push(user("Three"));
+    let body = Body {
+        system: "sys".into(),
+        system_updates: Vec::new(),
+        tools: tools.clone(),
+        tool_payloads: None,
+        history,
+    };
+    let selection = Selection::default();
+    let pending = PendingBatch::default();
+    let name_map = NameMap::default();
+    let live_tools = Value::Array(tools);
+    let context = |client_closed| ResumeContext {
+        client_closed,
+        system: "sys",
+        system_updates: &[],
+        tools: &live_tools,
+        selection: &selection.options,
+        history: &covered,
+        pending: &pending,
+        name_map: &name_map,
+        deferred_context: false,
+    };
+    let open = context(false);
+    assert_eq!(
+        outgoing(Some((&open, None)), &body, &selection, &[1], Some(350_000)),
+        Some(Downstream::Window { size: 350_000 })
+    );
+    assert_eq!(
+        outgoing(Some((&open, None)), &body, &selection, &[1], None),
+        None
+    );
+    let fresh = outgoing(None, &body, &selection, &[1], None);
+    assert!(matches!(fresh, Some(Downstream::Fresh { .. })));
+    assert_eq!(
+        outgoing(None, &body, &selection, &[1], Some(350_000)),
+        fresh,
+        "a fresh binding never inherits the old conversation's window"
+    );
+    assert_eq!(
+        outgoing(
+            Some((&context(true), None)),
+            &body,
+            &selection,
+            &[1],
+            Some(350_000)
+        ),
+        fresh,
+        "a reconnect never inherits the closed conversation's window"
+    );
+}
+
+#[test]
+fn three_acp_turns_keep_the_live_window_across_a_turn_without_usage() {
+    use crate::session::context_pressure::{
+        Capabilities, Downstream, Level, downstream_budget, hard_input_cap_tokens, level,
+    };
+    let user = |text: &str| json!({"role":"user","content":[{"type":"text","text":text}]});
+    let assistant =
+        |text: &str| json!({"role":"assistant","content":[{"type":"text","text":text}]});
+    let tools = vec![json!({"name":"read"})];
+    let selection = Selection::default();
+    let pending = PendingBatch::default();
+    let name_map = NameMap::default();
+    let live_tools = Value::Array(tools.clone());
+    let turn_three = |covered: &[Value], sampling: &Sampling| {
+        let mut history = covered.to_vec();
+        history.push(user("five"));
+        let body = Body {
+            system: "sys".into(),
+            system_updates: Vec::new(),
+            tools: tools.clone(),
+            tool_payloads: None,
+            history,
+        };
+        let context = ResumeContext {
+            client_closed: false,
+            system: "sys",
+            system_updates: &[],
+            tools: &live_tools,
+            selection: &selection.options,
+            history: covered,
+            pending: &pending,
+            name_map: &name_map,
+            deferred_context: false,
+        };
+        outgoing(
+            Some((&context, sampling.sample())),
+            &body,
+            &selection,
+            &[covered.iter().filter(|m| m["role"] == "user").count()],
+            sampling.window,
+        )
+    };
+    let configured = Capabilities {
+        context_window_tokens: 500_000,
+        max_output_tokens: 8_000,
+        context_safety_margin_tokens: 10_000,
+    };
+    let policy = crate::session::compaction_policy::Resolved::default();
+
+    let mut sampling = Sampling::default();
+    let first = [user("one"), assistant("two")];
+    sampling.settle(Some((120_000, 350_000)), first.len());
+    sampling.begin_turn();
+    let second = vec![
+        user("one"),
+        assistant("two"),
+        user("three"),
+        assistant("four"),
+    ];
+    assert_eq!(sampling.settle(None, second.len()), None);
+    assert_eq!(sampling.window, Some(350_000), "usage omitted, window kept");
+    sampling.begin_turn();
+    let outgoing = turn_three(&second, &sampling);
+    assert_eq!(outgoing, Some(Downstream::Window { size: 350_000 }));
+    let (pressure, capabilities) = downstream_budget(configured, 400_000, outgoing);
+    assert_eq!(capabilities.context_window_tokens, 350_000);
+    assert_eq!(hard_input_cap_tokens(&capabilities), 340_000);
+    assert_eq!(level(&capabilities, &policy, pressure), Level::Mandatory);
+
+    sampling.begin_turn();
+    sampling.settle(Some((0, 0)), second.len());
+    assert_eq!(
+        sampling.window,
+        Some(350_000),
+        "an unvalidated zero never replaces it"
+    );
+
+    let mut measured_zero = Sampling::default();
+    measured_zero.settle(Some((0, 350_000)), second.len());
+    let Some(Downstream::Continued { used, size, added }) = turn_three(&second, &measured_zero)
+    else {
+        panic!("a measured zero continues the conversation");
+    };
+    assert_eq!((used, size), (0, 350_000));
+    assert!(added.is_some_and(|tail| tail > 0));
 }

@@ -371,6 +371,10 @@ impl Desktop {
                     sheets.extend(shells.iter().map(atelier::Shell::key));
                 }
             }
+            self.reveals.settle_scope(
+                state.chat.selected_session.as_deref().unwrap_or_default(),
+                sheets.iter().map(String::as_str),
+            );
             self.atelier_sheets.retain(|id, _| sheets.contains(id));
             for id in sheets {
                 self.atelier_sheets
@@ -1546,7 +1550,7 @@ impl Desktop {
                             palette,
                             8.,
                         ),
-                        _ => motion::enter_nth(paper, format!("atelier-rise-{}", placed.id), wave),
+                        _ => self.reveals.reveal(paper, &placed.id, wave),
                     };
                     track = track.child(sheet);
                 }

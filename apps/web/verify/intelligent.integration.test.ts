@@ -80,6 +80,14 @@ test("bicycle: a real WebGL assembly with selectable groups, linked gears and a 
     expect(await page.evaluate(`[...document.querySelectorAll('${block("bike")} .scene-view__part')].map(b => b.textContent)`, decodeArray(decodeString))).toEqual(["Frame", "Wheels", "Drivetrain", "Brakes", "Cockpit"])
     expect(await page.evaluate(output("bike", "speed"))).toBe("20.16 km/h")
     expect(await page.evaluate(`${el(`${block("bike")} .scenario__sentence`)}.textContent`)).toContain("20.16 km/h")
+    const stage = `${el(`${block("bike")} .scene-view__stage`)}.getBoundingClientRect().height`
+    const inline = await page.evaluate(stage, decodeNumber)
+    await page.evaluate(`${el(`${block("bike")} [data-action="expand"]`)}.click()`)
+    await until(page, `${el(block("bike"))}.dataset.expanded === "true" && ${stage} > ${inline}`, "expanded inline")
+    expect(await page.evaluate(`${el(`${block("bike")} [data-action="expand"]`)}.getAttribute("aria-expanded")`)).toBe("true")
+    expect(await segments(page)).toEqual(["text", "block:bike", "text"])
+    await page.evaluate(`${el(block("bike"))}.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`)
+    await until(page, `!${el(block("bike"))}.dataset.expanded && document.activeElement === ${el(`${block("bike")} [data-action="expand"]`)}`, "collapsed with focus restored")
     const before = await page.evaluate(requests, decodeNumber)
 
     await page.evaluate(`${el(`${block("bike")} [data-input="gear"] [data-value="7"]`)}.click()`)
@@ -171,17 +179,24 @@ test("CPU cooler: five parts, preset blend, time scrubber and separation that ne
   } finally { await page.close() }
 }, 60_000)
 
-test("queue simulator: constant-rate capacity and backlog, with no runtime operation", async () => {
+test("queue simulator: burst backlog, latency and overload from the shared fixture, with no runtime operation", async () => {
   const page = await open()
   try {
     await stream(page, await corpus("queue"), 53)
     await until(page, `${output("queue", "capacity")} === '80 items/s'`, "queue capacity")
-    expect(await page.evaluate(output("queue", "depth"))).toBe("1,200 items")
-    expect(await page.evaluate(`${el(block("queue"))}.textContent`)).toContain("constant-rate approximation")
+    expect(await page.evaluate(output("queue", "peak"))).toBe("1,200 items")
+    expect(await page.evaluate(output("queue", "latency"))).toBe("15,050 ms")
+    expect(await page.evaluate(output("queue", "clear"))).toBe("90 s")
+    expect(await page.evaluate(`${el(block("queue"))}.textContent`)).toContain("not observed telemetry")
+    await setNumber(page, `${block("queue")} [data-input="base"] input[type=number]`, 100)
+    await until(page, `${output("queue", "clear")} === 'unavailable'`, "overload has no clearing time")
+    expect(await page.evaluate(`${el(block("queue"))}.textContent`)).toContain("no steady-state latency")
+    await setNumber(page, `${block("queue")} [data-input="base"] input[type=number]`, 60)
+    await until(page, `${output("queue", "clear")} === '90 s'`, "drains again")
     const before = await page.evaluate(requests, decodeNumber)
     for (let i = 0; i < 100; i++) await page.evaluate(`(() => { const r = ${el(`${block("queue")} [data-input="workers"] input[type=range]`)}; r.value = ${4 + (i % 3)}; r.dispatchEvent(new Event('input', {bubbles:true})) })()`)
     await setNumber(page, `${block("queue")} [data-input="workers"] input[type=number]`, 6)
-    await until(page, `${output("queue", "capacity")} === '120 items/s' && ${output("queue", "depth")} === '0 items'`, "six workers")
+    await until(page, `${output("queue", "capacity")} === '120 items/s' && ${output("queue", "peak")} === '0 items' && ${output("queue", "latency")} === '50 ms'`, "six workers")
     expect(await page.evaluate(operationsSince(before))).toBe("[]")
     expect(await page.evaluate(privileged, decodeNumber)).toBe(0)
     await capture(page, "queue")

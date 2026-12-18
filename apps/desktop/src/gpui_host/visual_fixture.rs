@@ -33,6 +33,7 @@ pub use plugins::plugins_recovery;
 mod evidence;
 mod intelligent;
 mod media;
+mod parity;
 pub use evidence::{evidence_journey, sent_context_journey};
 pub use media::media_journey;
 mod history;
@@ -158,6 +159,9 @@ enum Scene {
     AtelierDefault,
     AtelierCanvas,
     EvidenceBoard,
+    ParityBoard,
+    ParityFocus,
+    ParityTimeline,
     FirstProject,
     Composition,
     IntelligentCooler,
@@ -261,6 +265,7 @@ impl Scene {
             Self::AtelierDefault | Self::AtelierTeam => Some(None),
             Self::AtelierCanvas
             | Self::EvidenceBoard
+            | Self::ParityBoard
             | Self::FirstProject
             | Self::AtelierSlashBoard
             | Self::AtelierSending
@@ -272,6 +277,7 @@ impl Scene {
             | Self::AtelierGates => Some(Some(crate::atelier::View::Canvas)),
             Self::ReadingFocus
             | Self::EvidenceFocus
+            | Self::ParityFocus
             | Self::Composition
             | Self::IntelligentCooler
             | Self::IntelligentBicycle
@@ -298,6 +304,7 @@ impl Scene {
             | Self::AtelierSlash => Some(Some(crate::atelier::View::Focus)),
             Self::ReadingTimeline
             | Self::EvidenceTimeline
+            | Self::ParityTimeline
             | Self::ReadingInspector
             | Self::AtelierTimeline
             | Self::TimelineContext
@@ -324,6 +331,9 @@ impl Scene {
             "atelier-model" => Ok(Self::AtelierModel),
             "atelier-canvas" => Ok(Self::AtelierCanvas),
             "atelier-evidence-board" => Ok(Self::EvidenceBoard),
+            "parity-board" => Ok(Self::ParityBoard),
+            "parity-focus" => Ok(Self::ParityFocus),
+            "parity-timeline" => Ok(Self::ParityTimeline),
             "atelier-first-project" => Ok(Self::FirstProject),
             "atelier-composition" => Ok(Self::Composition),
             "atelier-intelligent-cooler" => Ok(Self::IntelligentCooler),
@@ -404,6 +414,9 @@ impl Scene {
         match self {
             Self::MeetingJourney => return Self::MeetingSetup.state(),
             Self::FirstProject => return evidence::project(),
+            Self::ParityBoard | Self::ParityFocus | Self::ParityTimeline => {
+                return parity::relay();
+            }
             Self::Composition => return evidence::composition(),
             Self::IntelligentCooler => return intelligent::cooler(),
             Self::IntelligentBicycle => return intelligent::bicycle(),

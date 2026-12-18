@@ -365,6 +365,9 @@ struct Desktop {
     atelier_switcher: bool,
     picker_open: bool,
     tab_slide: (usize, usize, usize),
+    tab_glide: motion::Glide,
+    send_glide: motion::Glide,
+    reveals: motion::Reveals,
     glow: glow::Glow,
     switcher_return: Option<FocusHandle>,
     reading: reading::Panels,
@@ -788,6 +791,9 @@ impl Desktop {
             atelier_switcher: false,
             picker_open: false,
             tab_slide: (0, 0, 0),
+            tab_glide: motion::Glide::new(0.),
+            send_glide: motion::Glide::new(0.),
+            reveals: motion::Reveals::default(),
             glow: glow::Glow::Off,
             switcher_return: None,
             reading: reading::Panels::default(),
@@ -1481,6 +1487,7 @@ impl Desktop {
             dismissible: self.request.is_some()
                 || self.find
                 || self.voice.open()
+                || self.voice.gate.is_some()
                 || self.live_holds_voice(),
             pasted_labels: self
                 .draft
@@ -2431,6 +2438,9 @@ impl Desktop {
                                 self.send(window, cx)
                             }
                             InputCommand::Tab => window.focus_next(cx),
+                            InputCommand::Escape if self.voice.gate.is_some() => {
+                                self.voice_action(voice::Action::Dismiss, window, cx);
+                            }
                             InputCommand::Escape if self.voice.open() => {
                                 self.voice_action(voice::Action::Close, window, cx);
                             }
@@ -3154,10 +3164,14 @@ impl Desktop {
         }
         let mut next = self.draft.clone();
         let saved = self.evidence.snapshot(self.atelier_return.clone());
-        if let Some(intent) = next.send(&self.state, revert, || ui::DraftIds {
-            session_id: appkit::uuid("ses_"),
-            message_id: appkit::uuid("msg_"),
-        }) {
+        let (intent, had_asks) =
+            prepare_send_draft(&mut next, &self.state, revert, &self.transcript_ui, || {
+                ui::DraftIds {
+                    session_id: appkit::uuid("ses_"),
+                    message_id: appkit::uuid("msg_"),
+                }
+            });
+        if let Some(intent) = intent {
             let follow = match &intent {
                 Intent::Send(draft) if !self.draft.evidence.is_empty() => {
                     Some(draft.ids.message_id.clone())
@@ -3167,6 +3181,9 @@ impl Desktop {
             let new_chat = matches!(&intent, Intent::Send(draft) if matches!(draft.target, ui::DraftTarget::New { .. }));
             if !self.write(intent) {
                 return;
+            }
+            if had_asks {
+                gpui_view::intelligent::store(&self.transcript_ui).clear_asks();
             }
             self.draft = next;
             self.draft_sync = true;
@@ -4219,6 +4236,8 @@ impl Desktop {
             Some(Action::Reading(reading::Action::Menu))
         } else if self.atelier_switcher {
             Some(Action::CloseSwitcher)
+        } else if self.voice.gate.is_some() {
+            Some(Action::Voice(voice::Action::Dismiss))
         } else if self.voice.open() {
             Some(Action::Voice(voice::Action::Close))
         } else if self.live.open {
@@ -5194,16 +5213,43 @@ impl Desktop {
             )
         };
         let stop = self.draft.action(state) == ComposerAction::Stop && !self.has_tool_command();
-        let send = if gpui_view::frame_motion() {
-            send.with_animation(
-                if stop { "compose-stop" } else { "compose-send" },
-                gpui::Animation::new(motion::QUICK).with_easing(gpui::ease_out_quint()),
-                |button, delta| button.opacity(0.65 + 0.35 * delta),
+        let crossfade = self.send_glide.toward(if stop { 1. } else { 0. });
+        let outgoing = crossfade.moving().then(|| {
+            let (glyph, ink, fill) = if stop {
+                (
+                    icons::Icon::ArrowUp,
+                    palette.on_accent,
+                    palette.accent_solid,
+                )
+            } else {
+                (icons::Icon::Stop, palette.danger_ink, palette.sheet)
+            };
+            crossfade.apply(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(presentation::tokens::RADIUS_CONTROL))
+                    .bg(rgb(fill))
+                    .child(icons::icon(glyph, presentation::tokens::ICON_ROW, ink)),
+                "compose-outgoing",
+                motion::QUICK,
+                move |ghost, weight| ghost.opacity(if stop { 1. - weight } else { weight }),
             )
-            .into_any_element()
-        } else {
-            send.into_any_element()
-        };
+        });
+        let send = div()
+            .relative()
+            .flex_none()
+            .children(outgoing)
+            .child(crossfade.apply(
+                send,
+                "compose-incoming",
+                motion::QUICK,
+                move |button, weight| button.opacity(if stop { weight } else { 1. - weight }),
+            ))
+            .into_any_element();
         let stacked = self.state.chat.session.is_none();
         let editor = div()
             .scene_probe("composer-input")
@@ -5458,6 +5504,24 @@ impl Desktop {
     }
 }
 
+fn prepare_send_draft(
+    draft: &mut view::DraftEditor,
+    state: &State,
+    revert: Option<String>,
+    transcript_ui: &gpui_view::TranscriptUi,
+    ids: impl FnOnce() -> ui::DraftIds,
+) -> (Option<Intent>, bool) {
+    let context = gpui_view::intelligent::store(transcript_ui).answer_context();
+    let had_asks = !context.is_empty();
+    let Some(mut intent) = draft.send(state, revert, ids) else {
+        return (None, false);
+    };
+    if had_asks && let Intent::Send(sent) = &mut intent {
+        sent.text = format!("{}\n\n{context}", sent.text);
+    }
+    (Some(intent), had_asks)
+}
+
 fn opening_settled(state: &State, revision: u64, id: &str) -> bool {
     state.connection.revision() == Some(revision)
         && state.chat.selected_session.as_deref() == Some(id)
@@ -5578,6 +5642,60 @@ mod tests {
         assert!(!opening_settled(&state, 1, "ses_other"));
         assert!(!opening_settled(&state, 2, "ses_selected"));
         assert!(opening_settled(&state, 1, "ses_selected"));
+    }
+
+    #[test]
+    fn prepare_send_draft_appends_answer_context_only_when_attached() {
+        let mut state = State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 3,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_bike".into());
+
+        let transcript_ui = gpui_view::TranscriptUi::default();
+        let ids = || ui::DraftIds {
+            session_id: "ses_new".into(),
+            message_id: "msg_1".into(),
+        };
+
+        let mut plain = view::DraftEditor::default();
+        plain.edit("Explain the gear ratio".into());
+        let (intent, had_asks) = prepare_send_draft(&mut plain, &state, None, &transcript_ui, ids);
+        assert!(!had_asks);
+        assert!(matches!(
+            intent,
+            Some(Intent::Send(draft)) if draft.text == "Explain the gear ratio"
+        ));
+
+        let markdown = include_str!("../../schema/tests/fixtures/ui-v2/bicycle.md");
+        let block = ycoding_client::atelier::compile(markdown)
+            .block("bike")
+            .unwrap()
+            .clone();
+        let store = gpui_view::intelligent::store(&transcript_ui);
+        store.prepare("k", &block.spec, block.revision);
+        store.ask_part("k", &block, "sprocket-7");
+        let expected_context = store.answer_context();
+        assert!(!expected_context.is_empty());
+
+        let mut empty = view::DraftEditor::default();
+        let (intent, had_asks) = prepare_send_draft(&mut empty, &state, None, &transcript_ui, ids);
+        assert!(intent.is_none());
+        assert!(!had_asks);
+        assert_eq!(store.asks().len(), 1);
+
+        let mut with_ask = view::DraftEditor::default();
+        with_ask.edit("Why this sprocket?".into());
+        let (intent, had_asks) =
+            prepare_send_draft(&mut with_ask, &state, None, &transcript_ui, ids);
+        assert!(had_asks);
+        assert!(matches!(
+            intent,
+            Some(Intent::Send(draft))
+                if draft.text == format!("Why this sprocket?\n\n{expected_context}")
+        ));
     }
 
     #[test]

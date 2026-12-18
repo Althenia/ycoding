@@ -1,6 +1,6 @@
 use super::{Action as HostAction, *};
 use crate::voice::{Conversation, Scope, State as VoiceState};
-use crate::voice_audio::Prefs;
+use crate::voice_audio::{Cloud, Destination, Gate, LOCAL_ONLY_CHAT, Lookup, Prefs};
 
 const SAVED_SHOWN: Duration = Duration::from_secs(6);
 
@@ -27,6 +27,17 @@ pub(super) enum Action {
     Lab(super::voice_lab::Action),
     Mute(u64, bool),
     Interrupt(u64),
+    Confirm,
+    Dismiss,
+    Retry,
+    UseCloud(Cloud),
+}
+
+pub(super) enum Disclosure {
+    Checking,
+    Local,
+    Blocked(String),
+    Confirm(Destination),
 }
 
 struct Active {
@@ -44,6 +55,8 @@ pub(super) struct Voice {
     pub(super) lab: Option<super::voice_lab::LabHost>,
     pub(super) tryout: Option<super::voice_lab::Tryout>,
     pub(super) saved: Option<(String, gpui::Task<()>)>,
+    pub(super) gate: Option<(Scope, Disclosure)>,
+    confirmed: Option<Destination>,
     state: Option<VoiceState>,
     generation: u64,
     active: Option<Active>,
@@ -64,6 +77,8 @@ impl Voice {
             lab: None,
             tryout: None,
             saved: None,
+            gate: None,
+            confirmed: None,
             state: None,
             generation: 0,
             active: None,
@@ -204,6 +219,65 @@ impl Desktop {
         if self.voice.open() && self.voice.scope != scope {
             self.voice.close();
         }
+        let Some((gate_scope, disclosure)) = &self.voice.gate else {
+            return;
+        };
+        if Some(gate_scope) != scope.as_ref() {
+            self.voice.gate = None;
+        } else if matches!(disclosure, Disclosure::Checking) {
+            let gate_scope = gate_scope.clone();
+            self.show_gate(gate_scope, self.gate_for(false));
+        }
+    }
+
+    pub(super) fn voice_machine(&self) -> &'static str {
+        match self.state.connection.mode {
+            Some(ui::Mode::Own) => "this Mac",
+            _ => "the shared runtime",
+        }
+    }
+
+    pub(super) fn gate_for(&self, confirmed: bool) -> Gate {
+        let failed = match &self.state.voice_integrations {
+            ui::Read::Failed(message) => Some(view::safe_text(message)),
+            _ => None,
+        };
+        let lookup = match (self.voice_integrations(), &failed) {
+            (Some(items), _) => Lookup::Ready(items),
+            (None, Some(message)) => Lookup::Failed(message),
+            (None, None) => Lookup::Pending,
+        };
+        self.voice.prefs.chat_gate(
+            self.voice_machine(),
+            lookup,
+            confirmed.then_some(self.voice.confirmed.as_ref()).flatten(),
+        )
+    }
+
+    fn show_gate(&mut self, scope: Scope, gate: Gate) {
+        let disclosure = match gate {
+            Gate::Wait => {
+                self.load_voice_integrations();
+                Disclosure::Checking
+            }
+            Gate::Local => Disclosure::Local,
+            Gate::Blocked(message) => Disclosure::Blocked(message),
+            Gate::Confirm(destination) | Gate::Start(destination) => {
+                Disclosure::Confirm(destination)
+            }
+        };
+        self.voice.gate = Some((scope, disclosure));
+    }
+
+    fn begin_voice(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Root>) {
+        match self.gate_for(true) {
+            Gate::Start(_) => {
+                self.voice.gate = None;
+                self.voice.scope = Some(scope);
+                self.start_voice(window, cx);
+            }
+            gate => self.show_gate(scope, gate),
+        }
     }
 
     pub(super) fn voice_action(
@@ -224,9 +298,47 @@ impl Desktop {
                         self.voice.stopping = true;
                         self.announce_voice(cx);
                     }
-                    None => {
-                        self.voice.scope = Some(scope);
-                        self.start_voice(window, cx);
+                    None => self.begin_voice(scope, window, cx),
+                }
+            }
+            Action::Confirm => {
+                if let Some((scope, Disclosure::Confirm(destination))) = self.voice.gate.take()
+                    && self.voice_scope().as_ref() == Some(&scope)
+                    && !self.live_holds_voice()
+                {
+                    self.voice.confirmed = Some(destination);
+                    window.focus(&self.voice.entry_focus, cx);
+                    self.begin_voice(scope, window, cx);
+                }
+            }
+            Action::Dismiss => {
+                self.voice.gate = None;
+                window.focus(&self.voice.entry_focus, cx);
+            }
+            Action::Retry => {
+                if let Some((scope, _)) = self.voice.gate.take() {
+                    self.show_gate(scope, Gate::Wait);
+                }
+            }
+            Action::UseCloud(cloud) => {
+                if let Some((scope, _)) = self.voice.gate.take() {
+                    self.voice.prefs.set_source(match cloud {
+                        Cloud::GeminiLive => crate::voice_audio::Source::GeminiLive,
+                        Cloud::OpenaiRealtime => crate::voice_audio::Source::OpenaiRealtime,
+                    });
+                    let saved = self
+                        .voice
+                        .prefs
+                        .save(&self.layout_path.with_file_name("voice.json"));
+                    self.voice.confirmed = None;
+                    self.show_gate(scope, self.gate_for(false));
+                    if saved.is_err() {
+                        self.show_saved(
+                            "Voice & audio could not be saved. The choice applies only to this window."
+                                .into(),
+                            window,
+                            cx,
+                        );
                     }
                 }
             }
@@ -446,7 +558,92 @@ impl Desktop {
         )
     }
 
+    fn gate_strip(&self, disclosure: &Disclosure, palette: presentation::ShellPalette) -> Div {
+        let (text, actions): (String, Vec<(&str, &str, Action)>) = match disclosure {
+            Disclosure::Checking => (
+                "Checking the API key profile before the microphone opens…".into(),
+                vec![("voice-gate-cancel", "Cancel", Action::Dismiss)],
+            ),
+            Disclosure::Local => (
+                LOCAL_ONLY_CHAT.into(),
+                vec![
+                    (
+                        "voice-gate-gemini",
+                        "Use Gemini Live",
+                        Action::UseCloud(Cloud::GeminiLive),
+                    ),
+                    (
+                        "voice-gate-openai",
+                        "Use OpenAI Realtime",
+                        Action::UseCloud(Cloud::OpenaiRealtime),
+                    ),
+                    ("voice-gate-cancel", "Cancel", Action::Dismiss),
+                ],
+            ),
+            Disclosure::Blocked(message) => (
+                message.clone(),
+                vec![
+                    ("voice-gate-retry", "Retry", Action::Retry),
+                    (
+                        "voice-gate-reselect",
+                        "Choose profile",
+                        Action::Lab(super::voice_lab::Action::Open),
+                    ),
+                    ("voice-gate-cancel", "Cancel", Action::Dismiss),
+                ],
+            ),
+            Disclosure::Confirm(destination) => (
+                destination.disclosure(),
+                vec![
+                    ("voice-gate-confirm", "Start voice chat", Action::Confirm),
+                    ("voice-gate-cancel", "Cancel", Action::Dismiss),
+                ],
+            ),
+        };
+        div()
+            .scene_probe("voice-gate")
+            .absolute()
+            .left_0()
+            .bottom(gpui::relative(1.))
+            .mb_2()
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(px(8.))
+            .bg(rgb(palette.sheet))
+            .border_1()
+            .border_color(rgb(palette.subtle))
+            .occlude()
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(rgb(palette.secondary_ink))
+                    .child(text),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(actions.into_iter().map(|(id, label, action)| {
+                        self.button(id, label, None, HostAction::Voice(action))
+                            .hover(move |style| style.bg(rgb(palette.hover)))
+                            .h(px(28.))
+                            .py_0()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                    })),
+            )
+    }
+
     pub(super) fn voice_strip(&self, palette: presentation::ShellPalette) -> Option<Div> {
+        if let Some((_, disclosure)) = &self.voice.gate {
+            return Some(self.gate_strip(disclosure, palette));
+        }
         let saved = self
             .voice
             .saved

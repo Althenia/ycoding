@@ -1,9 +1,9 @@
-use super::{Local, compaction::Helper, publish};
+use super::{Local, antigravity, compaction::Helper, publish};
 use crate::{
     session::{
         cache_diagnostics,
         helper_generation::{Generate, Generation, Request, units},
-        prompt_cache, provider_request, usage,
+        projector, prompt_cache, provider_request, usage,
         usage_attribution::Attribution,
     },
     tools::{code_mode::Cancellation, policy::helper::CompactionScope},
@@ -340,6 +340,13 @@ impl Local {
             )
             .cloned()
             .or_else(|| services.models.catalog().default_selection(&saved))?;
+        if self.uses_antigravity_cli(&selected) {
+            return self
+                .0
+                .antigravity
+                .is_some()
+                .then_some((selected, saved, None));
+        }
         let binding = services.store.profile_binding(&session.id).ok()?;
         let resolved = self
             .select_model(&selected, &saved, binding.as_ref())
@@ -360,12 +367,27 @@ impl Local {
         session: &session::Info,
         role: crate::tools::policy::helper::Role,
         agent: &ycoding_schema::agent::Info,
+        cancellation: &Cancellation,
+        run: &mut antigravity::Run,
     ) -> Option<Helper> {
         let (selected, saved, binding) = self.role_selection(session, role, agent)?;
-        let resolution = self
-            .resolve_model(&selected, &saved, binding.as_ref())
-            .await
-            .ok()?;
+        let resolution = if self.uses_antigravity_cli(&selected) {
+            let agents = self.0.services.agents.snapshot();
+            let owner = agents.resolve(session.agent.as_ref())?;
+            let mut context = antigravity::launch_context(
+                &session.id,
+                &owner.id,
+                session_message::Id::from_event(&projector::random_event_id().ok()?),
+            );
+            context.cancellation = cancellation.clone();
+            self.resolve_antigravity(&selected, &context, run)
+                .await
+                .ok()?
+        } else {
+            self.resolve_model(&selected, &saved, binding.as_ref())
+                .await
+                .ok()?
+        };
         Some(Helper {
             model: resolution.model,
             selection: selected,
@@ -389,38 +411,60 @@ impl Generate for Local {
 
     fn generate<'a>(&'a self, request: Request<'a>) -> Generation<'a> {
         Box::pin(async move {
-            let helper = self
-                .role_helper(request.session, request.role, request.agent)
-                .await?;
-            if request.cancellation.is_cancelled() {
-                return None;
-            }
-            let streamed = self
-                .stream_helper(StreamInput {
-                    helper: &helper,
-                    session: &request.session.id,
-                    source: request.source,
-                    agent: &request.agent.id,
-                    permissions: &request.agent.permissions,
-                    system: &request
-                        .agent
-                        .system
-                        .as_ref()
-                        .map(|system| system.to_utf8().unwrap_or_default())
-                        .unwrap_or_default(),
-                    prompt: request.user,
-                    cancellation: Some(request.cancellation),
-                    character_limit: Some(request.character_limit),
-                    require_stop: request.role != crate::tools::policy::helper::Role::Goal,
-                    attribution: request.attribution,
-                })
-                .await?;
-            (!streamed.failed
-                && streamed.settled
-                && !streamed.cancelled
-                && !request.cancellation.is_cancelled())
-            .then_some(streamed.text)
+            let mut run = antigravity::Run::default();
+            let text = self.generate_with(request, &mut run).await;
+            run.cancel().await;
+            text
         })
+    }
+}
+
+impl Local {
+    async fn generate_with(
+        &self,
+        request: Request<'_>,
+        run: &mut antigravity::Run,
+    ) -> Option<String> {
+        if request.cancellation.is_cancelled() {
+            return None;
+        }
+        let helper = self
+            .role_helper(
+                request.session,
+                request.role,
+                request.agent,
+                request.cancellation,
+                run,
+            )
+            .await?;
+        if request.cancellation.is_cancelled() {
+            return None;
+        }
+        let streamed = self
+            .stream_helper(StreamInput {
+                helper: &helper,
+                session: &request.session.id,
+                source: request.source,
+                agent: &request.agent.id,
+                permissions: &request.agent.permissions,
+                system: &request
+                    .agent
+                    .system
+                    .as_ref()
+                    .map(|system| system.to_utf8().unwrap_or_default())
+                    .unwrap_or_default(),
+                prompt: request.user,
+                cancellation: Some(request.cancellation),
+                character_limit: Some(request.character_limit),
+                require_stop: request.role != crate::tools::policy::helper::Role::Goal,
+                attribution: request.attribution,
+            })
+            .await?;
+        (!streamed.failed
+            && streamed.settled
+            && !streamed.cancelled
+            && !request.cancellation.is_cancelled())
+        .then_some(streamed.text)
     }
 }
 
