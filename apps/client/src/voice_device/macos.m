@@ -180,6 +180,67 @@ static void prefer_io_frames(AVAudioIONode *node, UInt32 frames) {
     if (unit) AudioUnitSetProperty(unit, kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, 0, &frames, sizeof frames);
 }
 
+typedef BOOL (^YCVoiceEngineAttempt)(YCVoiceAudio *audio, double rate, AVAudioFrameCount ioFrames, BOOL voiceProcessing);
+
+static BOOL configure_engine(YCVoiceAudio *audio, double rate, AVAudioFrameCount ioFrames, BOOL voiceProcessing) {
+    AVAudioEngine *engine = nil;
+    AVAudioInputNode *input = nil;
+    AVAudioPlayerNode *player = nil;
+    BOOL tapped = NO;
+    @try {
+        engine = [AVAudioEngine new];
+        input = engine.inputNode;
+        if (voiceProcessing && ![input setVoiceProcessingEnabled:YES error:nil]) {
+            [engine stop];
+            return NO;
+        }
+        AVAudioFormat *device = [input outputFormatForBus:0];
+        if (device.sampleRate <= 0 || device.channelCount == 0) {
+            [engine stop];
+            return NO;
+        }
+        AVAudioNodeTapBlock tap = make_capture_tap(audio, device);
+        if (!tap) {
+            [engine stop];
+            return NO;
+        }
+
+        player = [AVAudioPlayerNode new];
+        AVAudioFormat *renderFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:rate channels:1];
+        [engine attachNode:player];
+        [engine connect:player to:engine.mainMixerNode format:renderFormat];
+        prefer_io_frames(input, ioFrames);
+        prefer_io_frames(engine.outputNode, ioFrames);
+        [input installTapOnBus:0 bufferSize:ioFrames format:device block:tap];
+        tapped = YES;
+        if (![engine startAndReturnError:nil]) {
+            [input removeTapOnBus:0];
+            [player stop];
+            [engine stop];
+            return NO;
+        }
+        audio->engine = engine;
+        audio->player = player;
+        audio->renderFormat = renderFormat;
+        audio->tapped = YES;
+        return YES;
+    } @catch (__unused NSException *exception) {
+        if (tapped && input) [input removeTapOnBus:0];
+        if (player) [player stop];
+        if (engine) [engine stop];
+        return NO;
+    }
+}
+
+static BOOL open_engine_with_fallback(
+    YCVoiceAudio *audio,
+    double rate,
+    AVAudioFrameCount ioFrames,
+    YCVoiceEngineAttempt attempt
+) {
+    return attempt(audio, rate, ioFrames, YES) || attempt(audio, rate, ioFrames, NO);
+}
+
 static void *open_audio(double rate, uint32_t slots, BOOL keepOldest, AVAudioFrameCount ioFrames) {
     @autoreleasepool {
         YCVoiceAudio *audio = [YCVoiceAudio new];
@@ -187,37 +248,18 @@ static void *open_audio(double rate, uint32_t slots, BOOL keepOldest, AVAudioFra
         audio->rate = rate;
         audio->slots = slots;
         audio->keepOldest = keepOldest;
-        @try {
-            audio->engine = [AVAudioEngine new];
-            AVAudioInputNode *input = audio->engine.inputNode;
-            if (![input setVoiceProcessingEnabled:YES error:nil]) return NULL;
-            AVAudioFormat *device = [input outputFormatForBus:0];
-            if (device.sampleRate <= 0 || device.channelCount == 0) return NULL;
-            AVAudioNodeTapBlock tap = make_capture_tap(audio, device);
-            if (!tap) return NULL;
-
-            audio->player = [AVAudioPlayerNode new];
-            audio->renderFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:rate channels:1];
-            [audio->engine attachNode:audio->player];
-            [audio->engine connect:audio->player to:audio->engine.mainMixerNode format:audio->renderFormat];
-            __weak YCVoiceAudio *weakAudio = audio;
-            prefer_io_frames(input, ioFrames);
-            prefer_io_frames(audio->engine.outputNode, ioFrames);
-            [input installTapOnBus:0 bufferSize:ioFrames format:device block:tap];
-            audio->tapped = YES;
-            if (![audio->engine startAndReturnError:nil]) {
-                [audio close];
-                return NULL;
-            }
-            audio->observer = [NSNotificationCenter.defaultCenter addObserverForName:AVAudioEngineConfigurationChangeNotification object:audio->engine queue:nil usingBlock:^(__unused NSNotification *note) {
-                YCVoiceAudio *active = weakAudio;
-                if (active) atomic_store(&active->lost, true);
-            }];
-            return (__bridge_retained void *)audio;
-        } @catch (__unused NSException *exception) {
+        if (!open_engine_with_fallback(audio, rate, ioFrames, ^BOOL(YCVoiceAudio *target, double targetRate, AVAudioFrameCount targetFrames, BOOL voiceProcessing) {
+            return configure_engine(target, targetRate, targetFrames, voiceProcessing);
+        })) {
             [audio close];
             return NULL;
         }
+        __weak YCVoiceAudio *weakAudio = audio;
+        audio->observer = [NSNotificationCenter.defaultCenter addObserverForName:AVAudioEngineConfigurationChangeNotification object:audio->engine queue:nil usingBlock:^(__unused NSNotification *note) {
+            YCVoiceAudio *active = weakAudio;
+            if (active) atomic_store(&active->lost, true);
+        }];
+        return (__bridge_retained void *)audio;
     }
 }
 

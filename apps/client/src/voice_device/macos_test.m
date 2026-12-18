@@ -76,6 +76,36 @@ int main(void) {
             assert(frame[0] == i);
         }
         assert(!yc_voice_read((__bridge void *)live, frame));
-        puts("6 native synthetic capture, conversion, cursor and oldest-first live buffer checks passed");
+
+        static int calls = 0;
+        static BOOL allowVoiceProcessing = NO;
+        static BOOL allowStandard = NO;
+        YCVoiceEngineAttempt fakeAttempt = ^BOOL(YCVoiceAudio *target, double rate, AVAudioFrameCount ioFrames, BOOL voiceProcessing) {
+            (void)target;
+            (void)rate;
+            (void)ioFrames;
+            calls++;
+            return voiceProcessing ? allowVoiceProcessing : allowStandard;
+        };
+
+        calls = 0;
+        allowVoiceProcessing = YES;
+        allowStandard = NO;
+        assert(open_engine_with_fallback(live, 24000, 512, fakeAttempt));
+        assert(calls == 1);
+
+        calls = 0;
+        allowVoiceProcessing = NO;
+        allowStandard = YES;
+        assert(open_engine_with_fallback(live, 24000, 512, fakeAttempt));
+        assert(calls == 2);
+
+        calls = 0;
+        allowVoiceProcessing = NO;
+        allowStandard = NO;
+        assert(!open_engine_with_fallback(live, 24000, 512, fakeAttempt));
+        assert(calls == 2);
+
+        puts("7 native synthetic capture, conversion, cursor, oldest-first and fallback checks passed");
     }
 }
