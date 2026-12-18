@@ -867,8 +867,9 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
         let bottom = dock.top + dock.height;
         let top = bottom.saturating_sub(panel.lines.len());
         Panel {
+            x: dock.left,
             y: top,
-            cursor: panel.cursor.map(|(x, y)| (x, top + y)),
+            cursor: panel.cursor.map(|(x, y)| (dock.left + x, top + y)),
             ..panel
         }
     } else {

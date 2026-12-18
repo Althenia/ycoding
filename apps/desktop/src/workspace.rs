@@ -30,6 +30,8 @@ pub enum WorkspaceError {
     Meeting(String),
     #[error("Not sent: {0}")]
     NotSent(&'static str),
+    #[error("Not sent: {0}")]
+    CommandNotFound(String),
     #[error("Not confirmed: {0} Refresh before deciding what to do next.")]
     NotConfirmed(&'static str),
     #[error("{0}")]
@@ -75,6 +77,42 @@ pub(crate) fn snapshot_error(error: v5::TypedPayload) -> WorkspaceError {
             .take(384)
             .collect(),
     )
+}
+
+pub(crate) fn command_not_found_error(error: v5::TypedPayload) -> WorkspaceError {
+    let Ok(payload) = domain_json::decode(&error.type_name, &error.payload) else {
+        return WorkspaceError::CommandNotFound("Command not found.".into());
+    };
+    let json = from_domain(payload);
+    let clean = |key: &str, max: usize| {
+        json.get(key)
+            .and_then(Value::as_str)
+            .map(|text| {
+                crate::view::safe_text(text)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(max)
+                    .collect::<String>()
+            })
+            .filter(|text| !text.is_empty())
+    };
+    let command = clean("command", 128);
+    let message = clean("message", 256);
+    let detail = match (message, command) {
+        (Some(message), Some(command)) => {
+            let command = command.strip_prefix('/').unwrap_or(&command);
+            format!("{message}: /{command}")
+        }
+        (None, Some(command)) => {
+            let command = command.strip_prefix('/').unwrap_or(&command);
+            format!("Command not found: /{command}")
+        }
+        (Some(message), None) => message,
+        (None, None) => "Command not found.".into(),
+    };
+    WorkspaceError::CommandNotFound(detail)
 }
 
 pub(crate) const INVALID_DATA: WorkspaceError =
@@ -712,6 +750,13 @@ impl Workspace {
                     && error.type_name == "ycoding.v5.ConflictError" =>
             {
                 return Ok(json!({"data":{"outcome":"stale"}}));
+            }
+            Some(v5::result::Outcome::Error(error))
+                if matching
+                    && name == "session.command"
+                    && error.type_name == "ycoding.v5.CommandNotFoundError" =>
+            {
+                return Err(command_not_found_error(error));
             }
             Some(v5::result::Outcome::Error(error))
                 if matching
@@ -4314,6 +4359,124 @@ mod image_tests {
         );
         assert_eq!(client.uploaded.lock().unwrap().len(), 1);
         assert_eq!(client.prompts.load(Ordering::Relaxed), 2);
+    }
+
+    #[compio::test]
+    async fn command_not_found_surfaces_command_name_and_message() {
+        const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+        const MESSAGE: &str = "msg_12345678-1234-4abc-8def-123456789abc";
+        struct MissingCommandClient;
+
+        impl Client for MissingCommandClient {
+            fn read_attachment<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<AttachmentAsset, ClientError>> {
+                panic!("unexpected attachment read")
+            }
+
+            fn next_event(
+                &self,
+                _: Cancellation,
+            ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn request(
+                &self,
+                request: v5::Request,
+                _: Cancellation,
+            ) -> ClientFuture<'_, Result<v5::Result, ClientError>> {
+                Box::pin(async move {
+                    let operation = OPERATIONS
+                        .iter()
+                        .find(|entry| entry.operation_id == request.operation_id)
+                        .unwrap();
+                    let location = json!({"directory":"/synthetic","project":{"id":"prj_example","directory":"/synthetic"}});
+                    let outcome = match operation.diagnostic_name.as_str() {
+                        "session.get" => v5::result::Outcome::Success(v5::TypedPayload {
+                            type_name: operation.result_type.clone(),
+                            payload: domain_json::encode(
+                                &operation.result_type,
+                                &to_domain(json!({
+                                    "data": {
+                                        "id": SESSION,
+                                        "projectID": "prj_example",
+                                        "scope": "bound",
+                                        "cost": 0,
+                                        "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                                        "time": {"created": 1, "updated": 1},
+                                        "title": "Test",
+                                        "location": {"directory": "/synthetic"}
+                                    }
+                                })),
+                                ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+                            )
+                            .unwrap(),
+                        }),
+                        "command.list" => v5::result::Outcome::Success(v5::TypedPayload {
+                            type_name: operation.result_type.clone(),
+                            payload: domain_json::encode(
+                                &operation.result_type,
+                                &to_domain(json!({
+                                    "location": location,
+                                    "data": [{"name": "missing/cmd", "template": "gone"}]
+                                })),
+                                ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+                            )
+                            .unwrap(),
+                        }),
+                        "session.command" => v5::result::Outcome::Error(v5::TypedPayload {
+                            type_name: "ycoding.v5.CommandNotFoundError".into(),
+                            payload: domain_json::encode(
+                                "ycoding.v5.CommandNotFoundError",
+                                &to_domain(json!({
+                                    "_tag": "CommandNotFoundError",
+                                    "command": "missing/cmd",
+                                    "message": "Command not found"
+                                })),
+                                ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+                            )
+                            .unwrap(),
+                        }),
+                        other => panic!("unexpected operation {other}"),
+                    };
+                    Ok(v5::Result {
+                        request_id: request.request_id,
+                        operation_id: operation.operation_id,
+                        settlement: operation.settlement,
+                        outcome: Some(outcome),
+                    })
+                })
+            }
+        }
+
+        let workspace = Workspace::default();
+        workspace
+            .connect(1, Arc::new(MissingCommandClient))
+            .unwrap();
+        let draft = Draft {
+            revision: 1,
+            session_id: SESSION.into(),
+            message_id: MESSAGE.into(),
+            target: DraftTarget::Existing,
+            text: "/missing/cmd arg".into(),
+            picks: Vec::new(),
+        };
+        let error = workspace.send(&draft).await.unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("Command not found"), "{text}");
+        assert!(text.contains("/missing/cmd"), "{text}");
+        assert!(
+            !text.contains("The backend rejected the request."),
+            "{text}"
+        );
     }
 
     #[compio::test]

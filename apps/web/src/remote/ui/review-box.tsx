@@ -166,7 +166,7 @@ export function ReviewItemCard(props: {
       <dl class="request__fields">
         <dt>Session</dt><dd><button type="button" class="button button--ghost button--small" onClick={() => props.onOpenSession(props.item().sessionID)}>{attribution(props.item())}</button></dd>
         <dt>Reason</dt><dd>{reasonLabel[props.item().reason]}</dd>
-        <dt>Tools</dt><dd><For each={item().tools}>{(tool) => <p class="request__tool-line" data-recovery-tool><code>{tool.name}</code><span> · call </span><code>{tool.callID}</code><span> · message </span><code>{tool.messageID}</code></p>}</For></dd>
+        <Show when={item().tools.length > 0}><dt>Tools</dt><dd><For each={item().tools}>{(tool) => <p class="request__tool-line" data-recovery-tool><code>{tool.name}</code><span> · call </span><code>{tool.callID}</code><span> · message </span><code>{tool.messageID}</code></p>}</For></dd></Show>
       </dl>
       <p class="request__note">This subagent was working when the service restarted. These tool calls may or may not have finished, so their results are unknown. Continue resumes it; Stop leaves it stopped, and you can still Continue it later from Team.</p>
       <div class="request__footer"><div class="request__actions">

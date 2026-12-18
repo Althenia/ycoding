@@ -201,6 +201,7 @@ enum Action {
     Autonomy(Option<ui::Autonomy>),
     ToggleEditor(crate::editor_context::Owner),
     Compose,
+    InterruptSession,
     Input(InputEvent),
     Traverse(bool),
     RetryComposer,
@@ -1488,7 +1489,8 @@ impl Desktop {
                 || self.find
                 || self.voice.open()
                 || self.voice.gate.is_some()
-                || self.live_holds_voice(),
+                || self.live_holds_voice()
+                || self.can_interrupt_session(),
             pasted_labels: self
                 .draft
                 .pastes()
@@ -2322,6 +2324,7 @@ impl Desktop {
                         .revision()
                         .zip(self.state.chat.session.as_ref())
                     {
+                        self.notice = None;
                         self.write(Intent::Stop {
                             revision,
                             session_id: session.id.clone(),
@@ -2330,6 +2333,7 @@ impl Desktop {
                 }
                 ComposerAction::Send => self.send(window, cx),
             },
+            Action::InterruptSession => self.interrupt_running_session(),
             Action::Input(event) => match event {
                 InputEvent::Changed(_) | InputEvent::SelectionChanged { .. } => {
                     self.read_composer()
@@ -2453,6 +2457,9 @@ impl Desktop {
                             }
                             InputCommand::Escape if self.find => {
                                 self.handle(Action::CloseFind, window, cx);
+                            }
+                            InputCommand::Escape if self.can_interrupt_session() => {
+                                self.interrupt_running_session();
                             }
                             _ => (),
                         }
@@ -3222,8 +3229,11 @@ impl Desktop {
             ui::SessionManage::Background
                 | ui::SessionManage::Defer
                 | ui::SessionManage::Sandbox
+                | ui::SessionManage::SetExecution { .. }
                 | ui::SessionManage::SetApproval(_)
+                | ui::SessionManage::ApplyAutonomy { .. }
         ) {
+            self.notice = None;
             if self.write(intent) && from_draft {
                 self.draft.await_command(&self.state);
             }
@@ -3242,17 +3252,47 @@ impl Desktop {
                     .flatten();
                 if view::manage_session(&root.state, change).as_ref() == Ok(&intent)
                     && (!from_draft || root.draft.text() == text)
-                    && root.write(intent)
                 {
-                    if let Some(session) = deleted {
-                        gpui_view::intelligent::forget_session(&root.transcript_ui, &session);
-                    }
-                    if from_draft {
-                        root.draft.await_command(&root.state);
+                    root.notice = None;
+                    if root.write(intent) {
+                        if let Some(session) = deleted {
+                            gpui_view::intelligent::forget_session(&root.transcript_ui, &session);
+                        }
+                        if from_draft {
+                            root.draft.await_command(&root.state);
+                        }
                     }
                 }
             },
         );
+    }
+
+    fn can_interrupt_session(&self) -> bool {
+        self.state.page == Page::Chat
+            && self.state.dot_thread.is_none()
+            && self.state.connection.revision().is_some()
+            && self
+                .state
+                .chat
+                .session
+                .as_ref()
+                .is_some_and(|row| row.running)
+    }
+
+    fn interrupt_running_session(&mut self) {
+        if let Some((revision, session)) = self
+            .state
+            .connection
+            .revision()
+            .zip(self.state.chat.session.as_ref())
+            .filter(|(_, session)| self.state.dot_thread.is_none() && session.running)
+        {
+            self.notice = None;
+            self.write(Intent::Stop {
+                revision,
+                session_id: session.id.clone(),
+            });
+        }
     }
 
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Root>) {
@@ -4266,6 +4306,8 @@ impl Desktop {
             Some(Action::Evidence(evidence::Action::Expand))
         } else if atelier && self.evidence.selected.is_some() {
             Some(Action::Evidence(evidence::Action::Close))
+        } else if !self.live_holds_voice() && self.can_interrupt_session() {
+            Some(Action::InterruptSession)
         } else if atelier
             && self.atelier_return.is_some()
             && !self.composer.focus_handle(cx).contains_focused(window, cx)

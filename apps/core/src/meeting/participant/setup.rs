@@ -21,6 +21,7 @@ struct Settings {
     voice: Option<String>,
 }
 
+#[derive(Clone)]
 pub(super) struct Setup {
     pub defaults: Selection,
     pub connector: attendee::Config,
@@ -184,6 +185,10 @@ pub(super) fn load(directory: &Path, voice: Option<&VoiceSettings>) -> Option<Se
         defaults,
         connector,
     })
+}
+
+pub fn load_defaults(directory: &Path, voice: Option<&VoiceSettings>) -> Option<Selection> {
+    load(directory, voice).map(|setup| setup.defaults)
 }
 
 #[test]

@@ -15,6 +15,7 @@ struct DraftSnapshot {
     tokens: Vec<Token>,
     pasted: bool,
     pasted_command: Option<String>,
+    pasted_spans: Vec<Range<usize>>,
     bytes: usize,
 }
 
@@ -45,6 +46,7 @@ pub(crate) struct Editor {
     buffer: Buffer,
     pub pasted: bool,
     pasted_command: Option<String>,
+    pasted_spans: Vec<Range<usize>>,
     history: Option<EditHistory>,
     selection: Option<DraftSelection>,
     selection_column: Option<(usize, usize)>,
@@ -56,6 +58,7 @@ impl Clone for Editor {
             buffer: self.buffer.clone(),
             pasted: self.pasted,
             pasted_command: self.pasted_command.clone(),
+            pasted_spans: self.pasted_spans.clone(),
             history: self.history.as_ref().map(|_| EditHistory::default()),
             selection: None,
             selection_column: None,
@@ -127,6 +130,7 @@ impl Editor {
             tokens: self.buffer.tokens.clone(),
             pasted: self.pasted,
             pasted_command: self.pasted_command.clone(),
+            pasted_spans: self.pasted_spans.clone(),
             bytes,
         }
     }
@@ -141,6 +145,7 @@ impl Editor {
             && before.tokens == self.buffer.tokens
             && before.pasted == self.pasted
             && before.pasted_command == self.pasted_command
+            && before.pasted_spans == self.pasted_spans
         {
             return;
         }
@@ -174,6 +179,7 @@ impl Editor {
             .restore(&snapshot.text, snapshot.cursor, snapshot.tokens);
         self.pasted = snapshot.pasted;
         self.pasted_command = snapshot.pasted_command;
+        self.pasted_spans = snapshot.pasted_spans;
     }
 
     pub fn clear_selection(&mut self) -> bool {
@@ -321,12 +327,84 @@ impl Editor {
         self.clear_selection();
         let Some(range) = range else { return false };
         let before = self.before_edit();
-        self.buffer.replace(range.start, range.end, "");
-        if self.buffer.visible().is_empty() {
-            self.pasted = false;
-        }
+        self.replace_range(range.start, range.end, "", false);
         self.after_edit(before);
         true
+    }
+
+    fn expand_token_range(&self, mut start: usize, mut end: usize) -> (usize, usize) {
+        if start < end {
+            for token in &self.buffer.tokens {
+                if start < token.end && end > token.start {
+                    start = start.min(token.start);
+                    end = end.max(token.end);
+                }
+            }
+        }
+        (start, end)
+    }
+
+    fn shift_pasted_spans(&mut self, start: usize, end: usize, inserted: usize, pasted: bool) {
+        let removed = end.saturating_sub(start);
+        let mut next = Vec::with_capacity(self.pasted_spans.len() + usize::from(pasted));
+        for span in self.pasted_spans.drain(..) {
+            if span.end <= start {
+                next.push(span);
+            } else if span.start >= end {
+                next.push((span.start - removed + inserted)..(span.end - removed + inserted));
+            } else {
+                if span.start < start {
+                    next.push(span.start..start);
+                }
+                if span.end > end {
+                    next.push((start + inserted)..(span.end - removed + inserted));
+                }
+            }
+        }
+        if pasted && inserted > 0 {
+            next.push(start..(start + inserted));
+        }
+        next.sort_by_key(|span| (span.start, span.end));
+        for span in next {
+            if let Some(last) = self.pasted_spans.last_mut()
+                && span.start <= last.end
+            {
+                last.end = last.end.max(span.end);
+            } else if span.start < span.end {
+                self.pasted_spans.push(span);
+            }
+        }
+        self.sync_pasted_state();
+    }
+
+    fn sync_pasted_state(&mut self) {
+        self.pasted = !self.pasted_spans.is_empty()
+            || self.buffer.tokens.iter().any(|token| token.file.is_some());
+        if !self.pasted {
+            self.pasted_command = None;
+        }
+    }
+
+    fn replace_range(&mut self, start: usize, end: usize, value: &str, pasted: bool) {
+        let (real_start, real_end) = self.expand_token_range(start, end);
+        self.buffer.replace(start, end, value);
+        self.shift_pasted_spans(real_start, real_end, value.len(), pasted);
+    }
+
+    fn insert_token_range(&mut self, start: usize, label: &str, payload: &str, pasted: bool) {
+        self.buffer.insert_token(start, label, payload);
+        self.shift_pasted_spans(start, start, label.len(), pasted);
+    }
+
+    fn backspace_range(&mut self) {
+        let before = self.buffer.visible();
+        let end = self.buffer.visible_cursor();
+        self.buffer.backspace();
+        let after = self.buffer.visible();
+        if after.len() < before.len() {
+            let start = end - (before.len() - after.len());
+            self.shift_pasted_spans(start, end, 0, false);
+        }
     }
 
     fn fits(&self, added: usize) -> bool {
@@ -436,7 +514,7 @@ impl Editor {
 
     pub fn replace(&mut self, text: &str) {
         self.clear();
-        self.buffer.replace(0, 0, text);
+        self.replace_range(0, 0, text, false);
     }
 
     pub fn insert(&mut self, text: &str) {
@@ -452,7 +530,7 @@ impl Editor {
     fn insert_text(&mut self, text: &str) {
         if !text.is_empty() && self.text().len().saturating_add(text.len()) <= 65_536 {
             let at = self.buffer.visible_cursor();
-            self.buffer.replace(at, at, text);
+            self.replace_range(at, at, text, false);
         }
     }
 
@@ -462,18 +540,19 @@ impl Editor {
         let trimmed = normalized.trim();
         let lines = trimmed.matches('\n').count() + 1;
         let before = self.before_edit();
-        self.track_pasted_command();
         if !normalized.is_empty() {
+            self.track_pasted_command();
+            let command = self.pasted_command.clone();
             self.delete_selection();
-        }
-        self.pasted = true;
-        if compact && (lines >= 3 || trimmed.len() > 150) {
-            let at = self.buffer.visible_cursor();
-            self.buffer
-                .insert_token(at, &format!("[Pasted ~{lines} lines]"), &normalized);
-        } else {
-            let at = self.buffer.visible_cursor();
-            self.buffer.replace(at, at, &normalized);
+            if compact && (lines >= 3 || trimmed.len() > 150) {
+                let at = self.buffer.visible_cursor();
+                self.insert_token_range(at, &format!("[Pasted ~{lines} lines]"), &normalized, true);
+            } else {
+                let at = self.buffer.visible_cursor();
+                self.replace_range(at, at, &normalized, true);
+            }
+            self.pasted_command = command;
+            self.sync_pasted_state();
         }
         self.after_edit(before);
     }
@@ -509,8 +588,8 @@ impl Editor {
         }
         let before = self.before_edit();
         self.track_pasted_command();
+        let command = self.pasted_command.clone();
         self.delete_selection();
-        self.pasted = true;
         for file in files {
             let kind = if file.mime == "application/pdf" {
                 "PDF"
@@ -534,7 +613,7 @@ impl Editor {
                 + 1;
             let label = format!("[{kind} {count}]");
             let at = self.buffer.visible_cursor();
-            self.buffer.insert_token(at, &label, &label);
+            self.insert_token_range(at, &label, &label, false);
             self.buffer
                 .tokens
                 .iter_mut()
@@ -542,8 +621,10 @@ impl Editor {
                 .unwrap()
                 .file = Some(Arc::new(file));
             let at = self.buffer.visible_cursor();
-            self.buffer.replace(at, at, " ");
+            self.replace_range(at, at, " ", false);
         }
+        self.pasted_command = command;
+        self.sync_pasted_state();
         self.after_edit(before);
     }
 
@@ -580,10 +661,7 @@ impl Editor {
         } else {
             end
         };
-        self.buffer.replace(start, end, "");
-        if self.buffer.visible().is_empty() {
-            self.pasted = false;
-        }
+        self.replace_range(start, end, "", false);
         self.after_edit(before);
         true
     }
@@ -652,7 +730,7 @@ impl Editor {
         self.clear_selection();
         let before = self.before_edit();
         let at = self.buffer.visible_cursor();
-        self.buffer.insert_token(at, &label, &label);
+        self.insert_token_range(at, &label, &label, false);
         self.buffer
             .tokens
             .iter_mut()
@@ -708,11 +786,11 @@ impl Editor {
         }
         self.clear_selection();
         let before = self.before_edit();
-        self.buffer.replace(start, cursor, "");
+        self.replace_range(start, cursor, "", false);
         if drill {
-            self.buffer.replace(start, start, &label);
+            self.replace_range(start, start, &label, false);
         } else {
-            self.buffer.insert_token(start, &label, &label);
+            self.insert_token_range(start, &label, &label, false);
             if let Some(token) = self
                 .buffer
                 .tokens
@@ -915,16 +993,13 @@ impl Editor {
                     None => (start.saturating_sub(1), text.len()),
                 };
                 if start < end {
-                    self.buffer.replace(start, end, "");
+                    self.replace_range(start, end, "", false);
                 }
             }
             DraftEdit::Forward | DraftEdit::Backward | DraftEdit::DeleteForward => {
                 self.edit_word(&text, action);
             }
             DraftEdit::Undo | DraftEdit::Redo => unreachable!(),
-        }
-        if changes_text && self.buffer.visible().is_empty() {
-            self.pasted = false;
         }
         self.after_edit(before);
     }
@@ -936,7 +1011,7 @@ impl Editor {
                 .word_boundary(text, cursor, !matches!(action, DraftEdit::Backward));
         if matches!(action, DraftEdit::DeleteForward) {
             if target > cursor {
-                self.buffer.replace(cursor, target, "");
+                self.replace_range(cursor, target, "", false);
             }
         } else {
             self.buffer.place(target);
@@ -1000,21 +1075,23 @@ impl Editor {
                     );
                 }
             }
-            Key::Backspace => self.buffer.backspace(),
-            Key::Delete => self
-                .buffer
-                .replace(cursor, self.buffer.step(&text, cursor, true), ""),
-            Key::Ctrl('u') => self.buffer.replace(
+            Key::Backspace => self.backspace_range(),
+            Key::Delete => {
+                self.replace_range(cursor, self.buffer.step(&text, cursor, true), "", false)
+            }
+            Key::Ctrl('u') => self.replace_range(
                 text[..cursor].rfind('\n').map_or(0, |at| at + 1),
                 cursor,
                 "",
+                false,
             ),
-            Key::Ctrl('k') => self.buffer.replace(
+            Key::Ctrl('k') => self.replace_range(
                 cursor,
                 text[cursor..]
                     .find('\n')
                     .map_or(text.len(), |at| cursor + at),
                 "",
+                false,
             ),
             Key::Ctrl('w') => {
                 let line = text[..cursor].rfind('\n').map_or(0, |at| at + 1);
@@ -1025,12 +1102,9 @@ impl Editor {
                     .rev()
                     .find(|(_, ch)| ch.is_whitespace())
                     .map_or(0, |(at, ch)| at + ch.len_utf8());
-                self.buffer.replace(line + start, cursor, "");
+                self.replace_range(line + start, cursor, "", false);
             }
             _ => {}
-        }
-        if self.text().is_empty() {
-            self.pasted = false;
         }
         self.after_edit(before);
     }
@@ -1570,6 +1644,49 @@ mod tests {
         editor.paste("one\ntwo\nthree".into(), true);
         editor.edit(Key::Ctrl('w'));
         assert_eq!(editor.text(), "before ");
+    }
+
+    #[test]
+    fn pasted_flag_clears_when_pasted_content_is_edited_away() {
+        let mut editor = Editor::tracked();
+        editor.paste(String::new(), false);
+        assert!(!editor.pasted);
+
+        editor.clear();
+        editor.insert("/");
+        editor.paste("foo".into(), false);
+        assert!(editor.pasted);
+        for _ in 0..3 {
+            editor.edit(Key::Backspace);
+        }
+        assert_eq!(editor.text(), "/");
+        assert!(!editor.pasted);
+        editor.insert("new");
+        assert!(editor.permits_command("new"));
+
+        editor.clear();
+        editor.insert("/review ");
+        editor.paste("body".into(), false);
+        assert!(editor.permits_command("review"));
+        editor.edit(Key::Ctrl('w'));
+        assert_eq!(editor.text(), "/review ");
+        assert!(!editor.pasted);
+        editor.edit_bound(DraftEdit::Undo);
+        assert!(editor.pasted);
+        editor.edit_bound(DraftEdit::Redo);
+        assert!(!editor.pasted);
+
+        editor.clear();
+        editor.insert("/new ");
+        editor.attach(vec![clipboard::File {
+            name: "shot.png".into(),
+            mime: "image/png",
+            bytes: vec![1],
+        }]);
+        assert!(editor.pasted);
+        assert!(editor.remove_image(0));
+        assert_eq!(editor.text(), "/new ");
+        assert!(!editor.pasted);
     }
 
     #[test]

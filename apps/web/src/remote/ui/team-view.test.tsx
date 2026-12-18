@@ -115,3 +115,19 @@ test("a task with no reported usage shows one line instead of label and dash pai
   expect(html).not.toContain("<dd>—")
   expect(html).not.toContain(">—<")
 })
+
+test("TeamView never renders a free-text subagent form for deferred or restart-recovery child questions", () => {
+  const recoveryText = "The service restarted while these tool calls were running: shell. Their effects are unknown and they were not retried. Await a Continue or Stop decision through the review box."
+  const recoveryData: TeamPanelData = {
+    ...data,
+    tasks: [
+      { sessionID: "ses_rec", parentID: "ses_root", description: "Held worker", state: "waiting", revision: 1, updatedAt: 1, stoppedRecovery: { itemID: "rvw_rec" }, question: { id: "qst_rec", text: recoveryText } },
+    ],
+  }
+  const html = renderToString(() => <TeamView data={() => recoveryData} currentSessionID="ses_root" now={() => 1} sheet={false}
+    onClose={() => {}} onOpen={() => {}} onCancel={noop} onAnswer={noop} onPin={noop} onContinueRecovery={noop} onLoadOlder={async () => {}} onViewShell={async () => ({ text: "", cursor: 0, size: 0, truncated: false })}
+    onKillShell={noop} onOpenSideChat={() => {}} onCreateSideChat={async () => ({ status: "ok", sessionID: "ses_btw" })} onLoadOlderSideChats={async () => {}} />)
+  expect(html).not.toContain("Answer subagent question")
+  expect(html).not.toContain("<textarea")
+  expect(html).toContain("This question is waiting in Review.")
+})

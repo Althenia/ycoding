@@ -386,9 +386,15 @@ fn ask_dock_shares_the_subagents_dock_frame_and_keeps_the_transcript_visible() {
             assert!(find(&rendered, "Transcript stays above") < panel.y);
         }
         let heading = find(&rendered, "Questions");
-        assert_eq!(buffer[(3, heading as u16)].symbol(), "Q");
+        assert_eq!(buffer[((panel.x + 3) as u16, heading as u16)].symbol(), "Q");
         for y in panel.y..panel.y + panel.lines.len() {
-            for x in [0, 2, panel.width - 4, panel.width - 3, panel.width - 1] {
+            for x in [
+                panel.x,
+                panel.x + 2,
+                panel.x + panel.width - 4,
+                panel.x + panel.width - 3,
+                panel.x + panel.width - 1,
+            ] {
                 assert_eq!(
                     buffer[(x as u16, y as u16)].symbol(),
                     " ",

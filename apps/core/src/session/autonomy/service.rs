@@ -241,7 +241,7 @@ impl Service {
     }
 
     fn notification_family(&self, id: &session::Id) -> Result<VecDeque<session::Id>, Error> {
-        let snapshot = self.client.snapshot()?;
+        let snapshot = self.client.control_snapshot()?;
         let mut members = vec![id.as_lossless().clone()];
         let mut seen = BTreeSet::new();
         let mut family = VecDeque::new();
@@ -297,7 +297,7 @@ impl Service {
     }
 
     pub fn get(&self, id: &session::Id) -> Result<State, Error> {
-        let snapshot = self.client.snapshot()?;
+        let snapshot = self.client.control_snapshot()?;
         let row = snapshot
             .get::<SessionTable>(&key(id.as_lossless()))?
             .ok_or_else(|| Error::NotFound(id.clone()))?;
@@ -307,10 +307,18 @@ impl Service {
         Ok(state)
     }
 
+    pub async fn get_async(&self, id: &session::Id) -> Result<State, Error> {
+        let service = self.clone();
+        let id = id.clone();
+        crate::exec::spawn_blocking(move || service.get(&id))
+            .await
+            .map_err(|_| Error::Store(ycoding_store::Error::Rejected("autonomy read failed")))?
+    }
+
     pub fn snapshot(&self, id: &session::Id) -> Result<Snapshot, Error> {
         let row = self
             .client
-            .snapshot()?
+            .control_snapshot()?
             .get::<SessionTable>(&key(id.as_lossless()))?
             .ok_or_else(|| Error::NotFound(id.clone()))?;
         let state = State::read(row.autonomy.as_ref());
@@ -322,7 +330,7 @@ impl Service {
     }
 
     pub fn effective(&self, id: &session::Id) -> Result<Effective, Error> {
-        effective_in(&self.client.snapshot()?, id)
+        effective_in(&self.client.control_snapshot()?, id)
     }
 
     pub fn execution(&self, id: &session::Id) -> Result<ExecutionMode, Error> {
@@ -330,7 +338,7 @@ impl Service {
     }
 
     pub fn resolve(&self, id: &session::Id) -> Result<Resolved, Error> {
-        resolve_in(&self.client.snapshot()?, id)
+        resolve_in(&self.client.control_snapshot()?, id)
     }
 
     pub fn can_auto_answer(&self, id: &session::Id) -> Result<bool, Error> {
@@ -338,7 +346,7 @@ impl Service {
     }
 
     pub fn snapshot_inherited(&self, id: &session::Id) -> Result<Snapshot, Error> {
-        inherited_in(&self.client.snapshot()?, id)
+        inherited_in(&self.client.control_snapshot()?, id)
     }
 
     pub async fn set_decisions(
@@ -431,7 +439,7 @@ impl Service {
     }
 
     pub fn view(&self, id: &session::Id) -> Result<(State, i64, Resolved), Error> {
-        let snapshot = self.client.snapshot()?;
+        let snapshot = self.client.control_snapshot()?;
         let row = snapshot
             .get::<SessionTable>(&key(id.as_lossless()))?
             .ok_or_else(|| Error::NotFound(id.clone()))?;
@@ -440,6 +448,14 @@ impl Service {
         state.defer = resolved.effective.deferred;
         state.execution = super::defer::execution_in(&snapshot, id)?;
         Ok((state, row.autonomy_revision, resolved))
+    }
+
+    pub async fn view_async(&self, id: &session::Id) -> Result<(State, i64, Resolved), Error> {
+        let service = self.clone();
+        let id = id.clone();
+        crate::exec::spawn_blocking(move || service.view(&id))
+            .await
+            .map_err(|_| Error::Store(ycoding_store::Error::Rejected("autonomy view failed")))?
     }
 
     /// Clients assign the next generation from the last observed request.
@@ -681,7 +697,7 @@ impl Service {
     }
 
     pub fn goal_owner(&self, id: &session::Id) -> Result<Option<session::Id>, Error> {
-        let snapshot = self.client.snapshot()?;
+        let snapshot = self.client.control_snapshot()?;
         let mut current = id.as_lossless().clone();
         let mut seen = BTreeSet::new();
         while seen.insert(current.clone()) {
@@ -1384,5 +1400,99 @@ mod tests {
             assert_eq!(changes.next().await, Some(busy.clone()));
         }
         assert_eq!(changes.next().await, None);
+    }
+
+    #[compio::test]
+    async fn set_execution_propagates_decision_priority_and_uses_control_snapshot() {
+        let catalog = crate::test_support::store().catalog();
+        let store = ycoding_store::Store::disposable(
+            ycoding_store::Options {
+                queue_capacity: 2,
+                max_snapshots: 2,
+                ..ycoding_store::Options::core()
+            },
+            catalog,
+            ycoding_store::Metadata::new([5; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let id = session::Id::new("ses_exec_prio").unwrap();
+        store
+            .submit(|tx| {
+                ycoding_store::project::ProjectTable::insert(
+                    tx,
+                    &ycoding_store::project::Project {
+                        id: "prj_one".into(),
+                        worktree: "/project".into(),
+                        vcs: None,
+                        name: None,
+                        icon_url: None,
+                        icon_url_override: None,
+                        icon_color: None,
+                        time_created: 1,
+                        time_updated: 1,
+                        time_initialized: None,
+                        sandboxes: vec![],
+                        commands: None,
+                    },
+                )?;
+                SessionTable::insert(tx, &crate::test_support::record("ses_exec_prio"))
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let service = Service::new(client.clone());
+
+        let _s1 = client.snapshot().unwrap();
+        let _s2 = client.snapshot().unwrap();
+        assert!(matches!(
+            client.snapshot(),
+            Err(ycoding_store::Error::SnapshotLimit)
+        ));
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocker = client
+            .submit(move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let mut ordinary = Vec::new();
+        for _ in 0..2 {
+            ordinary.push(client.submit(|_| Ok(())).unwrap());
+        }
+        assert!(matches!(
+            client.submit(|_| Ok(())),
+            Err(ycoding_store::Error::QueueFull)
+        ));
+
+        let service_clone = service.clone();
+        let id_clone = id.clone();
+        let toggle = crate::exec::spawn(crate::exec::with_write_priority(
+            crate::exec::WritePriority::Decision,
+            async move {
+                service_clone
+                    .set_execution(&id_clone, ExecutionMode::FullAccess)
+                    .await
+            },
+        ));
+        crate::exec::sleep(std::time::Duration::from_millis(50)).await;
+        release_tx.send(()).unwrap();
+        blocker.await.unwrap();
+        for receipt in ordinary {
+            receipt.await.unwrap();
+        }
+        let updated = toggle
+            .await
+            .unwrap()
+            .expect("set_execution must preserve Decision priority and control snapshot");
+        assert_eq!(updated.execution_mode(), ExecutionMode::FullAccess);
+        drop((_s1, _s2));
+        store.shutdown().unwrap();
     }
 }

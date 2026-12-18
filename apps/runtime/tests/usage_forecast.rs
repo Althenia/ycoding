@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 #[path = "../../core/tests/report_support/prepared.rs"]
 mod prepared_support;
 mod remote_derived_support;

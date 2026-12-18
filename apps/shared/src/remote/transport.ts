@@ -1065,7 +1065,15 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       let ordinary: QueuedRequest | undefined
       let rank = Infinity
       for (const item of value.queuedOrdinary) {
-        const queueLane = item.lane && independentSessionDecision(item.operation) ? `decision:${item.lane}` : item.lane
+        const queueLane = !item.lane
+          ? undefined
+          : item.operation === "session.interrupt" || item.operation === "session.turn.interrupt"
+            ? `interrupt:${item.lane}`
+            : item.operation === "session.remove"
+              ? `remove:${item.lane}`
+              : independentSessionDecision(item.operation)
+                ? `decision:${item.lane}`
+                : item.lane
         if (queueLane && lanes.has(queueLane)) continue
         if (queueLane) lanes.add(queueLane)
         if (!hasRoom(value, item.operation, item.bytes) || waitingForSwitch(value, item.operation, item.lane)) continue

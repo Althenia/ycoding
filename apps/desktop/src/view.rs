@@ -629,7 +629,10 @@ pub fn manage_session(
     let Some(revision) = state.connection.revision() else {
         return Err(None);
     };
-    if action.busy || action.uncertain.as_deref() == Some(session.id.as_str()) {
+    if action.busy
+        || (!is_top_priority_manage(&change)
+            && action.uncertain.as_deref() == Some(session.id.as_str()))
+    {
         return Err(None);
     }
     Ok(Intent::ManageSession {
@@ -637,6 +640,17 @@ pub fn manage_session(
         session_id: session.id.clone(),
         change,
     })
+}
+
+pub(crate) fn is_top_priority_manage(change: &SessionManage) -> bool {
+    matches!(
+        change,
+        SessionManage::Delete
+            | SessionManage::Sandbox
+            | SessionManage::SetExecution { .. }
+            | SessionManage::SetApproval(_)
+            | SessionManage::ApplyAutonomy { .. }
+    )
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -841,6 +855,69 @@ pub fn child_answer_blocked(state: &State) -> bool {
     })
 }
 
+pub fn is_restart_recovery_text(text: &str) -> bool {
+    let normalized = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    normalized.contains("the service restarted while these tool calls were running")
+        || normalized.contains("await a continue or stop decision through the review box")
+        || (normalized.contains("their effects are unknown and they were not retried")
+            && normalized.contains("review"))
+}
+
+fn is_deferred_question(request: &PendingRequest) -> bool {
+    detail_field(&request.details, "deferred")
+        .map(display)
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
+fn request_question_text(request: &PendingRequest) -> String {
+    detail_joined(detail_field(&request.details, "text"), " ")
+        .or_else(|| {
+            let text = display(&request.details);
+            (!text.is_empty()).then_some(text)
+        })
+        .unwrap_or_default()
+}
+
+pub fn is_suppressed_recovery_question(item: &PendingRequest, all: &[PendingRequest]) -> bool {
+    match item.kind {
+        RequestKind::ChildQuestion { .. } => {
+            if is_deferred_question(item)
+                || is_restart_recovery_text(&request_question_text(item))
+                || is_restart_recovery_text(&item.title)
+            {
+                return true;
+            }
+            all.iter().any(|other| {
+                matches!(other.kind, RequestKind::Review(ReviewKind::Recovery))
+                    && (other.owner_session_id == item.owner_session_id || other.id == item.id)
+            })
+        }
+        RequestKind::Review(ReviewKind::SubagentQuestion) => {
+            is_restart_recovery_text(&request_question_text(item))
+                || is_restart_recovery_text(&item.title)
+                || all.iter().any(|other| {
+                    matches!(other.kind, RequestKind::Review(ReviewKind::Recovery))
+                        && other.id == item.id
+                })
+        }
+        _ => false,
+    }
+}
+
+pub fn prune_suppressed_requests(items: &mut Vec<PendingRequest>) {
+    let snapshot = items.clone();
+    items.retain(|item| !is_suppressed_recovery_question(item, &snapshot));
+}
+
+pub fn filter_pending_requests(mut items: Vec<PendingRequest>) -> Vec<PendingRequest> {
+    prune_suppressed_requests(&mut items);
+    items
+}
+
 pub fn dockable_requests(state: &State) -> Vec<&PendingRequest> {
     let Some(items) = visible(&state.chat.requests, state.connection.revision()) else {
         return Vec::new();
@@ -854,9 +931,10 @@ pub fn dockable_requests(state: &State) -> Vec<&PendingRequest> {
     let mut rows: Vec<&PendingRequest> = items
         .iter()
         .filter(|item| {
-            dock_reviews
-                || !matches!(item.kind, RequestKind::Review(_))
-                || matches!(item.kind, RequestKind::Review(ReviewKind::Recovery))
+            !is_suppressed_recovery_question(item, items)
+                && (dock_reviews
+                    || !matches!(item.kind, RequestKind::Review(_))
+                    || matches!(item.kind, RequestKind::Review(ReviewKind::Recovery)))
         })
         .collect();
     rows.sort_by_key(|item| item.created.unwrap_or(u64::MAX));
@@ -1114,7 +1192,12 @@ pub fn request_fact_rows(request: &PendingRequest) -> Vec<(String, String)> {
 }
 
 pub fn decide(state: &State, key: &RequestKey, decision: Decision) -> Option<Intent> {
-    let kind = &key.current(state)?.kind;
+    let item = key.current(state)?;
+    let items = visible(&state.chat.requests, state.connection.revision())?;
+    if is_suppressed_recovery_question(item, items) {
+        return None;
+    }
+    let kind = &item.kind;
     let selected_session_id = state.chat.selected_session.clone()?;
     let mut decision = decision;
     use Decision as D;
@@ -2775,5 +2858,234 @@ mod transcript_link_and_tool_tests {
             .as_deref(),
             Some("1m 30s")
         );
+    }
+
+    #[test]
+    fn deferred_and_restart_recovery_child_questions_are_suppressed_while_recovery_review_remains_actionable()
+     {
+        use crate::ui::{ConnectionPhase, SessionRow};
+
+        let mut state = State::default();
+        state.connection.phase = ConnectionPhase::Ready {
+            revision: 4,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_root".into());
+        state.chat.session = Some(SessionRow {
+            id: "ses_root".into(),
+            title: "Root".into(),
+            directory: Some("/work".into()),
+            parent_id: None,
+            origin: None,
+            activity: 0,
+            archived: false,
+            pinned: false,
+            ordinary: true,
+            status_known: true,
+            running: true,
+            waiting: true,
+        });
+        let recovery_review = PendingRequest {
+            id: "rvw_rec_1".into(),
+            owner_session_id: "ses_child_1".into(),
+            title: "Interrupted work".into(),
+            details: DisplayValue::Fields(
+                [("reason".into(), DisplayValue::Text("restart".into()))]
+                    .into_iter()
+                    .collect(),
+            ),
+            kind: RequestKind::Review(ReviewKind::Recovery),
+            created: Some(200),
+        };
+        let shadowed_child = PendingRequest {
+            id: "q_shadowed".into(),
+            owner_session_id: "ses_child_1".into(),
+            title: "worker".into(),
+            details: DisplayValue::Text("Continue?".into()),
+            kind: RequestKind::ChildQuestion {
+                parent_id: "ses_root".into(),
+            },
+            created: Some(100),
+        };
+        let text_recovery_child = PendingRequest {
+            id: "q_text_recovery".into(),
+            owner_session_id: "ses_child_2".into(),
+            title: "worker".into(),
+            details: DisplayValue::Text(
+                "The service restarted while these tool calls were running: shell. Their effects are unknown and they were not retried. Await a Continue or Stop decision through the review box."
+                    .into(),
+            ),
+            kind: RequestKind::ChildQuestion {
+                parent_id: "ses_root".into(),
+            },
+            created: Some(110),
+        };
+        let deferred_child = PendingRequest {
+            id: "q_deferred".into(),
+            owner_session_id: "ses_child_3".into(),
+            title: "worker".into(),
+            details: DisplayValue::Fields(
+                [
+                    ("deferred".into(), DisplayValue::Text("true".into())),
+                    (
+                        "text".into(),
+                        DisplayValue::Text("Waiting for review".into()),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            kind: RequestKind::ChildQuestion {
+                parent_id: "ses_root".into(),
+            },
+            created: Some(120),
+        };
+        let subagent_review_recovery = PendingRequest {
+            id: "rvw_sub_rec".into(),
+            owner_session_id: "ses_child_1".into(),
+            title: "Review subagent question".into(),
+            details: DisplayValue::Fields(
+                [(
+                    "text".into(),
+                    DisplayValue::Text(
+                        "Await a Continue or Stop decision through the review box.".into(),
+                    ),
+                )]
+                .into_iter()
+                .collect(),
+            ),
+            kind: RequestKind::Review(ReviewKind::SubagentQuestion),
+            created: Some(130),
+        };
+        let normal_child = PendingRequest {
+            id: "q_normal".into(),
+            owner_session_id: "ses_child_ok".into(),
+            title: "worker".into(),
+            details: DisplayValue::Text("Which port should the server bind?".into()),
+            kind: RequestKind::ChildQuestion {
+                parent_id: "ses_root".into(),
+            },
+            created: Some(250),
+        };
+
+        let raw = vec![
+            shadowed_child.clone(),
+            text_recovery_child.clone(),
+            deferred_child.clone(),
+            subagent_review_recovery.clone(),
+            recovery_review.clone(),
+            normal_child.clone(),
+        ];
+        let filtered = filter_pending_requests(raw.clone());
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["rvw_rec_1", "q_normal"]
+        );
+
+        state.chat.requests = Read::Ready(AtRevision {
+            revision: 4,
+            value: raw,
+        });
+        let dockable = dockable_requests(&state);
+        assert_eq!(
+            dockable
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["rvw_rec_1", "q_normal"]
+        );
+        assert_eq!(
+            decide(
+                &state,
+                &RequestKey::new(4, &text_recovery_child),
+                Decision::ChildQuestion {
+                    parent_id: "ses_root".into(),
+                    text: "continue".into(),
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            decide(
+                &state,
+                &RequestKey::new(4, &shadowed_child),
+                Decision::ChildQuestion {
+                    parent_id: "ses_root".into(),
+                    text: "continue".into(),
+                },
+            ),
+            None
+        );
+        assert!(matches!(
+            decide(
+                &state,
+                &RequestKey::new(4, &recovery_review),
+                Decision::Review(ReviewDecision::ContinueRecovery),
+            ),
+            Some(Intent::Answer(Answer {
+                request_id,
+                decision: Decision::Review(ReviewDecision::ContinueRecovery),
+                ..
+            })) if request_id == "rvw_rec_1"
+        ));
+        assert!(matches!(
+            decide(
+                &state,
+                &RequestKey::new(4, &recovery_review),
+                Decision::Review(ReviewDecision::StopRecovery),
+            ),
+            Some(Intent::Answer(Answer {
+                request_id,
+                decision: Decision::Review(ReviewDecision::StopRecovery),
+                ..
+            })) if request_id == "rvw_rec_1"
+        ));
+    }
+
+    #[test]
+    fn top_priority_session_controls_ignore_uncertain_lockout_while_preserving_archive_guard() {
+        use crate::ui::{Autonomy, ConnectionPhase, ExecutionMode, SessionRow};
+
+        let mut state = State::default();
+        state.connection.phase = ConnectionPhase::Ready {
+            revision: 5,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_busy".into());
+        state.chat.session = Some(SessionRow {
+            id: "ses_busy".into(),
+            title: "Cooking".into(),
+            directory: Some("/work".into()),
+            parent_id: None,
+            origin: None,
+            activity: 0,
+            archived: false,
+            pinned: false,
+            ordinary: true,
+            status_known: true,
+            running: true,
+            waiting: false,
+        });
+        state.session_action.uncertain = Some("ses_busy".into());
+        assert_eq!(manage_session(&state, SessionManage::Archive), Err(None));
+        for change in [
+            SessionManage::Delete,
+            SessionManage::Sandbox,
+            SessionManage::SetExecution {
+                expected: None,
+                execution: ExecutionMode::FullAccess,
+            },
+            SessionManage::SetApproval(Autonomy::Auto),
+        ] {
+            assert!(
+                manage_session(&state, change.clone()).is_ok(),
+                "expected {change:?} to bypass uncertain lockout"
+            );
+        }
     }
 }

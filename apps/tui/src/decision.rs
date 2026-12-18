@@ -7,6 +7,16 @@ use std::{collections::BTreeSet, io};
 use ycoding_client::{Client, Error as ClientError, Location, Scope};
 use ycoding_protocol::connection::ProtocolError;
 
+const RESTART_RECOVERY_QUESTION_PREFIX: &str =
+    "The service restarted while these tool calls were running:";
+const RESTART_RECOVERY_QUESTION_CUE: &str =
+    "Await a Continue or Stop decision through the review box.";
+
+pub(crate) fn is_restart_recovery_question_text(text: &str) -> bool {
+    text.starts_with(RESTART_RECOVERY_QUESTION_PREFIX)
+        && text.contains(RESTART_RECOVERY_QUESTION_CUE)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum Kind {
     Guardrail,
@@ -948,7 +958,12 @@ impl Pending {
         };
         let id = match kind {
             Kind::Review => field(item, "itemID")?,
-            Kind::ChildQuestion if item["question"]["deferred"].as_bool() != Some(true) => {
+            Kind::ChildQuestion
+                if item["question"]["deferred"].as_bool() != Some(true)
+                    && item["stoppedRecovery"].is_null()
+                    && !field(&item["question"], "text")
+                        .is_some_and(is_restart_recovery_question_text) =>
+            {
                 field(&item["question"], "id")?
             }
             Kind::ChildQuestion => return None,
@@ -1017,9 +1032,16 @@ impl Pending {
                 let question = if kind == Kind::ChildQuestion {
                     &item["question"]
                 } else {
+                    if field(item, "reason") == Some("restart") {
+                        return None;
+                    }
                     content
                 };
-                detail.push(("Question", field(question, "text")?.into()));
+                let text = field(question, "text")?;
+                if is_restart_recovery_question_text(text) {
+                    return None;
+                }
+                detail.push(("Question", text.into()));
                 (
                     "Subagent question".into(),
                     if kind == Kind::ChildQuestion {

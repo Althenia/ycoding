@@ -605,3 +605,388 @@ async fn flow(host: &production_owner::Host) {
     assert!(attempts.is_empty() && requests.is_empty());
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
 }
+
+#[test]
+fn default_runtime_lazily_initializes_meeting_and_reloads_participant_setup_without_restart() {
+    const CHILD: &str = "YCODING_TEST_LAZY_MEETING_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "default_runtime_lazily_initializes_meeting_and_reloads_participant_setup_without_restart",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"));
+        return;
+    }
+    production_owner::run(|host| {
+        Box::pin(async move {
+            exec::timeout(Duration::from_secs(60), lazy_flow(host))
+                .await
+                .unwrap()
+        })
+    });
+}
+
+async fn lazy_flow(host: &production_owner::Host) {
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (attempt, attempts) = async_channel::bounded(8);
+    let (stop, stopped) = futures_channel::oneshot::channel();
+    let lookup = attempt.clone();
+    let bots = axum::routing::get(move |headers: axum::http::HeaderMap, uri: http::Uri| {
+        let lookup = lookup.clone();
+        async move {
+            assert_eq!(headers.get("authorization").unwrap(), "Token synthetic-bot");
+            let id = uri
+                .query()
+                .unwrap_or("")
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .find_map(|(k, v)| (k == "deduplication_key").then(|| v.to_owned()))
+                .unwrap();
+            lookup.try_send(("lookup", id)).unwrap();
+            r#"{"next":null,"results":[]}"#
+        }
+    })
+    .post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+        let attempt = attempt.clone();
+        async move {
+            assert_eq!(headers.get("authorization").unwrap(), "Token synthetic-bot");
+            let JsonValue::Object(bot) = parse_json(std::str::from_utf8(&body).unwrap()).unwrap() else {
+                panic!("expected bot request")
+            };
+            let JsonValue::String(id) = bot.get(&"deduplication_key".into()).unwrap() else {
+                panic!("expected key")
+            };
+            let id = id.as_str().unwrap();
+            attempt.try_send(("create", id.to_owned())).unwrap();
+            let denied = format!(r#"{{"id":"bot_lazy","state":"fatal_error","events":[{{"type":"could_not_join","sub_type":"meeting_join_request_denied"}}],"meeting_url":"https://meet.google.com/abc-defg-hij","deduplication_key":"{id}"}}"#);
+            (http::StatusCode::CREATED, denied)
+        }
+    });
+    let router = axum::Router::new().route("/api/v1/bots", bots);
+    let server = exec::spawn_local(async move {
+        cyper_axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap()
+    });
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "meeting-lazy-{}",
+        ycoding_core::meeting::store::uuid().unwrap()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let roots = config::Roots::development(&root).unwrap();
+    roots.initialize().unwrap();
+    let directory = root.join("project");
+    std::fs::create_dir_all(&directory).unwrap();
+    let directory = directory.canonicalize().unwrap();
+    let meeting_dir =
+        ycoding_core::meeting::discovery::directory(&directory, Some(&roots.data), &roots.os_home)
+            .unwrap();
+    std::fs::write(
+        roots.config.join("ycoding.json"),
+        format!(
+            r#"{{"efficiency":{{"prediction":"off"}},"model":{{"providerID":"openai","model":"engineering-test"}},"providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}}}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let client = host.retain(
+        Store::initialize(
+            root.join("store.redb"),
+            Options::core(),
+            ycoding_core::ycoding_store::native::catalog(
+                ycoding_core::ycoding_store::native::DatabaseKind::Core,
+            ),
+            Metadata::new([8; 16], 1),
+        )
+        .unwrap(),
+        Some(&root),
+    );
+    let core = Core::production(
+        &host.owner,
+        client,
+        Production {
+            analytics: roots.data.join("analytics"),
+            configuration: config::LoadOptions {
+                directory: directory.clone(),
+                roots: roots.clone(),
+                project: true,
+                file: None,
+                content: None,
+                env: BTreeMap::from([
+                    ("OPENAI_API_KEY".into(), "synthetic-engineering".into()),
+                    ("XDG_DATA_HOME".into(), roots.data.to_str().unwrap().into()),
+                ]),
+            },
+            catalog: models_dev::Options {
+                source: "https://models.invalid".into(),
+                cache: roots.cache.join("models.json"),
+                file: None,
+                bundled: Some(
+                    parse_json(
+                        r#"{"openai":{"id":"openai","name":"Fixture","env":["OPENAI_API_KEY"],"npm":"@ai-sdk/openai-compatible","models":{"engineering-test":{"id":"engineering-test","name":"Engineering","release_date":"2026-01-01","attachment":false,"reasoning":false,"tool_call":true,"limit":{"context":128000,"output":8192}}}}}"#,
+                    )
+                    .unwrap(),
+                ),
+                fetch: false,
+                user_agent: "meeting-lazy-test".into(),
+            },
+            steer: None,
+            ripgrep: "rg".into(),
+            meeting: false,
+        },
+    )
+    .await
+    .unwrap();
+    let env = Arc::new(Environment {
+        services: Services {
+            identity: Identity {
+                version: "test".into(),
+                pid: std::process::id() as u64,
+                source_epoch: "fixture".into(),
+            },
+            auth: LocalAuth::disabled(),
+            cors: vec![],
+            budgets: Budgets::default(),
+            core: Some(core.clone()),
+        },
+        urls: vec![],
+        subscriptions: Subscriptions::default(),
+        uploads: Default::default(),
+    });
+    let path = directory.to_str().unwrap();
+    let scope = location_scope(path);
+    let query = support::wire::query(path, None);
+
+    let caps: v5::MeetingCapabilities = invoke(
+        &env,
+        "meeting.capabilities",
+        scope.clone(),
+        v5::MeetingCapabilitiesRequest {
+            query: query.clone(),
+        },
+    )
+    .await;
+    assert!(
+        caps.enabled && !caps.configured,
+        "default runtime must enable Meeting lazily without --meeting"
+    );
+    assert!(
+        !meeting_dir.exists(),
+        "capabilities must not create Meeting directory or start runtime files"
+    );
+
+    let idle: v5::MeetingSnapshot = invoke(
+        &env,
+        "meeting.snapshot",
+        scope.clone(),
+        v5::MeetingSnapshotRequest {
+            query: query.clone(),
+            meeting_id: None,
+        },
+    )
+    .await;
+    assert_eq!(units(&idle.phase), "idle");
+    assert!(
+        !meeting_dir.exists(),
+        "idle snapshot must not create Meeting directory or start runtime files"
+    );
+
+    let location_services = core.locations.location(&path.into(), None).unwrap();
+    assert!(
+        location_services
+            .agents
+            .snapshot()
+            .get(&"meeting-intelligence".into())
+            .is_some(),
+        "meeting-intelligence agent must be registered up front"
+    );
+    let empty_history = location_services
+        .production
+        .as_ref()
+        .unwrap()
+        .tools
+        .materialize(&[])
+        .invoke(
+            "meeting_history",
+            parse_json("{}").unwrap(),
+            ycoding_core::tools::context::Context::new("ses_lazy_hist", "god", "msg_h1", "call_h1")
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(empty_history.error.is_none());
+    assert_eq!(
+        empty_history.output.unwrap().structured,
+        parse_json("[]").unwrap()
+    );
+    assert!(
+        !meeting_dir.exists(),
+        "meeting_history on an unused Location must not create meetings.redb"
+    );
+
+    std::fs::create_dir_all(&meeting_dir).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let settings = format!(
+        r#"{{"attendeeUrl":"{endpoint}","callbackUrl":"wss://audio.example.test/meet","callbackPort":{port},"liveProvider":"google","liveModel":"synthetic-voice","liveProfile":"test","voice":"Kore"}}"#
+    );
+    for (name, data) in [
+        ("participant.json", settings.as_str()),
+        ("attendee.token", "synthetic-bot"),
+    ] {
+        let file = meeting_dir.join(name);
+        std::fs::write(&file, data).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    let reloaded_caps: v5::MeetingCapabilities = invoke(
+        &env,
+        "meeting.capabilities",
+        scope.clone(),
+        v5::MeetingCapabilitiesRequest {
+            query: query.clone(),
+        },
+    )
+    .await;
+    assert!(
+        reloaded_caps.enabled && reloaded_caps.configured,
+        "capabilities must reflect newly provisioned participant files without restart"
+    );
+    assert_eq!(
+        reloaded_caps
+            .default_provider
+            .as_ref()
+            .map(units)
+            .as_deref(),
+        Some("google")
+    );
+    assert!(
+        !meeting_dir.join("bridge.json").exists() && !meeting_dir.join("runtime.lock").exists(),
+        "capabilities reload must still not boot MeetingService"
+    );
+
+    use ycoding_core::ycoding_schema::{
+        DomainEncode,
+        credential::{Key, Value},
+    };
+    let key = ycoding_core::ycoding_store::resources::Secret::new(
+        Value::Key(Key {
+            key: "synthetic-live".into(),
+            metadata: None,
+        })
+        .encode(),
+    )
+    .unwrap();
+    core.credentials
+        .create(
+            "cred_voice_lazy".into(),
+            "google".into(),
+            Some("test".into()),
+            key,
+            1,
+        )
+        .await
+        .unwrap();
+
+    let started: v5::MeetingSnapshot = invoke(
+        &env,
+        "meeting.start",
+        scope.clone(),
+        v5::MeetingStartRequest {
+            query: query.clone(),
+            request_id: text("lazy-start"),
+            title: Some(text("Lazy design sync")),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(units(&started.phase), "ready");
+    assert!(meeting_dir.join("bridge.json").is_file());
+    assert!(meeting_dir.join("meetings.redb").is_file());
+    assert!(meeting_dir.join("runtime.lock").is_file());
+
+    let listed_history = location_services
+        .production
+        .as_ref()
+        .unwrap()
+        .tools
+        .materialize(&[])
+        .invoke(
+            "meeting_history",
+            parse_json("{}").unwrap(),
+            ycoding_core::tools::context::Context::new("ses_lazy_hist", "god", "msg_h2", "call_h2")
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(listed_history.error.is_none());
+    assert!(
+        stringify_json(&listed_history.output.unwrap().structured).contains("Lazy design sync"),
+        "meeting_history must read lazily started meeting"
+    );
+
+    let meeting_id = started.meeting_id.unwrap();
+    let joining: v5::MeetingSnapshot = invoke(
+        &env,
+        "meeting.join",
+        scope.clone(),
+        v5::MeetingJoinRequest {
+            query: query.clone(),
+            meeting_id: meeting_id.clone(),
+            request_id: text("lazy-join"),
+            meet: text("abc-defg-hij"),
+            speaking_enabled: false,
+            mode: None,
+        },
+    )
+    .await;
+    assert_eq!(units(&joining.phase), "joining");
+    loop {
+        let state: v5::MeetingSnapshot = invoke(
+            &env,
+            "meeting.snapshot",
+            scope.clone(),
+            v5::MeetingSnapshotRequest {
+                query: query.clone(),
+                meeting_id: Some(meeting_id.clone()),
+            },
+        )
+        .await;
+        if units(&state.phase) != "joining" {
+            assert_eq!(units(&state.phase), "denied");
+            break;
+        }
+        exec::yield_now().await;
+    }
+    for action in ["lookup", "create"] {
+        assert_eq!(attempts.try_recv().unwrap(), (action, units(&meeting_id)));
+    }
+
+    core.shutdown().await.unwrap();
+    assert!(!meeting_dir.join("bridge.json").exists());
+    assert!(!meeting_dir.join("runtime.lock").exists());
+    stop.send(()).unwrap();
+    server.await.unwrap();
+    assert!(attempts.is_empty());
+}

@@ -1,4 +1,4 @@
-import { reviewItemsInScope, type FormView, type PendingRequestView, type ReviewItemView, type SessionView } from "./projection"
+import { isRestartRecoveryPromptText, reviewItemsInScope, type FormView, type PendingRequestView, type ReviewItemView, type SessionView } from "./projection"
 import type { TeamPanelData, TeamSubagent } from "./ui/team-model"
 
 export type DockedDecision =
@@ -72,9 +72,18 @@ export function actionableDecisions(input: {
     }
     return { key: `live:${request.id}`, kind: "form", source: "live", created: request.askedAt, order: index, request }
   })
+  const scopedReviews = reviewItemsInScope(view)
+  const recoverySessions = new Set(scopedReviews.filter((item) => item.kind === "recovery").map((item) => item.sessionID))
   const childQuestions: readonly DockedDecision[] = input.team?.status === "ready" && input.team.rootID === activeSessionID
     ? input.team.tasks
-      .filter((task) => task.parentID === activeSessionID && task.state === "waiting" && task.question !== undefined && task.question.deferred !== true)
+      .filter((task) =>
+        task.parentID === activeSessionID &&
+        task.state === "waiting" &&
+        task.question !== undefined &&
+        task.question.deferred !== true &&
+        task.stoppedRecovery === undefined &&
+        !recoverySessions.has(task.sessionID) &&
+        !isRestartRecoveryPromptText(task.question.text))
       .map((task, index) => ({
         key: `child:${task.sessionID}:${task.question!.id}`,
         kind: "subagent_question" as const,
@@ -87,14 +96,16 @@ export function actionableDecisions(input: {
     : []
   const policy = view.autonomy
   const dockReviews = policy?.effective?.deferred === false && !policy.effectivePending
-  const reviewItems: readonly DockedDecision[] = reviewItemsInScope(view).filter(item => item.kind === "recovery" || dockReviews).map((item, index) => ({
-    key: `review:${item.itemID}`,
-    kind: item.kind,
-    source: "review" as const,
-    created: item.created,
-    order: liveRequests.length + childQuestions.length + index,
-    item,
-  }))
+  const reviewItems: readonly DockedDecision[] = scopedReviews
+    .filter((item) => item.kind === "recovery" || (dockReviews && !(item.kind === "subagent_question" && (item.reason === "restart" || recoverySessions.has(item.sessionID) || isRestartRecoveryPromptText(item.text)))))
+    .map((item, index) => ({
+      key: `review:${item.itemID}`,
+      kind: item.kind,
+      source: "review" as const,
+      created: item.created,
+      order: liveRequests.length + childQuestions.length + index,
+      item,
+    }))
   const blocked = (entry: DockedDecision) => entry.source === "live" && entry.kind === "subagent_question" && liveRequests.length > 0 ? 1 : 0
   return [...liveRequests, ...childQuestions, ...reviewItems].toSorted((left, right) => blocked(left) - blocked(right) || left.created - right.created || left.order - right.order || left.key.localeCompare(right.key))
 }

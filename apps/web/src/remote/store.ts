@@ -186,7 +186,7 @@ export type ReviewDecision =
 
 export type PendingMutation = {
   readonly id: string
-  readonly kind: "prompt" | "command" | "compact" | "skill" | "model" | "agent" | "interrupt" | "permission" | "guardrail" | "form" | "autonomy" | "goal" | "prediction" | "promptGenerate" | "review"
+  readonly kind: "prompt" | "command" | "compact" | "skill" | "model" | "agent" | "interrupt" | "permission" | "guardrail" | "form" | "autonomy" | "goal" | "prediction" | "promptGenerate" | "review" | "remove"
   readonly label: string
   readonly state: "sending" | "unknown" | "failed"
   readonly phase?: "preparing" | "admitting" | "evidence"
@@ -362,6 +362,7 @@ export type RemoteStore = {
   readonly answerSubagent: (childID: string, questionID: string, text: string) => Promise<{ readonly status: "ok" | "failed" | "unknown"; readonly message: string }>
   readonly pinSubagent: (childID: string, pinned: boolean) => Promise<{ readonly status: "ok" | "failed" | "unknown"; readonly message: string }>
   readonly pinSession: (sessionID: string, pinned: boolean) => Promise<{ readonly status: "ok" | "failed" | "unknown"; readonly message: string }>
+  readonly deleteSession: (sessionID: string) => Promise<{ readonly status: "ok" | "failed" | "unknown"; readonly message: string }>
   readonly continueRecovery: (childID: string) => Promise<{ readonly status: "ok" | "failed" | "unknown"; readonly message: string }>
   readonly killTeamShell: (shellID: string) => Promise<{ readonly status: "ok" | "failed" | "unknown"; readonly message: string }>
   readonly teamShellOutput: (ownerID: string, shellID: string, cursor?: number) => Promise<{ readonly command?: string; readonly status?: string; readonly text: string; readonly cursor: number; readonly size: number; readonly truncated: boolean }>
@@ -2380,8 +2381,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       finishMutation(mutation.id, "failed", outcome.error.message)
       return outcome
     }
-    finishMutation(mutation.id, "failed", "The relay connection is not open")
-    return { status: "unavailable", reason: "not-connected" }
+    finishMutation(mutation.id, "failed", describeOutcome(outcome, mutation.label))
+    return outcome
   }
 
   const confirmModelSwitch = async (
@@ -5127,6 +5128,76 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       void loadSessions(sessionsToken)
       return { status: "ok", message: "" }
     },
+    deleteSession: async (sessionID) => {
+      const owner = transport
+      if (!owner || container.state.transport.kind !== "open" || container.state.connection.kind === "offline")
+        return { status: "failed", message: "Connect to the device before deleting a Session." }
+      if (container.state.mutations.some((entry) => entry.kind === "remove" && entry.sessionID === sessionID && entry.state === "sending"))
+        return { status: "failed", message: "This Session is already being deleted." }
+      const earlier = container.state.mutations.filter((entry) => entry.kind === "remove" && entry.sessionID === sessionID && entry.state !== "sending")
+      if (earlier.length > 0) {
+        setState({
+          mutations: container.state.mutations.filter((entry) => !earlier.includes(entry)),
+          mutationToasts: (container.state.mutationToasts ?? []).filter((toast) => !earlier.some((entry) => entry.id === toast.id)),
+        })
+      }
+      const outcome = await request(
+        {
+          id: `remove_${sessionID}_${now()}`,
+          kind: "remove",
+          label: "Delete Session",
+          state: "sending",
+          sessionID,
+          operation: "session.remove",
+          input: { sessionID },
+        },
+        { sessionID },
+      )
+      if (!isCurrentConnection(owner)) return { status: "unknown", message: "The connection changed; check the Session list before retrying." }
+      if (outcome.status !== "ok") return { status: outcome.status === "unknown" ? "unknown" : "failed", message: describeOutcome(outcome, "Delete Session") }
+      const removed = new Set([sessionID])
+      for (const session of container.state.sessions) if (session.parentID === sessionID) removed.add(session.id)
+      if (container.state.selectedSessionInfo?.parentID === sessionID) removed.add(container.state.selectedSessionInfo.id)
+      for (const id of removed) {
+        purgeAnswers(container.state.activeDeviceID, id)
+        notificationTitles.delete(id)
+        retireNoticeTitle(id)
+        delivery.updateSessionTitle(id, undefined)
+      }
+      drainNoticeTitles()
+      sessionPages = sessionPages.map((page) => ({ ...page, rows: page.rows.filter((row) => !removed.has(row.id)) }))
+      if (openRootInfo && removed.has(openRootInfo.id)) openRootInfo = undefined
+      const removingActive = container.state.activeSessionID !== undefined && removed.has(container.state.activeSessionID)
+      if (removingActive) {
+        selectionToken += 1
+        selectionReads.abort()
+        selectionReads = new AbortController()
+        cancelSnapshotWork()
+        subscribedSessionID = undefined
+        if (ownedSubscriptions.get(owner)) ownedSubscriptions.delete(owner)
+      }
+      setState({
+        sessions: container.state.sessions.filter((session) => !removed.has(session.id)),
+        carouselSessions: container.state.carouselSessions?.filter((session) => !removed.has(session.id)),
+        ...(removingActive ? {
+          activeSessionID: undefined,
+          selectedSessionInfo: undefined,
+          view: undefined,
+          live: undefined,
+          history: undefined,
+          todos: undefined,
+          team: undefined,
+          familyActivity: undefined,
+          interaction: undefined,
+          teamCues: [],
+        } : {}),
+      })
+      const scope = currentScope()
+      if (scope !== undefined) void queryClient.invalidateQueries({ queryKey: remoteKeys.coordination(scope) }, { cancelRefetch: false })
+      sessionsToken += 1
+      void loadSessions(sessionsToken)
+      return { status: "ok", message: "" }
+    },
     pinSubagent: async (childID, pinned) => {
       const owner = transport
       const team = container.state.team
@@ -6178,9 +6249,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const owner = transport
     const token = selectionToken
     if (sessionID === undefined || owner === undefined || Object.keys(patch).length === 0) return false
-    const lane = settings.get(sessionID)
+    const kind = "execution" in patch ? "execution" : "defer" in patch ? "defer" : "modes"
+    const laneKey = `${sessionID}:${kind}`
+    const lane = settings.get(laneKey)
     if (lane && lane.token === token && lane.owner === owner) {
-      const kind = "execution" in patch ? "execution" : "defer" in patch ? "defer" : "modes"
       const next = lane.pending.get(kind) ?? { patch: {}, completion: Promise.withResolvers<boolean>() }
       lane.pending.set(kind, next)
       next.patch = { ...next.patch, ...patch }
@@ -6188,7 +6260,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       return applied && Object.entries(patch).every(([field, value]) => Reflect.get(next.patch, field) === value)
     }
     const active: SettingsLane = { token, owner, pending: new Map() }
-    settings.set(sessionID, active)
+    settings.set(laneKey, active)
     const send = async (input: SettingsPatch): Promise<boolean> => {
       const current = () => token === selectionToken && isCurrentConnection(owner) && container.state.activeSessionID === sessionID
       if (!current()) return false
@@ -6207,7 +6279,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       )
       if (!current()) return false
       applyAutonomyResponse(outcome, sessionID)
-      if (outcome.status === "unknown") await refreshAutonomy(owner, sessionID, token)
+      if (outcome.status === "unknown") void refreshAutonomy(owner, sessionID, token)
       if (outcome.status !== "ok") return false
       const scope = currentScope()
       if (input.defer !== undefined && scope !== undefined) void queryClient.invalidateQueries({ queryKey: remoteKeys.keepAwake(scope) }, { cancelRefetch: false })
@@ -6215,7 +6287,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
     const finish = () => {
       for (const batch of active.pending.values()) batch.completion.resolve(false)
-      if (settings.get(sessionID) === active) settings.delete(sessionID)
+      if (settings.get(laneKey) === active) settings.delete(laneKey)
     }
     const drain = () => {
       const entry = active.pending.entries().next().value

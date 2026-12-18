@@ -757,27 +757,36 @@ impl Desktop {
                     && let Some(intent) =
                         crate::companion::policy_intent(&self.state, &owner, change.clone())
                 {
-                    let resets_goal = matches!(&change, ui::SessionManage::StopGoal { .. });
-                    self.prompt(
-                        "Confirm Session action",
-                        &change.prompt(),
-                        &["Cancel", "Confirm"],
-                        window,
-                        cx,
-                        move |root, _, _| {
-                            if root.inspector_open()
-                                && root.visible_companion_tab() == Tab::Context
-                                && root.policy_draft_matches(&change)
-                                && crate::companion::policy_intent(&root.state, &owner, change)
-                                    .as_ref()
-                                    == Some(&intent)
-                                && root.write(intent)
-                                && resets_goal
-                            {
-                                root.reset_goal_draft();
-                            }
-                        },
-                    );
+                    if crate::view::is_top_priority_manage(&change) {
+                        self.notice = None;
+                        if self.write(intent)
+                            && matches!(change, ui::SessionManage::ApplyAutonomy { .. })
+                        {
+                            self.companion.autonomy_draft = None;
+                        }
+                    } else {
+                        let resets_goal = matches!(&change, ui::SessionManage::StopGoal { .. });
+                        self.prompt(
+                            "Confirm Session action",
+                            &change.prompt(),
+                            &["Cancel", "Confirm"],
+                            window,
+                            cx,
+                            move |root, _, _| {
+                                if root.inspector_open()
+                                    && root.visible_companion_tab() == Tab::Context
+                                    && root.policy_draft_matches(&change)
+                                    && crate::companion::policy_intent(&root.state, &owner, change)
+                                        .as_ref()
+                                        == Some(&intent)
+                                    && root.write(intent)
+                                    && resets_goal
+                                {
+                                    root.reset_goal_draft();
+                                }
+                            },
+                        );
+                    }
                 }
                 None
             }
@@ -965,7 +974,10 @@ impl Desktop {
                 .map(|items| {
                     items
                         .iter()
-                        .filter(|item| matches!(item.kind, ui::RequestKind::Review(_)))
+                        .filter(|item| {
+                            matches!(item.kind, ui::RequestKind::Review(_))
+                                && !view::is_suppressed_recovery_question(item, items)
+                        })
                         .count()
                 }),
                 full,
@@ -1003,7 +1015,10 @@ impl Desktop {
         let mut reviews = requests
             .value
             .iter()
-            .filter(|item| matches!(item.kind, ui::RequestKind::Review(_)))
+            .filter(|item| {
+                matches!(item.kind, ui::RequestKind::Review(_))
+                    && !view::is_suppressed_recovery_question(item, &requests.value)
+            })
             .peekable();
         if reviews.peek().is_none() {
             return body.child("No pending reviews.");
@@ -2428,6 +2443,9 @@ impl Desktop {
                 if let Some(accepted) = policy.goal_accepted_label(self.state.session_action.busy) {
                     panel = panel.child(view::safe_text(&accepted));
                 }
+                if let Some(note) = self.state.session_action.note.as_deref() {
+                    panel = panel.child(status(note, true));
+                }
                 if let Some(owner) = &self.companion.owner {
                     if let Some(reported) = policy.modes() {
                         panel = panel.child(self.companion_autonomy_modes(owner, reported));
@@ -2550,9 +2568,7 @@ impl Desktop {
                 Action::ResetAutonomyDraft,
             ));
         }
-        if self.state.session_action.busy
-            || self.state.session_action.uncertain.as_deref() == Some(owner.session.as_str())
-        {
+        if self.state.session_action.busy {
             return panel;
         }
         for (index, category) in ui::AutonomyCategory::ALL.into_iter().enumerate() {

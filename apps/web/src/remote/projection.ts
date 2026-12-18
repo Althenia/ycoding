@@ -1617,6 +1617,13 @@ export function readToolContent(content: unknown): readonly ToolContentBlock[] {
   })
 }
 
+export function isRestartRecoveryPromptText(text: string | undefined): boolean {
+  if (text === undefined) return false
+  const normalized = text.trim()
+  return normalized.startsWith("The service restarted while these tool calls were running:") ||
+    normalized.includes("Await a Continue or Stop decision through the review box.")
+}
+
 export function readReviewItems(payload: unknown): readonly ReviewItemView[] | undefined {
   const data = dataOf(payload)
   if (!Array.isArray(data)) return undefined
@@ -1657,7 +1664,10 @@ export function readReviewItems(payload: unknown): readonly ReviewItemView[] | u
       if (fields.length === 0 || fields.length !== payload.questions.length) return []
       return [{ ...base, kind: "question", form: { id: itemID, sessionID, title: "Question", metadata: { kind: "question" }, fields }, answers: "questions" }]
     }
-    if (value.kind === "subagent_question" && payload.type === "subagent_question" && typeof payload.text === "string") return [{ ...base, kind: "subagent_question", text: payload.text }]
+    if (value.kind === "subagent_question" && payload.type === "subagent_question" && typeof payload.text === "string") {
+      if (reason === "restart" || isRestartRecoveryPromptText(payload.text)) return [{ ...base, kind: "recovery", tools: [] }]
+      return [{ ...base, kind: "subagent_question", text: payload.text }]
+    }
     if (value.kind === "recovery" && payload.type === "recovery" && Array.isArray(payload.tools) && payload.tools.length > 0) {
       const tools = payload.tools.flatMap((tool): readonly RecoveryToolView[] => isRecord(tool) && typeof tool.messageID === "string" && typeof tool.callID === "string" && typeof tool.name === "string"
         ? [{ messageID: tool.messageID, callID: tool.callID, name: tool.name }] : [])

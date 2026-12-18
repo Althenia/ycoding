@@ -1162,6 +1162,7 @@ pub(crate) fn child_cost_failure(count: usize, cause: &str) -> String {
 mod tests {
     use super::*;
     use crate::presentation::CompanionLaunch;
+    use crate::ui;
 
     #[test]
     fn executor_navigation_uses_current_reported_parent_and_children() {
@@ -2321,6 +2322,87 @@ mod tests {
         assert_eq!(
             child_cost_failure(3, "the runtime refused the request"),
             "Could not load costs for 3 child tasks: the runtime refused the request"
+        );
+    }
+
+    #[test]
+    fn policy_intent_allows_execution_and_autonomy_controls_while_session_action_is_uncertain() {
+        let mut state = State {
+            page: ui::Page::Chat,
+            ..State::default()
+        };
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 9,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_cooking".into());
+        state.chat.session = Some(ui::SessionRow {
+            id: "ses_cooking".into(),
+            title: "Cooking".into(),
+            directory: Some("/work".into()),
+            parent_id: None,
+            origin: None,
+            activity: 0,
+            archived: false,
+            pinned: false,
+            ordinary: true,
+            status_known: true,
+            running: true,
+            waiting: false,
+        });
+        let owner = Owner::current(&state).expect("connected Session");
+        let mut data = Snapshot::new(owner.clone());
+        data.context = Read::Ready(Context {
+            policy: Ok(SessionPolicy {
+                configured_modes: Some(ui::AutonomyModes([ui::Autonomy::Manual; 3])),
+                goal: None,
+                goal_accepted: None,
+                goal_request: None,
+                revision: Some(2),
+                permissions: "manual".into(),
+                guardrails: "manual".into(),
+                answers: "manual".into(),
+                deferred: false,
+                execution: ui::ExecutionMode::Sandboxed,
+            }),
+            defaults: Err("not reported".into()),
+            guardrails: Err("not reported".into()),
+            tasks: Ok(Vec::new()),
+            compactions: Ok(Vec::new()),
+        });
+        state.companion = Some(data);
+        state.session_action.uncertain = Some("ses_cooking".into());
+
+        assert!(
+            policy_intent(
+                &state,
+                &owner,
+                ui::SessionManage::SetExecution {
+                    expected: Some(ui::ExecutionMode::Sandboxed),
+                    execution: ui::ExecutionMode::FullAccess,
+                },
+            )
+            .is_some()
+        );
+        assert!(
+            policy_intent(
+                &state,
+                &owner,
+                ui::SessionManage::ApplyAutonomy {
+                    previous: ui::AutonomyModes([ui::Autonomy::Manual; 3]),
+                    modes: ui::AutonomyModes([ui::Autonomy::Auto; 3]),
+                },
+            )
+            .is_some()
+        );
+        assert!(
+            policy_intent(
+                &state,
+                &owner,
+                ui::SessionManage::SetDeferral { expected: false },
+            )
+            .is_none()
         );
     }
 }

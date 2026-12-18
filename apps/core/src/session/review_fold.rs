@@ -124,7 +124,9 @@ pub(super) fn present_indexed<'a>(
     if task.state == State::Waiting
         && let Some(question) = task.question.as_mut()
     {
-        question.deferred = owned(items.clone(), &question.id).then_some(true);
+        question.deferred = (owned(items.clone(), &question.id)
+            || super::orchestration::is_restart_recovery_question_text(&question.text))
+        .then_some(true);
     } else if task.state != State::Lost {
         return;
     }

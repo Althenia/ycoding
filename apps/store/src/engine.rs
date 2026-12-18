@@ -67,10 +67,9 @@ impl Options {
 
 const GROUP_COMMIT_MAX: usize = 16;
 const HIGH_BURST: usize = 8;
-const DECISION_BURST: usize = 4;
 const PRIORITY_BURST: usize = 8;
-const DECISION_RESERVE: usize = 4;
 const SESSION_RESERVE: usize = 8;
+const CONTROL_SNAPSHOT_RESERVE: usize = 8;
 
 type Request = Box<dyn FnOnce(&mut WriteBatch<'_>, Durability) + Send>;
 
@@ -105,7 +104,7 @@ impl WritePriority {
         match self {
             Self::Ordinary => 0,
             Self::Session => capacity.min(SESSION_RESERVE),
-            Self::Decision => capacity.min(DECISION_RESERVE),
+            Self::Decision => capacity,
         }
     }
 }
@@ -133,7 +132,6 @@ struct WriteQueues {
     admitted: [usize; 3],
     lanes: [VecDeque<QueuedRequest>; 3],
     low: VecDeque<QueuedRequest>,
-    consecutive_decisions: usize,
     consecutive_priority: usize,
     consecutive_high: usize,
     observer_retry: Option<Instant>,
@@ -158,46 +156,23 @@ impl WriteQueues {
     }
 
     fn pop(&mut self) -> Option<QueuedRequest> {
+        if let Some(request) = self.lanes[WritePriority::Decision as usize].pop_front() {
+            self.admitted[WritePriority::Decision as usize] -= 1;
+            return Some(request);
+        }
         if !self.low.is_empty() && (!self.has_high() || self.consecutive_high >= HIGH_BURST) {
             self.consecutive_high = 0;
             return self.low.pop_front();
         }
-        let order = if self.consecutive_priority >= PRIORITY_BURST
-            && self.consecutive_decisions >= DECISION_BURST
-        {
-            [
-                WritePriority::Ordinary,
-                WritePriority::Session,
-                WritePriority::Decision,
-            ]
-        } else if self.consecutive_priority >= PRIORITY_BURST {
-            [
-                WritePriority::Ordinary,
-                WritePriority::Decision,
-                WritePriority::Session,
-            ]
-        } else if self.consecutive_decisions >= DECISION_BURST {
-            [
-                WritePriority::Session,
-                WritePriority::Decision,
-                WritePriority::Ordinary,
-            ]
+        let order = if self.consecutive_priority >= PRIORITY_BURST {
+            [WritePriority::Ordinary, WritePriority::Session]
         } else {
-            [
-                WritePriority::Decision,
-                WritePriority::Session,
-                WritePriority::Ordinary,
-            ]
+            [WritePriority::Session, WritePriority::Ordinary]
         };
         let request = order
             .into_iter()
             .find_map(|priority| self.lanes[priority as usize].pop_front())?;
         self.admitted[request.priority as usize] -= 1;
-        self.consecutive_decisions = if request.priority == WritePriority::Decision {
-            self.consecutive_decisions + 1
-        } else {
-            0
-        };
         self.consecutive_priority = if request.priority == WritePriority::Ordinary {
             0
         } else {
@@ -244,15 +219,15 @@ impl WriteQueue {
         match lane {
             Lane::Interactive => {
                 let priority = request.priority;
-                let reserve = priority.reserve(capacity);
                 let index = priority as usize;
-                let shared_used = queues.admitted[WritePriority::Ordinary as usize]
-                    + queues.admitted[WritePriority::Session as usize]
-                        .saturating_sub(WritePriority::Session.reserve(capacity))
-                    + queues.admitted[WritePriority::Decision as usize]
-                        .saturating_sub(WritePriority::Decision.reserve(capacity));
-                if queues.admitted[index] >= reserve && shared_used >= capacity {
-                    return Err(Error::QueueFull);
+                if priority != WritePriority::Decision {
+                    let reserve = priority.reserve(capacity);
+                    let shared_used = queues.admitted[WritePriority::Ordinary as usize]
+                        + queues.admitted[WritePriority::Session as usize]
+                            .saturating_sub(WritePriority::Session.reserve(capacity));
+                    if queues.admitted[index] >= reserve && shared_used >= capacity {
+                        return Err(Error::QueueFull);
+                    }
                 }
                 queues.admitted[index] += 1;
                 queues.lanes[index].push_back(request);
@@ -1026,7 +1001,7 @@ impl Store {
             message: "exclusive database operation requires released snapshots",
         })?;
         let state = &self.client.0.write;
-        state.admit()?;
+        state.admit(false)?;
         let mut outcome = state.transact(
             &database,
             &self.client.0.metadata,
@@ -1329,6 +1304,8 @@ impl Client {
         let validation = Arc::clone(&self.0.usage_validation);
         self.submit_operation(
             Lane::Interactive,
+            None,
+            false,
             true,
             true,
             operation,
@@ -1423,6 +1400,25 @@ impl Client {
     {
         self.submit_operation(
             Lane::Interactive,
+            None,
+            false,
+            false,
+            true,
+            operation,
+            |value, _, _| Ok(value),
+            |_| {},
+        )
+    }
+
+    pub fn submit_deletion<R, F>(&self, operation: F) -> Result<Receipt<R>, Error>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut Write<'_>) -> Result<R, Error> + Send + 'static,
+    {
+        self.submit_operation(
+            Lane::Interactive,
+            Some(WritePriority::Decision),
+            true,
             false,
             true,
             operation,
@@ -1438,6 +1434,8 @@ impl Client {
     {
         self.submit_operation(
             Lane::Background,
+            None,
+            false,
             false,
             true,
             operation,
@@ -1454,6 +1452,8 @@ impl Client {
     {
         self.submit_operation(
             Lane::Interactive,
+            None,
+            false,
             false,
             false,
             operation,
@@ -1599,9 +1599,12 @@ impl Client {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit_operation<R: Send + 'static, V: Send + 'static>(
         &self,
         lane: Lane,
+        priority_override: Option<WritePriority>,
+        allow_over_budget: bool,
         snapshot: bool,
         cancel_on_drop: bool,
         operation: impl FnOnce(&mut Write<'_>) -> Result<R, Error> + Send + 'static,
@@ -1636,7 +1639,7 @@ impl Client {
             }
             let started = Instant::now();
             let result = catch_unwind(AssertUnwindSafe(|| {
-                batch.state.admit()?;
+                batch.state.admit(allow_over_budget)?;
                 batch
                     .state
                     .transact(batch.database, batch.metadata, durability, operation)
@@ -1701,7 +1704,7 @@ impl Client {
                 snapshot,
                 queued_at: Instant::now(),
                 priority: match lane {
-                    Lane::Interactive => WRITE_PRIORITY.get(),
+                    Lane::Interactive => priority_override.unwrap_or_else(|| WRITE_PRIORITY.get()),
                     Lane::Background => WritePriority::Ordinary,
                 },
             },
@@ -1718,7 +1721,27 @@ impl Client {
     }
 
     pub fn snapshot(&self) -> Result<Snapshot, Error> {
+        if WritePriority::current() == WritePriority::Decision {
+            return self.control_snapshot();
+        }
         self.read_snapshot(false)
+    }
+
+    pub fn control_snapshot(&self) -> Result<Snapshot, Error> {
+        let start = Instant::now();
+        let result = self.open_snapshot(
+            self.0
+                .options
+                .max_snapshots
+                .saturating_add(CONTROL_SNAPSHOT_RESERVE),
+            false,
+        );
+        operations::record(
+            Metric::StoreReadMicros,
+            start.elapsed().as_micros() as u64,
+            measured(&result),
+        );
+        result
     }
 
     pub fn projection_snapshot(&self) -> Result<Snapshot, Error> {
@@ -2145,11 +2168,11 @@ impl WriteState {
         }
     }
 
-    fn admit(&self) -> Result<(), Error> {
+    fn admit(&self, allow_over_budget: bool) -> Result<(), Error> {
         if self.fenced.load(Ordering::Acquire) {
             return Err(Error::WriterFenced);
         }
-        if let Some(budget) = &self.storage_budget {
+        if !allow_over_budget && let Some(budget) = &self.storage_budget {
             budget.admit()?;
         }
         Ok(())
@@ -3920,39 +3943,6 @@ mod tests {
     #[test]
     fn critical_write_reserves_are_capped_and_share_unused_ordinary_space() {
         use super::WritePriority::{Decision, Session};
-        for (priority, slots, other, other_slots) in
-            [(Decision, 4, Session, 8), (Session, 8, Decision, 4)]
-        {
-            let store = Store::disposable(
-                Options {
-                    queue_capacity: 10,
-                    ..Options::core()
-                },
-                STAMP_CATALOG,
-                Metadata::new([7; 16], 1),
-            )
-            .unwrap();
-            let client = store.client();
-            let (entered, release, blocker) = hold_writer(&client);
-            entered.recv_timeout(Duration::from_secs(10)).unwrap();
-            let mut receipts = Vec::new();
-            for (class, count) in [(priority, slots + 10), (other, other_slots)] {
-                class.enter(|| {
-                    for _ in 0..count {
-                        receipts.push(client.submit(|_| Ok(())).unwrap());
-                    }
-                    assert!(matches!(client.submit(|_| Ok(())), Err(Error::QueueFull)));
-                });
-            }
-            assert!(matches!(client.submit(|_| Ok(())), Err(Error::QueueFull)));
-            release.send(()).unwrap();
-            blocker.wait().unwrap();
-            for receipt in receipts {
-                receipt.wait().unwrap();
-            }
-            store.shutdown().unwrap();
-        }
-
         let store = Store::disposable(
             Options {
                 queue_capacity: 10,
@@ -3977,10 +3967,9 @@ mod tests {
             assert!(matches!(client.submit(|_| Ok(())), Err(Error::QueueFull)));
         });
         Decision.enter(|| {
-            for _ in 0..4 {
+            for _ in 0..8 {
                 receipts.push(client.submit(|_| Ok(())).unwrap());
             }
-            assert!(matches!(client.submit(|_| Ok(())), Err(Error::QueueFull)));
             for _ in 0..10 {
                 receipts.push(client.submit_background(|_| Ok(())).unwrap());
             }
@@ -4032,10 +4021,6 @@ mod tests {
             Err(Error::QueueFull)
         ));
         let decision = Decision.enter(|| client.submit(|tx| tx.put::<Stamp>(&3)));
-        assert!(matches!(
-            Decision.enter(|| client.submit(|_| Ok(()))),
-            Err(Error::QueueFull)
-        ));
         let overflow = client.submit(|_| Ok(()));
         release.send(()).unwrap();
         blocker.wait().unwrap();
@@ -5817,6 +5802,115 @@ mod tests {
             session_pos < first_ordinary,
             "session write must preempt queued ordinary writes: {recorded:?}"
         );
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn decision_writes_preempt_all_lanes_and_exempt_from_queue_full() {
+        use super::WritePriority::{Decision, Session};
+        let store = Store::disposable(
+            Options {
+                queue_capacity: 4,
+                ..Options::core()
+            },
+            STAMP_CATALOG,
+            Metadata::new([7; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let (entered, release, blocker) = hold_writer(&client);
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let mut receipts = Vec::new();
+        for _ in 0..4 {
+            let order = order.clone();
+            receipts.push(
+                client
+                    .submit_background(move |_| {
+                        order.lock().unwrap().push("background");
+                        Ok(())
+                    })
+                    .unwrap(),
+            );
+        }
+        for _ in 0..4 {
+            let order = order.clone();
+            receipts.push(
+                client
+                    .submit(move |_| {
+                        order.lock().unwrap().push("ordinary");
+                        Ok(())
+                    })
+                    .unwrap(),
+            );
+        }
+        Session.enter(|| {
+            for _ in 0..4 {
+                let order = order.clone();
+                receipts.push(
+                    client
+                        .submit(move |_| {
+                            order.lock().unwrap().push("session");
+                            Ok(())
+                        })
+                        .unwrap(),
+                );
+            }
+        });
+        Decision.enter(|| {
+            for _ in 0..10 {
+                let order = order.clone();
+                receipts.push(
+                    client
+                        .submit(move |_| {
+                            order.lock().unwrap().push("decision");
+                            Ok(())
+                        })
+                        .expect("decision writes must not prematurely hit QueueFull"),
+                );
+            }
+        });
+
+        release.send(()).unwrap();
+        blocker.wait().unwrap();
+        for receipt in receipts {
+            receipt.wait().unwrap();
+        }
+        let recorded = order.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 22);
+        assert_eq!(
+            &recorded[..10],
+            &["decision"; 10],
+            "all decision writes must strictly preempt session/ordinary/background lanes: {recorded:?}"
+        );
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn decision_snapshot_succeeds_when_ordinary_snapshots_exhausted() {
+        use super::WritePriority::Decision;
+        let store = Store::disposable(
+            Options {
+                max_snapshots: 2,
+                ..Options::core()
+            },
+            STAMP_CATALOG,
+            Metadata::new([7; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let _s1 = client.snapshot().unwrap();
+        let _s2 = client.snapshot().unwrap();
+        assert!(matches!(client.snapshot(), Err(Error::SnapshotLimit)));
+        let decision_snap = Decision
+            .enter(|| client.snapshot())
+            .expect("decision priority snapshot must use reserved control headroom");
+        let explicit_control_snap = client
+            .control_snapshot()
+            .expect("control_snapshot must succeed beyond ordinary max_snapshots");
+        drop(explicit_control_snap);
+        drop(decision_snap);
         store.shutdown().unwrap();
     }
 }

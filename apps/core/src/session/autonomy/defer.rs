@@ -103,10 +103,11 @@ pub(crate) async fn release_removed(client: &Client, removed: &[LosslessString])
 async fn detached<T: Send + 'static>(
     future: impl Future<Output = Result<T, Error>> + Send + 'static,
 ) -> Result<T, Error> {
+    let priority = crate::exec::WritePriority::current();
     let (tx, rx) = futures_channel::oneshot::channel();
-    crate::exec::spawn(async move {
+    crate::exec::spawn(crate::exec::with_write_priority(priority, async move {
         let _ = tx.send(future.await);
-    })
+    }))
     .detach();
     rx.await
         .map_err(|_| ycoding_store::Error::Rejected("autonomy task failed"))?
@@ -122,23 +123,33 @@ impl Service {
     }
 
     pub fn root(&self, id: &session::Id) -> Result<session::Id, Error> {
-        let snapshot = self.client.snapshot()?;
+        let snapshot = self.client.control_snapshot()?;
         let root = family::root(&mut family::Reader::Snapshot(&snapshot), id.as_lossless())?
             .ok_or_else(|| Error::NotFound(id.clone()))?;
         session::Id::new(root)
             .map_err(|error| Error::Store(ycoding_store::Error::Record(Box::new(error))))
     }
 
+    async fn root_async(&self, id: &session::Id) -> Result<session::Id, Error> {
+        let service = self.clone();
+        let id = id.clone();
+        crate::exec::spawn_blocking(move || service.root(&id))
+            .await
+            .map_err(|_| {
+                Error::Store(ycoding_store::Error::Rejected("autonomy root read failed"))
+            })?
+    }
+
     pub async fn set_defer(&self, id: &session::Id, deferred: bool) -> Result<State, Error> {
         let service = self.clone();
         let id = id.clone();
         detached(async move {
-            let root = service.root(&id)?;
+            let root = service.root_async(&id).await?;
             let _family = shared(&service.client)
                 .lock("family", root.as_lossless())
                 .await;
             service.transition(&root, deferred).await?;
-            service.get(&id)
+            service.get_async(&id).await
         })
         .await
     }
@@ -151,12 +162,12 @@ impl Service {
         let service = self.clone();
         let id = id.clone();
         detached(async move {
-            let root = service.root(&id)?;
+            let root = service.root_async(&id).await?;
             let _family = shared(&service.client)
                 .lock("family", root.as_lossless())
                 .await;
             service.transition_execution(&root, mode).await?;
-            service.get(&id)
+            service.get_async(&id).await
         })
         .await
     }

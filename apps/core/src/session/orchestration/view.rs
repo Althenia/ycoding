@@ -1,6 +1,6 @@
 use crate::session::prompt_cache::canonical_json;
 use ycoding_schema::{
-    DomainDecode, DomainEncode, JsonValue, ObjectEncoder,
+    DomainDecode, DomainEncode, JsonValue, LosslessString, ObjectEncoder,
     schema::NonNegativeInt,
     session_orchestration::{State, Task, TeamView},
     stringify_json,
@@ -10,6 +10,17 @@ use ycoding_store::{Error, session};
 pub const TEAM_VIEW_BYTES: usize = 32 * 1024;
 const PREFIX: &str = "Internal orchestration context (JSON). Use it to coordinate work. Do not surface subagent status unless explicitly requested; report a failure only when it blocks the requested outcome:\n";
 const SHELL_GUIDANCE: &str = "Use the latest shell inventory, not historical launch records, to tell which commands are still active. Do not relaunch an active command to recover its result. Background completion is delivered to the owning Session; continue independent work.\n";
+const RESTART_RECOVERY_QUESTION_PREFIX: &str =
+    "The service restarted while these tool calls were running:";
+const RESTART_RECOVERY_QUESTION_CUE: &str =
+    "Await a Continue or Stop decision through the review box.";
+
+pub(crate) fn is_restart_recovery_question_text(text: &LosslessString) -> bool {
+    text.as_str().is_some_and(|text| {
+        text.starts_with(RESTART_RECOVERY_QUESTION_PREFIX)
+            && text.contains(RESTART_RECOVERY_QUESTION_CUE)
+    })
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rendered {
@@ -57,6 +68,10 @@ pub fn task_from_row(row: &session::Task) -> Result<Task, Error> {
                     &row.question_data.as_ref().map(|data| data.value().clone()),
                 )
                 .field("time", &(time as f64))
+                .optional(
+                    "deferred",
+                    &is_restart_recovery_question_text(text).then_some(true),
+                )
                 .finish()
         });
     Task::decode(
@@ -224,5 +239,73 @@ fn observed(task: &Task) -> Observed {
         state: task.state.clone(),
         has_question: task.question.is_some(),
         json: JsonValue::Object(json),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ycoding_schema::{LosslessString, model, provider};
+    use ycoding_store::session::Document;
+
+    fn waiting_row(question: &str) -> session::Task {
+        session::Task {
+            session_id: "ses_child".into(),
+            parent_id: "ses_root".into(),
+            parent_assistant_message_id: None,
+            tool_call_id: None,
+            source: None,
+            invocation_id: None,
+            input_id: "msg_1".into(),
+            description: "Worker".into(),
+            agent: "build".into(),
+            model: Document::<model::Ref>::from_domain(&model::Ref {
+                provider_id: provider::Id(LosslessString::from("test")),
+                id: LosslessString::from("model"),
+                profile: None,
+                variant: None,
+            })
+            .unwrap(),
+            prompt_digest: "digest".into(),
+            background: 1,
+            delivery: "steer".into(),
+            state: "waiting".into(),
+            progress: None,
+            progress_time: None,
+            question_id: Some("qst_restart".into()),
+            question: Some(question.into()),
+            question_data: None,
+            question_time: Some(5),
+            attempt_started: 1,
+            owner_pid: None,
+            owner_started: None,
+            revision: 3,
+            time_created: 1,
+            time_updated: 5,
+            usage_anchor: None,
+        }
+    }
+
+    #[test]
+    fn task_from_row_marks_restart_recovery_question_deferred_even_without_review_fold() {
+        let recovery_row = waiting_row(
+            "The service restarted while these tool calls were running: shell. Their effects are unknown and they were not retried. Await a Continue or Stop decision through the review box.",
+        );
+        let recovery = task_from_row(&recovery_row).unwrap();
+        assert_eq!(recovery.question.unwrap().deferred, Some(true));
+
+        let ordinary_row = waiting_row("Which port should the local server listen on?");
+        let ordinary = task_from_row(&ordinary_row).unwrap();
+        assert_eq!(ordinary.question.unwrap().deferred, None);
+    }
+
+    #[test]
+    fn present_indexed_preserves_restart_recovery_deferred_without_review_items() {
+        let recovery_row = waiting_row(
+            "The service restarted while these tool calls were running: shell. Their effects are unknown and they were not retried. Await a Continue or Stop decision through the review box.",
+        );
+        let mut recovery = task_from_row(&recovery_row).unwrap();
+        crate::session::review_fold::present_indexed(std::iter::empty(), &mut recovery);
+        assert_eq!(recovery.question.unwrap().deferred, Some(true));
     }
 }

@@ -6,12 +6,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 use ycoding_core::{
+    exec,
     meeting::{
         config::MeetingConfig,
         discovery,
         intelligence::ServiceMcp,
         owner::{Catalog, CatalogModel},
-        participant::Coordinator,
+        participant::{Coordinator, Selection, load_defaults},
         runtime::SessionFactory,
         service::{MeetingService, ServiceOptions, saved_config},
         store::MeetingDatabase,
@@ -34,11 +35,36 @@ use ycoding_core::{
 type Key = (LosslessString, Option<LosslessString>);
 
 pub(super) struct Meetings {
+    inner: Arc<MeetingsInner>,
+}
+
+struct MeetingsInner {
     enabled: bool,
-    entries: maitake_sync::Mutex<Option<BTreeMap<Key, Meeting>>>,
+    entries: maitake_sync::Mutex<Option<BTreeMap<Key, Entry>>>,
+}
+
+enum Entry {
+    Pending(PendingMeeting),
+    Started(Meeting),
+}
+
+struct PendingMeeting {
+    handle: Arc<LocationMeeting>,
+    client: Client,
+    meeting_dir: PathBuf,
+    reference: location::Ref,
+    project: project::Id,
+    project_directory: PathBuf,
+    vcs: Option<LosslessString>,
+    mcp: Arc<mcp::Service>,
+    models: Arc<model::Resolver>,
+    voice: VoiceSettings,
+    env: BTreeMap<String, String>,
+    analysis: Arc<Analysis>,
 }
 
 struct Meeting {
+    handle: Arc<LocationMeeting>,
     service: MeetingService,
     participant: Arc<Coordinator>,
     analysis: Arc<Analysis>,
@@ -46,10 +72,25 @@ struct Meeting {
     models: Arc<Mutex<Arc<model::Resolver>>>,
 }
 
+#[derive(Clone)]
+struct StartedHandles {
+    participant: Arc<Coordinator>,
+    database: MeetingDatabase,
+}
+
+pub(crate) struct LocationMeeting {
+    key: Key,
+    inner: Arc<MeetingsInner>,
+    meeting_dir: PathBuf,
+    voice: Mutex<VoiceSettings>,
+    started: Mutex<Option<StartedHandles>>,
+}
+
 pub(super) struct Attached {
-    pub participant: Arc<Coordinator>,
+    pub participant: Option<Arc<Coordinator>>,
     pub analysis: Arc<Analysis>,
-    pub database: MeetingDatabase,
+    pub database: Option<MeetingDatabase>,
+    pub handle: Arc<LocationMeeting>,
 }
 
 pub(super) struct Target<'a> {
@@ -67,13 +108,11 @@ pub(super) struct Target<'a> {
 impl Meetings {
     pub fn new(enabled: bool) -> Self {
         Self {
-            enabled,
-            entries: maitake_sync::Mutex::new(Some(BTreeMap::new())),
+            inner: Arc::new(MeetingsInner {
+                enabled,
+                entries: maitake_sync::Mutex::new(Some(BTreeMap::new())),
+            }),
         }
-    }
-
-    pub fn enabled(&self) -> bool {
-        self.enabled
     }
 
     pub async fn attach(
@@ -84,10 +123,7 @@ impl Meetings {
         beta: bool,
         target: Target<'_>,
     ) -> Option<Attached> {
-        if !self.enabled {
-            return None;
-        }
-        let mut entries = self.entries.lock().await;
+        let mut entries = self.inner.entries.lock().await;
         let entries = entries.as_mut()?;
         let key = (
             target.reference.directory.as_lossless().clone(),
@@ -97,18 +133,116 @@ impl Meetings {
                 .as_ref()
                 .map(|id| id.as_lossless().clone()),
         );
-        if let Some(meeting) = entries.get(&key) {
-            meeting.mcp.replace(target.mcp);
-            *meeting
-                .models
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = target.models;
-            return Some(meeting.attached());
+        match entries.get_mut(&key) {
+            Some(Entry::Started(meeting)) => {
+                meeting.mcp.replace(target.mcp);
+                *meeting
+                    .models
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = target.models;
+                return Some(meeting.attached());
+            }
+            Some(Entry::Pending(pending)) if !self.inner.enabled => {
+                pending.mcp = target.mcp;
+                pending.models = target.models;
+                pending.voice = target.voice.clone();
+                *pending
+                    .handle
+                    .voice
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = target.voice;
+                return Some(Attached {
+                    participant: None,
+                    analysis: pending.analysis.clone(),
+                    database: None,
+                    handle: pending.handle.clone(),
+                });
+            }
+            Some(Entry::Pending(_)) | None => {}
         }
-        match start(client, roots, data_home, beta, target).await {
+        let meeting_dir = match meeting_directory(target.directory, roots, data_home, beta) {
+            Ok(dir) => dir,
+            Err(error) => {
+                tracing::error!(%error, "Meeting directory resolution failed for this Location");
+                return None;
+            }
+        };
+        let analysis = match entries.get(&key) {
+            Some(Entry::Pending(pending)) => pending.analysis.clone(),
+            _ => match MeetingConfig::defaults_with_voice(&target.voice) {
+                Ok(config) => Analysis::new(config.analysis.max_characters as usize),
+                Err(error) => {
+                    tracing::error!(%error, "Meeting configuration failed for this Location");
+                    return None;
+                }
+            },
+        };
+        let handle = match entries.get(&key) {
+            Some(Entry::Pending(pending)) => pending.handle.clone(),
+            _ => Arc::new(LocationMeeting {
+                key: key.clone(),
+                inner: self.inner.clone(),
+                meeting_dir: meeting_dir.clone(),
+                voice: Mutex::new(target.voice.clone()),
+                started: Mutex::new(None),
+            }),
+        };
+        if !self.inner.enabled {
+            let vcs = resolve_vcs(target.git, target.directory, &target.project)
+                .map_err(|error| {
+                    tracing::error!(%error, "Meeting project identity failed for this Location");
+                })
+                .ok()?;
+            let pending = PendingMeeting {
+                handle: handle.clone(),
+                client: client.clone(),
+                meeting_dir,
+                reference: target.reference,
+                project: target.project,
+                project_directory: target.project_directory.to_path_buf(),
+                vcs,
+                mcp: target.mcp,
+                models: target.models,
+                voice: target.voice,
+                env: target.env.clone(),
+                analysis: analysis.clone(),
+            };
+            entries.insert(key, Entry::Pending(pending));
+            return Some(Attached {
+                participant: None,
+                analysis,
+                database: None,
+                handle,
+            });
+        }
+        let vcs = match resolve_vcs(target.git, target.directory, &target.project) {
+            Ok(vcs) => vcs,
+            Err(error) => {
+                tracing::error!(%error, "Meeting project identity failed for this Location");
+                return None;
+            }
+        };
+        match start_with_analysis(
+            client,
+            meeting_dir,
+            StartInput {
+                reference: target.reference,
+                project: target.project,
+                project_directory: target.project_directory,
+                vcs,
+                mcp: target.mcp,
+                models: target.models,
+                voice: target.voice,
+                env: target.env,
+            },
+            analysis,
+            handle,
+        )
+        .await
+        {
             Ok(meeting) => {
                 let attached = meeting.attached();
-                entries.insert(key, meeting);
+                entries.insert(key, Entry::Started(meeting));
                 Some(attached)
             }
             Err(error) => {
@@ -119,9 +253,12 @@ impl Meetings {
     }
 
     pub async fn shutdown(&self) -> Result<(), Failure> {
-        let entries = self.entries.lock().await.take().unwrap_or_default();
+        let entries = self.inner.entries.lock().await.take().unwrap_or_default();
         let mut failure = None;
-        for meeting in entries.into_values() {
+        for entry in entries.into_values() {
+            let Entry::Started(meeting) = entry else {
+                continue;
+            };
             if meeting.participant.shutdown().await.is_err() {
                 failure.get_or_insert_with(|| unavailable("Meeting participant shutdown"));
             }
@@ -137,40 +274,155 @@ impl Meetings {
 impl Meeting {
     fn attached(&self) -> Attached {
         Attached {
-            participant: self.participant.clone(),
+            participant: Some(self.participant.clone()),
             analysis: self.analysis.clone(),
-            database: self.service.runtime().database().clone(),
+            database: Some(self.service.runtime().database().clone()),
+            handle: self.handle.clone(),
         }
     }
 }
 
-async fn start(
-    client: &Client,
+impl LocationMeeting {
+    pub fn coordinator(&self) -> Option<Arc<Coordinator>> {
+        self.started
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|started| started.participant.clone())
+    }
+
+    pub async fn defaults(&self) -> Option<Selection> {
+        if let Some(coordinator) = self.coordinator() {
+            return coordinator.defaults();
+        }
+        let dir = self.meeting_dir.clone();
+        let voice = self
+            .voice
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        exec::spawn_blocking(move || load_defaults(&dir, Some(&voice)))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub fn history_database(&self) -> Result<Option<MeetingDatabase>, String> {
+        if let Some(started) = self
+            .started
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            return Ok(Some(started.database.clone()));
+        }
+        let path = self.meeting_dir.join("meetings.redb");
+        if !path.is_file() {
+            return Ok(None);
+        }
+        MeetingDatabase::open(&path)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn start(&self) -> Result<Arc<Coordinator>, String> {
+        if let Some(coordinator) = self.coordinator() {
+            return Ok(coordinator);
+        }
+        let mut entries = self.inner.entries.lock().await;
+        let entries = entries
+            .as_mut()
+            .ok_or_else(|| "Meeting service is stopping".to_owned())?;
+        let pending = match entries.get(&self.key) {
+            Some(Entry::Started(meeting)) => return Ok(meeting.participant.clone()),
+            Some(Entry::Pending(pending)) => pending,
+            None => return Err("Meeting Location is not attached".to_owned()),
+        };
+        let meeting = start_with_analysis(
+            &pending.client,
+            pending.meeting_dir.clone(),
+            StartInput {
+                reference: pending.reference.clone(),
+                project: pending.project.clone(),
+                project_directory: &pending.project_directory,
+                vcs: pending.vcs.clone(),
+                mcp: pending.mcp.clone(),
+                models: pending.models.clone(),
+                voice: pending.voice.clone(),
+                env: &pending.env,
+            },
+            pending.analysis.clone(),
+            pending.handle.clone(),
+        )
+        .await?;
+        let participant = meeting.participant.clone();
+        *self
+            .started
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(StartedHandles {
+            participant: participant.clone(),
+            database: meeting.service.runtime().database().clone(),
+        });
+        entries.insert(self.key.clone(), Entry::Started(meeting));
+        Ok(participant)
+    }
+}
+
+fn meeting_directory(
+    directory: &Path,
     roots: &Roots,
     data_home: Option<&Path>,
     beta: bool,
-    target: Target<'_>,
-) -> Result<Meeting, String> {
-    let execution = Execution::global().ok_or("Session execution is not installed")?;
-    let stable: PathBuf = discovery::directory(target.directory, data_home, &roots.os_home)
+) -> Result<PathBuf, String> {
+    let stable: PathBuf = discovery::directory(directory, data_home, &roots.os_home)
         .map_err(|error| error.to_string())?;
-    let directory = if beta {
-        roots.data.join("meeting").join(
+    if beta {
+        Ok(roots.data.join("meeting").join(
             stable
                 .file_name()
                 .ok_or("Meeting Location key is missing")?,
-        )
+        ))
     } else {
-        stable
-    };
+        Ok(stable)
+    }
+}
+
+fn resolve_vcs(
+    git: &git::Service,
+    directory: &Path,
+    project: &project::Id,
+) -> Result<Option<LosslessString>, String> {
+    let resolved = project_identity::resolve(git, directory).map_err(|error| error.to_string())?;
+    Ok(resolved
+        .vcs
+        .filter(|_| project.as_lossless().as_str() == Some(&resolved.id))
+        .map(|vcs| vcs.kind.as_str().into()))
+}
+
+struct StartInput<'a> {
+    reference: location::Ref,
+    project: project::Id,
+    project_directory: &'a Path,
+    vcs: Option<LosslessString>,
+    mcp: Arc<mcp::Service>,
+    models: Arc<model::Resolver>,
+    voice: VoiceSettings,
+    env: &'a BTreeMap<String, String>,
+}
+
+async fn start_with_analysis(
+    client: &Client,
+    directory: PathBuf,
+    target: StartInput<'_>,
+    analysis: Arc<Analysis>,
+    handle: Arc<LocationMeeting>,
+) -> Result<Meeting, String> {
+    let execution = Execution::global().ok_or("Session execution is not installed")?;
     let config = saved_config(
         &directory,
         MeetingConfig::defaults_with_voice(&target.voice).map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
-    let analysis = Analysis::new(config.analysis.max_characters as usize);
-    let resolved = project_identity::resolve(target.git, target.directory)
-        .map_err(|error| error.to_string())?;
     let now = crate::ids::now_millis();
     let project = ycoding_core::ycoding_store::project::Project {
         id: target.project.as_lossless().clone(),
@@ -179,10 +431,7 @@ async fn start(
             .to_str()
             .ok_or("Meeting Project directory is not UTF-8")?
             .into(),
-        vcs: resolved
-            .vcs
-            .filter(|_| target.project.as_lossless().as_str() == Some(&resolved.id))
-            .map(|vcs| vcs.kind.as_str().into()),
+        vcs: target.vcs,
         name: None,
         icon_url: None,
         icon_url_override: None,
@@ -268,7 +517,15 @@ async fn start(
         Some(target.voice),
     )
     .await;
+    *handle
+        .started
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(StartedHandles {
+        participant: participant.clone(),
+        database: service.runtime().database().clone(),
+    });
     Ok(Meeting {
+        handle,
         participant,
         service,
         analysis,

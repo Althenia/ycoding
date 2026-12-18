@@ -962,7 +962,14 @@ impl Driver {
             return self.fail(ProtocolError::Malformed);
         };
         let mutation = descriptor.mutation == v5::MutationClass::Mutation as i32;
-        let serialized = mutation && descriptor.diagnostic_name != "native.mcp.call";
+        let serialized = mutation
+            && !matches!(
+                descriptor.diagnostic_name.as_str(),
+                "native.mcp.call"
+                    | "session.interrupt"
+                    | "session.turn.interrupt"
+                    | "session.remove"
+            );
         let trace = Trace::start(descriptor);
         let lane = match &request.scope.target {
             Some(v5::scope::Target::Form(id)) if mutation => Some(format!("form:{id}")),
@@ -2320,9 +2327,9 @@ mod tests {
             .collect();
         assert!(slots.acquire("session.form.create").is_none());
         let intent: Vec<_> = (0..4)
-            .map(|_| slots.acquire("session.autonomy.set").unwrap())
+            .map(|_| slots.acquire("session.switchModel").unwrap())
             .collect();
-        assert!(slots.acquire("session.switchModel").is_none());
+        assert!(slots.acquire("session.prompt").is_none());
         for operation in [
             "session.guardrail.request.reply",
             "session.guardrail.request.cancel",
@@ -2332,6 +2339,7 @@ mod tests {
             "session.form.cancel",
             "session.question.reject",
             "session.review.decide",
+            "session.autonomy.set",
             "session.turn.interrupt",
         ] {
             let decisions: Vec<_> = (0..4).map(|_| slots.acquire(operation).unwrap()).collect();
@@ -2542,12 +2550,12 @@ mod tests {
         {
             assert!(submit(operation, 25 + i), "{operation}");
         }
-        assert!(!submit("session.autonomy.set", 29));
+        assert!(!submit("session.pending.steer", 29));
         for (i, operation) in [
             "session.permission.reply",
             "session.review.decide",
+            "session.autonomy.set",
             "session.interrupt",
-            "session.question.reply",
         ]
         .into_iter()
         .enumerate()
@@ -3097,6 +3105,33 @@ mod tests {
             .unwrap();
 
         let refused_intent = harness.send_request(
+            "session.switchAgent",
+            session_scope("ses_local_cap"),
+            v5::SessionSwitchAgentRequest {
+                params: v5::SessionSwitchAgentRequestParams {
+                    session_id: convert::text("ses_local_cap"),
+                },
+                payload: v5::SessionSwitchAgentRequestPayload {
+                    agent: convert::text("build"),
+                },
+            }
+            .encode_to_vec(),
+        );
+        let switch_agent_errors = harness
+            .driver
+            .shared
+            .dispatcher
+            .operation_id("session.switchAgent")
+            .and_then(|id| harness.driver.shared.dispatcher.descriptor(id))
+            .unwrap()
+            .error_types
+            .clone();
+        assert!(matches!(
+            settle_one(&mut harness, &refused_intent),
+            Some(Outcome::Rejected(error)) if switch_agent_errors.contains(&error.type_name)
+        ));
+
+        let decision_autonomy = harness.send_request(
             "session.autonomy.set",
             session_scope("ses_local_cap"),
             v5::SessionAutonomySetRequest {
@@ -3115,13 +3150,21 @@ mod tests {
             }
             .encode_to_vec(),
         );
+        let (done, settled) =
+            ycoding_core::exec::timeout(Duration::from_secs(2), harness.results.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(done, decision_autonomy);
+        harness.driver.complete(done, settled);
         assert!(matches!(
-            settle_one(&mut harness, &refused_intent),
-            Some(Outcome::Rejected(error)) if error.type_name == v5::UnknownError::full_name()
+            settle_one(&mut harness, &decision_autonomy),
+            Some(Outcome::Success { payload, .. })
+                if payload.type_name == v5::SessionAutonomySetResult::full_name()
         ));
         assert_eq!(
             count_durable_events(&harness, "ses_local_cap", "session.autonomy.updated.1"),
-            2
+            3
         );
 
         let perm_reply_2_payload = v5::SessionPermissionReplyRequest {
@@ -3282,7 +3325,7 @@ mod tests {
         ));
         assert_eq!(
             count_durable_events(&harness, "ses_local_cap", "session.autonomy.updated.1"),
-            2
+            3
         );
         let autonomy_after = harness.core().autonomy.get(&session_id).unwrap();
         assert_eq!(
@@ -3294,7 +3337,7 @@ mod tests {
             (
                 ycoding_core::session::autonomy::DecisionMode::Auto,
                 ycoding_core::session::autonomy::DecisionMode::Auto,
-                ycoding_core::session::autonomy::DecisionMode::Manual,
+                ycoding_core::session::autonomy::DecisionMode::Auto,
             )
         );
         let session_after = harness

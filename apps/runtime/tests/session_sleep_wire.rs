@@ -272,6 +272,10 @@ async fn defer_is_family_wide_and_persists_through_user_prompts_and_archive() {
                 .unwrap()
                 .is_none()
         );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while held(&awake) && std::time::Instant::now() < deadline {
+            ycoding_core::exec::sleep(Duration::from_millis(10)).await;
+        }
         assert!(!held(&awake), "removing a sleeping root releases its hold");
 
         awake.close().await;

@@ -650,6 +650,36 @@ struct DotOutboxEntry {
     retry_at: Option<Instant>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum PriorityControl {
+    Delete,
+    Execution,
+    Autonomy,
+}
+
+fn priority_control(change: &ui::SessionManage) -> Option<PriorityControl> {
+    match change {
+        ui::SessionManage::Delete => Some(PriorityControl::Delete),
+        ui::SessionManage::Sandbox | ui::SessionManage::SetExecution { .. } => {
+            Some(PriorityControl::Execution)
+        }
+        ui::SessionManage::SetApproval(_) | ui::SessionManage::ApplyAutonomy { .. } => {
+            Some(PriorityControl::Autonomy)
+        }
+        _ => None,
+    }
+}
+
+struct ManagedOutcome {
+    fork: Option<SessionItem>,
+    policy: Option<companion::SessionPolicy>,
+}
+
+struct ManagedJobOutcome {
+    fork: Option<String>,
+    policy: Option<companion::SessionPolicy>,
+}
+
 #[derive(Default)]
 struct View {
     selected: Option<String>,
@@ -684,6 +714,7 @@ struct View {
     artifact_save_request: u64,
     artifact_save_job: Option<AbortHandle>,
     managing: bool,
+    priority_managing: HashSet<(Revision, String, PriorityControl)>,
     session_tool: Option<ActiveTool>,
     inspector: Option<ActiveInspector>,
     editor_watch: Option<AbortHandle>,
@@ -718,7 +749,7 @@ impl View {
         jobs: &mut JoinSet<Job>,
         revision: Revision,
         session_id: String,
-    ) {
+    ) -> bool {
         if self.begin_stop(workspace.revision(), revision, &session_id) {
             let workspace = workspace.clone();
             jobs.spawn(async move {
@@ -729,6 +760,9 @@ impl View {
                     outcome,
                 }
             });
+            true
+        } else {
+            false
         }
     }
 
@@ -919,7 +953,7 @@ enum Job {
         revision: u64,
         session_id: String,
         change: ui::SessionManage,
-        outcome: Result<Option<String>, WorkspaceError>,
+        outcome: Result<ManagedJobOutcome, WorkspaceError>,
     },
     Pinned {
         revision: u64,
@@ -2810,7 +2844,12 @@ async fn window_loop(
                         revision,
                         session_id,
                     } => {
-                        view.start_stop(&workspace, &mut jobs, revision, session_id);
+                        if view.start_stop(&workspace, &mut jobs, revision, session_id) {
+                            update(&snapshot, |state| {
+                                state.session_action.note = None;
+                                state.notice = Some("Interrupting Session…".into());
+                            });
+                        }
                     }
                     Intent::ChangePendingInput {
                         revision,
@@ -3041,26 +3080,52 @@ async fn window_loop(
                         session_id,
                         change,
                     } => {
-                        let uncertain = lock(&snapshot).session_action.uncertain.as_deref()
-                            == Some(session_id.as_str());
-                        if view.managing
-                            || uncertain
-                            || view
-                                .session_tool
-                                .as_ref()
-                                .is_some_and(|tool| tool.request.action.durable())
-                            || workspace.revision() != Some(revision)
+                        if workspace.revision() != Some(revision)
                             || view.selected.as_deref() != Some(session_id.as_str())
                         {
                             continue;
                         }
-                        view.managing = true;
-                        update(&snapshot, |state| {
-                            state.session_action.busy = true;
-                            state.session_action.note = None;
-                            state.session_action.started =
-                                state.session_action.started.wrapping_add(1);
-                        });
+                        let priority = priority_control(&change);
+                        if let Some(kind) = priority {
+                            if !view
+                                .priority_managing
+                                .insert((revision, session_id.clone(), kind))
+                            {
+                                continue;
+                            }
+                            update(&snapshot, |state| {
+                                state.session_action.note = None;
+                                state.session_action.started =
+                                    state.session_action.started.wrapping_add(1);
+                                state.notice = Some(
+                                    match kind {
+                                        PriorityControl::Delete => "Deleting Session…",
+                                        PriorityControl::Execution => "Updating execution mode…",
+                                        PriorityControl::Autonomy => "Updating Session autonomy…",
+                                    }
+                                    .into(),
+                                );
+                            });
+                        } else {
+                            let uncertain = lock(&snapshot).session_action.uncertain.as_deref()
+                                == Some(session_id.as_str());
+                            if view.managing
+                                || uncertain
+                                || view
+                                    .session_tool
+                                    .as_ref()
+                                    .is_some_and(|tool| tool.request.action.durable())
+                            {
+                                continue;
+                            }
+                            view.managing = true;
+                            update(&snapshot, |state| {
+                                state.session_action.busy = true;
+                                state.session_action.note = None;
+                                state.session_action.started =
+                                    state.session_action.started.wrapping_add(1);
+                            });
+                        }
                         let workspace = workspace.clone();
                         let selected = snapshot.clone();
                         jobs.spawn(async move {
@@ -3124,7 +3189,7 @@ async fn window_loop(
                                 ),
                             };
                             let outcome = workspace
-                                .manage_selected(revision, &session_id, native, || {
+                                .manage_selected_outcome(revision, &session_id, native, || {
                                     let state = lock(&selected);
                                     state.page == ui::Page::Chat
                                         && state.chat.selected_session.as_ref() == Some(&session_id)
@@ -3135,7 +3200,10 @@ async fn window_loop(
                                             .is_some_and(|row| row.id == session_id)
                                 })
                                 .await
-                                .map(|result| result.value.map(|fork| fork.id));
+                                .map(|result| ManagedJobOutcome {
+                                    fork: result.value.fork.map(|fork| fork.id),
+                                    policy: result.value.policy,
+                                });
                             Job::Managed {
                                 revision,
                                 session_id,
@@ -3708,6 +3776,9 @@ async fn window_loop(
                                                     requests.value.sort_by_key(|row| {
                                                         row.created.unwrap_or(u64::MAX)
                                                     });
+                                                    crate::view::prune_suppressed_requests(
+                                                        &mut requests.value,
+                                                    );
                                                 }
                                                 crate::pending::LiveRequestEvent::Remove {
                                                     owner_session_id,
@@ -4330,19 +4401,26 @@ async fn window_loop(
                     change,
                     outcome,
                 })) => {
-                    view.managing = false;
+                    let priority = priority_control(&change);
+                    if let Some(kind) = priority {
+                        view.priority_managing
+                            .remove(&(revision, session_id.clone(), kind));
+                    } else {
+                        view.managing = false;
+                    }
                     let owner = view.selected.as_deref() == Some(session_id.as_str());
                     let confirmed =
                         outcome.is_ok() && owner && workspace.revision() == Some(revision);
-                    let fork = outcome
-                        .as_ref()
-                        .ok()
-                        .cloned()
-                        .flatten()
-                        .filter(|_| confirmed);
+                    let (fork, policy) = match &outcome {
+                        Ok(result) if confirmed => (result.fork.clone(), result.policy.clone()),
+                        _ => (None, None),
+                    };
                     update(&snapshot, |state| {
-                        state.session_action.busy = false;
+                        if priority.is_none() {
+                            state.session_action.busy = false;
+                        }
                         if confirmed {
+                            state.session_action.note = None;
                             state.session_action.completed = state.session_action.started;
                             state.session_action.accepted_goal = match &change {
                                 ui::SessionManage::SetGoal { text, .. } => {
@@ -4350,28 +4428,64 @@ async fn window_loop(
                                 }
                                 _ => None,
                             };
+                            if let Some(updated_policy) = policy.clone()
+                                && let Some(companion) = state.companion.as_mut()
+                                && companion.owner.session == session_id
+                                && companion.owner.revision == revision
+                                && let ui::Read::Ready(context) = &mut companion.context
+                            {
+                                context.policy = Ok(updated_policy);
+                            }
                             if change == ui::SessionManage::Compact {
                                 state.notice = Some(COMPACTION_REQUESTED.into());
                             }
                             if change.changes_policy() {
-                                state.notice = Some(
-                                    match change {
-                                        ui::SessionManage::StopGoal { .. } => {
-                                            "Session goal stopped."
-                                        }
-                                        ui::SessionManage::SetGoal { .. } => {
-                                            "Session goal accepted."
-                                        }
-                                        ui::SessionManage::ApplyAutonomy { .. } => {
-                                            "Session autonomy updated."
-                                        }
-                                        ui::SessionManage::SaveAutonomyDefault { .. } => {
-                                            "Autonomy default updated."
-                                        }
-                                        _ => "Review deferral updated.",
+                                state.notice = Some(match &change {
+                                    ui::SessionManage::StopGoal { .. } => {
+                                        "Session goal stopped.".into()
                                     }
-                                    .into(),
-                                );
+                                    ui::SessionManage::SetGoal { .. } => {
+                                        "Session goal accepted.".into()
+                                    }
+                                    ui::SessionManage::Sandbox
+                                    | ui::SessionManage::SetExecution { .. } => {
+                                        match policy.as_ref() {
+                                            Some(updated) => format!(
+                                                "Execution mode set to {}.",
+                                                updated.execution.label()
+                                            ),
+                                            None => "Execution mode updated.".into(),
+                                        }
+                                    }
+                                    ui::SessionManage::ApplyAutonomy { .. }
+                                    | ui::SessionManage::SetApproval(_) => {
+                                        "Session autonomy updated.".into()
+                                    }
+                                    ui::SessionManage::SaveAutonomyDefault { .. } => {
+                                        "Autonomy default updated.".into()
+                                    }
+                                    _ => "Review deferral updated.".into(),
+                                });
+                            }
+                        } else if let Some(kind) = priority {
+                            let detail = outcome.err().map_or_else(
+                                || SESSION_ACTION_UNCONFIRMED.to_owned(),
+                                |error| error.to_string(),
+                            );
+                            let message = match kind {
+                                PriorityControl::Delete => format!("Delete failed: {detail}"),
+                                PriorityControl::Execution => {
+                                    format!("Execution mode update failed: {detail}")
+                                }
+                                PriorityControl::Autonomy => {
+                                    format!("Autonomy update failed: {detail}")
+                                }
+                            };
+                            if owner {
+                                state.session_action.note = Some(message.clone());
+                                state.notice = Some(message);
+                            } else if workspace.revision() == Some(revision) {
+                                state.notice = Some(message);
                             }
                         } else if owner {
                             if !matches!(
@@ -4414,6 +4528,7 @@ async fn window_loop(
                         update(&snapshot, |state| {
                             clear_chat(state);
                             clear_session_action(state);
+                            state.notice = Some("Session deleted.".into());
                             state.page = ui::Page::Sessions;
                             state.workspace = ui::Read::Unavailable;
                         });
@@ -4529,9 +4644,13 @@ async fn window_loop(
                     outcome,
                 })) => {
                     if view.finish_stop(workspace.revision(), revision, session_id) {
-                        if let Err(error) = outcome {
-                            update(&snapshot, |state| state.notice = Some(error.to_string()));
-                        }
+                        update(&snapshot, |state| {
+                            state.session_action.note = None;
+                            state.notice = Some(match &outcome {
+                                Ok(()) => "Session interrupted.".into(),
+                                Err(error) => format!("Interrupt failed: {error}"),
+                            });
+                        });
                         pending_reads.union(Reads {
                             rail: true,
                             chat: true,
@@ -8515,19 +8634,16 @@ async fn refresh_with_overlay(
             if !covered(id) || state.chat.selected_session.as_deref() != Some(id) {
                 return;
             }
+            let requests = to_read(pending, |pending| {
+                crate::view::filter_pending_requests(pending.data.into_rows())
+            });
             if let Some(row) = &mut state.chat.session {
                 row.status_known = running.is_ok();
                 row.running = running.unwrap_or(false);
-                row.waiting = pending.as_ref().is_ok_and(|pending| {
-                    !pending.value.data.permissions.is_empty()
-                        || !pending.value.data.forms.is_empty()
-                        || pending.value.data.questions.is_some()
-                        || pending.value.data.reviews.is_some()
-                        || pending.value.data.guardrails.is_some()
-                        || !pending.value.data.child_questions.is_empty()
-                });
+                row.waiting =
+                    matches!(&requests, ui::Read::Ready(items) if !items.value.is_empty());
             }
-            state.chat.requests = to_read(pending, |pending| pending.data.into_rows());
+            state.chat.requests = requests;
             state.chat.pending_inputs = to_read(inputs, |inputs| inputs.data);
             if let ui::Read::Ready(items) = &state.chat.pending_inputs {
                 confirm_send_receipt(
@@ -10033,6 +10149,21 @@ impl Workspace {
         change: SessionChange,
         selected: impl FnOnce() -> bool,
     ) -> Result<AtRevision<Option<SessionItem>>, WorkspaceError> {
+        self.manage_selected_outcome(revision, id, change, selected)
+            .await
+            .map(|result| AtRevision {
+                revision: result.revision,
+                value: result.value.fork,
+            })
+    }
+
+    async fn manage_selected_outcome(
+        &self,
+        revision: Revision,
+        id: &str,
+        change: SessionChange,
+        selected: impl FnOnce() -> bool,
+    ) -> Result<AtRevision<ManagedOutcome>, WorkspaceError> {
         validate_session(id)?;
         let lease = self.lease(Some(revision), true)?;
         let params = json!({"sessionID":id});
@@ -10096,18 +10227,12 @@ impl Workspace {
                         "The backend reported a different review deferral state. Refresh the Session.",
                     ));
                 }
-                return Ok(lease.at(None));
+                let policy = field(&response, "data")
+                    .ok()
+                    .and_then(|data| companion::SessionPolicy::reported(data).ok());
+                return Ok(lease.at(ManagedOutcome { fork: None, policy }));
             }
             SessionChange::Sandbox | SessionChange::SetExecution { .. } => {
-                let response = self
-                    .read(
-                        &lease,
-                        "session.autonomy.get",
-                        session_scope(id),
-                        session_params(id),
-                    )
-                    .await
-                    .map_err(not_sent)?;
                 let execution_of = |response: &Value| {
                     let effective = field(field(response, "data")?, "effective")?;
                     match effective.get("execution") {
@@ -10118,16 +10243,37 @@ impl Workspace {
                             .ok_or(INVALID_DATA),
                     }
                 };
-                let current = execution_of(&response).map_err(not_sent)?;
                 let next = match change {
-                    SessionChange::Sandbox => current.toggled(),
                     SessionChange::SetExecution {
-                        expected,
+                        expected: None,
+                        execution,
+                    } => execution,
+                    SessionChange::Sandbox => {
+                        let response = self
+                            .read(
+                                &lease,
+                                "session.autonomy.get",
+                                session_scope(id),
+                                session_params(id),
+                            )
+                            .await
+                            .map_err(not_sent)?;
+                        execution_of(&response).map_err(not_sent)?.toggled()
+                    }
+                    SessionChange::SetExecution {
+                        expected: Some(expected),
                         execution,
                     } => {
-                        if let Some(expected) = expected
-                            && current != expected
-                        {
+                        let response = self
+                            .read(
+                                &lease,
+                                "session.autonomy.get",
+                                session_scope(id),
+                                session_params(id),
+                            )
+                            .await
+                            .map_err(not_sent)?;
+                        if execution_of(&response).map_err(not_sent)? != expected {
                             return Err(WorkspaceError::NotSent(
                                 "Execution mode changed. Refresh the Session before trying again.",
                             ));
@@ -10149,7 +10295,10 @@ impl Workspace {
                         "The backend reported a different execution mode. Refresh the Session.",
                     ));
                 }
-                return Ok(lease.at(None));
+                let policy = field(&response, "data")
+                    .ok()
+                    .and_then(|data| companion::SessionPolicy::reported(data).ok());
+                return Ok(lease.at(ManagedOutcome { fork: None, policy }));
             }
             SessionChange::SetApproval(mode) => {
                 let value = mode.value();
@@ -10170,7 +10319,10 @@ impl Workspace {
                         "The backend did not confirm the requested Session autonomy. Refresh the Session.",
                     ));
                 }
-                return Ok(lease.at(None));
+                let policy = field(&response, "data")
+                    .ok()
+                    .and_then(|data| companion::SessionPolicy::reported(data).ok());
+                return Ok(lease.at(ManagedOutcome { fork: None, policy }));
             }
             SessionChange::StopGoal { text, status } => {
                 let current = self
@@ -10207,7 +10359,10 @@ impl Workspace {
                         "The backend did not confirm the retained stopped goal. Refresh the Session.",
                     ));
                 }
-                return Ok(lease.at(None));
+                let policy = field(&response, "data")
+                    .ok()
+                    .and_then(|data| companion::SessionPolicy::reported(data).ok());
+                return Ok(lease.at(ManagedOutcome { fork: None, policy }));
             }
             SessionChange::SetGoal {
                 text,
@@ -10264,7 +10419,10 @@ impl Workspace {
                         "The backend did not confirm this goal request. Refresh the Session.",
                     ));
                 }
-                return Ok(lease.at(None));
+                let policy = field(&response, "data")
+                    .ok()
+                    .and_then(|data| companion::SessionPolicy::reported(data).ok());
+                return Ok(lease.at(ManagedOutcome { fork: None, policy }));
             }
             SessionChange::SaveAutonomyDefault {
                 category,
@@ -10293,7 +10451,10 @@ impl Workspace {
                         "The backend did not confirm the requested autonomy default. Refresh before trying again.",
                     ));
                 }
-                return Ok(lease.at(None));
+                return Ok(lease.at(ManagedOutcome {
+                    fork: None,
+                    policy: None,
+                }));
             }
             SessionChange::ApplyAutonomy { previous, modes } => {
                 let current = self
@@ -10325,7 +10486,10 @@ impl Workspace {
                         "The backend did not confirm the requested Session autonomy. Refresh the Session.",
                     ));
                 }
-                return Ok(lease.at(None));
+                let policy = field(&response, "data")
+                    .ok()
+                    .and_then(|data| companion::SessionPolicy::reported(data).ok());
+                return Ok(lease.at(ManagedOutcome { fork: None, policy }));
             }
             SessionChange::Background => ("session.background", session_params(id)),
             SessionChange::Redo(expected) => {
@@ -10369,7 +10533,10 @@ impl Workspace {
                         "The backend reported a different compaction. Check the Session before retrying.",
                     ));
                 }
-                return Ok(lease.at(None));
+                return Ok(lease.at(ManagedOutcome {
+                    fork: None,
+                    policy: None,
+                }));
             }
             SessionChange::CancelSubagent(child) => {
                 validate_session(&child)?;
@@ -10390,7 +10557,10 @@ impl Workspace {
                 let (scope, query) = location_request(nonempty(&directory)?, workspace.as_deref());
                 let input = json!({"params":{"id":nonempty(&shell)?},"query":query});
                 self.mutate(&lease, "shell.remove", scope, input).await?;
-                return Ok(lease.at(None));
+                return Ok(lease.at(ManagedOutcome {
+                    fork: None,
+                    policy: None,
+                }));
             }
         };
         let result = self
@@ -10405,9 +10575,15 @@ impl Workspace {
                     "The backend returned the source Session rather than a fork.",
                 ));
             }
-            Ok(lease.at(Some(fork)))
+            Ok(lease.at(ManagedOutcome {
+                fork: Some(fork),
+                policy: None,
+            }))
         } else {
-            Ok(lease.at(None))
+            Ok(lease.at(ManagedOutcome {
+                fork: None,
+                policy: None,
+            }))
         }
     }
 
@@ -23194,5 +23370,101 @@ mod live_voice_tests {
         };
         assert!(refused.contains("Voice & audio"), "{refused}");
         assert!(script.calls().is_empty());
+    }
+
+    #[compio::test]
+    async fn set_execution_without_expected_updates_in_one_call_and_returns_confirmed_policy() {
+        use workspace_support::{json_domain, operation, success};
+
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                let op = operation(&request);
+                assert_eq!(op.diagnostic_name, "session.autonomy.set");
+                assert_eq!(
+                    request.payload,
+                    ycoding_protocol::domain_json::encode(
+                        &op.request_type,
+                        &json_domain(json!({
+                            "params": { "sessionID": "ses_exec" },
+                            "payload": { "execution": "full_access" }
+                        })),
+                        ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+                    )
+                    .unwrap()
+                );
+                Ok(success(
+                    request,
+                    json!({
+                        "data": {
+                            "mode": "normal",
+                            "permissions": "manual",
+                            "guardrails": "manual",
+                            "answers": "manual",
+                            "effective": {
+                                "permissions": "manual",
+                                "guardrails": "manual",
+                                "answers": "manual",
+                                "inherited": {},
+                                "deferred": false,
+                                "guardrailsEnabled": true,
+                                "execution": "full_access"
+                            }
+                        }
+                    }),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(3, client.clone()).unwrap();
+        let result = workspace
+            .manage_selected_outcome(
+                3,
+                "ses_exec",
+                SessionChange::SetExecution {
+                    expected: None,
+                    execution: ui::ExecutionMode::FullAccess,
+                },
+                || true,
+            )
+            .await
+            .expect("execution update confirmed");
+        assert_eq!(client.calls().len(), 1);
+        assert_eq!(
+            result.value.policy.expect("policy parsed").execution,
+            ui::ExecutionMode::FullAccess
+        );
+    }
+
+    #[test]
+    fn priority_control_classification_matches_delete_execution_and_autonomy_only() {
+        assert_eq!(
+            priority_control(&ui::SessionManage::Delete),
+            Some(PriorityControl::Delete)
+        );
+        assert_eq!(
+            priority_control(&ui::SessionManage::Sandbox),
+            Some(PriorityControl::Execution)
+        );
+        assert_eq!(
+            priority_control(&ui::SessionManage::SetExecution {
+                expected: None,
+                execution: ui::ExecutionMode::FullAccess,
+            }),
+            Some(PriorityControl::Execution)
+        );
+        assert_eq!(
+            priority_control(&ui::SessionManage::SetApproval(ui::Autonomy::Auto)),
+            Some(PriorityControl::Autonomy)
+        );
+        assert_eq!(
+            priority_control(&ui::SessionManage::ApplyAutonomy {
+                previous: ui::AutonomyModes([ui::Autonomy::Manual; 3]),
+                modes: ui::AutonomyModes([ui::Autonomy::Auto; 3]),
+            }),
+            Some(PriorityControl::Autonomy)
+        );
+        assert_eq!(priority_control(&ui::SessionManage::Archive), None);
+        assert_eq!(priority_control(&ui::SessionManage::Compact), None);
+        assert_eq!(priority_control(&ui::SessionManage::Defer), None);
     }
 }

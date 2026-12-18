@@ -8,8 +8,6 @@ const intent = [
   ["session.switchAgent", { agent: "reviewer" }],
   ["session.prompt", { text: "hello" }],
   ["session.command", { command: "build", arguments: "" }],
-  ["session.autonomy.set", { goal: "finish", generation: 1 }],
-  ["session.autonomy.set", { answers: "manual" }],
   ["session.pending.steer", { messageID: "msg_1" }],
   ["session.pending.remove", { messageID: "msg_1" }],
 ] as const
@@ -21,6 +19,8 @@ const decisions = [
   ["session.form.reply", { formID: "frm_1", answer: { q0: "yes" } }],
   ["session.form.cancel", { formID: "frm_1" }],
   ["session.review.decide", { itemID: "rvw_1", decision: { kind: "recovery", choice: "stop" } }],
+  ["session.autonomy.set", { goal: "finish", generation: 1 }],
+  ["session.autonomy.set", { answers: "manual" }],
   ["session.subagent.answer", { childID: "ses_child", questionID: "qst_1", text: "yes" }],
   ["session.interrupt", {}],
   ["session.interaction.resume", { generation: "gen_1" }],
@@ -131,8 +131,8 @@ for (const mode of ["legacy", "tracks"] as const) {
         .toEqual(["session.interrupt", "session.switchModel"])
       socket.result(socket.dispatches.find((d) => d.operation.diagnosticName === "session.switchModel")!, { data: {} })
       const sent = socket.requests().slice(offset)
-      expect(sent.slice(0, 6).map((r) => r.operation)).toEqual([
-        ...Array(4).fill("session.interrupt"), "session.list", "session.switchModel",
+      expect(sent.slice(0, 9).map((r) => r.operation)).toEqual([
+        ...Array(7).fill("session.interrupt"), "session.switchModel", "session.list",
       ])
       expect(sent.filter((r) => r.sessionID === sessionID).map((r) => r.operation))
         .toEqual(["session.interrupt", "session.switchModel", "session.prompt"])
@@ -253,4 +253,47 @@ test("independent same-Session decisions bypass switch-fenced prompts and satura
     expect(satSocket.dispatches).toHaveLength(25)
     expect(satSocket.dispatches.at(-1)?.operation.diagnosticName).toBe("session.permission.reply")
   } finally { saturated.transport.close() }
+})
+
+test("session.autonomy.set is a top-priority decision and interrupt/remove bypass blocked same-Session decisions", async () => {
+  const { independentSessionDecision, requestPriority, RequestTurns } = await import(
+    "../src/protocol/v5/connection/request-priority"
+  )
+  expect(requestPriority("session.autonomy.set")).toBe("decision")
+  expect(independentSessionDecision("session.autonomy.set")).toBe(true)
+
+  const turns = new RequestTurns()
+  for (let i = 0; i < 8; i++) turns.record("decision")
+  expect(turns.rank("decision")).toBeLessThan(turns.rank("ordinary"))
+  expect(turns.rank("decision")).toBeLessThan(turns.rank("intent"))
+
+  const f = transportFixture()
+  const socket = f.sockets[0]!
+  try {
+    const offset = WireLimit.CLIENT_RATE - 4
+    await fillWindow(f, offset)
+    const filler = "x".repeat(64_000)
+    void f.transport.request("session.subagent.answer", {
+      sessionID: "ses_fill_1",
+      input: { childID: "ses_child_1", questionID: "qst_1", text: filler },
+    })
+    void f.transport.request("session.subagent.answer", {
+      sessionID: "ses_fill_2",
+      input: { childID: "ses_child_2", questionID: "qst_2", text: filler },
+    })
+    void f.transport.request("session.subagent.answer", {
+      sessionID,
+      input: { childID: "ses_child", questionID: "qst_3", text: "x".repeat(8_000) },
+    })
+    void f.transport.request("session.interrupt", { sessionID })
+    void f.transport.request("session.remove", { sessionID })
+    f.advance(WireLimit.RATE_WINDOW_MS)
+    f.advance(WireLimit.RATE_WINDOW_MS / 4)
+    const sent = socket
+      .requests()
+      .slice(offset)
+      .filter((r) => r.sessionID === sessionID)
+      .map((r) => r.operation)
+    expect(sent).toEqual(["session.interrupt", "session.remove"])
+  } finally { f.transport.close() }
 })

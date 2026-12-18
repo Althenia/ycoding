@@ -212,11 +212,26 @@ fn unknown_names_fall_back_to_backend_commands_or_a_plain_prompt() {
         })
     );
     assert_eq!(
-        desktop_slash_command("/Review x", &review),
+        desktop_slash_command("/Review x", &["Review"]),
         Some(DesktopSlash::Backend {
-            command: "review".into(),
+            command: "Review".into(),
             arguments: "x".into()
         })
+    );
+    assert_eq!(desktop_slash_command("/Review x", &review), None);
+    assert_eq!(
+        desktop_slash_command("/git/status --short", &["git/status"]),
+        Some(DesktopSlash::Backend {
+            command: "git/status".into(),
+            arguments: "--short".into()
+        })
+    );
+    assert_eq!(
+        composer_slash("/git/status --short", &["git/status"]),
+        SlashAction::Backend {
+            name: "git/status".into(),
+            args: "--short".into()
+        }
     );
     assert_eq!(desktop_slash_command("/new", &["new"]), built_in("new"));
     for text in [
@@ -316,6 +331,11 @@ fn composer_triggers_open_only_at_token_boundaries() {
     );
     assert_eq!(composer_trigger("@", 1), trigger(Mention, 0, ""));
     assert_eq!(composer_trigger("/ui:", 4), trigger(Command, 0, "ui:"));
+    assert_eq!(composer_trigger("/git/", 5), trigger(Command, 0, "git/"));
+    assert_eq!(
+        composer_trigger("/git/status", 11),
+        trigger(Command, 0, "git/status")
+    );
     assert_eq!(
         composer_trigger("/ui:foo", 7),
         trigger(Command, 0, "ui:foo")

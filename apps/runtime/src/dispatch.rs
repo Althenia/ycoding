@@ -146,10 +146,14 @@ where
     }
     match CorePool::global() {
         Some(pool) => {
-            let core = session.map_or_else(
-                || pool.select_responsive_core(None),
-                |key| pool.core_for_session(key),
-            );
+            let core = match (priority, session) {
+                (WritePriority::Decision, Some(key)) => {
+                    pool.select_responsive_core(Some(pool.core_for_session(key)))
+                }
+                (WritePriority::Decision, None) => pool.select_responsive_core(None),
+                (_, Some(key)) => pool.core_for_session(key),
+                (_, None) => pool.select_responsive_core(None),
+            };
             pool.spawn_write_bounded(core, priority, job).await.await
         }
         None => exec::spawn(exec::with_write_priority(priority, job)).await,
@@ -1627,6 +1631,47 @@ fn settle(
     })
 }
 
+pub(crate) async fn session_info_for_control(
+    core: &crate::Core,
+    id: &session::Id,
+    control: bool,
+) -> Result<Option<session::Info>, ycoding_core::ycoding_store::Error> {
+    if !control {
+        return core
+            .sessions
+            .get_cached_async(id)
+            .await
+            .map(|entry| entry.map(|entry| entry.info.clone()));
+    }
+    match core.sessions.index_snapshot() {
+        Ok(snapshot) => Ok(snapshot
+            .get(id.as_lossless())
+            .map(|entry| entry.info.clone())),
+        Err(error) if !ycoding_core::session::index::is_recovering(&error) => Err(error),
+        Err(_) => {
+            let client = core.locations.client().clone();
+            let id = id.clone();
+            exec::spawn_blocking(move || {
+                use ycoding_core::ycoding_store::{KeyPart, session::SessionTable, tuple_key};
+                let snapshot = client.control_snapshot()?;
+                let key = tuple_key(&[KeyPart::String(id.as_lossless())]);
+                snapshot
+                    .get::<SessionTable>(&key)?
+                    .map(|row| ycoding_core::session::info::from_row(&row))
+                    .transpose()
+            })
+            .await
+            .map_err(|error| {
+                if error.is_overloaded() {
+                    ycoding_core::ycoding_store::Error::QueueFull
+                } else {
+                    ycoding_core::ycoding_store::Error::Closed
+                }
+            })?
+        }
+    }
+}
+
 async fn session_exists(
     environment: &Environment,
     request: &v5::Request,
@@ -1642,10 +1687,10 @@ async fn session_exists(
         .map_err(|_| Failure::Invalid("invalid Session ID".into()))?;
     let operation = descriptor.diagnostic_name.as_str();
     let mutation = descriptor.mutation == v5::MutationClass::Mutation as i32;
-    match core.sessions.get_cached_async(&session).await {
-        Ok(Some(session))
-            if session.info.scope
-                == ycoding_core::ycoding_schema::session_scope::Scope::Standalone
+    let control = request_priority(operation) == RequestPriority::Decision;
+    match session_info_for_control(core, &session, control).await {
+        Ok(Some(info))
+            if info.scope == ycoding_core::ycoding_schema::session_scope::Scope::Standalone
                 && !matches!(
                     operation,
                     "session.get"
@@ -1660,15 +1705,27 @@ async fn session_exists(
                 "Standalone Session operation is unavailable".into(),
             ))
         }
-        Ok(Some(entry)) => {
+        Ok(Some(info)) => {
             if mutation
                 && operation.starts_with("session.")
                 && !matches!(
                     operation,
-                    "session.archive" | "session.remove" | "session.interrupt"
+                    "session.archive"
+                        | "session.remove"
+                        | "session.interrupt"
+                        | "session.turn.interrupt"
+                        | "session.autonomy.set"
+                        | "session.review.decide"
+                        | "session.permission.reply"
+                        | "session.permission.reject"
+                        | "session.question.reply"
+                        | "session.question.reject"
+                        | "session.guardrail.request.reply"
+                        | "session.guardrail.request.cancel"
+                        | "session.guardrail.request.retry"
+                        | "session.subagent.answer"
                 )
-                && entry.info.scope
-                    != ycoding_core::ycoding_schema::session_scope::Scope::Standalone
+                && info.scope != ycoding_core::ycoding_schema::session_scope::Scope::Standalone
             {
                 core.locations.session_async(&session).await?;
             }
@@ -1676,7 +1733,7 @@ async fn session_exists(
         }
         Ok(None) if operation == "session.remove" => Ok(()),
         Ok(None) => Err(Failure::SessionNotFound(id.clone())),
-        Err(_) => Err(Failure::Unavailable("Session store unavailable".into())),
+        Err(error) => Err(crate::handlers::store_failure(error, &session)),
     }
 }
 

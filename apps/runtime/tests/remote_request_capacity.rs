@@ -1250,7 +1250,7 @@ async fn critical_writes_succeed_on_authorized_session_before_ordinary_pressure_
         error.type_name
     );
 
-    let refused_autonomy_intent = opening
+    let decision_autonomy = opening
         .request(
             operation("session.autonomy.set").operation_id,
             support::session_scope(&fixture.root),
@@ -1273,30 +1273,25 @@ async fn critical_writes_succeed_on_authorized_session_before_ordinary_pressure_
         .await;
     let frame = relay
         .matching(opening.generation, |frame| {
-            settled(frame, &refused_autonomy_intent)
+            settled(frame, &decision_autonomy)
         })
         .await;
     let Some(v5::frame::Body::Result(v5::Result {
-        outcome: Some(v5::result::Outcome::Error(error)),
+        outcome: Some(v5::result::Outcome::Success(_)),
         ..
     })) = frame.body
     else {
-        panic!("5th autonomy intent must be refused when ordinary + intent slots are saturated");
+        panic!(
+            "session.autonomy.set must succeed via decision reserve when ordinary + intent slots are saturated"
+        );
     };
-    assert!(
-        operation("session.autonomy.set")
-            .error_types
-            .contains(&error.type_name),
-        "unexpected autonomy intent refusal type: {}",
-        error.type_name
-    );
     assert_eq!(
         count_durable_events(&fixture.root, "session.model.selected.1"),
         1
     );
     assert_eq!(
         count_durable_events(&fixture.root, "session.autonomy.updated.1"),
-        2
+        3
     );
 
     let perm_reply_2_payload = v5::SessionPermissionReplyRequest {
@@ -1444,14 +1439,14 @@ async fn critical_writes_succeed_on_authorized_session_before_ordinary_pressure_
         Some("high".to_string())
     );
     let autonomy_after = read_autonomy(&opening, &mut relay, &fixture.root).await;
-    assert_eq!(autonomy_after.data.revision, Some(2));
+    assert_eq!(autonomy_after.data.revision, Some(3));
     assert_eq!(
         (
             autonomy_after.data.permissions,
             autonomy_after.data.guardrails,
             autonomy_after.data.answers
         ),
-        (3, 3, 1)
+        (3, 3, 3)
     );
     assert!(
         list_permissions(&opening, &mut relay, &fixture.root)
@@ -1464,7 +1459,7 @@ async fn critical_writes_succeed_on_authorized_session_before_ordinary_pressure_
     );
     assert_eq!(
         count_durable_events(&fixture.root, "session.autonomy.updated.1"),
-        2
+        3
     );
 
     assert_eq!(relay.upgrades(), 1, "the relay connection stays open");

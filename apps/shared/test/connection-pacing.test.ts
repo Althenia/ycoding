@@ -923,7 +923,7 @@ for (const tracks of [false, true]) {
     expect(pair.relay.state).toBe("established")
   })
 
-  test(`transport audit: decisions take four turns before an ordinary request and retain order (tracks=${tracks})`, () => {
+  test(`transport audit: decisions strictly precede ordinary requests and retain order (tracks=${tracks})`, () => {
     const pair = makePair(0, tracks)
     const writes = Array.from({ length: 6 }, () =>
       pair.client.request(transportWrite.operationId, transportScope, transportInterrupt, 512, 1).requestID!,
@@ -934,7 +934,7 @@ for (const tracks of [false, true]) {
     const dispatched = drain(pair.client, pair.relay, 2).decisions.flatMap((item) =>
       item.type === "dispatch" ? [item.requestID] : [],
     )
-    expect(dispatched).toEqual([...writes.slice(0, 4), reads[0], ...writes.slice(4), ...reads.slice(1)])
+    expect(dispatched).toEqual([...writes, ...reads])
   })
 
   test(`decision results overtake ordinary results without losing settlements (tracks=${tracks})`, () => {

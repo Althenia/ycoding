@@ -977,7 +977,14 @@ impl Driver {
 
     fn drain_backlog(&mut self) -> bool {
         let mut admitted = false;
-        let mut blocked: BTreeSet<(Option<String>, bool)> = BTreeSet::new();
+        #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+        enum WriteLane {
+            Normal(Option<String>),
+            Decision(String),
+            Interrupt(Option<String>),
+            Remove(Option<String>),
+        }
+        let mut blocked: BTreeSet<WriteLane> = BTreeSet::new();
         let mut reads = self.read_backlog.len();
         let mut ordinary = self
             .pending
@@ -994,20 +1001,26 @@ impl Driver {
             .values()
             .filter(|p| p.priority != RequestPriority::Decision)
             .count();
-        fn write_lane(request: &Request) -> (Option<&str>, bool) {
-            let lane = ycoding_protocol::connection::mutation_lane(&request.scope);
-            let decision = lane.is_some()
-                && ycoding_protocol::connection::independent_session_decision(
-                    &request.operation.diagnostic_name,
-                );
-            (lane, decision)
+        fn write_lane(request: &Request) -> WriteLane {
+            let lane =
+                ycoding_protocol::connection::mutation_lane(&request.scope).map(str::to_owned);
+            match request.operation.diagnostic_name.as_str() {
+                "session.interrupt" | "session.turn.interrupt" => WriteLane::Interrupt(lane),
+                "session.remove" => WriteLane::Remove(lane),
+                name if lane.is_some()
+                    && ycoding_protocol::connection::independent_session_decision(name) =>
+                {
+                    WriteLane::Decision(lane.unwrap())
+                }
+                _ => WriteLane::Normal(lane),
+            }
         }
         loop {
             let mut lanes = BTreeSet::new();
             let mut next = None;
             for (index, command) in self.write_backlog.iter().enumerate() {
                 let lane = write_lane(&command.request);
-                if !lanes.insert(lane) || blocked.contains(&(lane.0.map(str::to_owned), lane.1)) {
+                if blocked.contains(&lane) || !lanes.insert(lane) {
                     continue;
                 }
                 let priority = request_priority(&command.request.operation.diagnostic_name);
@@ -1088,7 +1101,7 @@ impl Driver {
                         self.read_backlog.push_back(command);
                     } else {
                         let lane = write_lane(&command.request);
-                        blocked.insert((lane.0.map(str::to_owned), lane.1));
+                        blocked.insert(lane);
                         self.write_backlog.insert(index, command);
                     }
                 }
@@ -2529,7 +2542,7 @@ mod budget_tests {
             }
             let start = Instant::now();
             assert!(driver.drain_backlog());
-            for index in 0..5 {
+            for index in 0..7 {
                 let now = driver.now();
                 let mut connection = driver.connection.borrow_mut();
                 let prepared = connection.prepare_handoff(now).unwrap();
@@ -2539,7 +2552,7 @@ mod budget_tests {
                 let Some(v5::frame::Body::Request(request)) = &prepared.frame().body else {
                     panic!()
                 };
-                let expected = if index < 4 {
+                let expected = if index < 6 {
                     "session.interrupt"
                 } else {
                     "server.get"
@@ -3210,5 +3223,96 @@ mod budget_tests {
                 64,
             )
             .unwrap();
+    }
+
+    #[test]
+    fn critical_writes_interrupt_and_remove_bypass_blocked_same_session_decision() {
+        let mut driver = test_driver();
+        let mut answers = Vec::new();
+        // Saturate normal queue bytes (~124 KiB of 128 KiB) so an 8 KiB same-Session decision
+        // cannot fit yet, while small interrupt and remove frames still fit.
+        let filler_text = "x".repeat(31_000);
+        for filler_session in ["ses_fill_1", "ses_fill_2", "ses_fill_3", "ses_fill_4"] {
+            let (mut filler, filler_answer) = test_command("server.get");
+            filler.request = Request::new(
+                "session.prompt",
+                Scope::Session(filler_session.into()),
+                wire::object([
+                    (
+                        "params",
+                        wire::object([("sessionID", wire::text(filler_session))]),
+                    ),
+                    (
+                        "payload",
+                        wire::object([("text", wire::text(&filler_text))]),
+                    ),
+                ]),
+                false,
+            )
+            .unwrap();
+            answers.push(filler_answer);
+            driver.admit(filler);
+        }
+        assert!(driver.drain_backlog());
+
+        let decision_text = "x".repeat(8_000);
+        let (mut big_decision, big_answer) = test_command("server.get");
+        big_decision.request = Request::new(
+            "session.permission.reply",
+            Scope::Session("ses_a".into()),
+            wire::object([
+                (
+                    "params",
+                    wire::object([
+                        ("sessionID", wire::text("ses_a")),
+                        ("requestID", wire::text("per_big")),
+                    ]),
+                ),
+                (
+                    "payload",
+                    wire::object([
+                        ("reply", wire::text("once")),
+                        ("message", wire::text(&decision_text)),
+                    ]),
+                ),
+            ]),
+            false,
+        )
+        .unwrap();
+        answers.push(big_answer);
+        driver.admit(big_decision);
+
+        let (mut interrupt, int_answer) = test_command("server.get");
+        interrupt.request = Request::new(
+            "session.interrupt",
+            Scope::Session("ses_a".into()),
+            wire::object([("params", wire::object([("sessionID", wire::text("ses_a"))]))]),
+            false,
+        )
+        .unwrap();
+        answers.push(int_answer);
+        driver.admit(interrupt);
+
+        let (mut remove, rem_answer) = test_command("server.get");
+        remove.request = Request::new(
+            "session.remove",
+            Scope::Session("ses_a".into()),
+            wire::object([("params", wire::object([("sessionID", wire::text("ses_a"))]))]),
+            false,
+        )
+        .unwrap();
+        answers.push(rem_answer);
+        driver.admit(remove);
+
+        assert!(
+            driver.drain_backlog(),
+            "interrupt and remove must not be head-of-line blocked by a blocked same-Session decision"
+        );
+        assert_eq!(driver.pending.len(), 6);
+        assert_eq!(driver.write_backlog.len(), 1);
+        assert_eq!(
+            driver.write_backlog[0].request.operation.diagnostic_name,
+            "session.permission.reply"
+        );
     }
 }

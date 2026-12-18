@@ -659,3 +659,188 @@ async fn duplex(provider: &'static str) {
     db.shutdown().unwrap();
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[compio::test]
+async fn coordinator_reloads_participant_setup_without_restart() {
+    use crate::meeting::{
+        config::MeetingConfig,
+        runtime::RuntimeOptions,
+        store::{MeetingDatabase, uuid},
+    };
+    let directory = std::env::temp_dir().join(format!("meeting-reload-{}", uuid().unwrap()));
+    std::fs::create_dir(&directory).unwrap();
+    let db = Store::disposable(
+        Options::core(),
+        ycoding_store::native::catalog(ycoding_store::native::DatabaseKind::Core),
+        Metadata::new([10; 16], 1),
+    )
+    .unwrap();
+    let store = crate::session::store::Service::new(db.client());
+    store
+        .record_project(
+            ycoding_store::project::Project {
+                id: "prj_meeting".into(),
+                worktree: "/project".into(),
+                vcs: None,
+                name: None,
+                icon_url: None,
+                icon_url_override: None,
+                icon_color: None,
+                time_created: 1,
+                time_updated: 1,
+                time_initialized: None,
+                sandboxes: vec![],
+                commands: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let sessions = store.clone();
+    let database = MeetingDatabase::open(&directory.join("meetings.redb")).unwrap();
+    let runtime = MeetingRuntime::new(RuntimeOptions {
+        directory: directory.clone(),
+        database,
+        config: MeetingConfig::defaults().unwrap(),
+        create_session: Arc::new(move |_, _| {
+            let sessions = sessions.clone();
+            Box::pin(async move {
+                let id = format!("ses_{}", uuid().unwrap());
+                create_session(&sessions, &id, crate::session::analysis::AGENT).await;
+                Ok(id)
+            })
+        }),
+        provider_factory: None,
+        heartbeat_timeout: Duration::from_secs(30),
+        generate: None,
+        mcp: None,
+    })
+    .await
+    .unwrap();
+    let credentials = credential::Service::new(db.client());
+    let key = resources::Secret::new(
+        Value::Key(Key {
+            key: "synthetic-live".into(),
+            metadata: None,
+        })
+        .encode(),
+    )
+    .unwrap();
+    credentials
+        .create(
+            "cred_voice".into(),
+            "google".into(),
+            Some("live".into()),
+            key,
+            1,
+        )
+        .await
+        .unwrap();
+
+    let owner = Coordinator::new(runtime.clone(), directory.clone(), credentials.clone()).await;
+    assert!(owner.defaults().is_none());
+
+    let started = owner
+        .start(
+            Start {
+                request_id: "start-before-config".into(),
+                session_id: session::Id::new("ses_reload_private").unwrap(),
+                title: "Private before config".into(),
+                engineering_model: None,
+                live: Overrides {
+                    provider: Some("google".into()),
+                    profile: Some("live".into()),
+                    ..Default::default()
+                },
+            },
+            async { Ok(create_session(&store, "ses_reload_private", "god").await) },
+        )
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        owner
+            .join(
+                &started.meeting_id,
+                "join-before-config",
+                Join {
+                    meet: "abc-defg-hij".into(),
+                    speaking_enabled: false,
+                    mode: Mode::WhenAddressed,
+                },
+            )
+            .await,
+        Err(Error::Unavailable(_))
+    ));
+
+    let (peer, _) = attendee::tests::peer().await;
+    let defaults = Overrides {
+        provider: Some("google".into()),
+        profile: Some("live".into()),
+        ..Default::default()
+    }
+    .resolve(None)
+    .unwrap();
+    let mut config = peer.settings();
+    config["liveProvider"] = json!("google");
+    config["liveProfile"] = json!("live");
+    config["liveModel"] = json!(defaults.model);
+    config["voice"] = json!(defaults.voice);
+    for (name, data) in [
+        ("participant.json", config.to_string()),
+        ("attendee.token", "synthetic\n".into()),
+    ] {
+        let path = directory.join(name);
+        std::fs::write(&path, data).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    assert_eq!(
+        owner.defaults().map(|d| d.provider.clone()).as_deref(),
+        Some("google"),
+        "Coordinator::defaults must pick up newly provisioned participant files without restart"
+    );
+
+    let joining = owner
+        .join(
+            &started.meeting_id,
+            "join-after-config",
+            Join {
+                meet: "abc-defg-hij".into(),
+                speaking_enabled: false,
+                mode: Mode::WhenAddressed,
+            },
+        )
+        .await
+        .expect(
+            "Coordinator::join must pick up newly provisioned participant files without restart",
+        );
+    assert_eq!(joining.phase, Phase::Joining);
+    peer.deny(&started.meeting_id).await;
+    while !owner
+        .snapshot(Some(&started.meeting_id))
+        .unwrap()
+        .unwrap()
+        .terminal()
+    {
+        exec::yield_now().await;
+    }
+    assert_eq!(
+        owner
+            .snapshot(Some(&started.meeting_id))
+            .unwrap()
+            .unwrap()
+            .phase,
+        Phase::Denied
+    );
+
+    owner.shutdown().await.unwrap();
+    runtime.close().await.unwrap();
+    credentials.shutdown().await.unwrap();
+    db.shutdown().unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+}

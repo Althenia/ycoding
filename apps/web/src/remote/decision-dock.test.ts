@@ -52,7 +52,7 @@ describe("immediate family decision dock", () => {
       { kind: "form", id: "frm_1", form: form([{ key: "q0", type: "string" }], "question"), askedAt: 250 },
     ]
     const reviewItems: readonly ReviewItemView[] = [
-      { itemID: "rvw_rec", sessionID: "ses_child", rootSessionID: "ses_root", sessionTitle: "Child", created: 150, reason: "restart", kind: "recovery", tools: [{ messageID: "msg_1", callID: "call_1", name: "shell" }] },
+      { itemID: "rvw_rec", sessionID: "ses_child_rec", rootSessionID: "ses_root", sessionTitle: "Child", created: 150, reason: "restart", kind: "recovery", tools: [{ messageID: "msg_1", callID: "call_1", name: "shell" }] },
       { itemID: "rvw_other", sessionID: "ses_other", rootSessionID: "ses_other", sessionTitle: "Other", created: 50, reason: "defer_entry", kind: "permission", action: "read", resources: ["a"] },
     ]
     const view: SessionView = { ...createSessionView("ses_root"), requests, review: { status: "ready", items: reviewItems } }
@@ -134,5 +134,32 @@ describe("immediate family decision dock", () => {
     expect(guardrailCommand({ action: "shell", resources: ["fallback"], metadata: { command: "rm -rf /tmp/x" } })).toBe("rm -rf /tmp/x")
     expect(guardrailCommand({ action: "write", resources: ["/etc/hosts"] })).toBeUndefined()
     expect(uniqueStrings(["a", "b", "a", "c"])).toEqual(["a", "b", "c"])
+  })
+
+  test("never docks a deferred or restart-recovery child question as a free-text subagent question", () => {
+    const recoveryText = "The service restarted while these tool calls were running: shell. Their effects are unknown and they were not retried. Await a Continue or Stop decision through the review box."
+    const reviewItems: readonly ReviewItemView[] = [
+      { itemID: "rvw_rec_match", sessionID: "ses_match", rootSessionID: "ses_root", sessionTitle: "Match", created: 10, reason: "restart", kind: "recovery", tools: [{ messageID: "msg_1", callID: "call_1", name: "shell" }] },
+    ]
+    const view: SessionView = { ...createSessionView("ses_root"), review: { status: "ready", items: reviewItems } }
+    const team: TeamPanelData = {
+      status: "ready",
+      rootID: "ses_root",
+      tasks: [
+        { sessionID: "ses_deferred", parentID: "ses_root", agent: "worker", description: "Deferred", state: "waiting", revision: 1, updatedAt: 1, question: { id: "qst_def", text: "Need answer?", deferred: true } },
+        { sessionID: "ses_match", parentID: "ses_root", agent: "worker", description: "Matched", state: "waiting", revision: 1, updatedAt: 2, question: { id: "qst_match", text: "Still waiting" } },
+        { sessionID: "ses_text", parentID: "ses_root", agent: "worker", description: "Text", state: "waiting", revision: 1, updatedAt: 3, question: { id: "qst_text", text: recoveryText } },
+        { sessionID: "ses_stopped", parentID: "ses_root", agent: "worker", description: "Stopped", state: "waiting", revision: 1, updatedAt: 4, stoppedRecovery: { itemID: "rvw_rec_other" }, question: { id: "qst_stop", text: "Wait" } },
+        { sessionID: "ses_real", parentID: "ses_root", agent: "worker", description: "Real", state: "waiting", revision: 1, updatedAt: 5, question: { id: "qst_real", text: "Which target?" } },
+      ],
+      shells: [],
+      sideChats: [],
+      pageLoading: false,
+      shellStatus: "ready",
+      sideChatStatus: "ready",
+      sideChatLoading: false,
+    }
+    const queue = actionableDecisions({ view, team, activeSessionID: "ses_root" })
+    expect(queue.map((entry) => entry.key)).toEqual(["child:ses_real:qst_real", "review:rvw_rec_match"])
   })
 })

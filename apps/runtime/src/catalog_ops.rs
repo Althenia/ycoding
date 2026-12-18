@@ -3,10 +3,11 @@ use crate::{
     dispatch::{Dispatcher, Failure, Invocation, RegistrationError},
     services::CatalogServices,
 };
+use std::collections::HashSet;
 use ycoding_core::{
     resources::generate,
     tools::builtin::antigravity,
-    ycoding_schema::{DomainDecode, location, model, provider},
+    ycoding_schema::{DomainDecode, LosslessString, location, model, provider},
 };
 use ycoding_protocol::v5;
 
@@ -396,22 +397,72 @@ async fn agent_list(
     })
 }
 
+fn sanitize_mcp_part(name: &str) -> String {
+    name.encode_utf16()
+        .map(|unit| {
+            if unit <= 127 && ((unit as u8).is_ascii_alphanumeric() || unit == 95 || unit == 45) {
+                unit as u8 as char
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn mcp_command_name(server: &str, prompt: &str) -> String {
+    format!(
+        "{}:{}",
+        sanitize_mcp_part(server),
+        sanitize_mcp_part(prompt)
+    )
+}
+
 async fn command_list(
     invocation: Invocation,
     request: v5::CommandListRequest,
 ) -> Result<v5::CommandListResult, Failure> {
     let (location, services) = services(&invocation, &request.query).await?;
+    let mut items = Vec::new();
+    let mut seen = HashSet::<LosslessString>::new();
+    for info in services.commands.snapshot().list() {
+        seen.insert(info.name.clone());
+        items.push(catalog_convert::command(info)?);
+    }
+    if let Some(resolver) = invocation.core()?.mcp.as_ref()
+        && let Ok(mcp) = resolver(&location)
+    {
+        let scope = location::Ref {
+            directory: location.directory.clone(),
+            workspace_id: location.workspace_id.clone(),
+        };
+        let _ = mcp.bind_events(invocation.core()?.events.clone(), Some(scope));
+        for prompt in mcp.prompts() {
+            let Some((server, name)) = prompt["server"].as_str().zip(prompt["name"].as_str())
+            else {
+                continue;
+            };
+            let full = LosslessString::from(mcp_command_name(server, name));
+            if !seen.insert(full.clone()) {
+                continue;
+            }
+            let description = prompt["description"]
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .map(|text| convert::wire(&LosslessString::from(text)));
+            items.push(v5::CommandInfo {
+                name: convert::wire(&full),
+                template: convert::wire(&LosslessString::from("")),
+                description,
+                agent: None,
+                model: None,
+                subtask: None,
+                locations: None,
+            });
+        }
+    }
     Ok(v5::CommandListResult {
         location: convert::location_info(&location),
-        data: v5::CommandListResultData {
-            items: services
-                .commands
-                .snapshot()
-                .list()
-                .iter()
-                .map(catalog_convert::command)
-                .collect::<Result<_, _>>()?,
-        },
+        data: v5::CommandListResultData { items },
     })
 }
 
@@ -578,4 +629,270 @@ async fn generate_text(
             },
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::{Arc, atomic::AtomicBool};
+    use ycoding_core::{
+        process::guardrails::{Limits, Settings},
+        resources::{
+            agent,
+            auth::integration,
+            catalog::Catalog,
+            command,
+            config::{Entry, Roots},
+            domain_state::DomainState,
+            mcp::{Service as McpService, client::Hooks},
+            model, reference, skill,
+        },
+        session::{execution, run_coordinator, store::Service as SessionStore},
+        ycoding_schema::{JsonValue, parse_json, schema::AbsolutePath, session},
+        ycoding_store::{Metadata, Options, Store, native},
+    };
+
+    struct NoLocations;
+
+    impl execution::Locations for NoLocations {
+        fn get(
+            &self,
+            _: &session::Info,
+        ) -> Result<Arc<dyn execution::Runner>, run_coordinator::Error> {
+            Err(run_coordinator::Error::Closed)
+        }
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("ycoding-catalog-ops-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[compio::test]
+    async fn command_list_includes_connected_mcp_prompts_and_emits_command_updated() {
+        let directory = TempDir::new();
+        let dir_str = directory.0.to_str().unwrap().to_owned();
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([84; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let execution = execution::Execution::global().unwrap_or_else(|| {
+            execution::Execution::install(
+                SessionStore::new(client.clone()),
+                Arc::new(NoLocations),
+                ycoding_core::job::Jobs::new(),
+                None,
+            )
+            .unwrap_or_else(|_| execution::Execution::global().unwrap())
+        });
+        let configuration = crate::Configuration {
+            agents: Arc::new(agent::Service::new(vec![])),
+            publisher: Arc::new(|_| Ok(())),
+            helpers: None,
+            guardrails: Settings {
+                workdir: dir_str.clone().into(),
+                custom: Arc::new(Vec::new),
+                enabled: true,
+                limits: Limits::default(),
+            },
+            snapshots: crate::SnapshotSettings {
+                git: Arc::new(ycoding_core::platform::git::Service::new(1024)),
+                data: PathBuf::from(&dir_str),
+                enabled: false,
+            },
+        };
+        let mut core = crate::Core::new(
+            client,
+            execution,
+            configuration,
+            ycoding_core::generation_activity::Service::new(0, 0),
+            PathBuf::from(&dir_str),
+        );
+        let reference = location::Ref {
+            directory: AbsolutePath::new(dir_str.as_str()).unwrap(),
+            workspace_id: None,
+        };
+        core.platform_default_location = Some(reference.clone());
+
+        let (subscription, _) = core
+            .events
+            .subscribe_with_watermark_lossy(ycoding_core::event_feed::Scope::Global, None, || {})
+            .unwrap();
+        let script = "import sys,json\nfor line in sys.stdin:\n q=json.loads(line)\n if 'id' not in q: continue\n m=q['method']\n r={'protocolVersion':'2025-11-25','capabilities':{'tools':{},'prompts':{},'resources':{}},'serverInfo':{'name':'fixture','version':'1'}} if m=='initialize' else {'tools':[]} if m=='tools/list' else {'prompts':[{'name':'hello world!','description':'Greet'},{'name':'collide','description':'MCP collide'}]} if m=='prompts/list' else {'resources':[]} if m=='resources/list' else {}\n print(json.dumps({'jsonrpc':'2.0','id':q['id'],'result':r}),flush=True)\n";
+        let mcp_entries = [Entry::Document {
+            path: None,
+            info: parse_json(&format!(
+                r#"{{"mcp":{{"servers":{{"mcp.server":{{"type":"local","command":["/usr/bin/python3","-u","-c",{}]}}}}}}}}"#,
+                ycoding_core::ycoding_schema::stringify_json(&JsonValue::String(script.into()))
+            ))
+            .unwrap(),
+        }];
+        let mcp = Arc::new(
+            McpService::new(
+                &mcp_entries,
+                directory.0.clone(),
+                "test".into(),
+                BTreeMap::new(),
+                Hooks::default(),
+            )
+            .unwrap(),
+        );
+        mcp.bind_events(core.events.clone(), Some(reference.clone()))
+            .unwrap();
+        let _ = mcp.tools().await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while mcp.prompts().is_empty() && std::time::Instant::now() < deadline {
+            ycoding_core::exec::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(!mcp.prompts().is_empty(), "MCP prompts should load");
+
+        let mut saw_command_updated = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            while let Ok(Some(item)) = subscription.next() {
+                if let ycoding_core::event_feed::Payload::Ephemeral(event) = &item.payload
+                    && matches!(
+                        event.data,
+                        ycoding_core::event_feed::Data::CommandUpdated(_)
+                    )
+                {
+                    saw_command_updated = true;
+                    break;
+                }
+            }
+            if saw_command_updated {
+                break;
+            }
+            ycoding_core::exec::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            saw_command_updated,
+            "expected CommandUpdated on MCP prompt load"
+        );
+
+        let roots = Roots::development(&directory.0).unwrap();
+        let entries = [Entry::Document {
+            path: None,
+            info: parse_json(
+                r#"{"commands":{"review":{"template":"Review diff"},"mcp_server:collide":{"template":"Local override","description":"Local wins"}}}"#,
+            )
+            .unwrap(),
+        }];
+        let commands =
+            DomainState::new(command::Service::from_entries(&entries, &mut vec![]).unwrap());
+        let models = Arc::new(model::Resolver::new(Catalog::default()));
+        let credentials = core.credentials.clone();
+        let catalog_services = CatalogServices {
+            session: None,
+            models: models.clone(),
+            agents: DomainState::new(agent::Service::new(vec![])),
+            commands,
+            references: DomainState::new(reference::Service::from_infos(Vec::new())),
+            skills: Arc::new(maitake_sync::Mutex::new(skill::Service::new(&directory.0))),
+            roots,
+            diagnostics: Vec::new(),
+            plugins: Vec::new(),
+            ready: Arc::new(|| Box::pin(async { Ok(()) })),
+            refresh: Arc::new(|| Box::pin(async { Ok(()) })),
+            generate: Arc::new(generate::Service {
+                models,
+                credentials: credentials.clone(),
+                integrations: integration::Registry::new(credentials, Default::default()),
+                executor: Arc::new(generate::Executor::new(
+                    generate::Executor::http_client().unwrap(),
+                )),
+            }),
+        };
+        core.catalogs = Some(Arc::new(move |_| Ok(catalog_services.clone())));
+        core.mcp = Some(Arc::new({
+            let mcp = mcp.clone();
+            move |_| Ok(mcp.clone())
+        }));
+
+        let environment = Arc::new(crate::Environment {
+            services: crate::Services {
+                identity: crate::Identity {
+                    version: "test".into(),
+                    pid: 1,
+                    source_epoch: "test".into(),
+                },
+                auth: crate::LocalAuth::disabled(),
+                cors: vec![],
+                budgets: Default::default(),
+                core: Some(core),
+            },
+            urls: vec![],
+            subscriptions: Default::default(),
+            uploads: Default::default(),
+        });
+        let invocation = Invocation {
+            environment,
+            scope: v5::Scope {
+                target: Some(v5::scope::Target::Location(convert::text(&dir_str))),
+            },
+            connection_id: "test".into(),
+            request_id: "cmd-list".into(),
+            remote: false,
+            mcp: None,
+            external: None,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let result = command_list(
+            invocation,
+            v5::CommandListRequest {
+                query: v5::LocationQuery { location: None },
+            },
+        )
+        .await
+        .unwrap();
+        let names: Vec<_> = result
+            .data
+            .items
+            .iter()
+            .map(|item| convert::domain(&item.name).unwrap().to_utf8().unwrap())
+            .collect();
+        assert!(names.contains(&"review".to_owned()), "{names:?}");
+        assert!(
+            names.contains(&"mcp_server:hello_world_".to_owned()),
+            "{names:?}"
+        );
+        let collide = result
+            .data
+            .items
+            .iter()
+            .find(|item| {
+                convert::domain(&item.name).unwrap().as_str() == Some("mcp_server:collide")
+            })
+            .unwrap();
+        assert_eq!(
+            convert::domain(&collide.template).unwrap().as_str(),
+            Some("Local override")
+        );
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| name.as_str() == "mcp_server:collide")
+                .count(),
+            1
+        );
+        mcp.shutdown().await.unwrap();
+    }
 }

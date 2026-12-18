@@ -5128,4 +5128,146 @@ mod tests {
         ));
         store.shutdown().unwrap();
     }
+
+    #[compio::test]
+    async fn review_event_without_task_write_refreshes_indexed_task_deferred_flag() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(DatabaseKind::Core),
+            Metadata::new([55; 16], 1),
+        )
+        .unwrap();
+        seed_idx_project(&store);
+        let client = store.client();
+        let service = Service::new(client.clone());
+        service
+            .create(create_event("ses_root_rev", None, "Root", 100))
+            .await
+            .unwrap();
+        service
+            .create(create_event(
+                "ses_child_rev",
+                Some("ses_root_rev"),
+                "Child",
+                101,
+            ))
+            .await
+            .unwrap();
+        client
+            .submit(|tx| {
+                let model =
+                    ycoding_store::session::Document::<ycoding_schema::model::Ref>::from_domain(
+                        &ycoding_schema::model::Ref {
+                            provider_id: ycoding_schema::provider::Id("test".into()),
+                            id: "model".into(),
+                            profile: None,
+                            variant: None,
+                        },
+                    )?;
+                let source = ycoding_store::session::Document::from_domain(
+                    &ycoding_schema::tool_invocation::Source::External(
+                        ycoding_schema::tool_invocation::ExternalSource {
+                            invocation_id: "inv_rev_1".into(),
+                        },
+                    ),
+                )?;
+                TaskTable::insert(
+                    tx,
+                    &ycoding_store::session::Task {
+                        session_id: "ses_child_rev".into(),
+                        parent_id: "ses_root_rev".into(),
+                        parent_assistant_message_id: None,
+                        tool_call_id: None,
+                        source: Some(source),
+                        invocation_id: Some("inv_rev_1".into()),
+                        input_id: "msg_1".into(),
+                        description: "Worker".into(),
+                        agent: "build".into(),
+                        model,
+                        prompt_digest: "digest".into(),
+                        background: 1,
+                        delivery: "steer".into(),
+                        state: "waiting".into(),
+                        progress: None,
+                        progress_time: None,
+                        question_id: Some("qst_child_1".into()),
+                        question: Some("Which branch should I deploy?".into()),
+                        question_data: None,
+                        question_time: Some(102),
+                        attempt_started: 1,
+                        owner_pid: None,
+                        owner_started: None,
+                        revision: 1,
+                        time_created: 101,
+                        time_updated: 102,
+                        usage_anchor: None,
+                    },
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let before = service.index_snapshot().unwrap();
+        assert_eq!(
+            before
+                .tasks
+                .get(&"ses_child_rev".into())
+                .unwrap()
+                .question
+                .as_ref()
+                .unwrap()
+                .deferred,
+            None
+        );
+
+        client
+            .submit(|tx| {
+                crate::session::review_fold::append(
+                    tx,
+                    &"ses_child_rev".into(),
+                    crate::session::review_fold::DEFERRED,
+                    103,
+                    ycoding_schema::ObjectEncoder::new()
+                        .field("sessionID", "ses_child_rev")
+                        .field("itemID", "rvw_child_1")
+                        .field("kind", "subagent_question")
+                        .field("reason", "defer_entry")
+                        .field(
+                            "origin",
+                            &ycoding_schema::session_review::Origin::Question {
+                                question_id: ycoding_schema::session_orchestration::QuestionId(
+                                    "qst_child_1".into(),
+                                ),
+                            },
+                        )
+                        .field(
+                            "payload",
+                            &ycoding_schema::ObjectEncoder::new()
+                                .field("type", "subagent_question")
+                                .field("text", "Which branch should I deploy?")
+                                .finish(),
+                        )
+                        .finish(),
+                )?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        let after = service.index_snapshot().unwrap();
+        assert_eq!(
+            after
+                .tasks
+                .get(&"ses_child_rev".into())
+                .unwrap()
+                .question
+                .as_ref()
+                .unwrap()
+                .deferred,
+            Some(true)
+        );
+        drop((before, after, service));
+        store.shutdown().unwrap();
+    }
 }

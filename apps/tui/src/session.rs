@@ -275,6 +275,7 @@ pub(crate) struct App {
     pub services: crate::services::State,
     epoch: String,
     busy: Option<Mutation>,
+    priority_controls: BTreeSet<Identity>,
     switching_model: Option<Value>,
     model_failures: BTreeMap<String, (Value, String)>,
     auto_prompt: Option<(String, String, Prompt)>,
@@ -1616,11 +1617,30 @@ impl App {
         &self.epoch
     }
 
+    fn is_priority_control(identity: &Identity) -> bool {
+        matches!(identity, Identity::Interrupt(..) | Identity::Autonomy(..))
+    }
+
+    fn interrupt_pending(&self, id: &str) -> bool {
+        matches!(
+            &self.busy,
+            Some(Mutation::Control(Identity::Interrupt(active), _)) if active == id
+        ) || self
+            .priority_controls
+            .iter()
+            .any(|identity| matches!(identity, Identity::Interrupt(active) if active == id))
+    }
+
     pub(crate) fn approval_pending(&self) -> bool {
         matches!(
             &self.busy,
             Some(Mutation::Control(Identity::AutonomyDefault(..), _))
-        ) || matches!(&self.busy, Some(Mutation::Control(Identity::Autonomy(id, _), _)) if self.id.as_ref() == Some(id))
+        ) || matches!(
+            &self.busy,
+            Some(Mutation::Control(Identity::Autonomy(id, _), _)) if self.id.as_ref() == Some(id)
+        ) || self.priority_controls.iter().any(|identity| {
+            matches!(identity, Identity::Autonomy(id, _) if self.id.as_ref() == Some(id))
+        })
     }
 
     pub(crate) fn answer_pending(&self) -> bool {
@@ -2647,6 +2667,7 @@ impl App {
             services: crate::services::State::default(),
             epoch: String::new(),
             busy: None,
+            priority_controls: BTreeSet::new(),
             switching_model: None,
             model_failures: BTreeMap::new(),
             auto_prompt: None,
@@ -2948,7 +2969,7 @@ impl App {
         Action::None
     }
 
-    fn status(&mut self, text: impl Into<String>, danger: bool) {
+    pub(crate) fn status(&mut self, text: impl Into<String>, danger: bool) {
         self.notice = text.into();
         self.danger = danger;
         self.list_notices.clear();
@@ -3491,6 +3512,7 @@ impl App {
         self.clipboard_notice = None;
         self.paging = false;
         self.fresh = false;
+        self.priority_controls.clear();
         self.session_sync_error = None;
         self.pointer = None;
         self.text_selection = None;
@@ -3618,6 +3640,11 @@ impl App {
         self.clipboard_pending = false;
         self.clipboard_notice = None;
         let operation = self.busy.take();
+        for identity in std::mem::take(&mut self.priority_controls) {
+            self.mark_autonomy_uncertain(&identity);
+            self.uncertain.insert(identity);
+            self.auto_prompt = None;
+        }
         self.settle_model_switch(Err(Settlement::Unknown));
         self.upload_disconnected(Instant::now());
         self.send_retry_at = None;
@@ -3692,6 +3719,14 @@ impl App {
                         .and_then(|request| request.delete_review().ok())
                         .as_ref()
                         == Some(call))
+            }
+            Identity::Interrupt(id) => {
+                self.online
+                    && self.id.as_deref() == Some(id.as_str())
+                    && !self.interrupt_pending(id)
+            }
+            Identity::Autonomy(id, _) => {
+                self.online && self.id.as_deref() == Some(id.as_str()) && !self.approval_pending()
             }
             _ => self.can_write(),
         }
@@ -4015,7 +4050,11 @@ impl App {
         }
         let docked = dock.is_some();
         let (rows, columns, chrome) = if let Some(dock) = dock {
-            (dock.top..dock.top + dock.height, 0..dock.width, false)
+            (
+                dock.top..dock.top + dock.height,
+                dock.left..dock.left + dock.width,
+                false,
+            )
         } else if dialog {
             (0..size.1, 0..size.0, false)
         } else if let Some((rows, columns)) = view::chrome_selection_plane(self, size, row, col) {
@@ -8477,7 +8516,7 @@ impl App {
         let Some(id) = self
             .id
             .as_ref()
-            .filter(|_| self.interruptible() && self.can_write())
+            .filter(|id| self.online && self.interruptible() && !self.interrupt_pending(id))
         else {
             return Action::None;
         };
@@ -9017,6 +9056,24 @@ impl App {
             }
         }
         self.decisions.extend(decisions);
+        let recovery_sessions: BTreeSet<String> = self
+            .decisions
+            .iter()
+            .filter(|request| request.is_review() && request.category() == "recovery")
+            .filter_map(|request| request.identity.owner_session().map(str::to_owned))
+            .collect();
+        if !recovery_sessions.is_empty() {
+            self.decisions.retain(|request| {
+                let child = match request.identity.kind {
+                    decision::Kind::ChildQuestion => request.identity.child(),
+                    decision::Kind::Review if request.category() == "subagent_question" => {
+                        request.identity.owner_session()
+                    }
+                    _ => None,
+                };
+                child.is_none_or(|id| !recovery_sessions.contains(id))
+            });
+        }
         self.decisions
             .sort_by_key(|request| (request.location.is_some(), request.identity.kind));
         let current = &self.decisions;
@@ -12301,7 +12358,24 @@ async fn connected(
                                     let Some(text) = call.request["payload"]["text"].as_str() else { continue; };
                                     Mutation::ChildAnswer { owner, revision: app.child_answer_revision, text: text.to_owned() }
                                 } else {Mutation::Control(identity,label)};
-                                app.busy=Some(mutation.clone());
+                                if let Mutation::Control(ref control_id, _) = mutation
+                                    && App::is_priority_control(control_id)
+                                {
+                                    app.priority_controls.insert(control_id.clone());
+                                    let notice = match control_id {
+                                        Identity::Interrupt(..) => "Interrupting Session…",
+                                        Identity::Autonomy(..)
+                                            if call.request["payload"].get("execution").is_some() =>
+                                        {
+                                            "Updating execution mode…"
+                                        }
+                                        Identity::Autonomy(..) => "Updating Session autonomy…",
+                                        _ => "Sending control…",
+                                    };
+                                    app.status(notice, false);
+                                } else {
+                                    app.busy=Some(mutation.clone());
+                                }
                                 write(&mut jobs,client,state.session_gen,mutation,call);
                             }
                             Action::Composer(op)=>{
@@ -12822,6 +12896,11 @@ async fn connected(
                     Reply::Switcher(location_gen,outcome)=>{
                         if location_gen != state.location_gen { continue; }
                         let activity=matches!(outcome,crate::switcher::Outcome::Activity(_));
+                        let deleted_current = matches!(
+                            &outcome,
+                            crate::switcher::Outcome::Changed(crate::switcher::Op::Delete(id), Ok(()))
+                                if app.id.as_deref() == Some(id.as_str())
+                        );
                         if activity {state.activity_reading=false;}
                         if activity && std::mem::take(&mut state.activity_dirty) {
                             if let crate::switcher::Outcome::Activity(partial) = outcome {
@@ -12832,6 +12911,9 @@ async fn connected(
                             }
                         } else if crate::switcher::apply(app,outcome) {
                             refresh_switcher(&mut state,&mut jobs,client,app,true);
+                        }
+                        if deleted_current {
+                            transition = Some(Transition::Landing);
                         }
                     },
                     Reply::Interaction(outcome)=>crate::interaction::apply(app,outcome),
@@ -12907,7 +12989,13 @@ async fn connected(
                         }
                         if session_gen != state.session_gen { continue; }
                         if matches!(mutation, Mutation::Control(Identity::Decision(_), _)) && app.busy.as_ref() != Some(&mutation) { continue; }
-                        app.busy=None;
+                        if let Mutation::Control(ref control_id, _) = mutation
+                            && App::is_priority_control(control_id)
+                        {
+                            app.priority_controls.remove(control_id);
+                        } else {
+                            app.busy=None;
+                        }
                         if form_location.is_none() && app.id.is_some() {state.needs_sync|=!matches!(mutation,Mutation::Admitted)&&result.is_ok();}
                         match (mutation,result) {
                             (Mutation::Create(_),Ok(result))=>{
@@ -17178,6 +17266,51 @@ mod tests {
         app.busy = Some(Mutation::Control(identity, label));
         assert!(matches!(app.edit(Key::Ctrl('g'), size), Action::None));
         assert_eq!(app.draft.text(), "$skill");
+    }
+
+    #[test]
+    fn priority_controls_dispatch_while_busy_switching_or_unsynced() {
+        let mut app = image_app("");
+        let size = (110, 34);
+        app.online = true;
+        app.fresh = false;
+        app.busy = Some(Mutation::Admitted);
+        app.switching_model = Some(json!({"providerID": "test", "modelID": "next"}));
+        app.transcript.running = true;
+        app.autonomy = json!({
+            "permissions": "manual",
+            "guardrails": "manual",
+            "answers": "manual",
+            "execution": "sandboxed",
+            "effective": {
+                "permissions": "manual",
+                "guardrails": "manual",
+                "answers": "manual",
+                "execution": "sandboxed"
+            }
+        });
+
+        let Action::Control(interrupt_id, interrupt_call, _) = app.edit(Key::Escape, size) else {
+            panic!("Escape interrupt must dispatch even while busy, model-switching, or unsynced");
+        };
+        assert_eq!(interrupt_call.operation, "session.interrupt");
+        assert!(app.control_ready(&interrupt_id, &interrupt_call));
+
+        let Action::Control(auto_id, auto_call, _) = app.run(Command::ApprovalAuto) else {
+            panic!("autonomy switch must dispatch even while busy, model-switching, or unsynced");
+        };
+        assert_eq!(auto_call.operation, "session.autonomy.set");
+        assert!(app.control_ready(&auto_id, &auto_call));
+
+        let Action::Control(sandbox_id, sandbox_call, _) = app.run(Command::Sandbox) else {
+            panic!("sandbox toggle must dispatch even while busy, model-switching, or unsynced");
+        };
+        assert_eq!(sandbox_call.operation, "session.autonomy.set");
+        assert_eq!(
+            sandbox_call.request["payload"],
+            json!({"execution": "full_access"})
+        );
+        assert!(app.control_ready(&sandbox_id, &sandbox_call));
     }
 
     #[test]

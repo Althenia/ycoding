@@ -664,12 +664,13 @@ fn decision_dock_pages_details_without_moving_controls() {
         .lines()
         .position(|line| line.contains("Enter confirm"))
         .unwrap();
+    let dock = view::decision_dock(&app, size).unwrap();
     assert!(matches!(
         app.edit(
             Key::Wheel {
                 up: false,
                 row: 39,
-                col: 4
+                col: dock.left + 4
             },
             size
         ),
@@ -1842,4 +1843,195 @@ fn msg_goal_adaptive_intervention_is_labeled_in_transcript_and_pending() {
     app.open_pending();
     let pending = screen(&app, size);
     assert!(pending.contains("steer · Goal · Realign"), "{pending}");
+}
+
+#[test]
+fn unflagged_restart_recovery_never_docks_or_answers_as_free_text() {
+    use decision::Kind::*;
+    let size = (110, 34);
+    let mut app = live_session();
+    let restart_text = "The service restarted while these tool calls were running: shell. Their effects are unknown and they were not retried. Await a Continue or Stop decision through the review box.";
+    let unflagged_question = json!({
+        "id": "qst_restart",
+        "time": 5,
+        "text": restart_text
+    });
+    let held_without_deferred = json!({
+        "sessionID": "ses_child",
+        "parentID": "ses_live",
+        "agent": "build",
+        "description": "Fix",
+        "state": "waiting",
+        "question": unflagged_question
+    });
+    assert!(
+        decision::Pending::parse(ChildQuestion, "ses_live", &held_without_deferred).is_none(),
+        "restart recovery child question must never parse as free-text ChildQuestion even without deferred:true"
+    );
+
+    let restart_review_subagent = json!({
+        "itemID": "rvw_subagent_restart",
+        "sessionID": "ses_child",
+        "rootSessionID": "ses_live",
+        "kind": "subagent_question",
+        "reason": "restart",
+        "payload": {"type": "subagent_question", "text": "Fallback prompt"}
+    });
+    assert!(
+        decision::Pending::parse(Review, "ses_live", &restart_review_subagent).is_none(),
+        "restart-reason subagent_question review must never parse as free text"
+    );
+
+    let recovery = json!({
+        "itemID": "rvw_task_restart_ses_child_3",
+        "sessionID": "ses_child",
+        "rootSessionID": "ses_live",
+        "kind": "recovery",
+        "reason": "restart",
+        "payload": {"type": "recovery", "tools": [{"messageID": "msg_child", "callID": "call_shell", "name": "shell"}]}
+    });
+    let ordinary_for_same_child = json!({
+        "sessionID": "ses_child",
+        "parentID": "ses_live",
+        "agent": "build",
+        "description": "Fix",
+        "state": "waiting",
+        "question": {"id": "qst_other", "time": 6, "text": "Which file should I check?"}
+    });
+    let decisions = [(ChildQuestion, ordinary_for_same_child), (Review, recovery)]
+        .iter()
+        .filter_map(|(kind, item)| decision::Pending::parse(*kind, "ses_live", item))
+        .collect::<Vec<_>>();
+    sync_live_session(&mut app, 4, false, decisions);
+
+    assert_eq!(app.decisions.len(), 1);
+    assert_eq!(app.decisions[0].category(), "recovery");
+    assert_eq!(
+        app.decision_draft.as_ref().unwrap().request.actions,
+        ["Continue", "Stop"]
+    );
+    assert!(!app.decision_draft.as_ref().unwrap().request.plain_answer);
+
+    crate::composer::apply(
+        &mut app,
+        crate::composer::Outcome::Tasks(
+            "ses_live".into(),
+            true,
+            0,
+            Ok((
+                json!({"data": [held_without_deferred], "summary": {"total": 1}, "cursor": {}}),
+                BTreeMap::new(),
+            )),
+        ),
+    );
+    assert!(
+        crate::composer::child_question(&app, "ses_live", "ses_child").is_none(),
+        "composer must not offer free-text reply for restart recovery child"
+    );
+
+    let visible = screen(&app, size);
+    assert!(visible.contains("Restart recovery"), "{visible}");
+    assert!(!visible.contains("Subagent question"), "{visible}");
+    assert!(!visible.contains("free text"), "{visible}");
+}
+
+#[test]
+fn decision_dock_stays_within_reading_track_on_wide_terminal() {
+    let size = (209, 58);
+    let mut app = live_session();
+    app.rail.open = false;
+    app.rail.hidden = true;
+    app.transcript.messages = vec![json!({
+        "id": "msg_wide",
+        "type": "user",
+        "text": "Wide terminal transcript anchor",
+        "time": {"created": 1}
+    })];
+    sync_live_session(&mut app, 4, false, Vec::new());
+
+    let before_columns = view::transcript_columns(&app, size);
+    assert_eq!(before_columns.start, 33);
+
+    let recovery = decision::Pending::parse(
+        decision::Kind::Review,
+        "ses_live",
+        &json!({
+            "itemID": "rvw_wide",
+            "sessionID": "ses_child",
+            "rootSessionID": "ses_live",
+            "kind": "recovery",
+            "reason": "restart",
+            "payload": {"type": "recovery", "tools": [{"messageID": "msg_child", "callID": "call_shell", "name": "shell"}]}
+        }),
+    )
+    .unwrap();
+    app.establish_decisions(decision::Kind::Review, vec![recovery]);
+    app.dock_live_decision();
+    assert!(matches!(app.modal, Modal::Decision));
+
+    let layout = crate::review_dialog::layout(&app, size);
+    let panel = &layout.dialog.panel;
+    let expected_left = (209 - 148) / 2;
+    assert_eq!(
+        panel.x, expected_left,
+        "dock must align with centered 148-col track"
+    );
+    assert_eq!(
+        panel.width, 148,
+        "dock must not expand to full 209-col terminal width"
+    );
+    assert!(panel.lines.len() <= crate::review_dialog::MAX_ROWS);
+    assert_eq!(
+        view::transcript_columns(&app, size),
+        before_columns,
+        "opening the decision dock must not shift transcript columns to full width"
+    );
+
+    let frame = view::frame(&app, size);
+    let (row, col) = frame
+        .lines
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(row, line)| {
+            line.text.find("Continue   Stop").map(|at| {
+                (
+                    row,
+                    terminal::cell_width(&line.text[..at]) + "Continue   ".len(),
+                )
+            })
+        })
+        .expect("Stop action rendered inside centered dock");
+    assert!(col >= expected_left && col < expected_left + 148);
+    assert!(matches!(
+        app.edit(Key::Click { row, col: col + 1 }, size),
+        Action::None
+    ));
+    assert_eq!(app.decision_draft.as_ref().unwrap().selected, Some(1));
+
+    let (esc_row, esc_col) = frame
+        .lines
+        .iter()
+        .enumerate()
+        .find_map(|(row, line)| {
+            (row >= panel.y && row < panel.y + panel.lines.len())
+                .then(|| {
+                    line.text
+                        .rfind("esc")
+                        .map(|at| (row, terminal::cell_width(&line.text[..at])))
+                })
+                .flatten()
+        })
+        .expect("esc close rendered inside centered dock");
+    assert!(matches!(
+        app.edit(
+            Key::Click {
+                row: esc_row,
+                col: esc_col + 1
+            },
+            size
+        ),
+        Action::None
+    ));
+    assert!(matches!(app.modal, Modal::None));
 }

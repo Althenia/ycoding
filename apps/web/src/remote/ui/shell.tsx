@@ -103,6 +103,7 @@ import { LoadingPlaceholder } from "./loading"
 import { SubagentBar, TeamAnswerForm } from "./subagent-bar"
 import { createRowVirtualizer, sameKeys, scrollParent } from "./virtual-rows"
 import { RunningExecution, TeamView } from "./team-view"
+import { isDeferredQuestion } from "./team-model"
 import { createSwarmExecution } from "./team-children"
 import { interactionControlVisible } from "../interaction-control"
 import { InteractionControl, InteractionPreview } from "./interaction-control"
@@ -684,7 +685,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     <TeamView
     connected={state().transport.kind === "open"}
     connectionKey={`${state().activeDeviceID}:${state().generation}`}
-    reviewEnabled reviewRequest={reviewRequest()} reviewCount={() => reviewView()?.items.length ?? 0} reviewContent={<ReviewBox review={reviewView} onOpenSession={openFromTeam} />}
+    reviewEnabled reviewRequest={reviewRequest()} reviewCount={() => reviewView()?.items.length ?? 0} reviewContent={<ReviewBox review={reviewView} onOpenSession={openFromTeam} />} reviewItems={reviewView()?.items} onDecideRecovery={(itemID, choice) => remote.store.decideReview(itemID, { kind: "recovery", choice })}
     data={() => state().team!} currentSessionID={state().activeSessionID ?? ""} now={Date.now} sheet={true}
     answerBlocked={childQuestionBlocked(state().view, state().activeSessionID)} onClose={closeTeam} onOpen={openFromTeam} onCancel={remote.store.cancelSubagent} onAnswer={remote.store.answerSubagent} onPin={remote.store.pinSubagent} onContinueRecovery={remote.store.continueRecovery}
     onLoadOlder={remote.store.loadMoreTeam} onViewShell={remote.store.teamShellOutput} onKillShell={remote.store.killTeamShell}
@@ -692,6 +693,8 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   </>
   const contextWindow = () => state().view?.contextWindow
   const companionSummary = () => sessionCompanionSummary(state().view, activeSession()?.model)
+  const approvalPending = () => state().mutations.some((entry) => entry.sessionID === state().view?.id && entry.kind === "autonomy" && entry.state === "sending" && entry.input.permissions !== undefined)
+  const executionPending = () => state().mutations.some((entry) => entry.sessionID === state().view?.id && entry.kind === "autonomy" && entry.state === "sending" && entry.input.execution !== undefined)
   const goalLabel = () => state().view?.autonomy === undefined ? "Not received" : state().view?.autonomy?.goal?.status === "active" ? "Active" : state().view?.autonomy?.goal ? "Stopped" : "Off"
   const teamContent = () => <SharedCompanionSurface
     runningContent={<RunningExecution data={() => state().team!} onOpen={openSession} />}
@@ -699,8 +702,8 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     policyActions={<Show when={phoneLayout()}><button type="button" class="companion__action companion__back" onClick={closeTeam}><Icon name="arrow-left" size={16} /><span>Back to chat</span></button></Show>}
     headerActions={<>
       <button type="button" class="companion__pill" aria-label={`Goal · ${goalLabel()}`} data-tooltip={`Goal · ${goalLabel()}`} onClick={() => { closeTeam(); prefillComposer("/goal ") }}>Goal<Show when={companionTab() !== "activity"}> · {goalLabel()}</Show></button>
-      <button type="button" class="companion__pill" aria-label={companionSummary()?.autonomyLabel ?? "Approval: Unknown"} aria-description={companionSummary()?.autonomyLabel ? `Switch to ${approvalWord(nextApprovalMode(state().view?.autonomy?.effective ?? state().view?.autonomy))}` : undefined} disabled={!canCreateSession() || !state().view?.autonomy} onClick={() => { const view = state().view; if (view?.autonomy) void paletteApproval()?.(nextApprovalMode(view.autonomy.effective ?? view.autonomy), view.id) }}>{approvalModeWord(state().view?.autonomy?.effective ?? state().view?.autonomy)}</button>
-      <Show when={companionSummary()?.executionLabel}>{(label) => <button type="button" class="companion__pill" data-execution={companionSummary()?.execution} aria-label={`Execution: ${label()}`} aria-description={`Switch to ${executionModeWord(nextExecutionMode(companionSummary()?.execution))}`} disabled={!canCreateSession()} onClick={() => { const view = state().view; if (view?.autonomy) void remote.store.setExecution(nextExecutionMode(view.autonomy.effective?.execution ?? view.autonomy.execution)) }}>{label()}</button>}</Show>
+      <button type="button" class="companion__pill" aria-busy={approvalPending() || undefined} aria-label={companionSummary()?.autonomyLabel ?? "Approval: Unknown"} aria-description={approvalPending() ? "Updating approval…" : companionSummary()?.autonomyLabel ? `Switch to ${approvalWord(nextApprovalMode(state().view?.autonomy?.effective ?? state().view?.autonomy))}` : undefined} disabled={!canCreateSession() || !state().view?.autonomy} onClick={() => { const view = state().view; if (view?.autonomy) void paletteApproval()?.(nextApprovalMode(view.autonomy.effective ?? view.autonomy), view.id) }}>{approvalModeWord(state().view?.autonomy?.effective ?? state().view?.autonomy)}<Show when={approvalPending()}><span aria-hidden="true">…</span></Show></button>
+      <Show when={companionSummary()?.executionLabel}>{(label) => <button type="button" class="companion__pill" data-execution={companionSummary()?.execution} aria-busy={executionPending() || undefined} aria-label={`Execution: ${label()}`} aria-description={executionPending() ? "Updating execution…" : `Switch to ${executionModeWord(nextExecutionMode(companionSummary()?.execution))}`} disabled={!canCreateSession()} onClick={() => { const view = state().view; if (view?.autonomy) void remote.store.setExecution(nextExecutionMode(view.autonomy.effective?.execution ?? view.autonomy.execution)) }}>{label()}<Show when={executionPending()}><span aria-hidden="true">…</span></Show></button>}</Show>
     </>} beforeTabs={<SessionStatusDetails />}
     activitySubtitle={<>{state().view?.status ?? "Status not received"} · {activeDeviceName()} · {activeSession()?.directory ? sessionProjectLabel(activeSession() ?? {}) : "No workspace selected"}</>}
     onRefresh={() => void remote.store.loadTeamControls(true)}
@@ -911,7 +914,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                     status={currentTask()?.state} modelLabel={activeSession()?.modelLabel ?? currentTask()?.modelLabel}
                     economics={{ speed: generationSpeedDisplay(state().view, state().view?.model), accounting: currentTask()?.accounting, accountingUnavailable: currentTask()?.accountingUnavailable, accountingUnsupported: state().team?.accountingUnsupported, tokens: currentTask()?.tokens, cost: currentTask()?.cost, cacheHitRatio: currentTask()?.cacheHitRatio,
                       cacheRead: currentTask()?.cacheRead, cacheWrite: currentTask()?.cacheWrite, contextTotal: currentTask()?.contextTotal, contextLimit: currentTask()?.contextLimit }}
-                    question={currentTask()?.question?.deferred === true ? undefined : currentTask()?.question}
+                    question={currentTask() && !isDeferredQuestion(currentTask()!, reviewView()?.items) ? currentTask()!.question : undefined}
                     answerBlocked={childQuestionBlocked(state().view, state().activeSessionID)}
                     onAnswer={(questionID, text) => remote.store.answerSubagent(activeSession()?.id ?? "", questionID, text)}
                     previousID={siblingNavigation().previous} nextID={siblingNavigation().next}
@@ -935,7 +938,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
         <Show when={providerConnect()}>{(connection) => <ProviderConnect target={connection().target} returnFocus={connection().returnFocus} onClose={() => setProviderConnect(undefined)} onConnected={() => { void remote.store.loadCatalog(connection().target, { refresh: true }) }} />}</Show>
         <Show when={dotsConnection()}>{(returnFocus) => <DotsConnection returnFocus={returnFocus()} onClose={() => setDotsConnection(undefined)} />}</Show>
 
-        <ToastLayer sessionID={composerSessionID()} onOpenSession={openSession} />
+        <ToastLayer sessionID={state().activeSessionID ?? composerSessionID()} onOpenSession={openSession} />
 
         <Show when={navOpen() ? navGeneration() : undefined} keyed>
           {(generation) => <Modal class="overlay--slideover overlay--sessions-sheet" label="Sessions" header={<><strong class="sessions-sheet__title">Session switcher</strong><NewSessionButton newChat labeled disabled={!canCreateSession()} onClick={() => openNewSession()} /><ThemeToggle /></>} returnFocus={navTrigger!} requestClose={(close) => { closeSessionsSheet = close }} onDismiss={() => setNavClosing(true)} onClose={() => {
@@ -1389,6 +1392,57 @@ function SessionPin(props: { readonly session: SessionInfoView; readonly disable
   </span>
 }
 
+function SessionDelete(props: { readonly session: SessionInfoView }): JSX.Element {
+  const remote = useRemote()
+  const [confirmOpen, setConfirmOpen] = createSignal(false)
+  const [error, setError] = createSignal("")
+  let trigger: HTMLButtonElement | undefined
+  let closeDialog: (() => void) | undefined
+  const offline = () => remote.state().transport.kind !== "open" || remote.state().connection.kind === "offline"
+  const pending = () => remote.state().mutations.some((entry) => entry.kind === "remove" && entry.sessionID === props.session.id && entry.state === "sending")
+  const label = () => pending() ? `Deleting ${props.session.title}…` : `Delete ${props.session.title}`
+  const confirmDelete = async () => {
+    if (pending() || offline()) return
+    setError("")
+    const result = await remote.store.deleteSession(props.session.id)
+    if (result.status === "ok") {
+      closeDialog?.()
+      return
+    }
+    setError(result.message)
+  }
+  return <span class="session-delete">
+    <button
+      ref={trigger}
+      type="button"
+      class="session-pin__button"
+      aria-label={label()}
+      aria-busy={pending() || undefined}
+      data-tooltip={pending() ? "Deleting…" : "Delete session"}
+      disabled={offline() || pending()}
+      onClick={() => { setError(""); setConfirmOpen(true) }}
+    >
+      <Icon name="trash" size={16} />
+    </button>
+    <Show when={confirmOpen()}>
+      <Modal
+        class="overlay--confirm"
+        label="Delete Session"
+        returnFocus={trigger!}
+        onClose={() => setConfirmOpen(false)}
+        requestClose={(close) => { closeDialog = close }}
+      >
+        <p>Delete <strong>{props.session.title}</strong> permanently? This stops any running turn and deletes the Session and its history. It cannot be undone.</p>
+        <Show when={error()}>{(message) => <p role="alert" class="session-pin__error">{message()}</p>}</Show>
+        <div class="device-cleanup-actions">
+          <button type="button" class="button button--secondary" onClick={() => closeDialog?.()}>Cancel</button>
+          <button type="button" class="button button--danger" aria-busy={pending() || undefined} disabled={offline() || pending()} onClick={() => void confirmDelete()}>{pending() ? "Deleting…" : "Delete Session"}</button>
+        </div>
+      </Modal>
+    </Show>
+  </span>
+}
+
 function SessionRow(props: {
   readonly session: SessionInfoView
   readonly busy?: boolean
@@ -1465,6 +1519,7 @@ function SessionSummaryRow(props: {
       </span>
       <span class="sessions-table__pin" role="cell">
         <SessionPin session={props.session} disabled={props.readOnly} />
+        <SessionDelete session={props.session} />
       </span>
     </div>
   )
@@ -1649,6 +1704,12 @@ function ConversationView(props: {
       if (sessionView() === "focus" && current !== undefined && collapsedKey() !== current.key) {
         event.preventDefault()
         setCollapsedKey(current.key)
+        return
+      }
+      if (view()?.status === "running" && state().transport.kind === "open" && state().connection.kind !== "offline" &&
+        !document.activeElement?.closest("input, textarea, select, [contenteditable='true']")) {
+        event.preventDefault()
+        void remote.store.interrupt(state().activeSessionID)
         return
       }
       const from = memory().origin

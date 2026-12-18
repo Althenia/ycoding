@@ -45,7 +45,7 @@ impl Service {
         let created = chrono::Utc::now().timestamp_millis();
         let result = self
             .client
-            .submit(move |tx| {
+            .submit_deletion(move |tx| {
                 if let Some(key_id) = &receipt
                     && let Some(event) = tx.get::<EventTable>(&key(key_id))?
                 {
@@ -83,7 +83,11 @@ impl Service {
                 .iter()
                 .map(|id| id.as_lossless().clone())
                 .collect::<Vec<_>>();
-            super::autonomy::release_removed(&self.client, &removed).await;
+            let client = self.client.clone();
+            crate::exec::spawn(async move {
+                super::autonomy::release_removed(&client, &removed).await;
+            })
+            .detach();
         }
         Ok(result)
     }

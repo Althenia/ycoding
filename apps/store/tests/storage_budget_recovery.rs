@@ -508,3 +508,46 @@ fn mixed_size_indexed_churn_stays_within_the_canonical_budget() {
     measure(CYCLES, "reopened", retained.len());
     reopened.shutdown().unwrap();
 }
+
+#[test]
+fn deletion_writes_commit_when_storage_budget_exceeded() {
+    let fixture = Fixture::new("delete-over-budget");
+    let store = fixture.create(CATALOG);
+    store
+        .submit(|tx| {
+            for id in 0..16_u64 {
+                tx.put::<Row>(&(id, payload(id)))?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    store
+        .submit(|tx| {
+            for id in 8..16_u64 {
+                tx.delete::<Row>(&id.to_be_bytes())?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    fixture.set_ballast_to_used(CANONICAL_LIMIT + OVER_BOUND);
+    let normal = store
+        .submit(|tx| tx.put::<Row>(&(99, payload(99))))
+        .unwrap()
+        .wait();
+    assert!(matches!(normal, Err(Error::StorageBudgetExceeded)));
+
+    let deleted = store
+        .submit_deletion(|tx| tx.delete::<Row>(&0_u64.to_be_bytes()))
+        .unwrap()
+        .wait()
+        .expect("submit_deletion must commit even when storage budget is exceeded");
+    assert!(deleted);
+    let snap = store.control_snapshot().unwrap();
+    assert!(snap.get::<Row>(&0_u64.to_be_bytes()).unwrap().is_none());
+    drop(snap);
+    store.shutdown().unwrap();
+}

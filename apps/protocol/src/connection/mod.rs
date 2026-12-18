@@ -36,6 +36,7 @@ pub fn independent_session_decision(name: &str) -> bool {
             | "session.question.reject"
             | "session.subagent.answer"
             | "session.review.decide"
+            | "session.autonomy.set"
             | "session.interaction.resume"
             | "session.interaction.stop"
             | "session.interaction.control"
@@ -63,6 +64,7 @@ pub fn request_priority(name: &str) -> RequestPriority {
         | "session.form.reply"
         | "session.form.cancel"
         | "session.review.decide"
+        | "session.autonomy.set"
         | "session.interaction.resume"
         | "session.interaction.stop"
         | "session.interaction.control"
@@ -79,7 +81,6 @@ pub fn request_priority(name: &str) -> RequestPriority {
         | "session.subagent.switchModel"
         | "session.prompt"
         | "session.command"
-        | "session.autonomy.set"
         | "session.turn.start"
         | "session.turn.steer"
         | "session.pending.steer"
@@ -91,7 +92,6 @@ pub fn request_priority(name: &str) -> RequestPriority {
 #[derive(Default)]
 pub struct RequestTurns {
     urgent: u8,
-    decisions: u8,
 }
 
 impl RequestTurns {
@@ -100,20 +100,15 @@ impl RequestTurns {
             RequestPriority::Ordinary => self.urgent = 0,
             RequestPriority::Intent => {
                 self.urgent = self.urgent.saturating_add(1);
-                self.decisions = 0;
             }
-            RequestPriority::Decision => {
-                self.urgent = self.urgent.saturating_add(1);
-                self.decisions = self.decisions.saturating_add(1);
-            }
+            RequestPriority::Decision => {}
         }
     }
 
     pub fn rank(&self, priority: RequestPriority) -> u8 {
         match priority {
-            RequestPriority::Ordinary if self.urgent >= 4 => 4,
-            RequestPriority::Intent if self.decisions >= 4 => 3,
-            RequestPriority::Decision => 2,
+            RequestPriority::Decision => 3,
+            RequestPriority::Ordinary if self.urgent >= 4 => 2,
             RequestPriority::Intent => 1,
             RequestPriority::Ordinary => 0,
         }
@@ -138,4 +133,26 @@ fn deletion_and_interrupts_use_independent_control_capacity() {
     for operation in ["session.prompt", "session.switchModel", "session.rename"] {
         assert!(!independent_session_decision(operation));
     }
+}
+
+#[test]
+fn autonomy_set_is_independent_decision_and_decisions_never_yield() {
+    assert_eq!(
+        request_priority("session.autonomy.set"),
+        RequestPriority::Decision
+    );
+    assert!(independent_session_decision("session.autonomy.set"));
+
+    let mut turns = RequestTurns::default();
+    for _ in 0..10 {
+        turns.record(RequestPriority::Decision);
+    }
+    assert!(
+        turns.rank(RequestPriority::Decision) > turns.rank(RequestPriority::Ordinary),
+        "decisions must never yield to ordinary traffic"
+    );
+    assert!(
+        turns.rank(RequestPriority::Decision) > turns.rank(RequestPriority::Intent),
+        "decisions must never yield to intent traffic"
+    );
 }

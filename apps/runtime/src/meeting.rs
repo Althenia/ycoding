@@ -1,7 +1,9 @@
 use crate::{
     convert::{self, text},
     dispatch::{Dispatcher, Failure, Invocation, RegistrationError},
-    ids, session_create, session_ingress,
+    ids,
+    production::meeting::LocationMeeting,
+    session_create, session_ingress,
 };
 use std::sync::Arc;
 use ycoding_core::{
@@ -53,10 +55,21 @@ struct Target {
     location: location::Ref,
 }
 
+enum Resolved {
+    Ready {
+        coordinator: Arc<Coordinator>,
+        location: location::Ref,
+    },
+    Lazy {
+        meeting: Arc<LocationMeeting>,
+        location: location::Ref,
+    },
+}
+
 async fn resolve(
     invocation: &Invocation,
     query: &v5::LocationQuery,
-) -> Result<Option<Target>, Failure> {
+) -> Result<Option<Resolved>, Failure> {
     if invocation.mcp.is_some()
         || invocation.external.is_some()
         || invocation.remote
@@ -71,23 +84,70 @@ async fn resolve(
         ));
     }
     let services = invocation.location_async(query.location.as_ref()).await?;
-    Ok(services
-        .production
-        .as_ref()
-        .and_then(|p| p.participant.clone())
-        .map(|coordinator| Target {
+    let location = location::Ref {
+        directory: services.info.directory.clone(),
+        workspace_id: services.info.workspace_id.clone(),
+    };
+    let Some(production) = services.production.as_ref() else {
+        return Ok(None);
+    };
+    if let Some(coordinator) = production
+        .participant
+        .clone()
+        .or_else(|| production.meeting.as_ref().and_then(|m| m.coordinator()))
+    {
+        return Ok(Some(Resolved::Ready {
             coordinator,
-            location: location::Ref {
-                directory: services.info.directory.clone(),
-                workspace_id: services.info.workspace_id.clone(),
-            },
-        }))
+            location,
+        }));
+    }
+    Ok(production
+        .meeting
+        .clone()
+        .map(|meeting| Resolved::Lazy { meeting, location }))
 }
 
 async fn target(invocation: &Invocation, query: &v5::LocationQuery) -> Result<Target, Failure> {
-    resolve(invocation, query).await?.ok_or_else(|| {
-        Failure::Unavailable("Enable Meeting with ycoding-runtime serve --meeting".into())
-    })
+    match resolve(invocation, query).await? {
+        Some(Resolved::Ready {
+            coordinator,
+            location,
+        }) => Ok(Target {
+            coordinator,
+            location,
+        }),
+        Some(Resolved::Lazy { .. }) => Err(failed(Error::Conflict(
+            "Select the current meeting before continuing",
+        ))),
+        None => Err(Failure::Unavailable(
+            "Enable Meeting with ycoding-runtime serve --meeting".into(),
+        )),
+    }
+}
+
+async fn target_or_start(
+    invocation: &Invocation,
+    query: &v5::LocationQuery,
+) -> Result<Target, Failure> {
+    match resolve(invocation, query).await? {
+        Some(Resolved::Ready {
+            coordinator,
+            location,
+        }) => Ok(Target {
+            coordinator,
+            location,
+        }),
+        Some(Resolved::Lazy { meeting, location }) => {
+            let coordinator = meeting.start().await.map_err(Failure::Unavailable)?;
+            Ok(Target {
+                coordinator,
+                location,
+            })
+        }
+        None => Err(Failure::Unavailable(
+            "Enable Meeting with ycoding-runtime serve --meeting".into(),
+        )),
+    }
 }
 
 async fn capabilities(
@@ -95,17 +155,19 @@ async fn capabilities(
     request: v5::MeetingCapabilitiesRequest,
 ) -> Result<v5::MeetingCapabilities, Failure> {
     let target = resolve(&invocation, &request.query).await?;
-    let defaults = target
-        .as_ref()
-        .and_then(|target| target.coordinator.defaults());
+    let defaults = match &target {
+        Some(Resolved::Ready { coordinator, .. }) => coordinator.defaults(),
+        Some(Resolved::Lazy { meeting, .. }) => meeting.defaults().await,
+        None => None,
+    };
     Ok(v5::MeetingCapabilities {
         enabled: target.is_some(),
         configured: defaults.is_some(),
         providers: vec![text("openai"), text("google")],
-        default_provider: defaults.map(|v| text(&v.provider)),
-        default_model: defaults.map(|v| text(&v.model)),
-        default_profile: defaults.map(|v| text(&v.profile)),
-        default_voice: defaults.map(|v| text(&v.voice)),
+        default_provider: defaults.as_ref().map(|v| text(&v.provider)),
+        default_model: defaults.as_ref().map(|v| text(&v.model)),
+        default_profile: defaults.as_ref().map(|v| text(&v.profile)),
+        default_voice: defaults.as_ref().map(|v| text(&v.voice)),
         setup_issue: if target.is_none() {
             Some(text("Start the runtime with --meeting"))
         } else if defaults.is_none() {
@@ -150,7 +212,7 @@ async fn start(
     invocation: Invocation,
     request: v5::MeetingStartRequest,
 ) -> Result<v5::MeetingSnapshot, Failure> {
-    let target = target(&invocation, &request.query).await?;
+    let target = target_or_start(&invocation, &request.query).await?;
     let title = optional(&request.title)?.unwrap_or_else(|| "Meeting".into());
     let checked = session_create::session_title(title.as_str().into())?;
     let session_id = ids::session_id()
@@ -216,7 +278,32 @@ async fn snapshot(
     invocation: Invocation,
     request: v5::MeetingSnapshotRequest,
 ) -> Result<v5::MeetingSnapshot, Failure> {
-    let target = target(&invocation, &request.query).await?;
+    let target = match resolve(&invocation, &request.query).await? {
+        Some(Resolved::Ready {
+            coordinator,
+            location,
+        }) => Target {
+            coordinator,
+            location,
+        },
+        Some(Resolved::Lazy { .. }) => {
+            if optional(&request.meeting_id)?.is_some() {
+                return Err(failed(Error::Conflict(
+                    "Select the current meeting before continuing",
+                )));
+            }
+            return Ok(v5::MeetingSnapshot {
+                phase: text(Phase::Idle.as_str()),
+                mode: text(Mode::DEFAULT.as_str()),
+                ..Default::default()
+            });
+        }
+        None => {
+            return Err(Failure::Unavailable(
+                "Enable Meeting with ycoding-runtime serve --meeting".into(),
+            ));
+        }
+    };
     match target
         .coordinator
         .snapshot(optional(&request.meeting_id)?.as_deref())

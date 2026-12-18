@@ -4,7 +4,7 @@ mod globals;
 #[cfg(test)]
 mod lifecycle_tests;
 mod mcp_owner;
-mod meeting;
+pub(crate) mod meeting;
 mod observer;
 pub(crate) mod owner;
 mod refresh;
@@ -62,6 +62,7 @@ pub struct Production {
 
 pub struct Composed {
     pub(crate) participant: Option<Arc<ycoding_core::meeting::participant::Coordinator>>,
+    pub(crate) meeting: Option<Arc<meeting::LocationMeeting>>,
     pub configuration: Arc<config::Configuration>,
     pub models: Arc<model::Resolver>,
     pub credentials: credential::Service,
@@ -1632,9 +1633,7 @@ impl Factory {
             repository,
         )
         .map_err(|error| Failure::Unavailable(format!("built-in agent catalog: {error}")))?;
-        if self.globals.meetings.enabled() {
-            builtins.push(ycoding_core::session::analysis::analysis_agent());
-        }
+        builtins.push(ycoding_core::session::analysis::analysis_agent());
         Ok(builtins)
     }
 
@@ -1985,7 +1984,15 @@ impl Factory {
             let meeting_history = meeting
                 .as_ref()
                 .map(|meeting| {
-                    ycoding_core::meeting::history::register(&registry, meeting.database.clone())
+                    if let Some(database) = &meeting.database {
+                        ycoding_core::meeting::history::register(&registry, database.clone())
+                    } else {
+                        let handle = meeting.handle.clone();
+                        ycoding_core::meeting::history::register_lazy(
+                            &registry,
+                            Arc::new(move || handle.history_database()),
+                        )
+                    }
                 })
                 .transpose()
                 .map_err(|_| unavailable("meeting history tool"))?;
@@ -2522,7 +2529,8 @@ impl Factory {
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let (reload, reload_tasks) = start_reload();
             let mut composed = Composed {
-                participant: meeting.map(|meeting| meeting.participant),
+                participant: meeting.as_ref().and_then(|meeting| meeting.participant.clone()),
+                meeting: meeting.map(|meeting| meeting.handle),
                 configuration: prepared.disk,
                 models: prepared.models,
                 credentials: self.credentials.clone(),

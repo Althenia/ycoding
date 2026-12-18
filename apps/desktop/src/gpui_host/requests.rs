@@ -168,6 +168,21 @@ impl Desktop {
         let Some(item) = key.current(&self.state).cloned() else {
             return;
         };
+        if let Some(items) =
+            view::visible(&self.state.chat.requests, self.state.connection.revision())
+            && view::is_suppressed_recovery_question(&item, items)
+        {
+            if let Some(recovery) = items.iter().find(|other| {
+                matches!(other.kind, RequestKind::Review(ReviewKind::Recovery))
+                    && (other.owner_session_id == item.owner_session_id || other.id == item.id)
+            }) {
+                let recovery_key = RequestKey::new(key.revision, recovery);
+                if recovery_key != key {
+                    self.open_request(recovery_key, window, cx);
+                }
+            }
+            return;
+        }
         let scope = review_scope(&self.state);
         if matches!(item.kind, RequestKind::Review(_)) && scope.is_none() {
             return;
@@ -1085,6 +1100,14 @@ impl Desktop {
         }
         if key.current(&self.state) != Some(&item) {
             return panel.child("Refreshing request…");
+        }
+        if matches!(
+            item.kind,
+            K::ChildQuestion { .. } | K::Review(R::SubagentQuestion)
+        ) && view::visible(&self.state.chat.requests, self.state.connection.revision())
+            .is_none_or(|items| view::is_suppressed_recovery_question(&item, items))
+        {
+            return panel;
         }
         let review = matches!(&item.kind, K::Review(_));
         let mut decisions = Vec::new();
@@ -2037,5 +2060,56 @@ mod tests {
         });
         assert!(cx.debug_bounds("Continue").is_some());
         assert!(cx.debug_bounds("Stop").is_some());
+    }
+
+    #[test]
+    fn next_dockable_key_skips_restart_recovery_child_question_and_targets_recovery_review() {
+        let mut state = State {
+            page: Page::Chat,
+            ..State::default()
+        };
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 3,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_root".into());
+        let recovery_child = ui::PendingRequest {
+            id: "q_rec".into(),
+            owner_session_id: "ses_child".into(),
+            title: "worker".into(),
+            details: ui::DisplayValue::Text(
+                "The service restarted while these tool calls were running: shell. Their effects are unknown and they were not retried. Await a Continue or Stop decision through the review box."
+                    .into(),
+            ),
+            kind: RequestKind::ChildQuestion {
+                parent_id: "ses_root".into(),
+            },
+            created: Some(10),
+        };
+        let recovery_review = ui::PendingRequest {
+            id: "rvw_rec".into(),
+            owner_session_id: "ses_child".into(),
+            title: "Interrupted work".into(),
+            details: ui::DisplayValue::Fields(
+                [("reason".into(), ui::DisplayValue::Text("restart".into()))]
+                    .into_iter()
+                    .collect(),
+            ),
+            kind: RequestKind::Review(ReviewKind::Recovery),
+            created: Some(20),
+        };
+        state.chat.requests = Read::Ready(ui::AtRevision {
+            revision: 3,
+            value: vec![recovery_child.clone()],
+        });
+        assert_eq!(next_dockable_key(&state, &[], &[]), None);
+
+        state.chat.requests = Read::Ready(ui::AtRevision {
+            revision: 3,
+            value: vec![recovery_child, recovery_review.clone()],
+        });
+        let next = next_dockable_key(&state, &[], &[]).expect("recovery review docks");
+        assert_eq!(next, RequestKey::new(3, &recovery_review));
     }
 }

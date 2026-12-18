@@ -103,9 +103,41 @@ mod workspaces;
 use std::{io, process::ExitCode};
 
 fn main() -> ExitCode {
-    use launch::{Arguments, Invocation, USAGE, VERSION};
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    #[cfg(target_os = "macos")]
+    dispatch(args)
+}
+
+fn subcommand_position(args: &[std::ffi::OsString]) -> Option<usize> {
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        let text = arg.to_str()?;
+        match text {
+            "--standalone" | "-c" | "--continue" => {
+                index += 1;
+            }
+            "--server" | "-s" | "--session" | "--workspace" => {
+                index += 2;
+            }
+            value
+                if value.starts_with("--server=")
+                    || value.starts_with("--session=")
+                    || value.starts_with("--workspace=") =>
+            {
+                index += 1;
+            }
+            "--" => break,
+            value if value.starts_with('-') => break,
+            "update" | "service" | "api" | "decision" | "mcp" | "remote" => {
+                return Some(index);
+            }
+            _ => break,
+        }
+    }
+    None
+}
+
+fn dispatch(args: Vec<std::ffi::OsString>) -> ExitCode {
+    use launch::{Arguments, Invocation, USAGE, VERSION};
     if matches!(args.as_slice(), [arg] if arg == "--ycoding-clipboard-write-helper") {
         return match clipboard::write_helper() {
             Ok(()) => ExitCode::SUCCESS,
@@ -123,99 +155,78 @@ fn main() -> ExitCode {
             _ => "latest",
         },
     );
-    if args.first().is_some_and(|arg| arg == "update") {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        return launch::update::run(&args[1..]);
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            eprintln!("ycoding: update requires macOS or Linux");
-            return ExitCode::FAILURE;
-        }
-    }
-    if args.first().is_some_and(|arg| arg == "service") {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        return launch::service::run(&args[1..]);
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            eprintln!("ycoding: managed service controls require macOS or Linux");
-            return ExitCode::FAILURE;
-        }
-    }
-    let is_cli_subcommand = |arg: &std::ffi::OsString| {
-        arg == "api" || arg == "decision" || arg == "mcp" || arg == "remote"
-    };
-    let position = if args.first().is_some_and(is_cli_subcommand) {
-        Some(0)
-    } else if args.first().is_some_and(|arg| arg == "--standalone")
-        && args.get(1).is_some_and(is_cli_subcommand)
-    {
-        Some(1)
-    } else if args.first().is_some_and(|arg| arg == "--server")
-        && args.get(2).is_some_and(is_cli_subcommand)
-    {
-        Some(2)
-    } else if args
-        .first()
-        .and_then(|arg| arg.to_str())
-        .is_some_and(|arg| arg.starts_with("--server="))
-        && args.get(1).is_some_and(is_cli_subcommand)
-    {
-        Some(1)
-    } else {
-        None
-    };
-    #[cfg(not(unix))]
-    if let Some(position) = position {
-        eprintln!(
-            "ycoding: the {} command requires macOS or Linux",
-            args[position].to_string_lossy()
-        );
-        return ExitCode::FAILURE;
-    }
-    #[cfg(unix)]
-    if let Some(position) = position {
+    if let Some(position) = subcommand_position(&args) {
         let mut args = args;
         let command = args.remove(position);
-        if command == "remote" {
-            return remote_cli::run(args);
+        if command == "update" {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            return launch::update::run(&args);
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                eprintln!("ycoding: update requires macOS or Linux");
+                return ExitCode::FAILURE;
+            }
         }
-        if command == "decision" {
-            return decision_cli::run(args);
+        if command == "service" {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            return launch::service::run(&args);
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                eprintln!("ycoding: managed service controls require macOS or Linux");
+                return ExitCode::FAILURE;
+            }
         }
-        if command == "mcp" {
-            return match mcp_stdio::parse(args) {
-                Ok(mcp_stdio::Invocation::Help) => {
-                    print!("{}", mcp_stdio::HELP);
-                    ExitCode::SUCCESS
-                }
-                Ok(mcp_stdio::Invocation::Run(options)) => {
-                    if let Err(error) = mcp_stdio::run(options) {
+        #[cfg(not(unix))]
+        {
+            eprintln!(
+                "ycoding: the {} command requires macOS or Linux",
+                command.to_string_lossy()
+            );
+            return ExitCode::FAILURE;
+        }
+        #[cfg(unix)]
+        {
+            if command == "remote" {
+                return remote_cli::run(args);
+            }
+            if command == "decision" {
+                return decision_cli::run(args);
+            }
+            if command == "mcp" {
+                return match mcp_stdio::parse(args) {
+                    Ok(mcp_stdio::Invocation::Help) => {
+                        print!("{}", mcp_stdio::HELP);
+                        ExitCode::SUCCESS
+                    }
+                    Ok(mcp_stdio::Invocation::Run(options)) => {
+                        if let Err(error) = mcp_stdio::run(options) {
+                            eprintln!("ycoding: MCP bridge failed: {error}");
+                            return ExitCode::FAILURE;
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
                         eprintln!("ycoding: MCP bridge failed: {error}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            match api::parse(args) {
+                Ok(api::Invocation::Help) => {
+                    print!("{}", api::HELP);
+                    return ExitCode::SUCCESS;
+                }
+                Ok(api::Invocation::Request(request)) => {
+                    if let Err(error) = api::run(*request) {
+                        eprintln!("ycoding: API request failed: {error}");
                         return ExitCode::FAILURE;
                     }
-                    ExitCode::SUCCESS
+                    return ExitCode::SUCCESS;
                 }
                 Err(error) => {
-                    eprintln!("ycoding: MCP bridge failed: {error}");
-                    ExitCode::FAILURE
-                }
-            };
-        }
-        match api::parse(args) {
-            Ok(api::Invocation::Help) => {
-                print!("{}", api::HELP);
-                return ExitCode::SUCCESS;
-            }
-            Ok(api::Invocation::Request(request)) => {
-                if let Err(error) = api::run(*request) {
                     eprintln!("ycoding: API request failed: {error}");
                     return ExitCode::FAILURE;
                 }
-                return ExitCode::SUCCESS;
-            }
-            Err(error) => {
-                eprintln!("ycoding: API request failed: {error}");
-                return ExitCode::FAILURE;
             }
         }
     }
@@ -342,5 +353,77 @@ pub(crate) mod allocations {
     /// Allocation count and requested bytes made by the calling thread so far.
     pub(crate) fn tally() -> (u64, u64) {
         TALLY.with(Cell::get)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn os(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn flags_before_subcommands_resolve_to_the_subcommand() {
+        assert_eq!(
+            subcommand_position(&os(&[
+                "--server",
+                "http://127.0.0.1:0",
+                "service",
+                "status"
+            ])),
+            Some(2)
+        );
+        assert_eq!(
+            subcommand_position(&os(&["--standalone", "update"])),
+            Some(1)
+        );
+        assert_eq!(
+            subcommand_position(&os(&[
+                "--server",
+                "http://127.0.0.1:0",
+                "--standalone",
+                "api",
+                "session.list"
+            ])),
+            Some(3)
+        );
+        assert_eq!(
+            subcommand_position(&os(&["--workspace", "ws_1", "service", "status"])),
+            Some(2)
+        );
+        assert_eq!(
+            subcommand_position(&os(&["-c", "remote", "status"])),
+            Some(1)
+        );
+        assert_eq!(
+            subcommand_position(&os(&[
+                "--server=http://127.0.0.1:0",
+                "--standalone",
+                "decision",
+                "list"
+            ])),
+            Some(2)
+        );
+        assert_eq!(subcommand_position(&os(&["--workspace", "service"])), None);
+        assert_eq!(subcommand_position(&os(&["--", "api"])), None);
+
+        assert_eq!(
+            dispatch(os(&["--standalone", "service"])),
+            ExitCode::from(2)
+        );
+        assert_eq!(dispatch(os(&["--standalone", "update"])), ExitCode::from(2));
+        assert_eq!(
+            dispatch(os(&[
+                "--server",
+                "http://127.0.0.1:0",
+                "--standalone",
+                "api",
+                "session.list"
+            ])),
+            ExitCode::from(1)
+        );
     }
 }

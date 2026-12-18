@@ -99,6 +99,7 @@ pub(crate) fn short_thread_id(id: &str) -> String {
 pub(crate) struct State {
     placed: bool,
     deleting: Option<String>,
+    deleting_in_flight: BTreeSet<String>,
     archiving: Option<(String, String, bool)>,
     renaming: Option<String>,
     search: Option<(String, Result<Vec<Value>, String>)>,
@@ -182,6 +183,7 @@ pub(crate) fn open(app: &mut App) {
 
 pub(crate) fn disconnected(app: &mut App) {
     app.switcher.activity_changes = None;
+    app.switcher.deleting_in_flight.clear();
     app.switcher.live_running.clear();
     app.switcher.running.clear();
     app.switcher.waiting.clear();
@@ -350,8 +352,12 @@ pub(crate) fn options(app: &App, filter: &str, now: u64) -> Vec<SelectOption> {
             let updated = relative(session["time"]["updated"].as_u64().unwrap_or(now), now);
             let id = field(session, "id");
             let deleting = id.is_some() && app.switcher.deleting.as_deref() == id;
+            let deleting_in_flight =
+                id.is_some_and(|id| app.switcher.deleting_in_flight.contains(id));
             SelectOption {
-                title: if deleting {
+                title: if deleting_in_flight {
+                    "Deleting…".to_owned()
+                } else if deleting {
                     format!("Press {} again to confirm", shortcut(app, "session_delete"))
                 } else {
                     title(session).to_owned()
@@ -543,10 +549,15 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     });
     match (action, target, id) {
         (Some("session_delete"), Some(_), Some(id)) => {
-            app.switcher.deleting = Some(id.clone());
+            if app.switcher.deleting_in_flight.contains(&id) {
+                return Next::None;
+            }
             if deleting.as_ref() == Some(&id) {
+                app.switcher.deleting_in_flight.insert(id.clone());
+                app.status("Deleting Session…", false);
                 return Next::Op(Op::Delete(id));
             }
+            app.switcher.deleting = Some(id);
             Next::None
         }
         (Some("session_archive"), Some(session), Some(id)) => {
@@ -979,8 +990,20 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
             true
         }
         Outcome::Changed(op, Ok(())) => {
-            if matches!(&op, Op::Delete(id) if app.switcher.deleting.as_ref() == Some(id)) {
-                app.switcher.deleting = None;
+            if let Op::Delete(id) = &op {
+                app.switcher.deleting_in_flight.remove(id);
+                if app.switcher.deleting.as_deref() == Some(id.as_str()) {
+                    app.switcher.deleting = None;
+                }
+                app.list
+                    .retain(|item| field(item, "id") != Some(id.as_str()));
+                app.switcher
+                    .pinned
+                    .retain(|item| field(item, "id") != Some(id.as_str()));
+                app.switcher
+                    .roots
+                    .retain(|item| field(item, "id") != Some(id.as_str()));
+                app.status("Session deleted", false);
             }
             true
         }
@@ -989,8 +1012,11 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
                 Op::Archive(_) => "archive session",
                 Op::Unarchive(_) => "unarchive session",
                 Op::Pin(_) | Op::Unpin(_) => "update pin",
-                Op::Delete(_) => {
-                    app.switcher.deleting = None;
+                Op::Delete(id) => {
+                    app.switcher.deleting_in_flight.remove(&id);
+                    if app.switcher.deleting.as_deref() == Some(id.as_str()) {
+                        app.switcher.deleting = None;
+                    }
                     "delete session"
                 }
                 Op::Rename(..) => "rename session",
@@ -1163,7 +1189,9 @@ fn decorate(
         };
         let width = panel.width;
         let id = field(session, "id").unwrap_or_default();
-        if app.switcher.deleting.as_deref() == Some(id) {
+        if app.switcher.deleting.as_deref() == Some(id)
+            || app.switcher.deleting_in_flight.contains(id)
+        {
             paint(target, width, |column, cell| {
                 cell.0.background_color = Some(SELECTED);
                 if column == 1 {
@@ -2050,5 +2078,39 @@ mod tests {
         assert_eq!(opts[0].title, "Local work");
         assert!(!opts.iter().any(|opt| opt.category == "Dot threads"));
         assert_eq!(chosen(&app, "", 0).as_deref(), Some("ses_local"));
+    }
+
+    #[test]
+    fn confirming_delete_deduplicates_in_flight_and_removes_session_immediately() {
+        let mut app = crate::browse::sample();
+        app.list = vec![
+            json!({"id": "ses_keep", "title": "Keep", "time": {"updated": 2}}),
+            json!({"id": "ses_drop", "title": "Drop", "time": {"updated": 1}}),
+        ];
+        app.modal = Modal::Sessions(Select {
+            selected: 1,
+            ..Select::default()
+        });
+        let size = (100, 30);
+        assert!(matches!(key(&mut app, Key::Ctrl('d'), size), Next::None));
+        assert!(matches!(
+            key(&mut app, Key::Ctrl('d'), size),
+            Next::Op(Op::Delete(ref id)) if id == "ses_drop"
+        ));
+        assert_eq!(app.notice, "Deleting Session…");
+        assert!(
+            matches!(key(&mut app, Key::Ctrl('d'), size), Next::None),
+            "in-flight delete must deduplicate repeat Ctrl+D presses"
+        );
+        assert!(apply(
+            &mut app,
+            Outcome::Changed(Op::Delete("ses_drop".into()), Ok(()))
+        ));
+        assert!(
+            app.list
+                .iter()
+                .all(|item| field(item, "id") != Some("ses_drop")),
+            "confirmed delete must remove the Session from the list immediately"
+        );
     }
 }

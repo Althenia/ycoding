@@ -20,6 +20,7 @@ export function independentSessionDecision(operation: string): boolean {
     case "session.question.reject":
     case "session.subagent.answer":
     case "session.review.decide":
+    case "session.autonomy.set":
     case "session.interaction.resume":
     case "session.interaction.stop":
     case "session.interaction.control":
@@ -49,6 +50,7 @@ export function requestPriority(operation: string): RequestPriority {
     case "session.form.reply":
     case "session.form.cancel":
     case "session.review.decide":
+    case "session.autonomy.set":
     case "session.subagent.answer":
     case "session.interaction.resume":
     case "session.interaction.stop":
@@ -67,7 +69,6 @@ export function requestPriority(operation: string): RequestPriority {
     case "session.subagent.switchModel":
     case "session.prompt":
     case "session.command":
-    case "session.autonomy.set":
     case "session.turn.start":
     case "session.turn.steer":
     case "session.pending.steer":
@@ -79,18 +80,16 @@ export function requestPriority(operation: string): RequestPriority {
 }
 
 export class RequestTurns {
-  private decisions = 0
   private prioritized = 0
 
   rank(priority: RequestPriority) {
-    if (priority === "ordinary") return this.prioritized >= 4 ? 0 : 4
-    if (priority === "intent") return this.decisions >= 4 ? 1 : 3
+    if (priority === "decision") return 0
+    if (priority === "ordinary") return this.prioritized >= 4 ? 1 : 3
     return 2
   }
 
   record(priority: RequestPriority) {
-    if (priority === "decision") this.decisions = Math.min(4, this.decisions + 1)
-    if (priority === "intent") this.decisions = 0
+    if (priority === "decision") return
     this.prioritized = priority === "ordinary" ? 0 : Math.min(4, this.prioritized + 1)
   }
 }

@@ -378,7 +378,16 @@ pub(crate) fn child_question(app: &App, parent: &str, child: &str) -> Option<Chi
             && task["state"] == "waiting"
     })?;
     let question = &task["question"];
-    if question["deferred"] == true {
+    let text = field(question, "text")?;
+    if question["deferred"] == true
+        || !task["stoppedRecovery"].is_null()
+        || crate::decision::is_restart_recovery_question_text(text)
+        || app.decisions.iter().any(|request| {
+            request.is_review()
+                && request.category() == "recovery"
+                && request.identity.owner_session() == Some(child)
+        })
+    {
         return None;
     }
     Some(ChildQuestion {
@@ -388,7 +397,7 @@ pub(crate) fn child_question(app: &App, parent: &str, child: &str) -> Option<Chi
             question: field(question, "id")?.to_owned(),
         },
         agent: field(task, "agent")?.to_owned(),
-        text: field(question, "text")?.to_owned(),
+        text: text.to_owned(),
     })
 }
 
@@ -431,7 +440,11 @@ pub(crate) fn siblings(app: &App, width: usize) -> Option<String> {
         .iter()
         .enumerate()
         .map(|(i, task)| {
-            let waiting = task["state"] == "waiting" && field(&task["question"], "text").is_some();
+            let waiting = task["state"] == "waiting"
+                && task["question"]["deferred"] != true
+                && task["stoppedRecovery"].is_null()
+                && field(&task["question"], "text")
+                    .is_some_and(|text| !crate::decision::is_restart_recovery_question_text(text));
             let marker = if i == index && waiting {
                 "▸?"
             } else if i == index {

@@ -718,8 +718,15 @@ export function MiniComposer(props: {
       return
     }
     if (event.key === "Escape") {
-      if (prediction()) event.preventDefault()
-      dismissPrediction()
+      if (prediction()) {
+        event.preventDefault()
+        dismissPrediction()
+        return
+      }
+      if (props.running && !props.interruptPending && props.onInterrupt) {
+        event.preventDefault()
+        props.onInterrupt()
+      }
       return
     }
     if (event.key === "Enter" && !event.shiftKey) {
@@ -797,6 +804,7 @@ export function MiniComposer(props: {
       } feedback={<>
       <p class="composer__attachment-disclosure visually-hidden">Device files only · browser cannot read host paths</p>
       <Show when={voiceStatus()}>{status => <p class="field__hint composer__voice-status" data-state={status().error ? "error" : undefined} role="status">{status().text}</p>}</Show>
+      <Show when={props.interruptPending}><p class="field__hint" role="status">Interrupting…</p></Show>
       <Show when={pendingSend()}>{item => <p class="field__hint" role="status">{item().requestedModel && item().phase === "preparing" ? `Preparing ${footerModelName(item().requestedModel, undefined)}${item().requestedModel?.variant ? ` · ${item().requestedModel?.variant}` : ""} · ` : ""}Sending {item().label}…</p>}</Show>
       <Show when={!pendingSend() && modelPending()}><p class="field__hint" role="status">Next send: {modelText()}</p></Show>
       <Show when={unresolved() === props.text}><p class="field__hint" role="status">{targetCatalog()?.status === "ready" || targetCatalog()?.commandStatus === "ready" && targetCatalog()?.commands.some(item => props.text.trim().split(/\s/, 1)[0] === `/${item.name}`) ? "Catalog updated. Send again to continue." : catalog()?.status === "loading" && catalog()?.commandStatus !== "error" ? "Checking slash commands… Draft not sent." : "Command not verified. Draft not sent."}</p></Show>
@@ -892,7 +900,8 @@ export type ComposerApproval = (mode: AutonomyMode, sessionID: string) => Promis
 const submitLabels = { send: "Send prompt", new: "New chat", interrupt: "Interrupt the running step" } as const
 
 export function ComposerSubmit(props: { readonly kind: keyof typeof submitLabels; readonly disabled?: boolean; readonly busy?: boolean; readonly description?: string; readonly onClick: () => void }): JSX.Element {
-  return <button type="button" class={props.kind === "interrupt" ? "mini-composer__interrupt" : "mini-composer__send"} aria-label={submitLabels[props.kind]} data-tooltip={submitLabels[props.kind]} aria-busy={props.busy} aria-description={props.description} disabled={props.disabled} onClick={() => props.onClick()}><Icon name={props.kind === "interrupt" ? "stop" : "arrow-up"} size={16} /></button>
+  const label = () => props.kind === "interrupt" && props.busy ? "Interrupting the running step…" : submitLabels[props.kind]
+  return <button type="button" class={props.kind === "interrupt" ? "mini-composer__interrupt" : "mini-composer__send"} aria-label={label()} data-tooltip={props.kind === "interrupt" && props.busy ? "Interrupting…" : submitLabels[props.kind]} aria-busy={props.busy} aria-description={props.description} disabled={props.disabled} onClick={() => props.onClick()}><Icon name={props.kind === "interrupt" ? "stop" : "arrow-up"} size={16} /></button>
 }
 
 export function Composer(props: { readonly footer?: JSX.Element; readonly glow?: boolean; readonly sessionID?: string; readonly voiceScope?: string; readonly running: boolean; readonly canSend: boolean; readonly sendDisabled?: boolean; readonly metadataMount?: HTMLElement; readonly companionContextOpen?: boolean; readonly onOpenContext?: () => void; readonly registerPaletteModel?: (binding: PaletteModelBinding) => () => void; readonly registerPaletteApproval?: (approve: ComposerApproval) => () => void }): JSX.Element {

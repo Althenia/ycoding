@@ -24,8 +24,8 @@ export const RELEASES: readonly ReleaseEntry[] = [
   {
     version: "0.3.7",
     date: "2026-12-18",
-    title: "Configurable live voice models (GPT-Live 1.1 & Gemini 4 Live Translate) and cloud Meeting transcription",
-    tags: ["Added", "Changed"],
+    title: "Configurable live voice models, lazy Meeting startup, top-priority control actions and stability fixes",
+    tags: ["Added", "Changed", "Fixed"],
     changes: [
       {
         tag: "Added",
@@ -54,6 +54,26 @@ export const RELEASES: readonly ReleaseEntry[] = [
       {
         tag: "Changed",
         text: "OpenAI voice defaults across Desktop, Web, and runtime now select `gpt-live-1.1` with the `vesper` voice while keeping earlier OpenAI Realtime voices available.",
+      },
+      {
+        tag: "Changed",
+        text: "Meeting services and live participant runtimes now initialize lazily on first Meeting use instead of during Location startup, keeping workspace boot fast when Meeting is unused.",
+      },
+      {
+        tag: "Fixed",
+        text: "Prioritized control actions—Escape interrupt, autonomous mode switching, sandbox toggling, session deletion, and review decisions—as synchronous top-priority operations across TUI, Desktop, Web, and runtime so they complete immediately even while a session is busy or under heavy store load.",
+      },
+      {
+        tag: "Fixed",
+        text: "Fixed restart-recovery review items rendering as free-text subagent questions instead of typed Continue/Stop recovery decisions across TUI, Desktop, and Web.",
+      },
+      {
+        tag: "Fixed",
+        text: "Fixed the TUI decision dock expanding across the full terminal screen when rendering review prompts.",
+      },
+      {
+        tag: "Fixed",
+        text: "Fixed intermittent command-not-found failures across the CLI launcher, shell PATH resolution, Desktop CLI updater, and slash command discovery.",
       },
     ],
   },

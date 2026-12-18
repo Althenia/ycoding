@@ -13,6 +13,8 @@ const DESCRIPTION: &str = "Read retained local meeting history, finalized transc
 const LIST_LIMIT: u64 = 20;
 const SEGMENT_LIMIT: u64 = 100;
 
+pub type DatabaseSource = Arc<dyn Fn() -> Result<Option<MeetingDatabase>, String> + Send + Sync>;
+
 pub fn register(
     registry: &Registry,
     database: MeetingDatabase,
@@ -20,16 +22,30 @@ pub fn register(
     registry.register(vec![(NAME.into(), tool(database))], Options::direct())
 }
 
+pub fn register_lazy(
+    registry: &Registry,
+    source: DatabaseSource,
+) -> Result<Registration, RegistrationError> {
+    registry.register(vec![(NAME.into(), tool_with(source))], Options::direct())
+}
+
 pub fn tool(database: MeetingDatabase) -> Arc<dyn Tool> {
+    tool_with(Arc::new(move || Ok(Some(database.clone()))))
+}
+
+pub fn tool_with(source: DatabaseSource) -> Arc<dyn Tool> {
     Arc::new(DynamicTool::new(
         DESCRIPTION,
         input_schema(),
         None,
         None,
         move |input, _| {
-            let database = database.clone();
+            let source = source.clone();
             Box::pin(async move {
-                let output = history(&database, input).map_err(Failure::message)?;
+                let output = crate::exec::spawn_blocking(move || history_with(input, || source()))
+                    .await
+                    .map_err(|_| Failure::message("Meeting history task failed"))?
+                    .map_err(Failure::message)?;
                 let text = output.to_string();
                 Ok(ToolOutput {
                     structured: to_store(&output).map_err(|error| Failure::message(error.0))?,
@@ -53,7 +69,10 @@ fn input_schema() -> JsonValue {
     .unwrap_or(JsonValue::Null)
 }
 
-fn history(database: &MeetingDatabase, input: JsonValue) -> Result<Value, String> {
+fn history_with(
+    input: JsonValue,
+    source: impl FnOnce() -> Result<Option<MeetingDatabase>, String>,
+) -> Result<Value, String> {
     let input = from_store(&input).map_err(|error| error.0)?;
     let map = input
         .as_object()
@@ -82,6 +101,12 @@ fn history(database: &MeetingDatabase, input: JsonValue) -> Result<Value, String
             .ok_or("Invalid tool input: after")?,
     };
     let fail = |error: super::store::StoreError| error.0;
+    let Some(database) = source()? else {
+        return Ok(match meeting {
+            None => json!([]),
+            Some(_) => json!({ "segments": [], "findings": [], "proposals": [] }),
+        });
+    };
     let Some(id) = meeting else {
         return Ok(json!(
             database

@@ -1431,6 +1431,19 @@ describe("snapshot readers", () => {
     expect(readReviewItems({ data: "nope" })).toBeUndefined()
   })
 
+  test("normalizes restart-recovery child questions into typed recovery items without free text", () => {
+    const base = { sessionID: "ses_child", rootSessionID: "ses_root", sessionTitle: "Child", created: 5 }
+    const recoveryText = "The service restarted while these tool calls were running: shell. Their effects are unknown and they were not retried. Await a Continue or Stop decision through the review box."
+    const items = readReviewItems({ data: [
+      { ...base, itemID: "rvw_restart_q", kind: "subagent_question", reason: "restart", payload: { type: "subagent_question", text: "Legacy question" } },
+      { ...base, itemID: "rvw_text_q", kind: "subagent_question", reason: "defer_entry", payload: { type: "subagent_question", text: recoveryText } },
+    ] })
+    expect(items?.map((item) => [item.itemID, item.kind])).toEqual([
+      ["rvw_restart_q", "recovery"],
+      ["rvw_text_q", "recovery"],
+    ])
+  })
+
   test("reads the disabled-automation reason on every deferrable item kind and still drops an unknown reason", () => {
     const base = { sessionID: "ses_child", rootSessionID: "ses_root", sessionTitle: "Child", created: 5, reason: "disabled", origin: { requestID: "grq_1" } }
     const items = readReviewItems({ data: [

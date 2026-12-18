@@ -206,6 +206,11 @@ test("a stopped recovery reads as stopped and can be continued by a human, while
   expect(canAnswerSubagent(task("ses_c", "waiting", 4_000))).toBe(false)
   expect(isDeferredQuestion({ ...waiting, question: { ...waiting.question, deferred: true } })).toBe(true)
   expect(isDeferredQuestion(waiting)).toBe(false)
+  const recoveryText = "The service restarted while these tool calls were running: shell. Their effects are unknown and they were not retried. Await a Continue or Stop decision through the review box."
+  expect(isDeferredQuestion({ ...waiting, stoppedRecovery: { itemID: "rvw_rec" } })).toBe(true)
+  expect(canAnswerSubagent({ ...waiting, stoppedRecovery: { itemID: "rvw_rec" } })).toBe(false)
+  expect(isDeferredQuestion({ ...waiting, question: { id: "qst_rec", text: recoveryText } })).toBe(true)
+  expect(canAnswerSubagent({ ...waiting, question: { id: "qst_rec", text: recoveryText } })).toBe(false)
 })
 
 const swarm: readonly SwarmMember[] = [

@@ -1088,6 +1088,10 @@ async fn session_remove(
         let mut family =
             removal_family(core.locations.client(), &core.sessions, &id, initial).await?;
         family.sort_unstable();
+        for member in &family {
+            let _ = core.coordination.pause_master(member);
+            let _ = core.execution.request_interrupt(member);
+        }
         let mut guards = Vec::with_capacity(family.len());
         for member in &family {
             guards.push(
@@ -1157,7 +1161,7 @@ pub(crate) async fn removal_family(
             _ => {}
         }
         let snapshot = client
-            .snapshot()
+            .control_snapshot()
             .map_err(|error| store_failure(error, &root))?;
         ycoding_core::session::removal::family_in_snapshot(&snapshot, root.as_lossless())
             .map_err(|error| store_failure(error, &root))?
@@ -1209,6 +1213,19 @@ pub(crate) fn store_failure(error: Error, id: &session::Id) -> Failure {
             kind: "input_identity",
             message,
         } => Failure::Conflict(message.into()),
+        Error::QueueFull => Failure::Unavailable("Session store write queue is full".into()),
+        Error::SnapshotLimit => {
+            Failure::Unavailable("Session store read snapshot limit reached".into())
+        }
+        Error::StorageBudgetExceeded => {
+            Failure::Unavailable("Session store storage budget exceeded".into())
+        }
+        Error::Closed => Failure::Unavailable("Session store is closed".into()),
+        Error::WriterFenced => Failure::Unavailable("Session store writer is fenced".into()),
+        Error::WriterPanicked => Failure::Unavailable("Session store writer panicked".into()),
+        Error::Rejected(message) => {
+            Failure::Unavailable(format!("Session store rejected operation: {message}"))
+        }
         _ => Failure::Unavailable("Session store unavailable".into()),
     }
 }

@@ -3338,6 +3338,7 @@ struct SessionGeometry {
 
 #[derive(Clone, Copy)]
 pub(crate) struct DecisionDock {
+    pub left: usize,
     pub width: usize,
     pub top: usize,
     pub height: usize,
@@ -3366,15 +3367,19 @@ pub(crate) fn decision_dock_budget(
     {
         return None;
     }
-    let placement =
-        crate::rail::placement(app, width).filter(|_| app.sheets.view == crate::sheet::View::Focus);
-    let rail_cols = placement.map_or(0, |placement| crate::rail::columns(placement, width));
+    let (left, dock_width) = if app.sheets.view == crate::sheet::View::Focus {
+        let range = track(app, width);
+        (range.start, range.len())
+    } else {
+        (0, width)
+    };
     let bottom = height - bar_rows(height) - docked_composer_rows(height);
     let body = bottom - session_header_rows(app, height);
     let height =
         crate::review_dialog::MAX_ROWS.min((body * 2 / 3).max(body.saturating_sub(1).min(7)));
     Some(DecisionDock {
-        width: session_main_width(width, placement, rail_cols),
+        left,
+        width: dock_width,
         top: bottom - height,
         height,
     })
@@ -3384,6 +3389,7 @@ pub(crate) fn decision_dock(app: &App, size: (usize, usize)) -> Option<DecisionD
     let budget = decision_dock_budget(app, size)?;
     let panel = crate::review_dialog::layout(app, size).dialog.panel;
     Some(DecisionDock {
+        left: budget.left,
         width: budget.width,
         top: panel.y,
         height: panel.lines.len(),
@@ -3675,9 +3681,6 @@ fn track(app: &App, width: usize) -> std::ops::Range<usize> {
     let placement = crate::rail::placement(app, width);
     let right = placement.map_or(0, |placement| crate::rail::columns(placement, width));
     let end = session_main_width(width, placement, right);
-    if matches!(app.modal, Modal::Decision) {
-        return 0..end;
-    }
     let inset = crate::rail::inset(app, width);
     let available = end.saturating_sub(inset);
     let start = inset + available.saturating_sub(148) / 2;

@@ -8,6 +8,7 @@ import { TeamChildren } from "./team-children"
 import { SwarmHierarchy } from "./swarm-board"
 import { SwarmPane } from "./swarm-pane"
 import { appendTeamShellOutput, canAnswerSubagent, canCancelSubagent, canContinueRecovery, formatElapsed, isActiveSubagent, pinAction, isDeferredQuestion, shellOwnerLabel, taskStateLabel, teamActivityLabel, teamSwarmMembers, emptySwarmExecution, teamShellCommand, shellRows, taskRows, usageSlots, runningExecution, type SwarmExecutionView, type TeamActionOutcome, type TeamPanelData, type TeamShellOutput, type TeamSubagent } from "./team-model"
+import type { ReviewItemView } from "../projection"
 import "./team-view.css"
 
 type Tab = "subagents" | "review" | "shell" | "side-chats" | "swarm"
@@ -99,6 +100,8 @@ export function TeamView(props: {
   readonly reviewContent?: JSX.Element
   readonly reviewEnabled?: boolean
   readonly reviewRequest?: number
+  readonly reviewItems?: readonly ReviewItemView[]
+  readonly onDecideRecovery?: (itemID: string, choice: "continue" | "stop") => Promise<boolean> | void
 }): JSX.Element {
   const [tab, setTab] = createSignal<Tab>("subagents")
   createEffect(() => { if ((props.reviewRequest ?? 0) > 0) setTab("review") })
@@ -267,13 +270,13 @@ export function TeamView(props: {
                     void props.onContinueRecovery(id).then((result) => { if (family === familyKey() && result.status !== "ok") setError(result.message) },
                       (cause: unknown) => { if (family === familyKey()) setError(cause instanceof Error ? cause.message : "The subagent could not be continued.") }).finally(() => { if (family === familyKey()) setContinuing(undefined) })
                   }}><Icon name="arrow-right" size={16} /><span>{continuing() === id ? "Continuing…" : "Continue"}</span></button></Show>
-                  <Show when={!controlsUnsupported() && canAnswerSubagent(task(id))}><button type="button" class="team-view__answer" data-action="answer" aria-expanded={answerID() === id} disabled={!canControl()} onClick={() => setAnswerID(answerID() === id ? undefined : id)}><Icon name="chat" size={16} /><span>Answer</span></button></Show>
+                  <Show when={!controlsUnsupported() && canAnswerSubagent(task(id), props.reviewItems)}><button type="button" class="team-view__answer" data-action="answer" aria-expanded={answerID() === id} disabled={!canControl()} onClick={() => setAnswerID(answerID() === id ? undefined : id)}><Icon name="chat" size={16} /><span>Answer</span></button></Show>
                 </div>
               </div>
               <Show when={[task(id).modelLabel, id === props.currentSessionID ? "attached" : undefined, task(id).startedAt === undefined ? undefined : formatElapsed(task(id).startedAt, isActiveSubagent(task(id).state) ? props.now() : task(id).updatedAt)].filter((item) => item !== undefined).join(" · ")}>{(meta) => <p class="team-view__meta">{meta()}</p>}</Show>
               <TaskUsage task={() => task(id)} loading={() => props.data().economicsLoading === true} accountingUnsupported={() => props.data().accountingUnsupported === true} />
-              <Show when={!controlsUnsupported() && isDeferredQuestion(task(id))}><p class="team-view__note" role="status" data-deferred-question={task(id).question?.id}>This question is waiting in Review.</p></Show>
-              <Show when={!controlsUnsupported() && answerID() === id ? task(id).question?.id : undefined} keyed><TeamAnswerForm question={task(id).question!} blocked={props.answerBlocked} onAnswer={(questionID, text) => props.onAnswer(id, questionID, text)} /></Show>
+              <Show when={!controlsUnsupported() && isDeferredQuestion(task(id), props.reviewItems)}><p class="team-view__note" role="status" data-deferred-question={task(id).question?.id}>This question is waiting in Review.</p></Show>
+              <Show when={!controlsUnsupported() && canAnswerSubagent(task(id), props.reviewItems) && answerID() === id ? task(id).question?.id : undefined} keyed><TeamAnswerForm question={task(id).question!} blocked={props.answerBlocked} onAnswer={(questionID, text) => props.onAnswer(id, questionID, text)} /></Show>
             </li>}</For></ul>
           </Show>
           <Show when={props.data().next}><button type="button" class="team-view__more" disabled={props.data().pageLoading} onClick={() => runRead(props.onLoadOlder)}>
@@ -366,7 +369,13 @@ export function TeamView(props: {
         <section class="team-overview__blockers" aria-label="Blockers and escalations"><h3>Blockers and escalations</h3>
           <Show when={props.data().tasks.some((task) => task.state === "waiting" || task.state === "failed" || task.state === "lost" || task.stoppedRecovery !== undefined)} fallback={<p class="team-view__note">No reported blockers.</p>}>
             <For each={props.data().tasks.filter((task) => task.state === "waiting" || task.state === "failed" || task.state === "lost" || task.stoppedRecovery !== undefined).map((task) => task.sessionID)}>{(id) => <article class="team-overview__blocker" data-state={task(id).state}><header><StateMark state={task(id).state} /><strong>{task(id).agent ?? "Agent not recorded"} · {task(id).description}</strong><span>{taskStateLabel(task(id))}</span></header>
-              <Show when={task(id).question}>{(question) => <Show when={!question().deferred} fallback={<p class="team-view__note">This question is waiting in Review.</p>}><TeamAnswerForm question={question()} blocked={props.answerBlocked} onAnswer={(questionID, text) => props.onAnswer(id, questionID, text)} /></Show>}</Show>
+              <Show when={props.reviewItems?.find((item) => item.kind === "recovery" && item.sessionID === id)} fallback={<Show when={task(id).question}>{(question) => <Show when={!isDeferredQuestion(task(id), props.reviewItems)} fallback={<p class="team-view__note">This question is waiting in Review.</p>}><TeamAnswerForm question={question()} blocked={props.answerBlocked} onAnswer={(questionID, text) => props.onAnswer(id, questionID, text)} /></Show>}</Show>}>{(recovery) => <div class="team-view__recovery">
+                <p class="team-view__note">Restart recovery · Continue resumes this subagent; Stop leaves it stopped.</p>
+                <Show when={props.onDecideRecovery}>{(decide) => <div class="team-view__actions">
+                  <button type="button" class="team-view__button" data-action="recovery-continue" onClick={() => void decide()(recovery().itemID, "continue")}>Continue</button>
+                  <button type="button" class="team-view__button" data-action="recovery-stop" onClick={() => void decide()(recovery().itemID, "stop")}>Stop</button>
+                </div>}</Show>
+              </div>}</Show>
               <button type="button" class="team-view__button" onClick={() => { setExpanded(undefined); props.onOpen(id) }}>Open child Session <Icon name="external" size={16} /></button>
             </article>}</For>
           </Show>

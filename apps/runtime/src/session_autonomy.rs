@@ -46,7 +46,14 @@ pub async fn set(
             let goal = match change.goal.kind {
                 Some(Goal::Clear(_)) => GoalChange::Stop,
                 Some(Goal::Value2(true)) => {
-                    if core.autonomy.get(&id).map_err(failure)?.goal.is_none() {
+                    if core
+                        .autonomy
+                        .get_async(&id)
+                        .await
+                        .map_err(failure)?
+                        .goal
+                        .is_none()
+                    {
                         return Err(Failure::InvalidField {
                             message: "No retained goal to resume. Set a goal with /goal <text>."
                                 .into(),
@@ -184,7 +191,7 @@ async fn accept(
     guardrails: bool,
 ) -> Result<(v5::SessionAutonomySetResult, Option<autonomy::GoalRequest>), Failure> {
     let (applied, resolved) = loop {
-        let (_, revision, resolved) = core.autonomy.view(id).map_err(failure)?;
+        let (_, revision, resolved) = core.autonomy.view_async(id).await.map_err(failure)?;
         let applied = core
             .autonomy
             .accept_goal(id, revision, generation, text.clone(), max)
@@ -231,38 +238,42 @@ async fn view(
     };
     let (state, revision, resolved) = view
         .await
-        .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
+        .map_err(|_| Failure::Unavailable("Session autonomy read worker failed".into()))?
         .map_err(failure)?;
-    let guardrails_enabled = if mutation {
-        core.locations
-            .session_async(id)
-            .await?
-            .1
-            .guardrails
-            .enabled()
-    } else {
-        let entry = core
-            .sessions
-            .get_cached_async(id)
-            .await
-            .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
-            .ok_or_else(|| Failure::SessionNotFound(convert::readable(id.as_lossless())))?;
-        let locations = core.locations.clone();
-        let configuration = core.configuration.clone();
-        ycoding_core::exec::spawn_read_blocking(move || {
-            if let Some(services) = locations.cached_session_services(&entry.info)? {
-                return Ok(services.guardrails.enabled());
-            }
-            let unavailable = || Failure::Unavailable("Session guardrail configuration unavailable".into());
-            let configuration = configuration.ok_or_else(unavailable)?;
-            let location = &entry.info.location;
-            let info = locations.info(location.directory.as_lossless(), location.workspace_id.as_ref().map(|id| id.as_lossless()))?;
-            let configuration = configuration(&info).map_err(|_| unavailable())?;
-            Ok(!matches!(configuration.latest("guardrails"),
-                Some(ycoding_core::ycoding_schema::JsonValue::Object(settings))
-                    if settings.get(&"enabled".into()) == Some(&ycoding_core::ycoding_schema::JsonValue::Bool(false))))
-        }).await.map_err(|_| Failure::Unavailable("Session guardrail configuration unavailable".into()))??
+    let info = crate::dispatch::session_info_for_control(core, id, mutation)
+        .await
+        .map_err(|error| crate::handlers::store_failure(error, id))?
+        .ok_or_else(|| Failure::SessionNotFound(convert::readable(id.as_lossless())))?;
+    let locations = core.locations.clone();
+    let configuration = core.configuration.clone();
+    let guardrails_work = move || {
+        if let Some(services) = locations.cached_session_services(&info)? {
+            return Ok(services.guardrails.enabled());
+        }
+        let Some(configuration) = configuration else {
+            return Ok(true);
+        };
+        let unavailable =
+            || Failure::Unavailable("Session guardrail configuration unavailable".into());
+        let location = &info.location;
+        let info = locations.info(
+            location.directory.as_lossless(),
+            location.workspace_id.as_ref().map(|id| id.as_lossless()),
+        )?;
+        let configuration = configuration(&info).map_err(|_| unavailable())?;
+        Ok(!matches!(
+            configuration.latest("guardrails"),
+            Some(ycoding_core::ycoding_schema::JsonValue::Object(settings))
+                if settings.get(&"enabled".into())
+                    == Some(&ycoding_core::ycoding_schema::JsonValue::Bool(false))
+        ))
     };
+    let guardrails_enabled = if mutation {
+        ycoding_core::exec::spawn_blocking(guardrails_work).await
+    } else {
+        ycoding_core::exec::spawn_read_blocking(guardrails_work).await
+    }
+    .map_err(|_| Failure::Unavailable("Session guardrail configuration unavailable".into()))??;
     let mut view = convert::autonomy_view(
         &state,
         convert::autonomy_effective(&resolved, guardrails_enabled),
@@ -284,6 +295,15 @@ fn decisions(
 fn failure(error: Error) -> Failure {
     match error {
         Error::NotFound(id) => Failure::SessionNotFound(convert::readable(id.as_lossless())),
+        Error::Store(ycoding_core::ycoding_store::Error::QueueFull) => {
+            Failure::Unavailable("Session store write queue is full".into())
+        }
+        Error::Store(ycoding_core::ycoding_store::Error::SnapshotLimit) => {
+            Failure::Unavailable("Session store read snapshot limit reached".into())
+        }
+        Error::Store(ycoding_core::ycoding_store::Error::StorageBudgetExceeded) => {
+            Failure::Unavailable("Session store storage budget exceeded".into())
+        }
         Error::Store(_) => Failure::Unavailable("Session store unavailable".into()),
     }
 }

@@ -189,6 +189,7 @@ pub struct Shell {
     selection: select::Options,
     system: Arc<dyn GroupSystem>,
     probe: Arc<dyn MemoryProbe>,
+    supplemental_paths: Vec<String>,
 }
 impl Shell {
     pub fn directory(&self) -> &std::path::Path {
@@ -224,6 +225,7 @@ impl Shell {
         if cfg!(target_os = "macos") && ledger_owner.is_none() {
             return Err(io::Error::other("Unable to verify shell owner"));
         }
+        let supplemental_paths = resolve_supplemental_paths(roots).await;
         Ok(Self {
             event_source: Default::default(),
             directory,
@@ -243,6 +245,7 @@ impl Shell {
             selection: select::Options::default(),
             system: Arc::new(NativeGroupSystem),
             probe: Arc::new(NativeProbe),
+            supplemental_paths,
         })
     }
     pub fn with_memory_probe(mut self, probe: Arc<dyn MemoryProbe>) -> Self {
@@ -316,7 +319,25 @@ impl Shell {
         execution: ExecutionMode,
         tool_rules: Option<&[ycoding_schema::permission::Rule]>,
     ) -> io::Result<Prepared> {
-        let mut env: std::collections::BTreeMap<_, _> = std::env::vars().collect();
+        let env: std::collections::BTreeMap<_, _> = std::env::vars().collect();
+        self.prepare_command_with_env(input, config, execution, tool_rules, env)
+    }
+    fn prepare_command_with_env(
+        &self,
+        input: CreateInput,
+        config: &Configuration,
+        execution: ExecutionMode,
+        tool_rules: Option<&[ycoding_schema::permission::Rule]>,
+        mut env: std::collections::BTreeMap<String, String>,
+    ) -> io::Result<Prepared> {
+        if !self.supplemental_paths.is_empty()
+            && let Some(merged) = merge_path(
+                env.get("PATH").map(String::as_str),
+                &self.supplemental_paths,
+            )
+        {
+            env.insert("PATH".into(), merged);
+        }
         let configured = config.latest("shell").and_then(|value| match value {
             JsonValue::String(value) => value.as_str(),
             _ => None,
@@ -1072,6 +1093,255 @@ fn tool_call_id(
         })
 }
 
+const LOGIN_PATH_START_MARKER: &[u8] = b"\0__YCODING_PATH_START__\0";
+const LOGIN_PATH_END_MARKER: &[u8] = b"\0__YCODING_PATH_END__\0";
+const LOGIN_PATH_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn is_minimal_path(path: Option<&str>) -> bool {
+    let Some(path) = path.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    std::env::split_paths(path).all(|entry| {
+        let text = entry.to_string_lossy();
+        let trimmed = text.trim_end_matches('/');
+        trimmed.is_empty()
+            || matches!(
+                trimmed,
+                "/usr/bin" | "/bin" | "/usr/sbin" | "/sbin" | "/usr/local/bin" | "/usr/local/sbin"
+            )
+    })
+}
+
+fn merge_path(base: Option<&str>, additions: &[String]) -> Option<String> {
+    if additions.is_empty() {
+        return base
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+    }
+    let mut entries: Vec<PathBuf> = base
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten()
+        .filter(|entry| !entry.as_os_str().is_empty())
+        .collect();
+    let mut seen: std::collections::BTreeSet<String> = entries
+        .iter()
+        .map(|entry| entry.to_string_lossy().trim_end_matches('/').to_owned())
+        .collect();
+    let mut to_insert = Vec::new();
+    for entry in additions {
+        let normalized = entry.trim_end_matches('/');
+        if !normalized.is_empty() && seen.insert(normalized.to_owned()) {
+            to_insert.push(PathBuf::from(entry));
+        }
+    }
+    if to_insert.is_empty() {
+        return base
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+    }
+    let insert_at = entries
+        .iter()
+        .position(|entry| {
+            matches!(
+                entry.to_string_lossy().trim_end_matches('/'),
+                "/usr/bin" | "/bin" | "/usr/sbin" | "/sbin"
+            )
+        })
+        .unwrap_or(entries.len());
+    entries.splice(insert_at..insert_at, to_insert);
+    std::env::join_paths(entries)
+        .ok()
+        .and_then(|joined| joined.into_string().ok())
+}
+
+#[cfg(unix)]
+fn standard_tool_dirs(os_home: &Path, roots_bin: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![
+        roots_bin.to_path_buf(),
+        os_home.join(".ycoding/bin"),
+        os_home.join(".local/share/mise/shims"),
+        os_home.join(".local/bin"),
+        os_home.join(".cargo/bin"),
+    ];
+    for system in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/home/linuxbrew/.linuxbrew/bin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+    ] {
+        dirs.push(PathBuf::from(system));
+    }
+    dirs
+}
+
+#[cfg(unix)]
+fn login_shell_program() -> PathBuf {
+    use std::{ffi::CStr, os::unix::fs::PermissionsExt};
+
+    let executable = |path: &PathBuf| {
+        path.is_absolute()
+            && select::posix(&path.to_string_lossy())
+            && path
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if let Some(shell) = std::env::var_os("SHELL")
+        .map(PathBuf::from)
+        .filter(executable)
+    {
+        return shell;
+    }
+    let mut record = std::mem::MaybeUninit::uninit();
+    let mut result = std::ptr::null_mut();
+    let mut buffer = [0; 16384];
+    unsafe {
+        if libc::getpwuid_r(
+            libc::getuid(),
+            record.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut result,
+        ) == 0
+            && !result.is_null()
+            && !(*result).pw_shell.is_null()
+            && let Ok(shell) = CStr::from_ptr((*result).pw_shell).to_str()
+            && executable(&PathBuf::from(shell))
+        {
+            return shell.into();
+        }
+    }
+    if cfg!(target_os = "macos") && Path::new("/bin/zsh").is_file() {
+        PathBuf::from("/bin/zsh")
+    } else if Path::new("/bin/bash").is_file() {
+        PathBuf::from("/bin/bash")
+    } else {
+        PathBuf::from("/bin/sh")
+    }
+}
+
+#[cfg(unix)]
+fn parse_marked_path(output: &[u8]) -> Vec<String> {
+    let Some(end) = output
+        .windows(LOGIN_PATH_END_MARKER.len())
+        .position(|window| window == LOGIN_PATH_END_MARKER)
+    else {
+        return Vec::new();
+    };
+    let Some(start) = output[..end]
+        .windows(LOGIN_PATH_START_MARKER.len())
+        .rposition(|window| window == LOGIN_PATH_START_MARKER)
+    else {
+        return Vec::new();
+    };
+    let raw = String::from_utf8_lossy(&output[start + LOGIN_PATH_START_MARKER.len()..end]);
+    std::env::split_paths(raw.as_ref())
+        .filter_map(|entry| entry.to_str().map(str::to_owned))
+        .filter(|entry| !entry.is_empty())
+        .collect()
+}
+
+#[cfg(unix)]
+async fn resolve_login_path_with_shell(shell: &Path, home: Option<&Path>) -> Vec<String> {
+    let script = "printf '\\0__YCODING_PATH_START__\\0%s\\0__YCODING_PATH_END__\\0' \"$PATH\"";
+    let shell_str = shell.to_string_lossy().into_owned();
+    for flag in ["-ilc", "-lc"] {
+        let mut command = Command::new(shell_str.clone(), [flag, script]);
+        command.stdin = process::Input::Ignore;
+        command.stdout = process::Output::Pipe;
+        command.stderr = process::Output::Ignore;
+        command.timeout = LOGIN_PATH_TIMEOUT;
+        command.kill.force_kill_after = Some(Duration::from_secs(1));
+        if let Some(home) = home {
+            command.cwd = Some(home.to_path_buf());
+        }
+        let Ok(result) = process::run(
+            command,
+            process::RunOptions {
+                max_output_bytes: Some(256 * 1024),
+                timeout: Some(LOGIN_PATH_TIMEOUT),
+                ..Default::default()
+            },
+        )
+        .await
+        else {
+            continue;
+        };
+        let parsed = parse_marked_path(&result.stdout);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(unix)]
+async fn cached_login_path(home: Option<&Path>) -> Vec<String> {
+    static LOGIN_PATH: async_lock::OnceCell<Vec<String>> = async_lock::OnceCell::new();
+    LOGIN_PATH
+        .get_or_init(|| async {
+            let shell = crate::exec::spawn_blocking(login_shell_program)
+                .await
+                .unwrap_or_else(|_| PathBuf::from("/bin/sh"));
+            let home_owned = home.map(Path::to_path_buf);
+            let usable_home = match home_owned {
+                Some(path) => {
+                    let check = path.clone();
+                    crate::exec::spawn_blocking(move || check.is_dir())
+                        .await
+                        .unwrap_or(false)
+                        .then_some(path)
+                }
+                None => None,
+            };
+            resolve_login_path_with_shell(&shell, usable_home.as_deref()).await
+        })
+        .await
+        .clone()
+}
+
+async fn resolve_supplemental_paths(roots: &Roots) -> Vec<String> {
+    #[cfg(not(unix))]
+    {
+        let _ = roots;
+        Vec::new()
+    }
+    #[cfg(unix)]
+    {
+        let process_path = std::env::var("PATH").ok();
+        let mut additions = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut push_dir = |entry: &str| {
+            let trimmed = entry.trim_end_matches('/');
+            if !entry.is_empty() && seen.insert(trimmed.to_owned()) {
+                additions.push(entry.to_owned());
+            }
+        };
+        if is_minimal_path(process_path.as_deref()) {
+            for entry in cached_login_path(Some(&roots.os_home)).await {
+                push_dir(&entry);
+            }
+        }
+        let os_home = roots.os_home.clone();
+        let roots_bin = roots.bin.clone();
+        if let Ok(dirs) = crate::exec::spawn_blocking(move || {
+            standard_tool_dirs(&os_home, &roots_bin)
+                .into_iter()
+                .filter(|dir| dir.is_dir())
+                .filter_map(|dir| dir.to_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
+        .await
+        {
+            for dir in dirs {
+                push_dir(&dir);
+            }
+        }
+        additions
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 #[compio::test]
 async fn full_access_agent_shell_uses_the_configured_shell_directly() {
@@ -1116,4 +1386,109 @@ async fn full_access_agent_shell_uses_the_configured_shell_directly() {
     }
     shell.shutdown().await.unwrap();
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(all(test, unix))]
+#[compio::test]
+async fn stripped_daemon_path_is_supplemented_with_user_tool_dirs() {
+    let directory = std::env::temp_dir().join(super::identifier("ycoding-shell-path-").unwrap());
+    let home = directory.join("home");
+    let cargo_bin = home.join(".cargo/bin");
+    std::fs::create_dir_all(&cargo_bin).unwrap();
+    let mut env_map = BTreeMap::new();
+    env_map.insert("YCODING_TEST_HOME".into(), home.display().to_string());
+    let mut roots = Roots::runtime(&home, &directory, &env_map).unwrap();
+    roots.os_home = home.clone();
+    let config = Configuration::load(crate::resources::config::LoadOptions {
+        directory: directory.clone(),
+        roots: roots.clone(),
+        project: false,
+        content: Some(r#"{"shell":"/bin/sh"}"#.into()),
+        file: None,
+        env: Default::default(),
+    })
+    .unwrap();
+    let store = crate::test_support::store();
+    let shell = Shell::new(&roots, directory.clone(), "project", store.client())
+        .await
+        .unwrap();
+    let input = CreateInput::decode(
+        &ycoding_schema::parse_json(r#"{"command":"printf ok","timeout":5000}"#).unwrap(),
+    )
+    .unwrap();
+    let mut stripped_env = BTreeMap::new();
+    stripped_env.insert("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into());
+    stripped_env.insert("HOME".into(), home.display().to_string());
+    let mut prepared = shell
+        .prepare_command_with_env(
+            input,
+            &config,
+            ExecutionMode::FullAccess,
+            None,
+            stripped_env,
+        )
+        .unwrap();
+    let command = shell.take(&mut prepared).unwrap().process;
+    let path = command.env.get("PATH").expect("PATH in command env");
+    let entries: Vec<_> = std::env::split_paths(path).collect();
+    let cargo_pos = entries
+        .iter()
+        .position(|entry| entry == &cargo_bin)
+        .unwrap_or_else(|| {
+            panic!(
+                "expected {} in supplemented PATH {path}",
+                cargo_bin.display()
+            )
+        });
+    let usr_bin_pos = entries
+        .iter()
+        .position(|entry| entry == Path::new("/usr/bin"))
+        .expect("/usr/bin in PATH");
+    assert!(
+        cargo_pos < usr_bin_pos,
+        "expected user tool dir before /usr/bin in {path}"
+    );
+    shell.shutdown().await.unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(all(test, unix))]
+#[compio::test]
+async fn login_path_helper_parses_marked_output_and_merges_before_system_dirs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    assert!(is_minimal_path(None));
+    assert!(is_minimal_path(Some("")));
+    assert!(is_minimal_path(Some("/usr/bin:/bin:/usr/sbin:/sbin")));
+    assert!(is_minimal_path(Some("/usr/local/bin:/usr/bin:/bin")));
+    assert!(!is_minimal_path(Some("/opt/homebrew/bin:/usr/bin:/bin")));
+
+    let dir = std::env::temp_dir().join(super::identifier("ycoding-login-shell-").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let shell_path = dir.join("fake-shell");
+    std::fs::write(
+        &shell_path,
+        "#!/bin/sh\nprintf '\\0__YCODING_PATH_START__\\0/opt/homebrew/bin:/custom/bin:/usr/bin:/bin\\0__YCODING_PATH_END__\\0'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&shell_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let resolved = resolve_login_path_with_shell(&shell_path, Some(&dir)).await;
+    assert_eq!(
+        resolved,
+        vec!["/opt/homebrew/bin", "/custom/bin", "/usr/bin", "/bin"]
+    );
+    let merged = merge_path(
+        Some("/user/override:/usr/bin:/bin"),
+        &[
+            "/opt/homebrew/bin".into(),
+            "/user/override".into(),
+            "/custom/bin".into(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        merged,
+        "/user/override:/opt/homebrew/bin:/custom/bin:/usr/bin:/bin"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -1,3 +1,4 @@
+import { isRestartRecoveryPromptText, type ReviewItemView } from "../projection"
 import type { SessionInfoView } from "../store"
 import type { TeamTaskView } from "../team-read"
 import { inclusiveCostText } from "./usage-accounting"
@@ -93,9 +94,20 @@ export const taskStateLabel = (task: Pick<TeamSubagent, "state" | "stoppedRecove
 
 export const canContinueRecovery = (task: Pick<TeamSubagent, "stoppedRecovery">) => task.stoppedRecovery !== undefined
 
-export const isDeferredQuestion = (task: Pick<TeamSubagent, "question">) => task.question?.deferred === true
+export const isDeferredQuestion = (
+  task: Pick<TeamSubagent, "question" | "stoppedRecovery"> & { readonly sessionID?: string },
+  reviewItems?: readonly ReviewItemView[],
+) => task.question !== undefined && (
+  task.question.deferred === true ||
+  task.stoppedRecovery !== undefined ||
+  isRestartRecoveryPromptText(task.question.text) ||
+  (task.sessionID !== undefined && reviewItems?.some((item) => item.kind === "recovery" && item.sessionID === task.sessionID) === true)
+)
 
-export const canAnswerSubagent = (task: Pick<TeamSubagent, "state" | "question">) => task.question !== undefined && task.state === "waiting" && !isDeferredQuestion(task)
+export const canAnswerSubagent = (
+  task: Pick<TeamSubagent, "state" | "question" | "stoppedRecovery"> & { readonly sessionID?: string },
+  reviewItems?: readonly ReviewItemView[],
+) => task.question !== undefined && task.state === "waiting" && !isDeferredQuestion(task, reviewItems)
 
 export function canCancelSubagent(state: TeamSubagent["state"]): boolean {
   return state === "starting" || state === "running" || state === "waiting" || state === "supervising"

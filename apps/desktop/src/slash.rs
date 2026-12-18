@@ -157,7 +157,7 @@ pub struct Trigger {
 }
 
 fn name_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | ':' | '-')
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | ':' | '-' | '/')
 }
 
 fn split(text: &str) -> Option<(&str, &str)> {
@@ -205,11 +205,11 @@ pub fn slash_action(text: &str, local: &[&str], backend: &[&str]) -> SlashAction
 
 pub fn desktop_slash_command(text: &str, backend: &[&str]) -> Option<DesktopSlash> {
     let (typed, rest) = split(text)?;
-    let typed = typed.to_ascii_lowercase();
+    let lower = typed.to_ascii_lowercase();
     let rest = rest.trim();
     if let Some(command) = BUILT_IN_SLASH_COMMANDS
         .iter()
-        .find(|command| command.name == typed || command.aliases.contains(&typed.as_str()))
+        .find(|command| command.name == lower || command.aliases.contains(&lower.as_str()))
     {
         let argument = (ARGUMENT_COMMANDS.contains(&command.name) && !rest.is_empty())
             .then(|| rest.to_owned());
@@ -220,7 +220,7 @@ pub fn desktop_slash_command(text: &str, backend: &[&str]) -> Option<DesktopSlas
     }
     backend
         .iter()
-        .find(|name| name.to_ascii_lowercase() == typed)
+        .find(|name| **name == typed)
         .map(|command| DesktopSlash::Backend {
             command: (*command).to_owned(),
             arguments: rest.to_owned(),
@@ -408,9 +408,13 @@ pub fn composer_suggestions(
                     .map(|name| (name, command.description))
             });
             let taken = |name: &str| {
-                BUILT_IN_SLASH_COMMANDS
-                    .iter()
-                    .any(|command| command.name == name || command.aliases.contains(&name))
+                BUILT_IN_SLASH_COMMANDS.iter().any(|command| {
+                    command.name.eq_ignore_ascii_case(name)
+                        || command
+                            .aliases
+                            .iter()
+                            .any(|alias| alias.eq_ignore_ascii_case(name))
+                })
             };
             local
                 .clone()
@@ -449,9 +453,7 @@ pub fn composer_suggestions(
                         .filter(|skill| {
                             skill.slash
                                 && !taken(&skill.id)
-                                && !commands
-                                    .iter()
-                                    .any(|command| command.name.eq_ignore_ascii_case(&skill.id))
+                                && !commands.iter().any(|command| command.name == skill.id)
                                 && matches_query(query, &skill.id, skill.description.as_deref())
                         })
                         .map(|skill| {

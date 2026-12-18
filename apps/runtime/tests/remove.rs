@@ -252,3 +252,135 @@ async fn deletion_receipt_is_durable_and_scoped_to_its_command_and_session() {
     );
     server.shutdown().await.unwrap();
 }
+
+#[compio::test]
+async fn session_autonomy_set_succeeds_without_cold_location_boot() {
+    timeout(Duration::from_secs(30), async {
+        let settings = services(LocalAuth::disabled(), true);
+        let core = settings.core.as_ref().unwrap().clone();
+        let server = start(settings, standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let id = "ses_autonomy_cold";
+        world()
+            .core
+            .sessions
+            .create(NewEvent {
+                id: "evt_create_autonomy_cold".into(),
+                aggregate_id: id.into(),
+                created: 5,
+                type_: "session.created.2".into(),
+                data: parse_json(&format!(
+                    r#"{{"sessionID":"{id}","projectID":"prj_one","location":{{"directory":"/project/cold_autonomy"}},"title":"Cold","created":5}}"#
+                ))
+                .unwrap(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            !core
+                .locations
+                .cached()
+                .iter()
+                .any(|(dir, _)| dir.as_str() == Some("/project/cold_autonomy")),
+            "precondition: location must start cold"
+        );
+        let result: v5::SessionAutonomySetResult = success(
+            client
+                .call(
+                    "session.autonomy.set",
+                    session_scope(id),
+                    v5::SessionAutonomySetRequest {
+                        params: v5::SessionAutonomySetRequestParams {
+                            session_id: text(id),
+                        },
+                        payload: v5::SessionAutonomySet {
+                            kind: Some(v5::session_autonomy_set::Kind::Value9(
+                                v5::SessionAutonomySetValue9 { execution: 2 },
+                            )),
+                        },
+                    }
+                    .encode_to_vec(),
+                )
+                .await,
+        );
+        assert_eq!(result.data.execution, Some(2));
+        assert!(
+            !core
+                .locations
+                .cached()
+                .iter()
+                .any(|(dir, _)| dir.as_str() == Some("/project/cold_autonomy")),
+            "session.autonomy.set must not cold-boot the session Location"
+        );
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[compio::test]
+async fn session_remove_interrupts_active_session_before_awaiting_transition() {
+    timeout(Duration::from_secs(30), async {
+        let id = "ses_cooking_remove";
+        world()
+            .core
+            .sessions
+            .create(NewEvent {
+                id: "evt_create_cooking_remove".into(),
+                aggregate_id: id.into(),
+                created: 5,
+                type_: "session.created.2".into(),
+                data: parse_json(&format!(
+                    r#"{{"sessionID":"{id}","projectID":"prj_one","location":{{"directory":"/project/team"}},"title":"Cooking","created":5}}"#
+                ))
+                .unwrap(),
+            })
+            .await
+            .unwrap();
+        let sid = session::Id::new(id).unwrap();
+        world().core.execution.request_resume(&sid).await.unwrap();
+        timeout(Duration::from_secs(5), world().active_children.started(&sid))
+            .await
+            .unwrap();
+        assert!(
+            world().core.execution.is_active(&sid),
+            "precondition: session must be actively running before removal"
+        );
+
+        let guard = world()
+            .core
+            .execution
+            .coordinator()
+            .transition(&sid)
+            .await
+            .unwrap();
+        let holder_id = sid.clone();
+        let holder = ycoding_core::exec::spawn(async move {
+            let _guard = guard;
+            while world().core.execution.is_active(&holder_id) {
+                ycoding_core::exec::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let removed: v5::SessionRemoveResult = success(
+            timeout(
+                Duration::from_secs(5),
+                client.call("session.remove", session_scope(id), remove_request(id)),
+            )
+            .await
+            .expect("session.remove must interrupt active cooking before awaiting transition"),
+        );
+        assert_eq!(removed.data, v5::Empty {});
+        timeout(Duration::from_secs(5), holder)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!world().core.execution.is_active(&sid));
+        assert!(world().core.sessions.get(&sid).unwrap().is_none());
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}

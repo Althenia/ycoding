@@ -15,7 +15,7 @@ use crate::{
 use async_channel::Sender;
 use ring::digest::{Context, SHA256};
 use serde_json::json;
-pub use setup::{Overrides, Selection};
+pub use setup::{Overrides, Selection, load_defaults};
 use std::{
     collections::HashSet,
     future::Future,
@@ -219,7 +219,8 @@ pub struct Coordinator {
     runtime: Arc<MeetingRuntime>,
     credentials: credential::Service,
     directory: PathBuf,
-    setup: Option<setup::Setup>,
+    voice: Option<crate::resources::config::VoiceSettings>,
+    setup: Mutex<Option<setup::Setup>>,
     current: Mutex<Option<Current>>,
     gate: async_lock::Mutex<bool>,
 }
@@ -251,22 +252,41 @@ impl Coordinator {
         voice: Option<crate::resources::config::VoiceSettings>,
     ) -> Arc<Self> {
         let path = directory.clone();
-        let setup = exec::spawn_blocking(move || setup::load(&path, voice.as_ref()))
+        let voice_for_load = voice.clone();
+        let setup = exec::spawn_blocking(move || setup::load(&path, voice_for_load.as_ref()))
             .await
             .ok()
             .flatten();
         Arc::new(Self {
             runtime,
             directory,
+            voice,
             credentials,
-            setup,
+            setup: Mutex::new(setup),
             current: Mutex::new(None),
             gate: async_lock::Mutex::new(false),
         })
     }
 
-    pub fn defaults(&self) -> Option<&Selection> {
-        self.setup.as_ref().map(|s| &s.defaults)
+    fn current_setup(&self) -> Option<setup::Setup> {
+        let loaded = setup::load(&self.directory, self.voice.as_ref());
+        *lock(&self.setup) = loaded.clone();
+        loaded
+    }
+
+    async fn reload_setup(&self) -> Option<setup::Setup> {
+        let path = self.directory.clone();
+        let voice = self.voice.clone();
+        let loaded = exec::spawn_blocking(move || setup::load(&path, voice.as_ref()))
+            .await
+            .ok()
+            .flatten();
+        *lock(&self.setup) = loaded.clone();
+        loaded
+    }
+
+    pub fn defaults(&self) -> Option<Selection> {
+        self.current_setup().map(|s| s.defaults)
     }
 
     fn state(&self, id: &str) -> Result<Shared, Error> {
@@ -321,14 +341,16 @@ impl Coordinator {
                 "This start request was already admitted. Check the retained Session before starting another meeting",
             ));
         }
-        let live = start.live.resolve(self.defaults())?;
+        let defaults = self.reload_setup().await.map(|s| s.defaults);
+        let live = start.live.resolve(defaults.as_ref())?;
         let database = self.runtime.database();
         if let Some((key, attempt)) = database
             .write(records::pending_participant)
             .await
             .map_err(|_| STORE)?
         {
-            let connector = &self.setup.as_ref().ok_or(OUTSTANDING)?.connector;
+            let setup = self.reload_setup().await;
+            let connector = &setup.as_ref().ok_or(OUTSTANDING)?.connector;
             attendee::departed(connector, &key, &attempt)
                 .await
                 .map_err(|_| OUTSTANDING)?;
@@ -446,11 +468,10 @@ impl Coordinator {
             "Expected a Google Meet code or canonical HTTPS URL",
         ))?;
         let config = self
-            .setup
-            .as_ref()
+            .reload_setup()
+            .await
             .ok_or(Error::Unavailable(setup::MISSING))?
-            .connector
-            .clone();
+            .connector;
         let credentials = self.credentials.clone();
         let binding = exec::spawn_blocking(move || selection.bind(&credentials))
             .await
