@@ -22,6 +22,26 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.3.9",
+    date: "2026-12-19",
+    title: "Prevent early compaction in Antigravity and OpenAI conversations",
+    tags: ["Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Changed",
+        text: "The terminal footer no longer shows Voice and Meeting badges while those features are idle.",
+      },
+      {
+        tag: "Fixed",
+        text: "Antigravity ACP no longer counts encoded images and file attachments as text when estimating context growth, preventing premature mandatory compaction after image reads.",
+      },
+      {
+        tag: "Fixed",
+        text: "OpenAI conversations no longer count encrypted reasoning and compaction data as text toward advisory thresholds.",
+      },
+    ],
+  },
+  {
     version: "0.3.8",
     date: "2026-12-19",
     title: "Start meetings from chat, configure voice and recover missing replies",
