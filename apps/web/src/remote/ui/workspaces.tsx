@@ -12,6 +12,7 @@ import "./workspaces.css"
 export function WorkspacesPage(props: {
   readonly phoneLayout: boolean
   readonly onNewChat?: (workspaceID: string) => void
+  readonly onNewProject?: (workspaceID: string) => void
 }): JSX.Element {
   const remote = useRemote()
   const connected = () => remote.state().transport.kind === "open" && remote.state().connection.kind === "connected"
@@ -235,6 +236,27 @@ export function WorkspacesPage(props: {
                                 >
                                   <Icon name="plus" size={16} />
                                   New chat in folder
+                                </button>
+                              )}
+                            </Show>
+                            <Show when={props.onNewProject} fallback={
+                              <Link
+                                to="/remote/projects"
+                                class="button button--secondary button--small"
+                                ariaLabel="Create project in Projects"
+                                onClick={() => remote.store.selectWorkspace(workspace().id)}
+                              >
+                                New project
+                              </Link>
+                            }>
+                              {(startProject) => (
+                                <button
+                                  type="button"
+                                  class="button button--secondary button--small"
+                                  disabled={!connected()}
+                                  onClick={() => startProject()(workspace().id)}
+                                >
+                                  New project
                                 </button>
                               )}
                             </Show>

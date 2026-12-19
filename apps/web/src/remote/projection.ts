@@ -1631,6 +1631,36 @@ export function isRestartRecoveryPromptText(text: string | undefined): boolean {
     normalized.includes("Await a Continue or Stop decision through the review box.")
 }
 
+export type ActiveSkill = { readonly id: string; readonly name: string; readonly content: string; readonly activationMessageID: string }
+export type SkillPair = readonly [ActiveSkill, ActiveSkill]
+
+export function skillConflicts(payload: unknown): readonly SkillPair[] | undefined {
+  const data = dataOf(payload)
+  if (!Array.isArray(data)) return undefined
+  const skills = new Map<string, { source: ActiveSkill; matches: Set<string> }>()
+  for (const row of data) {
+    if (!isRecord(row)) return undefined
+    if (row.state === "inactive") continue
+    if (row.state !== "active" || typeof row.id !== "string" || !row.id.trim() || skills.has(row.id) ||
+      typeof row.name !== "string" || typeof row.content !== "string" || typeof row.activationMessageID !== "string" || !Array.isArray(row.conflicts)) return undefined
+    const matches = new Set<string>()
+    for (const conflict of row.conflicts) {
+      if (!isRecord(conflict) || typeof conflict.id !== "string") return undefined
+      if (conflict.type === "skill" && conflict.id !== row.id) matches.add(conflict.id)
+    }
+    skills.set(row.id, { source: { id: row.id, name: row.name, content: row.content, activationMessageID: row.activationMessageID }, matches })
+  }
+  const pairs: SkillPair[] = []
+  for (const entry of skills.values()) {
+    for (const id of entry.matches) {
+      const other = skills.get(id)
+      if (!other?.matches.delete(entry.source.id)) continue
+      pairs.push([entry.source, other.source])
+    }
+  }
+  return pairs
+}
+
 export function readReviewItems(payload: unknown): readonly ReviewItemView[] | undefined {
   const data = dataOf(payload)
   if (!Array.isArray(data)) return undefined

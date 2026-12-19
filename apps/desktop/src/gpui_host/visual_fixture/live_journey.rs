@@ -166,15 +166,26 @@ impl Journey {
 
     async fn run(&self, cx: &mut gpui::AsyncApp) -> Result<(), String> {
         let base = self.capture(cx, "01-entry", None)?;
-        let entry = probe("live-control-entry").ok_or("No composer entry")?;
+        let shortcuts = probe("composer-meeting").ok_or("No meeting and Live Control menu")?;
         let voice = probe("voice-entry").ok_or("No voice entry")?;
         check(
-            (entry[1] - voice[1]).abs() < 0.5 && entry[0] >= voice[0] + voice[2],
-            || format!("Live control entry is not beside Voice: {voice:?} {entry:?}"),
+            (shortcuts[1] - voice[1]).abs() < 0.5 && shortcuts[0] + shortcuts[2] <= voice[0],
+            || format!("Live Control menu and Voice overlap or wrap: {voice:?} {shortcuts:?}"),
         )?;
+        self.click(cx, "composer-meeting")?;
+        self.until(cx, "meeting shortcuts", |desktop| {
+            desktop.composer_menu == Some(37)
+        })
+        .await?;
+        self.capture(cx, "01-shortcuts", Some(&base))?;
+        check(self.fixture.executed().is_empty(), || {
+            "Opening shortcuts requested control".into()
+        })?;
         self.click(cx, "live-control-entry")?;
-        self.until(cx, "unavailable notice", |desktop| desktop.notice.is_some())
-            .await?;
+        self.until(cx, "unavailable notice", |desktop| {
+            desktop.notice.is_some() && desktop.composer_menu.is_none()
+        })
+        .await?;
         check(self.fixture.executed().is_empty(), || {
             "Clicking Live control without pill capability requested control".into()
         })?;

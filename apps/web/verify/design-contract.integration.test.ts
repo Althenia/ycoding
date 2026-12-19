@@ -105,11 +105,24 @@ describe("web design contract inventory", () => {
         else expect(switcher.title).not.toBe("")
       }
       const surface = scenario.connection === "offline" ? `document.querySelector('.remote-connection[role="status"]')?.getAttribute('aria-label') ?? ''` : "document.body.innerText"
-      const settled = `${JSON.stringify(scenario.expectedText)}.every((text) => (${surface}).includes(text))`
-      for (let attempt = 0; attempt < 50 && !(await page.evaluate(settled)); attempt += 1) await Bun.sleep(100)
+      const ready = async () => {
+        const text = await page.evaluate(surface, decodeString)
+        return scenario.expectedText.every(expected => text.includes(expected))
+      }
+      for (let attempt = 0; attempt < 50 && !(await ready()); attempt += 1) await Bun.sleep(100)
       const visibleText = await page.evaluate(surface, decodeString)
       for (const expected of scenario.expectedText) {
         expect({ id: scenario.id, missing: visibleText.includes(expected) ? undefined : expected }).toEqual({ id: scenario.id, missing: undefined })
+      }
+      for (const subpage of scenario.subpages ?? []) {
+        await page.evaluate(`location.hash = ${JSON.stringify(subpage.hash)}`)
+        const subSettled = `location.hash === ${JSON.stringify(subpage.hash)} && ${JSON.stringify(subpage.expectedText)}.every((text) => document.body.innerText.includes(text))`
+        for (let attempt = 0; attempt < 50 && !(await page.evaluate(subSettled)); attempt += 1) await Bun.sleep(100)
+        const subText = await page.evaluate("document.body.innerText", decodeString)
+        for (const expected of subpage.expectedText) {
+          expect({ id: `${scenario.id}${subpage.hash}`, missing: subText.includes(expected) ? undefined : expected }).toEqual({ id: `${scenario.id}${subpage.hash}`, missing: undefined })
+        }
+        expect({ id: `${scenario.id}${subpage.hash}`, overflow: await page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth", decodeBoolean) }).toEqual({ id: `${scenario.id}${subpage.hash}`, overflow: false })
       }
     }
     await page.close()
@@ -125,6 +138,7 @@ describe("web design contract inventory", () => {
       for (const theme of ["light", "dark"] as const) {
         await page.setViewport(width, height)
         await page.navigate(url(path))
+        for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector("#main") !== null && document.querySelector(".site-footer") !== null`); attempt += 1) await Bun.sleep(50)
         const geometry = await page.evaluate(`(() => {
           document.documentElement.dataset.theme = ${JSON.stringify(theme)}
           const main = document.querySelector("#main")
@@ -180,17 +194,24 @@ describe("web design contract inventory", () => {
 
     await page.setViewport(390, 700)
     await page.navigate(`${url("/verify/remote.html")}?view=settings`)
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.preferences__body') !== null`); attempt += 1) await Bun.sleep(50)
     const ownership = await page.evaluate(`(() => {
       document.querySelector(".fixture__banner")?.remove()
       document.querySelector(".fixture__controls")?.remove()
       const fixture = document.querySelector(".fixture")
       if (fixture instanceof HTMLElement) { fixture.style.minHeight = "0"; fixture.style.height = "100dvh"; fixture.style.overflow = "hidden" }
-      const candidates = [document.scrollingElement, ...document.querySelectorAll(".app,.workspace,.workspace__main,.workspace__scroll")].filter(element => element instanceof HTMLElement)
+      const candidates = [document.scrollingElement, ...document.querySelectorAll(".app,.workspace,.workspace__main,.workspace__scroll,.preferences__body")].filter(element => element instanceof HTMLElement)
       const owners = candidates.filter(element => element.scrollHeight > element.clientHeight + 1 && ["auto", "scroll"].includes(getComputedStyle(element).overflowY)).length
+      const scroll = document.querySelector(".workspace__scroll")
+      const scrollStyle = scroll ? getComputedStyle(scroll) : undefined
+      const outerInset = scrollStyle ? [scrollStyle.paddingTop, scrollStyle.paddingRight, scrollStyle.paddingBottom, scrollStyle.paddingLeft].every((value) => value === "0px") : false
+      const outerHidden = scrollStyle?.overflowY === "hidden"
       const sections = [...document.querySelectorAll(".settings > *, .settings__section")].filter(element => element instanceof HTMLElement && element.getBoundingClientRect().width > 0).slice(0, 4)
-      return { owners, documentScrollable: document.documentElement.scrollHeight > document.documentElement.clientHeight && ["auto", "scroll"].includes(getComputedStyle(document.documentElement).overflowY), edges: sections.map(element => { const rect = element.getBoundingClientRect(); return { left: rect.left, right: rect.right } }) }
-    })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, owners: (decodeNumber)(record["owners"]), documentScrollable: (decodeBoolean)(record["documentScrollable"]), edges: (decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, left: (decodeNumber)(record["left"]), right: (decodeNumber)(record["right"]) } }))(record["edges"]) } })
+      return { owners, outerInset, outerHidden, documentScrollable: document.documentElement.scrollHeight > document.documentElement.clientHeight && ["auto", "scroll"].includes(getComputedStyle(document.documentElement).overflowY), edges: sections.map(element => { const rect = element.getBoundingClientRect(); return { left: rect.left, right: rect.right } }) }
+    })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, owners: (decodeNumber)(record["owners"]), outerInset: (decodeBoolean)(record["outerInset"]), outerHidden: (decodeBoolean)(record["outerHidden"]), documentScrollable: (decodeBoolean)(record["documentScrollable"]), edges: (decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, left: (decodeNumber)(record["left"]), right: (decodeNumber)(record["right"]) } }))(record["edges"]) } })
     expect(ownership.owners).toBe(1)
+    expect(ownership.outerInset).toBe(true)
+    expect(ownership.outerHidden).toBe(true)
     expect(ownership.documentScrollable).toBe(false)
     expect(ownership.edges.length).toBeGreaterThan(1)
     expect(ownership.edges.every((edge) => Math.abs(edge.left - ownership.edges[0]!.left) <= 1 && Math.abs(edge.right - ownership.edges[0]!.right) <= 1)).toBe(true)
@@ -217,14 +238,14 @@ describe("web design contract inventory", () => {
     await page.close()
   }, 30_000)
 
-  test("fills the desk between gutters for data screens and the Focus host, and centers Settings at 64rem and the Focus track at the workbench reading width", async () => {
+  test("fills the desk between gutters for data screens and the Focus host, lays Settings edge-to-edge with a 304px rail and centered 865px column, and centers the Focus track", async () => {
     const page = await requireBrowser().openPage()
     for (const width of [1599, 1600, 1920, 2000, 2560]) {
       await page.setViewport(width, 1000)
       for (const [view, selector] of [
         ["sessions", ".app--sessions .workspace__scroll > .route-panel--active"],
         ["usage", ".app--usage .workspace__scroll > .route-panel--active"],
-        ["settings", ".app--settings .workspace__scroll > .route-panel--active > .management-layout > .pane"],
+        ["settings", ".app--settings .workspace__scroll > .route-panel--active > .preferences"],
         ["chat", '.workspace__scroll > .remote-conversation-view.route-panel--active > .conversation-pane[data-session-view="focus"]'],
       ] as const) {
         await page.navigate(url(`/verify/remote.html?view=${view}`))
@@ -249,22 +270,57 @@ describe("web design contract inventory", () => {
         expect(geometry.overflow, `${view} ${width}`).toBe(false)
         if (view !== "settings" && view !== "chat") expect(geometry.startAligned, `${view} ${width}`).toBe(true)
         expect(geometry.gutter, `${view} ${width}`).toBe(width >= 1600 ? 48 : 40)
-        if (view === "settings" || view === "chat") {
+        if (view === "settings") {
+          expect(geometry.startAligned, `${view} ${width}`).toBe(true)
+          expect(geometry.width, `${view} ${width}`).toBeGreaterThanOrEqual(geometry.available - 1)
+          const prefs = await page.evaluate(`(() => {
+            const scroll = document.querySelector('.workspace__scroll')
+            const scrollStyle = getComputedStyle(scroll)
+            const panel = document.querySelector('.app--settings .route-panel--active')
+            const rail = panel.querySelector('.preferences__rail').getBoundingClientRect()
+            const body = panel.querySelector('.preferences__body')
+            const bodyBox = body.getBoundingClientRect()
+            const bodyStyle = getComputedStyle(body)
+            const inner = panel.querySelector('.preferences__inner').getBoundingClientRect()
+            const heading = panel.querySelector('.preferences__heading > h1').parentElement.getBoundingClientRect()
+            const sections = [...panel.querySelectorAll('.preferences__inner > .settings > .preferences__group')]
+            const padLeft = parseFloat(bodyStyle.paddingLeft)
+            const padRight = parseFloat(bodyStyle.paddingRight)
+            const bodyContentWidth = body.clientWidth - padLeft - padRight
+            const leftGap = inner.left - bodyBox.left - padLeft
+            const rightGap = bodyBox.left + body.clientWidth - inner.right - padRight
+            const aligned = box => Math.abs(box.left - inner.left) <= 1 && Math.abs(box.right - inner.right) <= 1
+            return {
+              outerFlush: [scrollStyle.paddingTop, scrollStyle.paddingRight, scrollStyle.paddingBottom, scrollStyle.paddingLeft].every((value) => value === '0px') && scrollStyle.overflowY === 'hidden',
+              railWidth: Math.round(rail.width),
+              innerWidth: Math.round(inner.width),
+              expectedInner: Math.round(Math.min(865, bodyContentWidth)),
+              centered: Math.abs(leftGap - rightGap) <= 1,
+              sectionsAligned: inner.width > 0 && aligned(heading) && sections.length > 0 && sections.every(section => aligned(section.getBoundingClientRect())),
+            }
+          })()`, (value: unknown) => {
+            const record = decodeRecord(value)
+            return {
+              outerFlush: decodeBoolean(record["outerFlush"]),
+              railWidth: decodeNumber(record["railWidth"]),
+              innerWidth: decodeNumber(record["innerWidth"]),
+              expectedInner: decodeNumber(record["expectedInner"]),
+              centered: decodeBoolean(record["centered"]),
+              sectionsAligned: decodeBoolean(record["sectionsAligned"]),
+            }
+          })
+          expect(prefs.outerFlush, `Settings edge-to-edge ${width}`).toBe(true)
+          expect(prefs.railWidth, `Settings rail ${width}`).toBe(304)
+          expect(prefs.innerWidth, `Settings column ${width}`).toBe(prefs.expectedInner)
+          expect(prefs.innerWidth, `Settings max column ${width}`).toBeLessThanOrEqual(865)
+          expect(prefs.centered, `Settings column centered ${width}`).toBe(true)
+          expect(prefs.sectionsAligned, `Settings heading and sections ${width}`).toBe(true)
+          continue
+        }
+        if (view === "chat") {
           expect(geometry.centered, `${view} ${width}`).toBe(true)
-          if (view === "settings") {
-            expect(geometry.width, `${view} ${width}`).toBeLessThanOrEqual(1024)
-            expect(await page.evaluate(`(() => {
-              const panel = document.querySelector('.app--settings .route-panel--active')
-              const pane = panel.querySelector('.management-layout > .pane').getBoundingClientRect()
-              const heading = panel.querySelector('.page-head').getBoundingClientRect()
-              const sections = [...panel.querySelectorAll('.settings > .settings__section')]
-              const aligned = box => Math.abs(box.left - pane.left) <= 1 && Math.abs(box.right - pane.right) <= 1
-              return pane.width > 0 && aligned(heading) && sections.length > 0 && sections.every(section => aligned(section.getBoundingClientRect()))
-            })()`, decodeBoolean), `Settings heading and sections ${width}`).toBe(true)
-          } else {
-            expect(geometry.width, `Focus ${width}`).toBe(Math.min(width >= 1600 ? 1080 : 1000, geometry.available))
-            expect(await page.evaluate(`document.querySelector('.remote-conversation-view.route-panel--active').getBoundingClientRect().width`, decodeNumber), `Focus host ${width}`).toBeGreaterThanOrEqual(geometry.available - 1)
-          }
+          expect(geometry.width, `Focus ${width}`).toBe(Math.min(width >= 1600 ? 1080 : 1000, geometry.available))
+          expect(await page.evaluate(`document.querySelector('.remote-conversation-view.route-panel--active').getBoundingClientRect().width`, decodeNumber), `Focus host ${width}`).toBeGreaterThanOrEqual(geometry.available - 1)
           continue
         }
         expect(geometry.width, `${view} ${width}`).toBeGreaterThanOrEqual(geometry.available - 1)

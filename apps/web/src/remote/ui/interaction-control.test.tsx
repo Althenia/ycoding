@@ -39,3 +39,94 @@ test("Live Control voice stays disabled while readiness is unknown or unreadable
   expect(button(render(view(), { ready: false, enabled: false, configured: false, setupIssue: "This machine's voice setup could not be read. Reconnect, then try again; voice and Live Control stay off." }), "Voice disabled")).toContain('aria-disabled="true"')
   expect(button(render(view(), { ready: true, enabled: true, configured: true, provider: "google", choice: "geminiLive", profile: "studio" }), "Voice disabled")).toBe("")
 })
+
+test("floating Chrome pill shows a drag handle, shows mic when empty and Send when steering text is sending", () => {
+  const chrome: InteractionView = {
+    status: { state: "active", platform: "chrome", generation, label: "Selected Chrome tab", control: "attended" },
+    revealed: false,
+  }
+  const idleHtml = render(chrome, { ready: true, enabled: true, configured: true, provider: "google", choice: "geminiLive", profile: "studio" })
+  expect(idleHtml).toContain('class="interaction-pill__grip"')
+  expect(idleHtml).toContain('aria-label="Try a spoken command"')
+  expect(idleHtml).not.toContain('aria-label="Send correction"')
+  const sendingHtml = render({ ...chrome, busy: "steer" }, { ready: true, enabled: true, configured: true, provider: "google", choice: "geminiLive", profile: "studio" })
+  expect(sendingHtml).toContain('aria-label="Send correction"')
+  expect(button(sendingHtml, "Send correction")).toContain('aria-busy="true"')
+})
+
+test("Mac access off renders the exact missing capability, Open Settings hook and Recheck access without replaying", async () => {
+  const logic = await import("../interaction-control")
+  const stopped: InteractionView = {
+    status: { state: "stopped", platform: "macos", generation, reason: "permission", cleanup: "complete" },
+    revealed: false,
+  }
+  const recovery = logic.macAccessRecovery(stopped.status, ["screenRecording"])
+  expect(recovery).toMatchObject({ blocked: true, missing: ["screenRecording"] })
+  expect(recovery?.label).toContain("Screen Recording")
+  const html = renderToString(() => <InteractionControl view={stopped} missingCapabilities={["screenRecording"]} inlinePreview={false} onReveal={() => {}} onStop={() => {}} onRefresh={() => {}} onOpenSettings={() => {}} />)
+  expect(html).toContain('data-blocked="true"')
+  expect(html).toContain("Screen Recording")
+  expect(html).toContain("Open Settings")
+  expect(html).toContain("Recheck access")
+  expect(html).toContain("not replayed")
+})
+
+test("resolveInteractionScreen opens drawing tools only for 1-based screens 33 and 43", async () => {
+  const { resolveInteractionScreen } = await import("./interaction-control")
+  expect(resolveInteractionScreen(33)).toBe("pen")
+  expect(resolveInteractionScreen(43)).toBe("pen")
+  expect(resolveInteractionScreen(31)).toBeUndefined()
+  expect(resolveInteractionScreen(48)).toBeUndefined()
+})
+
+test("floating Chrome pill mic stays disabled with a clear reason when no voice session is connected and settings URLs are allowlisted", async () => {
+  const { isAllowedSettingsUrl } = await import("./interaction-control")
+  expect(isAllowedSettingsUrl("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")).toBe(true)
+  expect(isAllowedSettingsUrl("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")).toBe(true)
+  expect(isAllowedSettingsUrl("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")).toBe(true)
+  expect(isAllowedSettingsUrl("x-apple.systempreferences:com.apple.preference.security")).toBe(true)
+  expect(isAllowedSettingsUrl("https://evil.example/settings")).toBe(false)
+  expect(isAllowedSettingsUrl("javascript:alert(1)")).toBe(false)
+  const chrome: InteractionView = {
+    status: { state: "active", platform: "chrome", generation, label: "Selected Chrome tab", control: "attended" },
+    revealed: false,
+  }
+  const disconnected = render(chrome, { ready: true, enabled: true, configured: true, provider: "google", choice: "geminiLive", profile: "studio" })
+  const mic = button(disconnected, "Try a spoken command")
+  expect(mic).toContain('aria-disabled="true"')
+  expect(mic).toContain("Connect to this Session to start voice chat.")
+})
+
+test("116: Manual takeover keeps the paused pill visible with You have control, last step, Resume and Stop", () => {
+  const takeover: InteractionView = {
+    status: {
+      state: "paused",
+      platform: "macos",
+      generation,
+      label: "VS Code",
+      reason: "user_takeover",
+      control: "attended",
+      task: { intent: 3, step: "Opened Build Settings", outcome: "verified", pendingDecisions: 0 },
+    },
+    revealed: false,
+  }
+  const html = renderToString(() => <InteractionControl view={takeover} inlinePreview={false} onReveal={() => {}} onStop={() => {}} onResume={() => {}} onRefresh={() => {}} />)
+  expect(html).toContain('data-takeover="true"')
+  expect(html).toContain("You have control")
+  expect(html).toContain("Opened Build Settings")
+  expect(html).toContain("Resume")
+  expect(html).toContain("Stop")
+})
+
+test("115: MacSetupPanel shows only selected feature capabilities with allowlisted Open Settings and Recheck", async () => {
+  const { MacSetupPanel } = await import("./interaction-control-mac")
+  const html = renderToString(() => <MacSetupPanel capabilities={{ accessibility: "granted", screenRecording: "missing", microphone: "missing" }} features={{ macControl: true, voice: false, chrome: false }} onRefresh={() => {}} onOpenSettings={() => {}} />)
+  expect(html).toContain("Set up Live Control")
+  expect(html).toContain("Accessibility")
+  expect(html).toContain("Screen Recording")
+  expect(html).not.toContain("Microphone")
+  expect(html).toContain("Available")
+  expect(html).toContain("Off")
+  expect(html).toContain("Open Settings")
+  expect(html).toContain("Recheck access")
+})

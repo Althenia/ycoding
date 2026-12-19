@@ -9,7 +9,8 @@ use crate::{
 };
 
 pub(super) mod board;
-pub(super) mod living;
+pub(super) mod empty;
+pub(super) mod nav;
 pub(super) mod timeline;
 
 type Geometry = Rc<RefCell<HashMap<String, Bounds<Pixels>>>>;
@@ -178,50 +179,47 @@ impl Desktop {
         let live = (state.chat.session.as_ref().is_some_and(|row| row.running)
             && gate_keys.is_empty())
         .then(|| self.live_row(confirmed.map_or(&[], Vec::as_slice), units.last(), palette));
+        let composer_width = (width * 0.91).min(850.);
         let floating_board = self.atelier_view == View::Canvas;
         let focus = self.atelier_view == View::Focus;
         let window_height = f32::from(window.viewport_size().height);
         let short = window_height <= 830.;
         let compact = window_height <= 725.;
-        let footer = move |composer: AnyElement,
-                           spool: Option<AnyElement>,
-                           live: Option<AnyElement>,
-                           limit: f32| {
-            let measured = measured.clone();
-            div()
-                .flex_none()
-                .relative()
-                .w_full()
-                .when(floating_board, |footer| {
-                    footer.absolute().left_0().right_0().bottom_0().child(
-                        drawing(
-                            move |bounds, _, _| measured.set(f32::from(bounds.size.height)),
-                            |_, (), _, _| {},
+        let footer =
+            move |composer: AnyElement, spool: Option<AnyElement>, live: Option<AnyElement>| {
+                let measured = measured.clone();
+                div()
+                    .flex_none()
+                    .relative()
+                    .w_full()
+                    .when(floating_board, |footer| {
+                        footer.absolute().left_0().right_0().bottom_0().child(
+                            drawing(
+                                move |bounds, _, _| measured.set(f32::from(bounds.size.height)),
+                                |_, (), _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
                         )
-                        .absolute()
-                        .inset_0(),
+                    })
+                    .child(
+                        column()
+                            .relative()
+                            .w_full()
+                            .pt(px(if short { 3. } else { 8. }))
+                            .pb(px(if short { 10. } else { 16. }))
+                            .child(
+                                column()
+                                    .w_full()
+                                    .max_w(px(composer_width))
+                                    .mx_auto()
+                                    .gap_2()
+                                    .children(spool)
+                                    .children(live)
+                                    .child(composer),
+                            ),
                     )
-                })
-                .child(
-                    column()
-                        .relative()
-                        .w_full()
-                        .px_3()
-                        .when(focus, |column| column.px(px(gpui_view::FOCUS_INSET)))
-                        .pt(px(if short { 3. } else { 8. }))
-                        .pb(px(if short { 10. } else { 16. }))
-                        .child(
-                            column()
-                                .w_full()
-                                .max_w(px(limit))
-                                .mx_auto()
-                                .gap_2()
-                                .children(spool)
-                                .children(live)
-                                .child(composer),
-                        ),
-                )
-        };
+            };
         let has_pending_inputs = state.chat.session.is_some()
             && match &state.chat.pending_inputs {
                 Read::Unavailable => false,
@@ -235,6 +233,40 @@ impl Desktop {
             .chat
             .pending_prompts(confirmed.map_or(&[], Vec::as_slice));
         let has_history = !units.is_empty() || pending.clone().next().is_some();
+        if !has_history
+            && !has_pending_inputs
+            && gate_keys.is_empty()
+            && old_button.is_none()
+            && live.is_none()
+            && state.chat.outbox.is_empty()
+            && !state.project_panel
+            && state.chat.transcript_refresh_error.is_none()
+            && matches!(&state.chat.transcript, Read::Ready(data) if revision == Some(data.revision) && data.value.is_empty())
+            && let Some(session) = state.chat.session.as_ref()
+            && state.chat.selected_session.as_ref() == Some(&session.id)
+        {
+            let overview =
+                self.empty_workspace_body(state, palette, width, &view::safe_text(&session.title));
+            let id = empty::empty_view_id(self.atelier_view);
+            return column()
+                .id(id)
+                .scene_probe(id)
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .child(
+                    div()
+                        .id("session-overview-scroll")
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(overview),
+                )
+                .child(footer(composer, None, None))
+                .into_any_element();
+        }
         let has_sending =
             self.atelier_view != View::Focus && has_history && !state.chat.outbox.is_empty();
         let spool = if has_sending {
@@ -327,7 +359,7 @@ impl Desktop {
                 0.
             };
         let evidence_width = (width - timeline_inset).max(1.);
-        let track = gpui_view::focus_width(f32::from(window.viewport_size().width));
+        let track = composer_width;
         let mut desk = column()
             .relative()
             .flex_1()
@@ -371,6 +403,7 @@ impl Desktop {
             let height = f32::from(window.viewport_size().height);
             let mut board = atelier::board(&input);
             let total = board.groups.len();
+            self.board.prune_selection(&units);
             self.board.filter.apply(&mut board);
             let focused = self
                 .atelier_sheets
@@ -532,8 +565,16 @@ impl Desktop {
             }
             if let Some(unit) = self.board_prompt(&units) {
                 let chips = self.board_chips(&units, &unit.id, palette);
-                let lanes =
-                    gpui_view::intelligent::prompt_lanes(&self.transcript_ui, unit, palette, chips);
+                let lanes = self.board_lanes_view(
+                    state,
+                    &units,
+                    &board,
+                    unit,
+                    palette,
+                    chips,
+                    (width - 2. * gutter).max(1.),
+                    board::Zoom::at(scale),
+                );
                 return wrap(
                     desk.child(reveal(
                         div()
@@ -549,7 +590,7 @@ impl Desktop {
                             .child(lanes)
                             .children(dock.take()),
                     ))
-                    .child(footer(composer, spool, live, 640.))
+                    .child(footer(composer, spool, live))
                     .into_any_element(),
                 );
             }
@@ -623,7 +664,7 @@ impl Desktop {
                                 })),
                         ),
                 ))
-                .child(footer(composer, spool, live, 640.).children(map))
+                .child(footer(composer, spool, live).children(map))
                 .into_any_element(),
             );
         }
@@ -653,23 +694,12 @@ impl Desktop {
             state,
             evidence_width,
             f32::from(window.viewport_size().height),
-            crate::presentation::shell_header_height(
-                f32::from(window.viewport_size().width),
-                f32::from(window.viewport_size().height),
-            ),
+            crate::presentation::shell_header_height(f32::from(window.viewport_size().width)),
             palette,
         ) {
             desk = desk.child(panel);
             if self.evidence.expanded {
-                return wrap(
-                    desk.child(footer(
-                        composer,
-                        spool,
-                        live,
-                        if focus { track } else { 768. },
-                    ))
-                    .into_any_element(),
-                );
+                return wrap(desk.child(footer(composer, spool, live)).into_any_element());
             }
         }
         if let Some(line) = line {
@@ -771,7 +801,7 @@ impl Desktop {
                                 ),
                         ),
                 ))
-                .child(footer(composer, spool, live, 768.))
+                .child(footer(composer, spool, live))
                 .into_any_element(),
             );
         }
@@ -781,13 +811,19 @@ impl Desktop {
             .as_deref()
             .unwrap_or("session")
             .to_owned();
-        if let Some(key) = units.last().and_then(|unit| {
-            let block = unit.blocks.iter().min_by_key(|block| block.part)?;
-            Some(gpui_view::intelligent::store(&self.transcript_ui).key_for(
-                &block.message,
-                block.part,
-                &block.block,
-            ))
+        let store = gpui_view::intelligent::store(&self.transcript_ui);
+        let targeted = nav::reveal_key(window, cx, &session).filter(|key| {
+            units.iter().any(|unit| {
+                unit.blocks
+                    .iter()
+                    .any(|block| store.peek_key(&block.message, block.part, &block.block) == *key)
+            })
+        });
+        if let Some(key) = targeted.or_else(|| {
+            units.last().and_then(|unit| {
+                let block = unit.blocks.iter().min_by_key(|block| block.part)?;
+                Some(store.key_for(&block.message, block.part, &block.block))
+            })
         }) {
             gpui_view::intelligent::BlockView::set_focus_stage_reveal(
                 window,
@@ -831,7 +867,7 @@ impl Desktop {
                         )
                     }),
             ))
-            .child(footer(composer, spool, live, track))
+            .child(footer(composer, spool, live))
             .into_any_element(),
         )
     }
@@ -887,7 +923,7 @@ impl Desktop {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .font_family("Menlo")
+                    .font_family(crate::fonts::MONO_FAMILY)
                     .text_size(px(12.))
                     .text_color(rgb(palette.secondary_ink))
                     .when(!detail.is_empty(), |row| row.child(detail)),
@@ -895,7 +931,7 @@ impl Desktop {
             .children(elapsed.map(|elapsed| {
                 div()
                     .flex_none()
-                    .font_family("Menlo")
+                    .font_family(crate::fonts::MONO_FAMILY)
                     .text_size(px(12.))
                     .text_color(rgb(palette.tertiary_ink))
                     .child(elapsed)
@@ -1065,7 +1101,7 @@ impl Desktop {
                     .gap_1()
                     .p_1()
                     .text_size(px(12.))
-                    .font_family("Menlo")
+                    .font_family(crate::fonts::MONO_FAMILY)
                     .rounded(px(8.))
                     .border_1()
                     .border_color(rgb(palette.divider))
@@ -1771,7 +1807,7 @@ fn sheet_body(
     let code = |label: &str| {
         div()
             .min_w_0()
-            .font_family("Menlo")
+            .font_family(crate::fonts::MONO_FAMILY)
             .text_size(px(11. * scale))
             .truncate()
             .child(view::safe_text(label))
@@ -1823,7 +1859,7 @@ fn sheet_body(
             .flex()
             .flex_none()
             .gap_2()
-            .font_family("Menlo")
+            .font_family(crate::fonts::MONO_FAMILY)
             .text_size(px(11. * scale))
             .child(
                 div()
@@ -1986,7 +2022,7 @@ fn sheet_body(
                                         .line_clamp(4)
                                         .text_ellipsis()
                                         .line_height(px(18. * scale))
-                                        .font_family("Menlo")
+                                        .font_family(crate::fonts::MONO_FAMILY)
                                         .text_size(px(11. * scale))
                                         .bg(rgb(well))
                                         .text_color(rgb(ink))

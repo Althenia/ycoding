@@ -199,6 +199,14 @@ pub trait Client: Send + Sync {
         Err("Voice is unavailable for this connection.".into())
     }
 
+    #[cfg(target_os = "macos")]
+    fn preview_voice_sessionless(
+        &self,
+        _selection: &crate::voice::Selection,
+    ) -> Result<ycoding_client::voice_device::Audition, String> {
+        Err("Voice is unavailable for this connection.".into())
+    }
+
     fn read_attachment<'a>(
         &'a self,
         session: &'a str,
@@ -1298,6 +1306,18 @@ impl Client for NativeClient {
         ycoding_client::voice_device::Audition::start(
             &self.client,
             session,
+            selection.provider,
+            selection.options(),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn preview_voice_sessionless(
+        &self,
+        selection: &crate::voice::Selection,
+    ) -> Result<ycoding_client::voice_device::Audition, String> {
+        ycoding_client::voice_device::Audition::start_sessionless(
+            &self.client,
             selection.provider,
             selection.options(),
         )

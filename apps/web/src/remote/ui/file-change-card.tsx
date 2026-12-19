@@ -28,9 +28,22 @@ export function FileChangeCard(props: { readonly files: () => readonly CapturedF
 
 export function FileChangeRow(props: { readonly file: () => CapturedFile; readonly preview?: boolean; readonly selection?: { readonly open: boolean; readonly toggle: () => void } }): JSX.Element {
   const [local, setLocal] = createSignal(props.preview === true)
+  const [copied, setCopied] = createSignal<string>()
   const expanded = () => props.selection?.open ?? local()
   const id = createUniqueId()
   const path = createMemo(() => filePathParts(props.file().path))
+  const copyFileDiff = async (event: MouseEvent) => {
+    event.stopPropagation()
+    const text = props.file().files.flatMap(patch => patch.diff ? [patch.diff] : []).join("\n\n")
+    if (!text) {
+      setCopied("No diff to copy.")
+      return
+    }
+    await navigator.clipboard.writeText(text).then(
+      () => setCopied("Copied."),
+      () => setCopied("Copy failed."),
+    )
+  }
   return (
     <li class="file-change-card__file">
       <button type="button" class="file-change-card__file-toggle" aria-expanded={expanded()} aria-controls={id} onClick={() => props.selection ? props.selection.toggle() : setLocal(!local())}>
@@ -42,7 +55,11 @@ export function FileChangeRow(props: { readonly file: () => CapturedFile; readon
         <Show when={expanded()}>
           <Show when={props.selection && !props.file().files.length}><p class="file-change-card__unavailable">Empty patch.</p></Show>
           <For each={props.file().files}>{(patch, index) => <div class="file-change-card__patch">
-            <div class="file-change-card__diff-label">{props.file().files.length === 1 ? "Latest change" : `Change ${index() + 1}`}</div>
+            <div class="file-change-card__diff-label">
+              <span>{props.file().files.length === 1 ? "Latest change" : `Change ${index() + 1}`}</span>
+              <button type="button" class="file-change-card__copy" data-action="copy-file-diff" onClick={event => void copyFileDiff(event)}>Copy</button>
+              <Show when={copied()}><span role="status" class="file-change-card__copy-status">{copied()}</span></Show>
+            </div>
             <Show when={!patch.unavailable && parseUnifiedPatch(patch.diff)} fallback={<Show when={props.selection && patch.diff} fallback={<p class="file-change-card__unavailable">{props.selection && !patch.unavailable ? "Empty patch." : "Diff unavailable for this file."}</p>}><pre>{patch.diff}</pre></Show>}>
               {(diff) => <>
               <div class="file-change-card__split" aria-label="Side-by-side diff">

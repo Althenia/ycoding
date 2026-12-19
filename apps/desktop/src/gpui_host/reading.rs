@@ -98,7 +98,7 @@ impl TimelineScroll {
                 && line.rows[index - 1].event == Event::Tool
                 && line.rows[index - 1].unit == line.rows[index].unit
             {
-                target.min(tops[index] - tops[index - 1] + 4.) - position(index)
+                (tops[index] - tops[index - 1] + 4.).min((height - 64.).max(4.)) - position(index)
             } else {
                 target - position(index)
             }

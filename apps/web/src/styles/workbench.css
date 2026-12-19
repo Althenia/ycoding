@@ -16,9 +16,9 @@
 }
 
 :root:has(.app) {
-  --yc-header-h: 66px;
+  --yc-header-h: 65px;
   --yc-reading-max: 1000px;
-  --yc-radius-composer: 20px;
+  --yc-radius-composer: 22px;
   --yc-send-size: 37px;
   --yc-status-h: 32px;
   --yc-ease-workbench: cubic-bezier(0.2, 0.82, 0.26, 1);
@@ -34,11 +34,7 @@
   --yc-motion-ease: var(--yc-ease-workbench);
 }
 
-@media (max-height: 830px) {
-  :root:has(.app) { --yc-header-h: 58px; }
-}
-
-@media (max-width: 590px) {
+@media (max-width: 700px) {
   :root:has(.app) { --yc-header-h: 54px; }
 }
 
@@ -286,10 +282,167 @@ html.atelier-switching::view-transition-new(root) {
   min-block-size: var(--yc-header-h);
 }
 
+@media (min-width: 1100px) {
+  .app .top-bar {
+    block-size: var(--yc-header-h);
+    padding-inline: 22px;
+  }
+
+  .app .top-bar:has(.atelier-tabs) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: center;
+    column-gap: 12px;
+  }
+
+  .app .top-bar:has(.atelier-tabs) > .top-bar__start {
+    grid-column: 1;
+    min-inline-size: 0;
+    overflow: hidden;
+  }
+
+  .app .top-bar:has(.atelier-tabs) .top-bar__switcher {
+    max-inline-size: 100%;
+    overflow: hidden;
+  }
+
+  .app .top-bar:has(.atelier-tabs) .top-bar__repository {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    max-inline-size: 12ch;
+  }
+
+  .app .top-bar:has(.atelier-tabs) .top-bar__title {
+    min-inline-size: 0;
+  }
+
+  .app .top-bar:has(.atelier-tabs) > .top-bar__middle {
+    grid-column: 2;
+    min-inline-size: 0;
+  }
+
+  .app .top-bar:has(.atelier-tabs) .atelier-tabs {
+    position: relative;
+    inset-inline-start: auto;
+    translate: none;
+  }
+
+  .app .top-bar:has(.atelier-tabs) > .top-bar__end {
+    grid-column: 3;
+    min-inline-size: 0;
+    margin-inline-start: 0;
+  }
+}
+
+@media (min-width: 900px) and (max-width: 1499px) {
+  .app .top-bar:has(.atelier-tabs) {
+    column-gap: 10px;
+  }
+
+  .app .top-bar:has(.atelier-tabs) > .top-bar__end {
+    gap: 3px;
+  }
+
+  .app .top-bar:has(.atelier-tabs) .top-bar__mode {
+    font-size: 11px;
+  }
+
+  .app .top-bar:has(.atelier-tabs) .reader-switch {
+    padding-inline-start: 6px;
+  }
+
+  .app .top-bar:has(.atelier-tabs) .reader-switch__options {
+    gap: 6px;
+  }
+
+  .app .top-bar:has(.atelier-tabs) .reader-switch button {
+    gap: 3px;
+    padding-inline: 2px;
+    font-size: 12px;
+  }
+}
+
+@media (min-width: 900px) and (max-width: 1499px) and (pointer: fine) {
+  .app .top-bar:has(.atelier-tabs) .top-bar__end > .top-bar__utility {
+    inline-size: 28px;
+    min-inline-size: 28px;
+    block-size: 28px;
+    min-block-size: 28px;
+  }
+
+  .app .top-bar:has(.atelier-tabs) .yc-notification-center__trigger {
+    inline-size: 30px;
+    min-inline-size: 30px;
+    block-size: 30px;
+    min-block-size: 30px;
+  }
+}
+
+@media (min-width: 900px) and (max-width: 1399px) {
+  .app .top-bar:has(.atelier-tabs) {
+    padding-inline: 16px;
+  }
+
+  .app .top-bar:has(.atelier-tabs) .top-bar__activity,
+  .app .top-bar:has(.atelier-tabs) .top-bar__cost {
+    min-inline-size: 0;
+  }
+
+  .app .top-bar:has(.atelier-tabs) .top-bar__activity {
+    gap: 5px;
+    font-size: 11px;
+  }
+
+  .app .top-bar:has(.atelier-tabs) .top-bar__cost {
+    font-size: 11px;
+  }
+
+  .app .top-bar:has(.atelier-tabs) > .top-bar__end {
+    gap: 2px;
+  }
+}
+
+@media (min-width: 1400px) and (max-width: 1599px) {
+  .app .top-bar:has(.atelier-tabs) .top-bar__activity,
+  .app .top-bar:has(.atelier-tabs) .top-bar__cost {
+    min-inline-size: 0;
+  }
+}
+
+@media (min-width: 1280px) and (max-width: 1359px) {
+  .app .top-bar:has(.atelier-tabs) .top-bar__cost {
+    display: none;
+  }
+}
+
+@media (min-width: 900px) and (max-width: 1399px) and (pointer: fine) {
+  .app .top-bar:has(.atelier-tabs) .top-bar__end > .top-bar__utility {
+    inline-size: 28px;
+    min-inline-size: 28px;
+    block-size: 28px;
+    min-block-size: 28px;
+  }
+}
+
+@media (min-width: 900px) and (max-width: 1279px) {
+  .app .top-bar:has(.atelier-tabs) {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    column-gap: 8px;
+    padding-inline: 16px;
+  }
+
+  .app .top-bar:has(.atelier-tabs) .top-bar__repository,
+  .app .top-bar:has(.atelier-tabs) .top-bar__separator,
+  .app .top-bar:has(.atelier-tabs) .top-bar__cost {
+    display: none;
+  }
+}
+
 @media (min-width: 900px) and (max-width: 1100px) {
   .app .top-bar {
+    block-size: var(--yc-header-h);
     grid-template-columns: minmax(0, 1fr) auto auto;
-    gap: var(--yc-space-3);
+    gap: 8px;
     padding-inline: var(--yc-space-4);
   }
 
@@ -319,49 +472,180 @@ html.atelier-switching::view-transition-new(root) {
     grid-column: 3;
     flex-wrap: nowrap;
     min-inline-size: 0;
-    gap: var(--yc-space-2);
+    gap: 3px;
   }
 
   .app .top-bar:has(.reader-switch) .reader-switch {
     position: static;
     inset: auto;
     min-block-size: auto;
+    padding-inline-start: 6px;
+  }
+
+  .app .top-bar:has(.reader-switch) .reader-switch__options {
+    gap: 6px;
+  }
+
+  .app .top-bar:has(.reader-switch) .reader-switch button {
+    font-size: 12px;
+    gap: 3px;
   }
 }
 
 @media (min-width: 900px) and (max-width: 1050px) {
+  .app .atelier-tabs {
+    grid-template-columns: repeat(3, auto);
+    inline-size: auto;
+  }
+
   .app .atelier-tabs__tab {
-    min-inline-size: 87px;
+    min-inline-size: 0;
+    padding-inline: 9px;
     gap: 6px;
     font-size: 13px;
   }
 }
 
-@media (max-width: 590px) {
+@media (min-width: 701px) and (max-width: 899px) {
+  .app .top-bar,
+  .app .top-bar:has(.reader-switch) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: center;
+    column-gap: 8px;
+    row-gap: 0;
+    block-size: var(--yc-header-h);
+    min-block-size: var(--yc-header-h);
+    padding-inline: 12px;
+  }
+
+  .app .top-bar > .top-bar__start {
+    grid-area: 1 / 1;
+    gap: 6px;
+    min-inline-size: 0;
+    overflow: hidden;
+  }
+
+  .app .top-bar :is(.top-bar__wordmark, .top-bar__slash, .top-bar__repository, .top-bar__separator, .top-bar__activity, .top-bar__cost) {
+    display: none;
+  }
+
+  .app .top-bar .top-bar__switcher {
+    flex: 1 1 auto;
+    min-inline-size: var(--yc-hit-min);
+    max-inline-size: 100%;
+    overflow: hidden;
+  }
+
+  .app .top-bar .top-bar__title {
+    min-inline-size: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .app .top-bar > .top-bar__middle,
+  .app .top-bar:has(.reader-switch) > .top-bar__middle {
+    grid-area: 1 / 2;
+    min-block-size: 0;
+    margin-inline: 0;
+    padding-block: 0;
+    padding-inline: 0;
+    border-block-start: 0;
+    overflow: visible;
+  }
+
+  .app .top-bar .atelier-tabs {
+    position: relative;
+    inset-inline-start: auto;
+    translate: none;
+    grid-template-columns: repeat(3, auto);
+    inline-size: auto;
+  }
+
+  .app .top-bar .atelier-tabs__tab {
+    min-inline-size: 0;
+    padding-inline: 9px;
+    font-size: 13px;
+  }
+
+  .app .top-bar > .top-bar__end,
+  .app .top-bar:has(.reader-switch) > .top-bar__end {
+    grid-area: 1 / 3;
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 4px;
+    min-inline-size: 0;
+    margin-inline-start: 0;
+  }
+
+  .app .top-bar .top-bar__end > .top-bar__utility {
+    display: none;
+  }
+
+  .app .top-bar .top-bar__mode {
+    font-size: 11px;
+  }
+
+  .app .top-bar:has(.reader-switch) .reader-switch {
+    position: static;
+    inset: auto;
+    min-block-size: auto;
+    padding-inline-start: 6px;
+  }
+
+  .app .top-bar:has(.reader-switch) .reader-switch__options {
+    gap: 6px;
+  }
+
+  .app .top-bar:has(.reader-switch) .reader-switch button {
+    gap: 3px;
+    padding-inline: 2px;
+    font-size: 12px;
+  }
+}
+
+@media (max-width: 700px) {
   .app .top-bar:not(:has(.reader-switch)) {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: var(--yc-space-1);
+    inline-size: 100%;
     max-inline-size: 100%;
+    block-size: var(--yc-header-h);
+    min-block-size: var(--yc-header-h);
     padding-inline: 9px;
   }
 
   .app .top-bar:not(:has(.reader-switch)) > .top-bar__start {
-    flex: 0 0 auto;
-    min-inline-size: var(--yc-hit-min);
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    overflow: hidden;
     gap: var(--yc-space-1);
+  }
+
+  .app .top-bar:not(:has(.reader-switch)) .top-bar__switcher {
+    flex: 0 1 auto;
+    min-inline-size: var(--yc-hit-min);
+    max-inline-size: 100%;
+    overflow: hidden;
+  }
+
+  .app .top-bar:not(:has(.reader-switch)) .top-bar__title {
+    min-inline-size: 0;
   }
 
   .app .top-bar:not(:has(.reader-switch)) > .top-bar__middle {
     grid-row: auto;
     grid-column: auto;
-    flex: 0 1 auto;
+    flex: 0 0 auto;
     min-inline-size: 0;
     border-block-start: 0;
     margin-inline: 0;
     padding-inline: 0;
-    overflow-x: auto;
+    overflow-x: visible;
   }
 
   .app .top-bar:not(:has(.reader-switch)) > .top-bar__end {
@@ -512,6 +796,17 @@ html.atelier-switching::view-transition-new(root) {
 
   .app .top-bar:has(.reader-switch) .reader-switch__chevron {
     display: none;
+  }
+}
+
+@media (max-width: 479px) {
+  .app .top-bar:not(:has(.reader-switch)):has(.atelier-tabs) .top-bar__title {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 }
 

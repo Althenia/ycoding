@@ -20,6 +20,8 @@ const verification = `<!doctype html><html><head><title>Verification</title></he
 <li><button aria-label="Row C">C</button><button aria-label="Replace C" onclick="const row=this.previousElementSibling; row.replaceWith(row.cloneNode(true))">x</button></li>
 <li><button aria-label="Row D">D</button><button aria-label="Swap D" onclick="const row=this.previousElementSibling; const copy=row.cloneNode(true); copy.style.display='none'; row.replaceWith(copy)">x</button></li>
 <li><button aria-label="Row E">E</button><button aria-label="Clear Row E" onclick="document.querySelector('[aria-label=&quot;Row E&quot;]').remove()">x</button></li>
+<li><button id="relabel-slot" aria-label="Remove F" onclick="this.setAttribute('aria-label','Removed'); const copy=document.createElement('button'); copy.setAttribute('aria-label','Remove F'); copy.textContent='F'; this.parentNode.append(copy); this.remove()">F</button></li>
+<li><button id="id-slot" aria-label="Delete G" onclick="const copy=document.createElement('button'); copy.id='id-slot'; copy.setAttribute('aria-label','Undo G'); copy.textContent='Undo'; this.parentNode.append(copy); this.remove()">G</button></li>
 <button aria-label="Reload verified page" onclick="location.reload()">r</button>
 </ul></body></html>`
 const crowded = `<!doctype html><html><head><title>Crowded</title></head><body>
@@ -322,6 +324,23 @@ test("a click on one node that removes another never verifies the absence of the
   expect(row(removed, "Delete A")).toBeUndefined()
   expect(removed.result.postcondition).toBe("verified")
   expect((await session.look()).result.postcondition).toBeUndefined()
+  await rpc("detach", { ...session.lease, reason: "stopped" })
+  await state.cdp.send("Target.closeTarget", { targetId: session.targetId }).catch(() => undefined)
+}, 60_000)
+
+test("R02: in real Chrome, relabelling+replacing a removed node or reusing its id with a new label stays unverified", async () => {
+  const session = await attached("/verify", "r02-relabel-replace")
+  const row = (observed, label) => observed.result.elements.find((element) => element.label === label)
+  const removal = { action: { type: "click" }, expect: { absent: true } }
+
+  const first = await session.look()
+  expect(await session.perform(row(first, "Remove F"), removal)).toMatchObject({ type: "result", result: { outcome: "applied" } })
+  expect((await session.look()).result.postcondition).toBe("unverified")
+
+  const second = await session.look()
+  expect(await session.perform(row(second, "Delete G"), removal)).toMatchObject({ type: "result", result: { outcome: "applied" } })
+  expect((await session.look()).result.postcondition).toBe("unverified")
+
   await rpc("detach", { ...session.lease, reason: "stopped" })
   await state.cdp.send("Target.closeTarget", { targetId: session.targetId }).catch(() => undefined)
 }, 60_000)

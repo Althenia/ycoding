@@ -8,6 +8,7 @@ import { boardGate, boardGates } from "./board-gates"
 import { historyKey } from "./timeline-model"
 import { promptUnits } from "./prompt-units"
 import type { ReadingRoom } from "./reading-room"
+import { SessionBoardLanes } from "./session-board-lanes"
 
 /**
  * The Board and Timeline views of the selected Session, derived only from resident Session
@@ -73,11 +74,39 @@ export function SessionBoard(props: {
   const desk = props.reader.evidence
   const selected = () => desk.inspecting()?.item
   const inspected = () => props.reader.changes() ? props.reader.current() : selected() && desk.current(selected()!) ? selected()!.node : undefined
+  const jumpTo = (selector: string, focus?: boolean) => {
+    const target = document.querySelector<HTMLElement>(selector)
+    if (!target) return
+    const scroller = target.closest<HTMLElement>(".workspace__scroll")
+    if (scroller) scroller.scrollTop += target.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 12
+    else target.scrollIntoView({ block: "start" })
+    if (focus) target.focus({ preventScroll: true })
+  }
   return <Show when={props.mode === "board"} fallback={<TimelineView title={state().selectedSessionInfo?.title}
     history={props.reader.history} onHistory={node => { if (props.reader.changes()) props.reader.close("changes"); desk.open(node.id, node.messageID) }}
     onLive={() => { props.reader.select(undefined); desk.clear() }} inspection={!!selected() && !props.reader.changes()}
     selectedKey={inspected() && historyKey(inspected()!)}
     onInspect={props.reader.changes() ? props.reader.select : undefined} sessionID={props.sessionID} position={() => props.scrollTop("timeline")} olderHistory={olderHistory()} lanes={lanes()} handlers={handlers} onLoadOlder={loadOlder} olderLoading={olderLoading()} returned={props.returned} onReturned={props.onReturned} pending={props.decisions[0] === undefined ? undefined : boardGate(props.decisions[0], state().view?.id)} pendingCount={props.decisions.length} />}>
-    <CanvasView board={board()} sessionID={props.sessionID} position={() => props.scrollTop("board")} zoom={props.zoom} onZoom={props.onZoom} handlers={handlers} onLoadOlder={loadOlder} olderLoading={olderLoading()} returned={props.returned} onReturned={props.onReturned} />
+    <Show when={units().length > 0} fallback={<CanvasView board={board()} sessionID={props.sessionID} position={() => props.scrollTop("board")} zoom={props.zoom} onZoom={props.onZoom} handlers={handlers} onLoadOlder={loadOlder} olderLoading={olderLoading()} returned={props.returned} onReturned={props.onReturned} />}>
+      <SessionBoardLanes
+        title={state().selectedSessionInfo?.title ?? "Workspace"}
+        units={units()}
+        changes={changes()}
+        pendingCount={props.decisions.length}
+        olderHistory={olderHistory()}
+        olderLoading={olderLoading()}
+        zoom={props.zoom}
+        now={now}
+        onOpenUnit={(unitID, messageID) => props.onOpenUnit(unitID, `prompt:${unitID}`, messageID)}
+        onOpenSession={props.onOpenSession}
+        onAttempt={props.reader.evidence.open}
+        onLoadOlder={loadOlder}
+        onJumpPending={() => jumpTo('.board-sheet[data-kind="gate"]', true)}
+        onJumpWorkflow={() => jumpTo(document.querySelector('.canvas__group[data-latest]') ? '.canvas__group[data-latest]' : "#board-workflow")}
+      />
+      <div class="session-board__workflow" id="board-workflow">
+        <CanvasView autoReveal={false} board={board()} sessionID={props.sessionID} position={() => props.scrollTop("board")} zoom={props.zoom} onZoom={props.onZoom} handlers={handlers} onLoadOlder={loadOlder} olderLoading={olderLoading()} returned={props.returned} onReturned={props.onReturned} />
+      </div>
+    </Show>
   </Show>
 }

@@ -155,6 +155,31 @@ pub(crate) async fn authorize(
         .as_ref()
         .ok_or_else(|| Failure::Unavailable("Core is not ready".into()))?;
     let id = session::Id::new(id).map_err(|_| Failure::Invalid("Invalid Session ID".into()))?;
+    let operation = descriptor.diagnostic_name.as_str();
+    if matches!(
+        operation,
+        "session.archive" | "session.unarchive" | "session.remove"
+    ) {
+        let Some(info) = crate::remote_derived::target::lifecycle_target(core, &id).await? else {
+            return if operation == "session.remove" {
+                Ok(())
+            } else {
+                Err(Failure::SessionNotFound(convert::readable(
+                    id.as_lossless(),
+                )))
+            };
+        };
+        if let Some(parent) = &info.parent_id
+            && crate::remote_derived::target::lifecycle_target(core, parent)
+                .await?
+                .is_none()
+        {
+            return Err(Failure::SessionNotFound(convert::readable(
+                id.as_lossless(),
+            )));
+        }
+        return Ok(());
+    }
     let storage = crate::dispatch::storage_read(&descriptor.diagnostic_name)
         || matches!(
             descriptor.diagnostic_name.as_str(),
@@ -180,6 +205,16 @@ pub(crate) async fn authorize(
         }
         error => error,
     })?;
+    if info.parent_id.is_some()
+        && matches!(
+            descriptor.diagnostic_name.as_str(),
+            "session.rename" | "session.fork" | "session.relocate"
+        )
+    {
+        return Err(Failure::Forbidden(
+            "Session management requires a root Session".into(),
+        ));
+    }
     let managed = info.parent_id.is_some()
         && info
             .agent

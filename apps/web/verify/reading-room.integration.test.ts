@@ -43,9 +43,18 @@ const centered = async (page: Page) => {
   await settle(page)
   expect(await page.evaluate(`(() => {
     const box = s => document.querySelector(s)?.getBoundingClientRect()
-    const left = 0, right = innerWidth
+    const companion = document.querySelector('#session-companion-panel:not([inert])[data-mode="docked"][data-expanded="false"][data-collapsed="false"]')
+    const dock = companion?.getBoundingClientRect()
+    const left = companion?.dataset.edge === 'left' && dock ? dock.right : 0
+    const right = companion?.dataset.edge === 'right' && dock ? dock.left : innerWidth
+    const trackWidth = right - left
     const lane = box('.conversation-pane'), composer = box('.composer--footer .composer__body')
-    return [lane, composer].every(b => b && Math.abs(b.left + b.right - left - right) < 22 && b.left >= left && b.right <= right && b.width <= (innerWidth >= 1600 ? 1080 : 1024) && (innerWidth < 1200 || !document.querySelector('.conversation-pane[data-session-view="focus"]') || b.width > 900))
+    const composerHost = box('.composer-resident .composer')
+    const laneOk = lane && lane.width <= (innerWidth >= 1600 ? 1080 : 1024) && (trackWidth < 1200 || !document.querySelector('.conversation-pane[data-session-view="focus"]') || lane.width > 900)
+    const hostWidth = composerHost && composerHost.width <= trackWidth + 1 ? composerHost.width : trackWidth
+    const expectedComposer = Math.min(Math.round(hostWidth * 0.91), 850)
+    const composerOk = composer && composer.width <= 850.5 && Math.abs(composer.width - expectedComposer) <= 2
+    return laneOk && composerOk && [lane, composer].every(b => b && Math.abs(b.left + b.right - left - right) < 22 && b.left >= left && b.right <= right)
   })()`)).toBe(true)
 }
 
@@ -54,7 +63,7 @@ test("Reading Room stays centered beneath independent panels and keeps the real 
   try {
     expect(await page.evaluate(`document.querySelectorAll('.reader-switch button[aria-expanded="false"]').length`)).toBe(2)
     await centered(page)
-    expect(await page.evaluate(`document.querySelector('.composer__input').placeholder === 'Ask YCoding…' && !document.querySelector('.transcript-activity__live')`)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('.composer__input').placeholder === 'Message YCoding…' && !document.querySelector('.transcript-activity__live')`)).toBe(true)
     const visible = `document.querySelector('.transcript-message__bubble')?.getBoundingClientRect().top > document.querySelector('.top-bar').getBoundingClientRect().bottom`
     const jump = '.transcript-navigation__controls [aria-label="Jump to top"]'
     await until(page, `${visible} || !!document.querySelector('${jump}')`, "visible prompt or Jump to top control")

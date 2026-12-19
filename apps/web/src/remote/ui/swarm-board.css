@@ -26,3 +26,9 @@
 
 .swarm-board__count { margin-inline-start:auto; color:var(--yc-ink-secondary); font:var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); font-variant-numeric:tabular-nums; }
 .swarm-board__item > .button--icon { justify-self:start; }
+.swarm-board__lanes { display:flex; flex-wrap:wrap; align-items:start; gap:var(--yc-space-3); padding-block:var(--yc-space-2); }
+.swarm-board__lane { flex:1 1 min(100%, 210px); min-inline-size:0; padding:var(--yc-space-3); border:var(--yc-border-width) solid var(--yc-line-divider); border-radius:var(--yc-radius-card); background:var(--yc-plane-recess); }
+.swarm-board__lane-summary { font:var(--yc-weight-medium) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); color:var(--yc-ink); list-style-position:inside; }
+.swarm-board__lane-summary:focus-visible { outline:2px solid var(--yc-focus); outline-offset:2px; border-radius:var(--yc-radius-control); }
+.swarm-board__lane[open] > .swarm-board__lane-summary { margin-block-end:var(--yc-space-2); }
+.swarm-board__actions { display:flex; flex-wrap:wrap; gap:var(--yc-space-2); margin-block-start:var(--yc-space-1); }

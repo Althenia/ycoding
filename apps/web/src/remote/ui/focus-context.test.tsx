@@ -79,3 +79,120 @@ test("bounded context history keeps markers and extremes while downsampling olde
   expect(bounded.some((point) => point.used === 999_999)).toBe(true)
   expect(bounded.at(-1)).toEqual(points.at(-1))
 })
+
+test("compaction turn inspection exposes aria-pressed, adjacent turn navigation and ring entrance animation", async () => {
+  const history = [
+    { at: Date.UTC(2026, 11, 16, 14, 0), used: 180_000, limit: 500_000, model: "openai/gpt-synthetic" },
+    { at: Date.UTC(2026, 11, 16, 14, 6), compaction: true as const, model: "openai/gpt-synthetic" },
+    { at: Date.UTC(2026, 11, 16, 14, 10), used: 90_000, limit: 500_000, model: "openai/gpt-synthetic" },
+  ]
+  const html = render({ view: { ...screenshot, contextHistory: history } })
+  expect(html).toContain('aria-pressed="true"')
+  expect(html).toContain("Previous turn")
+  expect(html).toContain("Next turn")
+  const css = await Bun.file(`${import.meta.dir}/focus-context.css`).text()
+  expect(css).toContain("@keyframes focus-ring-enter")
+  expect(css).toContain("prefers-reduced-motion: reduce")
+  expect(css).toMatch(/animation:\s*none/)
+})
+
+test("unmeasured Context preserves the v3 graphical ring frame, plot grid, 5-category breakdown and metrics strip with explicit unavailable values", () => {
+  const html = render({ view: createSessionView("ses_a") })
+  const visible = text(html)
+  expect(html).toContain("focus-ring")
+  expect(html).toContain("focus-context__ring-svg")
+  expect(html).toContain("focus-context__plot-svg")
+  expect(visible).toContain("No context measurements yet.")
+  expect(visible).toContain("— / —")
+  for (const label of ["Conversation", "Tool results", "Source files", "Memory", "Instructions"]) {
+    expect(visible).toContain(label)
+  }
+  expect(visible).toContain("Cache hit")
+  expect(visible).toContain("Session cost")
+  expect(visible).toContain("Compare subagents")
+  expect(visible).not.toContain("0% used")
+  expect(visible).not.toContain("$0.00")
+})
+
+test("measured Context includes focus-ring class, v3 metrics strip, Compare subagents, chart animations and reduced-motion opt-out", async () => {
+  const history = [
+    { at: Date.UTC(2026, 11, 16, 14, 0), used: 120_000, limit: 500_000, model: "openai/gpt-synthetic" },
+    { at: Date.UTC(2026, 11, 16, 14, 2), used: 180_000, limit: 500_000, model: "openai/gpt-synthetic" },
+    { at: Date.UTC(2026, 11, 16, 14, 5), model: "openai/gpt-synthetic" },
+    { at: Date.UTC(2026, 11, 16, 14, 10), used: 276_408, limit: 500_000, model: "openai/gpt-synthetic" },
+    { at: Date.UTC(2026, 11, 16, 14, 12), used: 310_000, limit: 500_000, model: "openai/gpt-synthetic" },
+  ]
+  const html = render({
+    view: {
+      ...screenshot,
+      contextHistory: history,
+      contextWindow: {
+        ...screenshot.contextWindow,
+        stepDiagnostics: { cacheRead: 90_000, cacheWrite: 10_000, hitRatio: 0.9, uncachedInput: 10_000, output: 1_200, reasoning: 0 },
+      },
+    },
+    sessionUsage: { sessionID: "ses_a", total: { cost: 1.25, costCoverage: { pricedRequests: 1, unpricedRequests: 0 }, tokens: 1234, usageReportedRequests: 2, logical: 2 } },
+  })
+  const visible = text(html)
+  expect(html).toContain("focus-ring")
+  expect(html).toContain("--focus-row-tone:")
+  expect(visible).toContain("Cache hit 90.0%")
+  expect(visible).toContain("Session cost $1.25")
+  expect(visible).toContain("Compare subagents")
+  expect(html).toContain("focus-context__plot-area")
+  expect(html).toContain("focus-context__plot-unmeasured")
+  expect((html.match(/class="focus-context__plot-line"/g) ?? []).length).toBe(2)
+  expect((html.match(/class="focus-context__plot-area"/g) ?? []).length).toBe(2)
+  expect((html.match(/class="focus-context__plot-dot"/g) ?? []).length).toBe(4)
+  const css = await Bun.file(`${import.meta.dir}/focus-context.css`).text()
+  expect(css).toContain("@keyframes focus-plot-draw")
+  expect(css).toContain("@keyframes focus-area-fade")
+  expect(css).toContain("@keyframes focus-bar-grow")
+  expect(css).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*\.focus-context__plot-line[\s\S]*animation:\s*none/)
+})
+
+test("isolated measured turns around an unmeasured step render dots without a bridging line", () => {
+  const history = [
+    { at: Date.UTC(2026, 11, 16, 14, 0), used: 120_000, limit: 500_000, model: "openai/gpt-synthetic" },
+    { at: Date.UTC(2026, 11, 16, 14, 5), model: "openai/gpt-synthetic" },
+    { at: Date.UTC(2026, 11, 16, 14, 10), used: 276_408, limit: 500_000, model: "openai/gpt-synthetic" },
+  ]
+  const html = render({ view: { ...screenshot, contextHistory: history } })
+  expect((html.match(/class="focus-context__plot-line"/g) ?? []).length).toBe(0)
+  expect((html.match(/class="focus-context__plot-dot"/g) ?? []).length).toBe(2)
+  expect((html.match(/class="focus-context__plot-unmeasured"/g) ?? []).length).toBe(1)
+})
+
+test("FocusInspector handles ycoding-screen 14/15/40/41 by activating the Context tab and forwarding screen selection", async () => {
+  const source = await Bun.file(`${import.meta.dir}/focus-inspector.tsx`).text()
+  expect(source).toContain("ycoding-screen")
+  expect(source).toContain("parseScreenNumber")
+  expect(source).toContain("initialScreen")
+})
+
+test("focus-context.css is self-contained inside companion: resets buttons, owns .focus-row/h3/dl styles, and locks .focus-ring to 112x112", async () => {
+  const css = await Bun.file(`${import.meta.dir}/focus-context.css`).text()
+  expect(css).toMatch(/\.focus-context\s+\.focus-context__ring-svg\.focus-ring\s*\{[\s\S]*?inline-size:\s*112px;[\s\S]*?block-size:\s*112px;[\s\S]*?margin:\s*0;/)
+  expect(css).toMatch(/\.focus-context\s+\.focus-context__ring-svg\.focus-ring::after\s*\{\s*content:\s*none;\s*\}/)
+  expect(css).toMatch(/\.focus-context\s+:where\(button\)\s*\{[\s\S]*?appearance:\s*none;[\s\S]*?background:\s*transparent;/)
+  expect(css).toMatch(/\.focus-context\s+\.focus-row\s*\{/)
+  expect(css).toMatch(/\.focus-context\s+\.focus-heading\s*\{/)
+  expect(css).toMatch(/\.focus-context\s+h3\s*\{/)
+  expect(css).toMatch(/\.focus-context\s+dl\s*>\s*div\s*\{/)
+  expect(css).toMatch(/\.focus-context\s+\.focus-disclosure\s*\{/)
+})
+
+test("focus-context.css provides scroll-margin reachability and compact companion density", async () => {
+  const css = await Bun.file(`${import.meta.dir}/focus-context.css`).text()
+  expect(css).toContain("scroll-margin-block")
+  expect(css).toMatch(/\.focus-context__ring-row\s*\{[\s\S]*?padding-block:\s*10px\s+12px;/)
+  expect(css).toMatch(/\.focus-context__breakdown-row\s*\{[\s\S]*?min-block-size:\s*31px;/)
+})
+
+test("FocusContext preserves parentDetails, refetches child snapshot, and scrolls tool breakdown on screen 15", async () => {
+  const source = await Bun.file(`${import.meta.dir}/focus-context.tsx`).text()
+  expect(source).toContain("parentDetails")
+  expect(source).toContain("childQuery().refetch()")
+  expect(source).toContain("scrollIntoView")
+  expect(source).toContain("focus-context-group-tools")
+})

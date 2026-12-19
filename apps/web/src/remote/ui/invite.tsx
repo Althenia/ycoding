@@ -1,47 +1,99 @@
-import { Show, createSignal, type JSX } from "solid-js"
+import { For, Show, createSignal, onCleanup, onMount, type JSX } from "solid-js"
 import { Link } from "../../ui/link"
 import { Icon } from "../../ui/icon"
 import { BrandMark, ThemeToggle } from "../../ui/site"
 import { REMOTE_INVITE_PATH, REMOTE_ROOT } from "../../routes"
 import { createInviteHttp } from "../http"
-import { formatAccessKey, inviteLandingView, takeInviteToken, type InvitePhase } from "../invite"
+import {
+  formatAccessKey,
+  inviteDetails,
+  inviteLandingView,
+  inviteOutcomePhase,
+  takeInviteToken,
+  type InvitePhase,
+} from "../invite"
+import "./invite.css"
 
 export function InvitePage(): JSX.Element {
-  let token = takeInviteToken(window.location.hash, () => {
+  const clearFragment = () => {
     window.history.replaceState(window.history.state, "", REMOTE_INVITE_PATH + window.location.search)
-  })
+  }
+  let token = takeInviteToken(window.location.hash, clearFragment)
+  onCleanup(() => { token = undefined })
   const [phase, setPhase] = createSignal<InvitePhase>(token ? "ready" : "invalid")
   const [key, setKey] = createSignal("")
   const [copyStatus, setCopyStatus] = createSignal("")
+  onMount(() => {
+    const onHashChange = () => {
+      if (!window.location.hash) return
+      token = takeInviteToken(window.location.hash, clearFragment)
+      setKey("")
+      setCopyStatus("")
+      setPhase(token ? "ready" : "invalid")
+    }
+    window.addEventListener("hashchange", onHashChange)
+    onCleanup(() => window.removeEventListener("hashchange", onHashChange))
+  })
+  const details = inviteDetails(window.location.origin, REMOTE_ROOT)
   const view = () => inviteLandingView(phase())
   const accept = async () => {
     if (!token || !view().canAccept) return
     setPhase("accepting")
     const result = await createInviteHttp().redeem(token)
     if (!result.ok) {
-      setPhase(result.status === 404 ? "invalid" : "error")
+      const nextPhase = inviteOutcomePhase(result.status)
+      if (nextPhase !== "error") token = undefined
+      setPhase(nextPhase)
       return
     }
     setKey(formatAccessKey(result.value.accessKey))
     token = undefined
     setPhase("revealed")
   }
+  const decline = () => {
+    if (!view().canDecline) return
+    token = undefined
+    setPhase("declined")
+  }
   return (
     <main id="remote-main" class="sign-in desk">
       <header class="sign-in__bar">
-        <Link to="/" reloadDocument class="brand" data-tooltip="YCoding home"><BrandMark compact /></Link>
+        <Link to="/" reloadDocument referrerPolicy="no-referrer" class="brand" data-tooltip="YCoding home"><BrandMark compact /></Link>
         <ThemeToggle />
       </header>
       <div class="sign-in__panel">
         <div class="sign-in__head">
           <p class="sign-in__kicker">Remote access · Invitation</p>
           <h1 class="sign-in__title">{view().title}</h1>
-          <Show when={!view().showKey}><p class="sign-in__lede">Accept to create your remote account and its access key.</p></Show>
+          <Show when={view().showDetails}><p class="sign-in__lede">Accept to create your remote account and its access key.</p></Show>
         </div>
-        <Show when={view().message}><p class="sign-in__error" role="alert"><Icon name="alert" size={16} /><span>{view().message}</span></p></Show>
-        <Show when={view().canAccept || phase() === "accepting" || phase() === "error"}>
-          <button class="button button--primary sign-in__provider" type="button" disabled={phase() === "accepting"}
-            onClick={() => void accept()}>{phase() === "accepting" ? "Accepting…" : "Accept invite"}</button>
+        <Show when={view().showDetails}>
+          <dl class="invite__details">
+            <For each={details}>{(entry) => (
+              <div class="invite__detail">
+                <dt>{entry.label}</dt>
+                <dd>{entry.value}</dd>
+              </div>
+            )}</For>
+          </dl>
+          <p class="invite__note">Accepting replaces any active browser session on this origin. Confirm the issuer above before continuing.</p>
+        </Show>
+        <Show when={phase() === "declined" ? view().message : undefined}>{(message) => (
+          <p class="invite__status" role="status">{message()}</p>
+        )}</Show>
+        <Show when={phase() !== "declined" ? view().message : undefined}>{(message) => (
+          <p class="sign-in__error" role="alert"><Icon name="alert" size={16} /><span>{message()}</span></p>
+        )}</Show>
+        <Show when={phase() === "invalid"}>
+          <p class="invite__note">Expired, used, or malformed links cannot be verified before acceptance.</p>
+        </Show>
+        <Show when={view().canAccept || phase() === "accepting"}>
+          <div class="invite__actions">
+            <button class="button button--primary sign-in__provider" type="button" disabled={phase() === "accepting"}
+              onClick={() => void accept()}>{phase() === "accepting" ? "Accepting…" : "Accept invite"}</button>
+            <button class="button button--ghost invite__decline" type="button" disabled={phase() === "accepting"}
+              onClick={decline}>Decline</button>
+          </div>
         </Show>
         <Show when={view().showKey}>
           <div class="field">
@@ -49,13 +101,19 @@ export function InvitePage(): JSX.Element {
             <input id="new-access-key" class="input" value={key()} readOnly autocomplete="off" spellcheck={false} />
             <p class="field__hint">Use this key to sign in on your other devices. It is shown only once. Store it somewhere safe.</p>
           </div>
-          <button type="button" class="button button--secondary" onClick={() => {
-            void navigator.clipboard.writeText(key()).then(() => setCopyStatus("Copied"), () => setCopyStatus("Copy unavailable"))
-          }}>Copy</button>
-          <Show when={copyStatus()}><p role="status" class="field__hint">{copyStatus()}</p></Show>
+          <div class="invite__key-actions">
+            <button type="button" class="button button--secondary" onClick={() => {
+              const clipboard = navigator.clipboard
+              if (!clipboard) { setCopyStatus("Copy unavailable"); return }
+              void clipboard.writeText(key()).then(() => setCopyStatus("Copied"), () => setCopyStatus("Copy unavailable"))
+            }}>Copy</button>
+            <Show when={copyStatus()}><p role="status" class="field__hint">{copyStatus()}</p></Show>
+          </div>
           <button type="button" class="button button--primary sign-in__provider" onClick={() => window.location.assign(REMOTE_ROOT)}>Continue</button>
         </Show>
-        <Show when={phase() === "invalid"}><Link to="/remote" reloadDocument class="text-link">Sign in with an access key</Link></Show>
+        <Show when={view().showSignIn}>
+          <Link to="/remote" reloadDocument referrerPolicy="no-referrer" class="text-link">Sign in with an access key</Link>
+        </Show>
       </div>
     </main>
   )

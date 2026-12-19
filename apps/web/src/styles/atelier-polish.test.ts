@@ -185,7 +185,8 @@ describe("Atelier top bar priority, sheet labels and Canvas insets (W31, W32)", 
 
   test("side columns never shrink below their content, below 1600px the connection label collapses and below 1100px the view switch takes its own row", async () => {
     const bar = (await ui("top-bar.css")).rules
-    expect(base(bar, ".top-bar")["grid-template-columns"]).toBe("minmax(min-content, 1fr) auto minmax(min-content, 1fr)")
+    expect(base(bar, ".top-bar")).toMatchObject({ display: "flex", "block-size": "65px", "min-block-size": "65px" })
+    expect(base(bar, ".atelier-tabs")).toMatchObject({ position: "absolute", "inline-size": "339px", "block-size": "42px" })
     expect(at(bar, ".top-bar__end .remote-connection-label", "@media (max-width: 1599px)").display).toBe("none")
     expect(at(bar, ".top-bar", "@media (max-width: 1099px)")["grid-template-columns"]).toBe("minmax(min-content, 1fr) auto")
     expect(at(bar, ".top-bar__middle", "@media (max-width: 1099px)")).toMatchObject({ "grid-row": "2", "grid-column": "1 / -1" })

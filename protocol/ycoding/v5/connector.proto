@@ -667,8 +667,45 @@ message session_team_shell_list_Result_dataItem {
   required LosslessString status = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/cli/src/remote-operations.ts#run" utf16_min: 0 utf16_max: 9007199254740991 }];
   required double startedAt = 5 [(ycoding.v5.constraints) = { domain_obligations: "packages/cli/src/remote-operations.ts#run" }];
   optional double completedAt = 6 [(ycoding.v5.constraints) = { domain_obligations: "packages/cli/src/remote-operations.ts#run" }];
+  optional LosslessString cwd = 8 [(ycoding.v5.constraints) = { utf16_max: 32768 }];
+  optional LosslessString shell = 9 [(ycoding.v5.constraints) = { utf16_max: 32768 }];
+  optional uint64 pid = 10 [(ycoding.v5.constraints) = { integer_max: "4294967295" }];
+  optional double exit = 11;
+  optional LosslessString ownerAgent = 12;
+  optional LosslessString ownerTitle = 13;
+  optional LosslessString projectID = 14;
   reserved 7;
   reserved "queuePosition";
+}
+
+message session_relocate_Request_params {
+  required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+}
+
+message session_relocate_Request_payload {
+  required LosslessString workspaceID = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+}
+
+message session_relocate_Request {
+  required session_relocate_Request_params params = 1;
+  required session_relocate_Request_payload payload = 2;
+}
+
+message session_relocate_Result {
+  required Empty data = 1;
+}
+
+message session_team_shell_control_Request_payload {
+  required LosslessString shellID = 1 [(ycoding.v5.constraints) = { utf16_min: 4 utf16_max: 128 }];
+  required LosslessString action = 2 [(ycoding.v5.constraints) = { utf16_min: 4 utf16_max: 7 }];
+}
+
+message session_team_shell_control_Request {
+  required session_team_shell_control_Request_payload payload = 1;
+}
+
+message session_team_shell_control_Result {
+  optional LosslessString shellID = 1;
 }
 
 message session_team_shell_kill_Request_payload {
@@ -1226,10 +1263,42 @@ service connector {
       operation_id: 5014
       diagnostic_name: "session.team.shell.list"
       error_types: "ycoding.v5.Connector_Error"
+      roles: LOCAL_CLIENT
       roles: REMOTE_CLIENT
       roles: RELAY
       scope: SESSION
       mutation: READ
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc session_relocate(session_relocate_Request) returns (session_relocate_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 5062
+      diagnostic_name: "session.relocate"
+      error_types: "ycoding.v5.Connector_Error"
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: SESSION
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc session_team_shell_control(session_team_shell_control_Request) returns (session_team_shell_control_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 5061
+      diagnostic_name: "session.team.shell.control"
+      error_types: "ycoding.v5.Connector_Error"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: SESSION
+      mutation: MUTATION
       settlement: COMPLETED
       paging: UNPAGED
       streaming: TYPED_BULK

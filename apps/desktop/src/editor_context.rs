@@ -217,6 +217,7 @@ mod tests {
             restored: None,
             revert: None,
             editor: None,
+            answer_targets: Vec::new(),
         };
         report.update("IDE connected", Some(selection("old selection")));
         draft.editor = report.key(&draft);

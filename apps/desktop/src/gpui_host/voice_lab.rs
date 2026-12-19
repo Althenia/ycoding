@@ -16,18 +16,242 @@ const PILL_TEXT: usize = 160;
 const BUSY_NOTICE: &str =
     "End voice chat or Live control before playing a sample. Changes apply on the next connection.";
 
-fn refuse_while_busy(lab: &mut Lab, disclosure: &mut Option<Cloud>, generation: u64) {
+struct PendingDisclosure {
+    revision: u64,
+    cloud: Cloud,
+    profile: Option<String>,
+    audition: Audition,
+}
+
+fn cloud_source_issue(
+    source: Source,
+    voice_ready: bool,
+    configured_cloud: Option<Cloud>,
+    voice_issue: &str,
+) -> Option<String> {
+    let requested = source.cloud()?;
+    if !voice_ready {
+        return Some(voice_issue.to_owned());
+    }
+    match configured_cloud {
+        Some(active) if active == requested => None,
+        Some(active) => Some(format!(
+            "This machine is configured for {}. Switch to {} or update voice.provider in ycoding.json to preview {}.",
+            active.label(),
+            active.label(),
+            requested.label()
+        )),
+        None => Some(voice_issue.to_owned()),
+    }
+}
+
+fn refuse_while_busy(lab: &mut Lab, disclosure: &mut Option<PendingDisclosure>, generation: u64) {
     *disclosure = None;
     lab.finished(generation, Some(BUSY_NOTICE.into()));
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum VoiceScreen {
+    GeminiLive,
+    OpenaiRealtime,
+    PersonaAndSounds,
+    VoiceBusy,
+    VoiceConversation,
+}
+
+impl VoiceScreen {
+    pub(super) fn from_id(id: usize) -> Option<Self> {
+        match id {
+            28 => Some(Self::GeminiLive),
+            29 => Some(Self::OpenaiRealtime),
+            30 => Some(Self::PersonaAndSounds),
+            46 => Some(Self::VoiceBusy),
+            112 => Some(Self::VoiceConversation),
+            _ => None,
+        }
+    }
+
+    pub(super) fn initial_tab(self) -> Tab {
+        match self {
+            Self::PersonaAndSounds => Tab::Persona,
+            Self::GeminiLive | Self::OpenaiRealtime | Self::VoiceBusy | Self::VoiceConversation => {
+                Tab::Voice
+            }
+        }
+    }
+
+    pub(super) fn provider_focus(self) -> Option<Cloud> {
+        match self {
+            Self::GeminiLive => Some(Cloud::GeminiLive),
+            Self::OpenaiRealtime => Some(Cloud::OpenaiRealtime),
+            Self::PersonaAndSounds | Self::VoiceBusy | Self::VoiceConversation => None,
+        }
+    }
+
+    pub(super) fn breadcrumb(self) -> &'static str {
+        match self {
+            Self::GeminiLive | Self::OpenaiRealtime | Self::PersonaAndSounds => "Voice & audio",
+            Self::VoiceBusy => "Recovery",
+            Self::VoiceConversation => "Audio & access",
+        }
+    }
+
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::GeminiLive => "Gemini Live",
+            Self::OpenaiRealtime => "OpenAI Realtime",
+            Self::PersonaAndSounds => "Persona & sounds",
+            Self::VoiceBusy => "Voice busy",
+            Self::VoiceConversation => "Voice conversation",
+        }
+    }
+
+    fn apply_to_lab(self, lab: &mut Lab) {
+        lab.tab = self.initial_tab();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecoveryAction {
+    None,
+    RetryAudition,
+    RestartConversation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RecoveryView {
+    active_kind: Option<model::ErrorKind>,
+    message: Option<String>,
+    action: RecoveryAction,
+    from_conversation: bool,
+}
+
+fn recovery_snapshot(
+    lab: &Lab,
+    voice_state: Option<&crate::voice::State>,
+    can_restart_conversation: bool,
+) -> RecoveryView {
+    if let Some(message) = &lab.error {
+        let kind = lab
+            .error_kind
+            .unwrap_or_else(|| model::ErrorKind::classify(message));
+        let action = if lab.has_retryable_audition() {
+            RecoveryAction::RetryAudition
+        } else {
+            RecoveryAction::None
+        };
+        return RecoveryView {
+            active_kind: Some(kind),
+            message: Some(message.clone()),
+            action,
+            from_conversation: false,
+        };
+    }
+    if let Some(crate::voice::State::Failed(message)) = voice_state {
+        let kind = model::ErrorKind::classify(message);
+        let action = if can_restart_conversation {
+            RecoveryAction::RestartConversation
+        } else {
+            RecoveryAction::None
+        };
+        return RecoveryView {
+            active_kind: Some(kind),
+            message: Some(message.clone()),
+            action,
+            from_conversation: true,
+        };
+    }
+    RecoveryView {
+        active_kind: None,
+        message: None,
+        action: RecoveryAction::None,
+        from_conversation: false,
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ConversationView {
+    status: String,
+    is_error: bool,
+    moving: bool,
+    note: &'static str,
+}
+
+fn conversation_status(
+    state: Option<&crate::voice::State>,
+    stopping: bool,
+    has_scope: bool,
+) -> ConversationView {
+    use crate::voice::State as VoiceState;
+    if stopping {
+        return ConversationView {
+            status: "Ending voice chat…".into(),
+            is_error: false,
+            moving: false,
+            note: "Microphone follows your active Session and permission grant.",
+        };
+    }
+    let idle_note = if has_scope {
+        "Microphone follows your active Session and permission grant."
+    } else {
+        "Open a session to start voice chat. Your text draft is preserved."
+    };
+    match state {
+        Some(VoiceState::Connecting) => ConversationView {
+            status: "Connecting…".into(),
+            is_error: false,
+            moving: false,
+            note: "Microphone follows your active Session and permission grant.",
+        },
+        Some(VoiceState::Listening) => ConversationView {
+            status: "Listening…".into(),
+            is_error: false,
+            moving: true,
+            note: "Microphone follows your active Session and permission grant.",
+        },
+        Some(VoiceState::Speaking) => ConversationView {
+            status: "Speaking…".into(),
+            is_error: false,
+            moving: true,
+            note: "Microphone follows your active Session and permission grant.",
+        },
+        Some(VoiceState::Muted) => ConversationView {
+            status: "Muted".into(),
+            is_error: false,
+            moving: false,
+            note: "Microphone follows your active Session and permission grant.",
+        },
+        Some(VoiceState::Failed(message)) => ConversationView {
+            status: message.clone(),
+            is_error: true,
+            moving: false,
+            note: "Voice route is unavailable. Your text draft is preserved.",
+        },
+        Some(VoiceState::Ended) => ConversationView {
+            status: "Conversation ended".into(),
+            is_error: false,
+            moving: false,
+            note: idle_note,
+        },
+        None => ConversationView {
+            status: "Voice chat is off".into(),
+            is_error: false,
+            moving: false,
+            note: idle_note,
+        },
+    }
 }
 
 #[derive(Clone)]
 pub(super) enum Action {
     Open,
+    Screen(Option<VoiceScreen>),
+    UseText,
     Tab(Tab),
     Source(Source),
     Locale(Locale),
     Voice(String),
+    PreviewVoice(String),
     Persona(Persona),
     Cue(Cue),
     Try(CueKind),
@@ -36,6 +260,7 @@ pub(super) enum Action {
     Menu(Option<Menu>),
     Integrations,
     Preview,
+    Retry,
     AllowCloud,
     Reset,
     Cancel,
@@ -55,6 +280,17 @@ fn sheet_height(tab: Tab) -> f32 {
         Tab::Voice => 624.,
         Tab::Persona => 655.,
         Tab::Sounds => 627.,
+    }
+}
+
+fn sheet_height_for(screen: Option<VoiceScreen>, tab: Tab) -> f32 {
+    match screen {
+        Some(VoiceScreen::VoiceConversation) => 520.,
+        Some(VoiceScreen::VoiceBusy) => 660.,
+        Some(
+            VoiceScreen::GeminiLive | VoiceScreen::OpenaiRealtime | VoiceScreen::PersonaAndSounds,
+        ) => 690.,
+        None => sheet_height(tab),
     }
 }
 const ROW: f32 = 57.6;
@@ -179,11 +415,12 @@ impl Job {
 
 pub(super) struct LabHost {
     pub(super) lab: Lab,
+    pub(super) screen: Option<VoiceScreen>,
     devices: Vec<DeviceVoice>,
     job: Option<(u64, Job)>,
     pump: Option<gpui::Task<()>>,
-    disclosure: Option<Cloud>,
-    allowed: Vec<Cloud>,
+    disclosure: Option<PendingDisclosure>,
+    allowed: Vec<(u64, Cloud, Option<String>)>,
     menu: Option<Menu>,
     heard: Vec<((String, Persona, Locale), Vec<f32>)>,
     voices: gpui::ScrollHandle,
@@ -474,6 +711,46 @@ impl Desktop {
         self.voice.lab.is_some()
     }
 
+    pub(super) fn open_voice_screen(
+        &mut self,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
+        let Some(screen) = VoiceScreen::from_id(id) else {
+            return;
+        };
+        if let Some(host) = self.voice.lab.as_mut() {
+            host.screen = Some(screen);
+            host.menu = None;
+            host.reveal.set(true);
+            screen.apply_to_lab(&mut host.lab);
+            window.focus(&host.focus, cx);
+            cx.notify();
+            return;
+        }
+        let mut lab = Lab::new(self.voice.prefs.clone());
+        screen.apply_to_lab(&mut lab);
+        let host = LabHost {
+            lab,
+            screen: Some(screen),
+            devices: self.lab_devices(cx),
+            job: None,
+            pump: None,
+            disclosure: None,
+            allowed: Vec::new(),
+            menu: None,
+            heard: Vec::new(),
+            voices: gpui::ScrollHandle::new(),
+            reveal: std::cell::Cell::new(true),
+            directory: std::cell::RefCell::new(self.directory_key()),
+            focus: cx.focus_handle().tab_stop(true),
+        };
+        window.focus(&host.focus, cx);
+        self.voice.lab = Some(host);
+        cx.notify();
+    }
+
     pub(super) fn voice_lab_action(
         &mut self,
         action: Action,
@@ -482,6 +759,11 @@ impl Desktop {
     ) {
         if let Action::Integrations = action {
             self.load_voice_integrations();
+            return;
+        }
+        if let Action::UseText = action {
+            self.close_voice_lab(window, cx);
+            window.focus(&self.composer.focus_handle(cx), cx);
             return;
         }
         if let Action::Open = action {
@@ -513,6 +795,7 @@ impl Desktop {
                 }
                 let host = LabHost {
                     lab,
+                    screen: None,
                     devices: self.lab_devices(cx),
                     job: None,
                     pump: None,
@@ -532,13 +815,40 @@ impl Desktop {
             return;
         }
         let voice_ready = self.voice_ready();
-        let voice_issue = (!voice_ready).then(|| self.voice_setup_issue().to_owned());
+        let voice_issue = self.voice_setup_issue().to_owned();
+        let configured_cloud = self
+            .voice_capabilities()
+            .and_then(crate::meeting::Capabilities::voice_cloud);
+        let allow_revision = self.state.connection.revision();
+        let allow_caps = self
+            .voice_capabilities()
+            .filter(|c| c.voice_ready())
+            .and_then(|c| {
+                c.voice_cloud()
+                    .map(|cloud| (cloud, c.voice_profile.clone()))
+            });
         let Some(host) = self.voice.lab.as_mut() else {
             return;
         };
         let effect = match action {
-            Action::Open | Action::Integrations => Effect::None,
+            Action::Open | Action::Integrations | Action::UseText => Effect::None,
+            Action::Screen(screen) => {
+                host.screen = screen;
+                host.menu = None;
+                host.reveal.set(true);
+                if let Some(screen) = screen {
+                    screen.apply_to_lab(&mut host.lab);
+                } else {
+                    host.lab.tab = Tab::Voice;
+                }
+                Effect::None
+            }
             Action::Tab(tab) => {
+                if host.screen == Some(VoiceScreen::VoiceConversation)
+                    || (host.screen == Some(VoiceScreen::VoiceBusy) && tab != Tab::Voice)
+                {
+                    host.screen = None;
+                }
                 host.reveal.set(true);
                 host.lab.choose_tab(tab)
             }
@@ -557,32 +867,78 @@ impl Desktop {
                 host.menu = menu.filter(|menu| host.menu != Some(*menu));
                 Effect::None
             }
-            Action::Voice(voice) => host.lab.choose_voice(&voice),
+            Action::Voice(voice) => host.lab.select_voice(&voice),
+            Action::PreviewVoice(voice) => {
+                if let Some(issue) = cloud_source_issue(
+                    host.lab.draft.source,
+                    voice_ready,
+                    configured_cloud,
+                    &voice_issue,
+                ) {
+                    self.notice = Some(issue);
+                    Effect::None
+                } else {
+                    host.lab.preview_voice(&voice)
+                }
+            }
+            Action::Retry => {
+                if host.lab.last_audition_is_cloud()
+                    && let Some(issue) = cloud_source_issue(
+                        host.lab.draft.source,
+                        voice_ready,
+                        configured_cloud,
+                        &voice_issue,
+                    )
+                {
+                    self.notice = Some(issue);
+                    Effect::None
+                } else {
+                    host.lab.retry()
+                }
+            }
             Action::Persona(persona) => host.lab.choose_persona(persona),
             Action::Cue(cue) => host.lab.choose_cue(cue),
             Action::Try(kind) => host.lab.play_cue(kind),
             Action::Speed(steps) => host.lab.step_speed(steps),
             Action::LiveCloud(enabled) => {
                 if !voice_ready {
-                    self.notice = voice_issue;
+                    self.notice = Some(voice_issue);
                     Effect::None
                 } else {
                     host.lab.choose_live_cloud(enabled)
                 }
             }
             Action::Preview => {
-                if host.lab.draft.source.cloud().is_some() && !voice_ready {
-                    self.notice = voice_issue;
+                if host.lab.tab != Tab::Sounds
+                    && let Some(issue) = cloud_source_issue(
+                        host.lab.draft.source,
+                        voice_ready,
+                        configured_cloud,
+                        &voice_issue,
+                    )
+                {
+                    self.notice = Some(issue);
                     Effect::None
                 } else {
                     host.lab.toggle_preview()
                 }
             }
             Action::AllowCloud => {
-                if let Some(cloud) = host.disclosure.take() {
-                    host.allowed.push(cloud);
+                if let Some(disclosed) = host.disclosure.take()
+                    && let Some((ready_cloud, profile)) = allow_caps
+                    && let Some(revision) = allow_revision
+                    && disclosed.revision == revision
+                    && disclosed.cloud == ready_cloud
+                    && disclosed.profile == profile
+                {
+                    let key = (revision, ready_cloud, profile);
+                    if !host.allowed.contains(&key) {
+                        host.allowed.push(key);
+                    }
+                    host.lab.replay_audition(disclosed.audition)
+                } else {
+                    Effect::None
                 }
-                host.lab.toggle_preview()
             }
             Action::Reset => {
                 host.reveal.set(true);
@@ -623,11 +979,20 @@ impl Desktop {
                 audition,
             } => self.start_audition(generation, audition, window, cx),
             Effect::Saved { prefs, example } => {
+                let consent_key = self
+                    .state
+                    .connection
+                    .revision()
+                    .zip(prefs.source.cloud())
+                    .and_then(|(revision, cloud)| {
+                        self.voice_capabilities()
+                            .filter(|c| c.voice_ready() && c.voice_cloud() == Some(cloud))
+                            .map(|c| (revision, cloud, c.voice_profile.clone()))
+                    });
                 let allowed = self.voice.lab.as_ref().is_some_and(|host| {
-                    prefs
-                        .source
-                        .cloud()
-                        .is_some_and(|cloud| host.allowed.contains(&cloud))
+                    consent_key
+                        .as_ref()
+                        .is_some_and(|key| host.allowed.contains(key))
                 });
                 let saved = prefs.save(&self.layout_path.with_file_name("voice.json"));
                 self.voice.prefs = prefs;
@@ -813,10 +1178,22 @@ impl Desktop {
                 )));
             }
             let Some(scope) = self.voice_scope() else {
-                return Err(Some(format!(
-                    "Open a Session to hear {} voices.",
-                    cloud.label()
-                )));
+                let Some(revision) = self.state.connection.revision() else {
+                    return Err(Some(format!(
+                        "Connect to a machine to hear {} voices.",
+                        cloud.label()
+                    )));
+                };
+                let mut selection = audition.selection().ok_or(None)?;
+                selection.profile = caps.voice_profile.clone();
+                return self
+                    .application
+                    .preview_voice_sessionless(revision, &selection)
+                    .map(|audition| Job::Cloud {
+                        audition,
+                        levels: Vec::new(),
+                    })
+                    .map_err(Some);
             };
             let mut selection = audition.selection().ok_or(None)?;
             selection.profile = caps.voice_profile.clone();
@@ -852,6 +1229,15 @@ impl Desktop {
         self.voice.tryout = None;
         let busy = self.live_holds_voice() || self.voice.open();
         let scope = self.voice_scope();
+        let revision = self.state.connection.revision();
+        let ready_caps = self
+            .voice_capabilities()
+            .filter(|c| c.voice_ready())
+            .and_then(|c| {
+                c.voice_cloud()
+                    .map(|cloud| (cloud, c.voice_profile.clone()))
+            });
+        let setup_issue = self.voice_setup_issue().to_owned();
         let Some(host) = self.voice.lab.as_mut() else {
             return;
         };
@@ -923,25 +1309,45 @@ impl Desktop {
                 let Some(cloud) = source.cloud() else {
                     return;
                 };
-                if !host.allowed.contains(&cloud) {
-                    host.disclosure = Some(cloud);
-                    host.lab.finished(generation, None);
+                let Some((_, profile)) = ready_caps
+                    .as_ref()
+                    .filter(|(ready_cloud, _)| *ready_cloud == cloud)
+                else {
+                    host.lab.finished(generation, Some(setup_issue));
                     return;
-                }
-                let Some(scope) = scope else {
+                };
+                let Some(revision) = revision else {
                     host.lab.finished(
                         generation,
                         Some(format!(
-                            "Open a Session to hear {} voices. Your choice still saves for voice chat.",
+                            "Connect to a machine to hear {} voices. Your choice still saves for voice chat.",
                             cloud.label()
                         )),
                     );
                     return;
                 };
-                let Some(selection) = audition.selection() else {
+                let consent_key = (revision, cloud, profile.clone());
+                if !host.allowed.contains(&consent_key) {
+                    host.disclosure = Some(PendingDisclosure {
+                        revision,
+                        cloud,
+                        profile: profile.clone(),
+                        audition: audition.clone(),
+                    });
+                    host.lab.finished(generation, None);
+                    return;
+                }
+                let Some(mut selection) = audition.selection() else {
                     return;
                 };
-                match self.application.preview_voice(&scope, &selection) {
+                selection.profile = profile.clone();
+                let started = match scope {
+                    Some(scope) => self.application.preview_voice(&scope, &selection),
+                    None => self
+                        .application
+                        .preview_voice_sessionless(revision, &selection),
+                };
+                match started {
                     Ok(audition) => Job::Cloud {
                         audition,
                         levels: Vec::new(),
@@ -1024,6 +1430,10 @@ impl Desktop {
                     .try_send(HostAction::Voice(voice::Action::Lab(Action::Integrations)));
             }
         }
+        let active_screen = host.screen;
+        if active_screen == Some(VoiceScreen::VoiceConversation) {
+            return Some(self.voice_conversation_sheet(host, palette, animate, window));
+        }
         let lab = &host.lab;
         let look = look(palette);
         let viewport = window.viewport_size();
@@ -1050,6 +1460,8 @@ impl Desktop {
             div().text_size(px(size)).text_color(color).child(value)
         };
 
+        let title_text = active_screen.map_or("Voice & audio", VoiceScreen::title);
+        let breadcrumb_text = active_screen.map_or("Settings", VoiceScreen::breadcrumb);
         let header = div()
             .scene_probe("voice-lab-header")
             .flex()
@@ -1066,7 +1478,7 @@ impl Desktop {
                     .gap(px(if compact { 7. } else { 11. }))
                     .when(!compact, |title| {
                         title
-                            .child(text("Settings".into(), 12., look.soft))
+                            .child(text(breadcrumb_text.into(), 12., look.soft))
                             .child(text("›".into(), 13., look.soft))
                     })
                     .child(wave_icon(look.check))
@@ -1078,7 +1490,7 @@ impl Desktop {
                             .line_height(px(23.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(look.ink)
-                            .child("Voice & audio"),
+                            .child(title_text),
                     ),
             )
             .child(
@@ -1110,10 +1522,32 @@ impl Desktop {
             .voice_capabilities()
             .and_then(|c| c.voice_profile.as_deref())
             .map(str::to_owned);
-        let cloud_blocked = lab.draft.source.cloud().is_some() && !voice_ready;
+        let cloud_blocked_issue = (lab.tab != Tab::Sounds)
+            .then(|| {
+                cloud_source_issue(
+                    lab.draft.source,
+                    voice_ready,
+                    configured_cloud,
+                    &voice_issue,
+                )
+            })
+            .flatten();
+        let cloud_blocked = cloud_blocked_issue.is_some();
+        let cloud_block_text = cloud_blocked_issue.as_deref().unwrap_or(&voice_issue);
         let disabled = current.is_none() || cloud_blocked;
         let (name, state) = self.hero_labels(host);
         let played = lab.played_bars();
+        let (elapsed_secs, total_secs) = match &lab.playback {
+            Playback::Playing {
+                position, duration, ..
+            } if duration.is_finite() && *duration > 0. => (*position, *duration),
+            _ => (0., 3.),
+        };
+        let progress_ratio = (elapsed_secs / total_secs.max(0.001)).clamp(0., 1.) as f32;
+        let fmt_time = |seconds: f64| {
+            let safe = seconds.max(0.).floor() as u64;
+            format!("{}:{:02}", safe / 60, safe % 60)
+        };
         let bars = match (&lab.playback, &current) {
             (Playback::Playing { bars, .. }, _) => bars.clone(),
             (
@@ -1133,11 +1567,11 @@ impl Desktop {
         let mut wave = div()
             .id("voice-lab-bars")
             .scene_probe("voice-lab-bars")
-            .h(px(if compact { 30. } else { 37. }))
+            .h(px(if compact { 26. } else { 32. }))
             .flex()
             .items_center()
             .gap(px(if compact { 1. } else { 2. }))
-            .my(px(4.))
+            .my(px(2.))
             .overflow_hidden();
         for index in 0..model::BARS {
             let level = bars.get(index).copied().unwrap_or(0.);
@@ -1147,7 +1581,7 @@ impl Desktop {
                     .flex_1()
                     .min_w_0()
                     .rounded(px(7.))
-                    .h(px(3. + level * if compact { 27. } else { 34. }))
+                    .h(px(3. + level * if compact { 23. } else { 29. }))
                     .bg(if past {
                         rgb(0xffffff).into()
                     } else if bars.is_empty() {
@@ -1170,6 +1604,34 @@ impl Desktop {
             } else {
                 wave.into_any_element()
             };
+        let wave = div()
+            .flex()
+            .flex_col()
+            .child(
+                div().relative().child(wave).child(
+                    div()
+                        .scene_probe("voice-lab-playhead")
+                        .absolute()
+                        .top(px(2.))
+                        .bottom(px(2.))
+                        .left(gpui::relative(progress_ratio))
+                        .w(px(2.))
+                        .rounded(px(2.))
+                        .bg(look.ink),
+                ),
+            )
+            .child(
+                div()
+                    .scene_probe("voice-lab-times")
+                    .flex()
+                    .justify_between()
+                    .text_size(px(10.5))
+                    .line_height(px(13.))
+                    .text_color(look.soft)
+                    .mb(px(2.))
+                    .child(fmt_time(elapsed_secs))
+                    .child(fmt_time(total_secs)),
+            );
         let caption = match lab.current() {
             Some(Audition::Voice { text, .. }) => text.to_owned(),
             Some(Audition::Cue(cue, _)) => format!(
@@ -1188,7 +1650,7 @@ impl Desktop {
             .gap(px(if compact { 12. } else { 18. }))
             .min_h(px(if compact { 105. } else { 120. }))
             .px(px(if compact { 13. } else { 21. }))
-            .py(px(if compact { 14. } else { 17. }))
+            .py(px(if compact { 10. } else { 12. }))
             .rounded(px(16.))
             .bg(look.hero)
             .border_1()
@@ -1196,13 +1658,13 @@ impl Desktop {
             .child(
                 if disabled {
                     let play_label = if cloud_blocked {
-                        format!("Play sample: {voice_issue}")
+                        format!("Play sample: {cloud_block_text}")
                     } else {
                         "Play sample".into()
                     };
                     gpui_view::disabled_button("voice-lab-play".into(), "▶", play_label)
                         .when(cloud_blocked, |button| {
-                            button.tooltip(super::icons::hint(&voice_issue, palette))
+                            button.tooltip(super::icons::hint(cloud_block_text, palette))
                         })
                 } else {
                     control(
@@ -1264,6 +1726,7 @@ impl Desktop {
                                     .role(Role::Status)
                                     .flex_none()
                                     .text_size(px(11.5))
+                                    .line_height(px(17.))
                                     .text_color(look.soft)
                                     .child(state),
                             ),
@@ -1277,27 +1740,380 @@ impl Desktop {
                             .text_ellipsis()
                             .whitespace_nowrap()
                             .text_size(px(if compact { 12. } else { 12.5 }))
-                            .line_height(px(18.))
+                            .line_height(px(17.))
                             .text_color(look.ink)
                             .child(caption),
                     ),
             );
 
-        let error = lab.error.clone().map(|error| {
-            div()
-                .id("voice-lab-error")
-                .scene_probe("voice-lab-error")
-                .role(Role::Alert)
-                .mt(px(11.))
+        let error = (active_screen != Some(VoiceScreen::VoiceBusy))
+            .then(|| lab.error.clone())
+            .flatten()
+            .map(|error| {
+                let badge = lab
+                    .error_kind
+                    .map_or("Preview unavailable", model::ErrorKind::label);
+                div()
+                    .id("voice-lab-error")
+                    .scene_probe("voice-lab-error")
+                    .role(Role::Alert)
+                    .mt(px(11.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .bg(hex(0xffd7a1, 0.12))
+                    .border_1()
+                    .border_color(hex(0xffd7a1, 0.38))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .text_size(px(12.))
+                    .text_color(look.warn)
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(badge),
+                    )
+                    .child(div().flex_1().min_w_0().child(error))
+                    .child(if lab.has_retryable_audition() {
+                        control(
+                            "voice-lab-retry",
+                            div().child("Retry").into_any_element(),
+                            "Retry preview".into(),
+                            None,
+                            Action::Retry,
+                        )
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(px(8.))
+                        .bg(look.quiet)
+                        .text_color(look.ink)
+                        .text_size(px(12.))
+                    } else {
+                        gpui_view::disabled_button(
+                            "voice-lab-retry".into(),
+                            "Retry",
+                            "Retry preview".into(),
+                        )
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(px(8.))
+                        .opacity(0.45)
+                        .tooltip(super::icons::hint(
+                            "No failed preview to retry yet.",
+                            palette,
+                        ))
+                    })
+            });
+        let provider_focus_card = active_screen
+            .and_then(VoiceScreen::provider_focus)
+            .map(|target_cloud| {
+                let target_source = match target_cloud {
+                    Cloud::GeminiLive => Source::GeminiLive,
+                    Cloud::OpenaiRealtime => Source::OpenaiRealtime,
+                };
+                let target_voice = match target_cloud {
+                    Cloud::GeminiLive => &lab.draft.gemini_voice,
+                    Cloud::OpenaiRealtime => &lab.draft.openai_voice,
+                };
+                let model_name = ycoding_schema::voice::route(target_cloud.provider()).model;
+                let voice_count = target_cloud.voices().len();
+                let runtime_match = configured_cloud == Some(target_cloud);
+                let runtime_status = if runtime_match && voice_ready {
+                    let profile = configured_profile
+                        .as_deref()
+                        .unwrap_or("configured profile");
+                    format!("Ready on this runtime · {profile} · {model_name} · {voice_count} voices")
+                } else if runtime_match {
+                    voice_issue.clone()
+                } else if let Some(other) = configured_cloud {
+                    format!(
+                        "Active runtime uses {}. {} catalog shown read-only ({voice_count} voices · {model_name}).",
+                        other.label(),
+                        target_cloud.label()
+                    )
+                } else {
+                    format!(
+                        "{} · {} catalog ({voice_count} voices · {model_name}).",
+                        voice_issue,
+                        target_cloud.label()
+                    )
+                };
+                let can_switch = runtime_match && voice_ready && lab.draft.source != target_source;
+                div()
+                    .id("voice-lab-provider-focus")
+                    .scene_probe("voice-lab-provider-focus")
+                    .mt(px(11.))
+                    .px(px(13.))
+                    .py(px(10.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(if runtime_match && voice_ready {
+                        look.selected_border
+                    } else {
+                        look.row_border
+                    })
+                    .bg(if runtime_match && voice_ready {
+                        look.selected
+                    } else {
+                        look.row.into()
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                text(
+                                    format!(
+                                        "{} · saved voice: {}",
+                                        target_cloud.label(),
+                                        target_voice
+                                    ),
+                                    12.5,
+                                    look.ink,
+                                )
+                                .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(text(runtime_status, 11.5, look.soft).mt(px(2.))),
+                    )
+                    .when(can_switch, |card| {
+                        card.child(
+                            control(
+                                "voice-lab-switch-provider",
+                                div()
+                                    .child(format!("Use {}", target_cloud.label()))
+                                    .into_any_element(),
+                                format!("Switch source to {}", target_cloud.label()),
+                                None,
+                                Action::Source(target_source),
+                            )
+                            .flex_none()
+                            .h(px(28.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(8.))
+                            .bg(look.quiet)
+                            .text_size(px(12.))
+                            .text_color(look.ink),
+                        )
+                    })
+            });
+        let recovery_panel = (active_screen == Some(VoiceScreen::VoiceBusy)).then(|| {
+            let scope = self.voice_scope();
+            let can_restart_chat =
+                !self.voice.active() && scope.is_some() && voice_ready;
+            let recovery = recovery_snapshot(lab, self.voice.state(), can_restart_chat);
+            let retry_button = match recovery.action {
+                RecoveryAction::RetryAudition => control(
+                    "voice-lab-retry",
+                    div().child("Retry").into_any_element(),
+                    "Retry voice preview".into(),
+                    None,
+                    Action::Retry,
+                )
+                .flex_none()
+                .h(px(30.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .rounded(px(8.))
+                .bg(look.primary)
+                .text_color(look.primary_ink)
                 .text_size(px(12.))
-                .text_color(look.warn)
-                .child(error)
+                .font_weight(FontWeight::MEDIUM),
+                RecoveryAction::RestartConversation => {
+                    let sender = self.sender.clone();
+                    let restart_scope = scope.clone();
+                    gpui_view::action_button_with_body(
+                        "voice-lab-retry".into(),
+                        div().child("Retry").into_any_element(),
+                        "Retry voice conversation".into(),
+                        None,
+                        Rc::new(move || {
+                            if let Some(scope) = restart_scope.clone() {
+                                let _ = sender.try_send(HostAction::Voice(voice::Action::Toggle(
+                                    scope,
+                                )));
+                            }
+                        }),
+                    )
+                    .flex_none()
+                    .h(px(30.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(8.))
+                    .bg(look.primary)
+                    .text_color(look.primary_ink)
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                }
+                RecoveryAction::None => {
+                    gpui_view::disabled_button(
+                        "voice-lab-retry".into(),
+                        "Retry",
+                        "Retry voice".into(),
+                    )
+                    .flex_none()
+                    .h(px(30.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(8.))
+                    .opacity(0.45)
+                    .tooltip(super::icons::hint(
+                        "No failed voice preview or conversation to retry.",
+                        palette,
+                    ))
+                }
+            };
+            let categories = [
+                (
+                    model::ErrorKind::Busy,
+                    "Another call or rate limit is using the voice service.",
+                ),
+                (
+                    model::ErrorKind::Profile,
+                    "Check the active API key profile or provider credentials.",
+                ),
+                (
+                    model::ErrorKind::Output,
+                    "Check the selected audio output device and permissions.",
+                ),
+            ];
+            let mut legend = div().mt(px(10.)).grid().grid_cols(3).gap(px(6.));
+            for (kind, hint) in categories {
+                let is_active = recovery.active_kind == Some(kind);
+                legend = legend.child(
+                    div()
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(if is_active {
+                            hex(0xffd7a1, 0.5)
+                        } else {
+                            look.row_border
+                        })
+                        .bg(if is_active {
+                            hex(0xffd7a1, 0.14)
+                        } else {
+                            look.row
+                        })
+                        .px(px(9.))
+                        .py(px(7.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.))
+                                .child(
+                                    text(kind.label().into(), 11.5, look.ink)
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                )
+                                .child(text(
+                                    if is_active { "Active" } else { "Clear" }.into(),
+                                    10.5,
+                                    if is_active { look.warn } else { look.soft },
+                                )),
+                        )
+                        .child(text(hint.into(), 10.5, look.soft).mt(px(3.))),
+                );
+            }
+            let selected_summary = format!(
+                "Kept selection: {} · {} · {} · {}",
+                lab.draft.source.label(),
+                lab.draft.voice().unwrap_or("No voice"),
+                lab.draft.persona.label(),
+                lab.draft.locale.label()
+            );
+            let status_title = match recovery.active_kind {
+                Some(kind) if recovery.from_conversation => {
+                    format!("{} (voice conversation)", kind.label())
+                }
+                Some(kind) => kind.label().to_owned(),
+                None => "No active voice error".into(),
+            };
+            let status_body = recovery.message.unwrap_or_else(|| {
+                "Your selected voice stays unchanged. Errors from previews or voice chat appear here with a single Retry."
+                    .into()
+            });
+            div()
+                .id("voice-lab-recovery")
+                .scene_probe("voice-lab-recovery")
+                .role(if recovery.active_kind.is_some() {
+                    Role::Alert
+                } else {
+                    Role::Status
+                })
+                .mt(px(11.))
+                .px(px(13.))
+                .py(px(11.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(if recovery.active_kind.is_some() {
+                    hex(0xffd7a1, 0.42)
+                } else {
+                    look.row_border
+                })
+                .bg(if recovery.active_kind.is_some() {
+                    hex(0xffd7a1, 0.10)
+                } else {
+                    look.row
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    text(
+                                        status_title,
+                                        12.5,
+                                        if recovery.active_kind.is_some() {
+                                            look.warn
+                                        } else {
+                                            look.ink
+                                        },
+                                    )
+                                    .font_weight(FontWeight::SEMIBOLD),
+                                )
+                                .child(text(status_body, 11.7, look.soft).mt(px(2.))),
+                        )
+                        .child(retry_button),
+                )
+                .child(legend)
+                .child(text(selected_summary, 11.2, look.soft).mt(px(8.)))
         });
-        let disclosure = host.disclosure.map(|cloud| {
+        let current_revision = self.state.connection.revision();
+        let disclosure = host
+            .disclosure
+            .as_ref()
+            .filter(|pending| {
+                Some(pending.revision) == current_revision
+                    && configured_cloud == Some(pending.cloud)
+                    && pending.profile == configured_profile
+            })
+            .map(|pending| {
+            let cloud = pending.cloud;
             let company = match cloud {
                 Cloud::GeminiLive => "Google",
                 Cloud::OpenaiRealtime => "OpenAI",
             };
+            let account = pending
+                .profile
+                .as_deref()
+                .map_or_else(String::new, |name| format!(" (API key profile “{name}”)"));
             div()
                 .scene_probe("voice-lab-disclosure")
                 .mt(px(11.))
@@ -1306,7 +2122,7 @@ impl Desktop {
                 .gap(px(12.))
                 .child(
                     text(
-                        format!("Hearing a {} voice sends only this sample line to {company} on your account and may be billed. No Session content, screen or microphone is sent.", cloud.label()),
+                        format!("Hearing a {} voice sends only this sample line to {company} on your account{account} and may be billed. No Session content, screen or microphone is sent.", cloud.label()),
                         12.,
                         look.warn,
                     )
@@ -1402,47 +2218,60 @@ impl Desktop {
                    note: String,
                    selected: bool,
                    action: Action,
+                   preview: Option<Action>,
                    sign: Option<Vec<f32>>| {
             let label = format!(
                 "{title}, {note}{}",
                 if selected { ", selected" } else { "" }
             );
-            control(
+            let disc_glyph = if selected && playing {
+                stop_glyph(9., look.disc_selected_ink).into_any_element()
+            } else {
+                div().child("▶").into_any_element()
+            };
+            let disc = match preview {
+                Some(preview_action) => control(
+                    &format!("{id}-preview"),
+                    disc_glyph,
+                    format!("Preview {title}"),
+                    None,
+                    preview_action,
+                ),
+                None => control(
+                    &format!("{id}-preview"),
+                    disc_glyph,
+                    format!("Preview {title}"),
+                    None,
+                    action.clone(),
+                ),
+            }
+            .size(px(31.))
+            .p_0()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .border_1()
+            .border_color(look.row_border)
+            .bg(if selected {
+                look.disc_selected
+            } else {
+                look.disc
+            })
+            .text_color(if selected {
+                look.disc_selected_ink
+            } else {
+                look.ink
+            })
+            .text_size(px(11.));
+            let select = control(
                 &id,
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(if compact { 10. } else { 13. }))
+                    .gap(px(12.))
                     .w_full()
-                    .child(
-                        div()
-                            .size(px(31.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(look.row_border)
-                            .bg(if selected {
-                                look.disc_selected
-                            } else {
-                                look.disc
-                            })
-                            .text_color(if selected {
-                                look.disc_selected_ink
-                            } else {
-                                look.ink
-                            })
-                            .text_size(px(11.))
-                            .map(|disc| {
-                                if selected && playing {
-                                    disc.child(stop_glyph(9., look.disc_selected_ink))
-                                } else {
-                                    disc.child("▶")
-                                }
-                            }),
-                    )
                     .child(
                         div()
                             .flex_1()
@@ -1475,6 +2304,23 @@ impl Desktop {
                             }),
                         ))
                     })
+                    .child(
+                        div()
+                            .size(px(16.))
+                            .rounded_full()
+                            .border(px(1.5))
+                            .border_color(if selected {
+                                look.check
+                            } else {
+                                look.row_border
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(selected, |dot| {
+                                dot.child(div().size(px(8.)).rounded_full().bg(look.check))
+                            }),
+                    )
                     .child(div().w(px(17.)).text_color(look.check).child(if selected {
                         "✓"
                     } else {
@@ -1485,25 +2331,36 @@ impl Desktop {
                 Some(selected),
                 action,
             )
-            .w_full()
-            .min_h(px(ROW))
-            .pl(px(13.))
-            .pr(px(15.))
-            .py(px(9.))
-            .rounded(px(12.))
-            .border_1()
+            .flex_1()
+            .min_w_0()
+            .p_0()
+            .bg(gpui::transparent_black())
             .shadow(Vec::new())
-            .font_weight(FontWeight::NORMAL)
-            .bg(if selected {
-                look.selected
-            } else {
-                look.row.into()
-            })
-            .border_color(if selected {
-                look.selected_border
-            } else {
-                look.row_border
-            })
+            .font_weight(FontWeight::NORMAL);
+            div()
+                .flex()
+                .items_center()
+                .gap(px(if compact { 10. } else { 13. }))
+                .w_full()
+                .min_h(px(ROW))
+                .pl(px(13.))
+                .pr(px(15.))
+                .py(px(9.))
+                .rounded(px(12.))
+                .border_1()
+                .bg(if selected {
+                    look.selected
+                } else {
+                    look.row.into()
+                })
+                .border_color(if selected {
+                    look.selected_border
+                } else {
+                    look.row_border
+                })
+                .child(disc)
+                .child(select)
+                .scene_probe(&id)
         };
 
         let dropdown =
@@ -1693,7 +2550,8 @@ impl Desktop {
                         title,
                         note,
                         selected,
-                        Action::Voice(id),
+                        Action::Voice(id.clone()),
+                        Some(Action::PreviewVoice(id)),
                         sign,
                     ));
                 }
@@ -1704,11 +2562,20 @@ impl Desktop {
                     Source::GeminiLive | Source::OpenaiRealtime if !voice_ready => {
                         voice_issue.clone()
                     }
-                    Source::GeminiLive | Source::OpenaiRealtime => format!(
-                        "{} Voices follow the provider’s documented list for {}.",
-                        lab.draft.destination("the connected machine").disclosure(),
-                        ycoding_schema::voice::route(lab.draft.chat.provider()).model
-                    ),
+                    Source::GeminiLive | Source::OpenaiRealtime => {
+                        let cloud = lab.draft.source.cloud().unwrap_or(lab.draft.chat);
+                        let server = lab.draft.server_prefs(cloud);
+                        format!(
+                            "{} Voices follow the provider’s documented list for {}.",
+                            server
+                                .destination_with_profile(
+                                    "the connected machine",
+                                    configured_profile.as_deref(),
+                                )
+                                .disclosure(),
+                            ycoding_schema::voice::route(server.chat.provider()).model
+                        )
+                    }
                 };
                 body = body.child(
                     div()
@@ -1892,6 +2759,7 @@ impl Desktop {
                             lab.draft.persona == persona,
                             Action::Persona(persona),
                             None,
+                            None,
                         )
                         .min_h(px(71.)),
                     );
@@ -1903,7 +2771,51 @@ impl Desktop {
                         .line_height(px(17.))
                         .text_color(look.soft)
                         .child("Persona changes the wording and pace of a reply. Your coding model and permissions stay the same."),
-                );
+                ).when(active_screen == Some(VoiceScreen::PersonaAndSounds), |body| {
+                    body.child(
+                        div()
+                            .id("voice-lab-sounds-summary")
+                            .scene_probe("voice-lab-sounds-summary")
+                            .mt(px(10.))
+                            .px(px(12.))
+                            .py(px(9.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(look.row_border)
+                            .bg(look.row)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .child(text(
+                                format!(
+                                    "Sounds: {} · {}",
+                                    lab.draft.cue.label(),
+                                    lab.draft.cue.summary()
+                                ),
+                                12.,
+                                look.soft,
+                            ))
+                            .child(
+                                control(
+                                    "voice-lab-open-sounds",
+                                    div().child("Open Sounds").into_any_element(),
+                                    "Open Sounds tab".into(),
+                                    None,
+                                    Action::Tab(Tab::Sounds),
+                                )
+                                .flex_none()
+                                .h(px(28.))
+                                .px(px(10.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(8.))
+                                .bg(look.quiet)
+                                .text_size(px(12.))
+                                .text_color(look.ink),
+                            ),
+                    )
+                });
             }
             Tab::Sounds => {
                 body = body.child(
@@ -1922,6 +2834,7 @@ impl Desktop {
                         cue.summary().into(),
                         lab.draft.cue == cue,
                         Action::Cue(cue),
+                        None,
                         None,
                     ));
                 }
@@ -2060,6 +2973,8 @@ impl Desktop {
             .px(px(inset))
             .pb(px(if compact { 13. } else { 16. }))
             .child(hero)
+            .children(provider_focus_card)
+            .children(recovery_panel)
             .children(error)
             .children(disclosure)
             .child(tabs)
@@ -2131,13 +3046,13 @@ impl Desktop {
             .id("voice-lab")
             .scene_probe("voice-lab")
             .role(Role::Dialog)
-            .aria_label("Voice & audio")
+            .aria_label(title_text)
             .track_focus(&host.focus)
             .occlude()
             .flex()
             .flex_col()
             .w(px(width))
-            .h(px(height.min(sheet_height(lab.tab))))
+            .h(px(height.min(sheet_height_for(active_screen, lab.tab))))
             .rounded(px(if compact { 16. } else { 22. }))
             .overflow_hidden()
             .bg(look.surface)
@@ -2155,6 +3070,419 @@ impl Desktop {
             .child(content)
             .child(footer);
         Some(self.sheet_over_scrim(sheet, "voice-lab", send(Action::Cancel), animate, palette))
+    }
+
+    fn voice_conversation_sheet(
+        &self,
+        host: &LabHost,
+        palette: presentation::ShellPalette,
+        animate: bool,
+        window: &Window,
+    ) -> AnyElement {
+        let look = look(palette);
+        let viewport = window.viewport_size();
+        let compact = f32::from(viewport.width) < 610.;
+        let width = (f32::from(viewport.width) - if compact { 18. } else { 28. }).min(WIDTH);
+        let height = f32::from(viewport.height) - if compact { 20. } else { 38. };
+        let inset = if compact { 14. } else { 24. };
+        let send = |action: Action| HostAction::Voice(voice::Action::Lab(action));
+        let control = |id: &str,
+                       body: AnyElement,
+                       label: String,
+                       pressed: Option<bool>,
+                       action: HostAction| {
+            let sender = self.sender.clone();
+            gpui_view::action_button_with_body(
+                id.into(),
+                body,
+                label,
+                pressed,
+                Rc::new(move || {
+                    let _ = sender.try_send(action.clone());
+                }),
+            )
+        };
+        let text = |value: String, size: f32, color: Hsla| {
+            div().text_size(px(size)).text_color(color).child(value)
+        };
+
+        let scope = self.voice_scope();
+        let voice_ready = self.voice_ready();
+        let voice_issue = self.voice_setup_issue().to_owned();
+        let configured_cloud = self
+            .voice_capabilities()
+            .and_then(crate::meeting::Capabilities::voice_cloud);
+        let provider_label =
+            configured_cloud.map_or_else(|| host.lab.draft.source.label(), Cloud::label);
+        let voice_label = configured_cloud.map_or_else(
+            || {
+                host.lab
+                    .draft
+                    .voice()
+                    .unwrap_or("Choose a voice")
+                    .to_owned()
+            },
+            |cloud| host.lab.draft.server_prefs(cloud).chat_voice().to_owned(),
+        );
+        let view = conversation_status(self.voice.state(), self.voice.stopping(), scope.is_some());
+        let active = self.voice.active();
+        let stopping = self.voice.stopping();
+        let generation = self.voice.generation();
+        let muted = self.voice.muted();
+        let can_mute = self.voice.can_mute();
+        let speaking = matches!(self.voice.state(), Some(crate::voice::State::Speaking));
+
+        let header = div()
+            .scene_probe("voice-lab-header")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .px(px(inset))
+            .pt(px(if compact { 14. } else { 20. }))
+            .pb(px(if compact { 14. } else { 15. }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(if compact { 7. } else { 11. }))
+                    .when(!compact, |title| {
+                        title
+                            .child(text(
+                                VoiceScreen::VoiceConversation.breadcrumb().into(),
+                                12.,
+                                look.soft,
+                            ))
+                            .child(text("›".into(), 13., look.soft))
+                    })
+                    .child(wave_icon(look.check))
+                    .child(
+                        div()
+                            .id("voice-lab-title")
+                            .role(Role::Heading)
+                            .text_size(px(if compact { 17. } else { 19. }))
+                            .line_height(px(23.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(look.ink)
+                            .child(VoiceScreen::VoiceConversation.title()),
+                    ),
+            )
+            .child(
+                control(
+                    "voice-lab-close",
+                    div().child("✕").into_any_element(),
+                    "Close voice conversation".into(),
+                    None,
+                    send(Action::Cancel),
+                )
+                .size(px(28.))
+                .p_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .text_color(look.ink)
+                .bg(look.quiet),
+            );
+
+        let meter_count = 24_usize;
+        let mut meter = div()
+            .id("voice-conversation-meter")
+            .scene_probe("voice-conversation-meter")
+            .h(px(62.))
+            .w_full()
+            .max_w(px(360.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(4.))
+            .overflow_hidden();
+        for index in 0..meter_count {
+            let weight = 0.25 + 0.75 * ((index as f32 * 0.55).sin().abs());
+            let mapped = index * (model::BARS - 1) / (meter_count - 1);
+            meter = meter.child(
+                div()
+                    .w(px(4.))
+                    .rounded(px(4.))
+                    .h(px(if view.moving {
+                        8. + weight * 46.
+                    } else {
+                        8. + weight * 14.
+                    }))
+                    .bg(if view.moving {
+                        bar_color(mapped)
+                    } else {
+                        hex(0xffffff, 0.22)
+                    }),
+            );
+        }
+        let meter = if view.moving && gpui_view::frame_motion() {
+            meter
+                .with_animation(
+                    "voice-conversation-meter-pulse",
+                    Animation::new(Duration::from_millis(900))
+                        .repeat()
+                        .with_easing(pulsating_between(0.45, 1.)),
+                    |el, level| el.opacity(level),
+                )
+                .into_any_element()
+        } else {
+            meter.into_any_element()
+        };
+
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap(px(10.));
+        if can_mute {
+            let label = if muted { "Unmute" } else { "Mute" };
+            actions = actions.child(
+                control(
+                    "voice-conversation-mute",
+                    div().child(label).into_any_element(),
+                    if muted {
+                        "Unmute microphone".into()
+                    } else {
+                        "Mute microphone".into()
+                    },
+                    Some(muted),
+                    HostAction::Voice(voice::Action::Mute(generation, !muted)),
+                )
+                .h(px(34.))
+                .px(px(14.))
+                .flex()
+                .items_center()
+                .rounded(px(9.))
+                .bg(look.quiet)
+                .text_size(px(13.))
+                .text_color(look.ink),
+            );
+        }
+        if speaking && !stopping {
+            actions = actions.child(
+                control(
+                    "voice-conversation-interrupt",
+                    div().child("Interrupt").into_any_element(),
+                    "Interrupt spoken response".into(),
+                    None,
+                    HostAction::Voice(voice::Action::Interrupt(generation)),
+                )
+                .h(px(34.))
+                .px(px(14.))
+                .flex()
+                .items_center()
+                .rounded(px(9.))
+                .bg(look.primary)
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(look.primary_ink),
+            );
+        } else if !active {
+            let start_button = if let Some(start_scope) = scope.clone().filter(|_| voice_ready) {
+                control(
+                    "voice-conversation-start",
+                    div().child("Start").into_any_element(),
+                    "Start voice conversation".into(),
+                    None,
+                    HostAction::Voice(voice::Action::Toggle(start_scope)),
+                )
+                .bg(look.primary)
+                .text_color(look.primary_ink)
+                .font_weight(FontWeight::MEDIUM)
+            } else {
+                let reason = if scope.is_none() {
+                    "Open a session to start voice chat."
+                } else {
+                    voice_issue.as_str()
+                };
+                gpui_view::disabled_button(
+                    "voice-conversation-start".into(),
+                    "Start",
+                    format!("Start voice conversation: {reason}"),
+                )
+                .opacity(0.45)
+                .tooltip(super::icons::hint(reason, palette))
+            };
+            actions = actions.child(
+                start_button
+                    .h(px(34.))
+                    .px(px(14.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(9.))
+                    .text_size(px(13.)),
+            );
+        }
+        if active
+            && !stopping
+            && let Some(end_scope) = scope
+        {
+            actions = actions.child(
+                control(
+                    "voice-conversation-end",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(stop_glyph(10., rgb(palette.danger_ink).into()))
+                        .child("End")
+                        .into_any_element(),
+                    "End voice conversation".into(),
+                    None,
+                    HostAction::Voice(voice::Action::Toggle(end_scope)),
+                )
+                .h(px(34.))
+                .px(px(14.))
+                .flex()
+                .items_center()
+                .rounded(px(9.))
+                .border_1()
+                .border_color(hex(palette.danger_graphic, 0.45))
+                .bg(hex(palette.danger_graphic, 0.14))
+                .text_size(px(13.))
+                .text_color(rgb(palette.danger_ink)),
+            );
+        }
+
+        let card = div()
+            .id("voice-conversation-card")
+            .scene_probe("voice-conversation-card")
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(16.))
+            .w_full()
+            .px(px(20.))
+            .py(px(28.))
+            .rounded(px(16.))
+            .bg(look.hero)
+            .border_1()
+            .border_color(look.hero_border)
+            .child(text(
+                format!("{provider_label} · {voice_label}"),
+                12.5,
+                look.soft,
+            ))
+            .child(meter)
+            .child(
+                div()
+                    .id("voice-conversation-status")
+                    .scene_probe("voice-conversation-status")
+                    .role(if view.is_error {
+                        Role::Alert
+                    } else {
+                        Role::Status
+                    })
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if view.is_error {
+                        rgb(palette.danger_ink).into()
+                    } else {
+                        look.ink
+                    })
+                    .child(view.status),
+            )
+            .child(actions);
+
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .px(px(inset))
+            .pb(px(if compact { 13. } else { 16. }))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(12.))
+            .child(card)
+            .child(
+                div()
+                    .id("voice-conversation-note")
+                    .scene_probe("voice-conversation-note")
+                    .text_size(px(12.))
+                    .text_color(if view.is_error { look.warn } else { look.soft })
+                    .child(view.note),
+            );
+
+        let footer = div()
+            .scene_probe("voice-lab-footer")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .px(px(if compact { 15. } else { inset }))
+            .py(px(if compact { 14. } else { 15. }))
+            .bg(look.footer)
+            .border_t_1()
+            .border_color(look.divider)
+            .child(
+                control(
+                    "voice-conversation-choose-voice",
+                    div().child("Choose voice").into_any_element(),
+                    "Choose voice".into(),
+                    None,
+                    send(Action::Screen(None)),
+                )
+                .h(px(34.))
+                .px(px(13.))
+                .flex()
+                .items_center()
+                .rounded(px(9.))
+                .bg(look.quiet)
+                .text_color(look.ink),
+            )
+            .child(
+                control(
+                    "voice-conversation-use-text",
+                    div().child("Use text").into_any_element(),
+                    "Use text fallback".into(),
+                    None,
+                    send(Action::UseText),
+                )
+                .h(px(34.))
+                .px(px(13.))
+                .flex()
+                .items_center()
+                .rounded(px(9.))
+                .font_weight(FontWeight::MEDIUM)
+                .bg(look.primary)
+                .text_color(look.primary_ink),
+            );
+
+        let sheet = div()
+            .id("voice-lab")
+            .scene_probe("voice-lab")
+            .role(Role::Dialog)
+            .aria_label(VoiceScreen::VoiceConversation.title())
+            .track_focus(&host.focus)
+            .occlude()
+            .flex()
+            .flex_col()
+            .w(px(width))
+            .h(px(height.min(sheet_height_for(
+                Some(VoiceScreen::VoiceConversation),
+                host.lab.tab,
+            ))))
+            .rounded(px(if compact { 16. } else { 22. }))
+            .overflow_hidden()
+            .bg(look.surface)
+            .border_1()
+            .border_color(look.border)
+            .shadow(vec![gpui::BoxShadow {
+                color: hex(0x11071b, 0.6),
+                offset: gpui::point(px(0.), px(30.)),
+                blur_radius: px(84.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .text_color(look.ink)
+            .child(header)
+            .child(body)
+            .child(footer);
+        self.sheet_over_scrim(sheet, "voice-lab", send(Action::Cancel), animate, palette)
     }
 
     fn hero_labels(&self, host: &LabHost) -> (String, String) {
@@ -2261,3 +3589,6 @@ fn wave_icon(color: Hsla) -> Div {
             .map(|height| div().w(px(2.4)).h(px(height)).rounded(px(2.)).bg(color)),
     )
 }
+
+#[cfg(test)]
+mod tests;

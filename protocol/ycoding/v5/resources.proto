@@ -4,7 +4,7 @@ import "ycoding/v5/foundation.proto";
 import "ycoding/v5/operations.proto";
 import "ycoding/v5/shared.proto";
 
-option (ycoding.v5.operation_range) = { first: 2000 last: 2088 };
+option (ycoding.v5.operation_range) = { first: 2000 last: 2090 };
 
 enum Agent_Info_mode {
   AGENT_INFO_MODE_SUBAGENT = 1 [(ycoding.v5.domain_label) = "subagent"];
@@ -2660,6 +2660,29 @@ message providerUsage_list_Result_data {
   repeated ProviderUsage_Snapshot items = 1;
 }
 
+message ProviderUsageRefreshIntervalInfo {
+  required uint32 refresh_interval_seconds = 1 [(ycoding.v5.constraints) = { integer_min: "1" integer_max: "86400" }];
+  required bool configured = 2;
+}
+
+message providerUsage_refreshInterval_get_Request {}
+
+message providerUsage_refreshInterval_get_Result {
+  required ProviderUsageRefreshIntervalInfo data = 1;
+}
+
+message providerUsage_refreshInterval_set_Request_payload {
+  required uint32 refresh_interval_seconds = 1 [(ycoding.v5.constraints) = { integer_min: "1" integer_max: "86400" }];
+}
+
+message providerUsage_refreshInterval_set_Request {
+  required providerUsage_refreshInterval_set_Request_payload payload = 1;
+}
+
+message providerUsage_refreshInterval_set_Result {
+  required ProviderUsageRefreshIntervalInfo data = 1;
+}
+
 message reference_list_Request {
   required LocationQuery query = 1;
 }
@@ -3912,6 +3935,38 @@ service server_providerUsage {
       role_scopes: { role: RELAY scopes: MACHINE }
       scope: LOCATION
       mutation: READ
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc providerUsage_refreshInterval_get(providerUsage_refreshInterval_get_Request) returns (providerUsage_refreshInterval_get_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 2089
+      diagnostic_name: "providerUsage.refreshInterval.get"
+      error_types: "ycoding.v5.ServiceUnavailableError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      roles: LOCAL_CLIENT
+      scope: MACHINE
+      mutation: READ
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc providerUsage_refreshInterval_set(providerUsage_refreshInterval_set_Request) returns (providerUsage_refreshInterval_set_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 2090
+      diagnostic_name: "providerUsage.refreshInterval.set"
+      error_types: "ycoding.v5.ServiceUnavailableError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      roles: LOCAL_CLIENT
+      scope: MACHINE
+      mutation: MUTATION
       settlement: COMPLETED
       paging: UNPAGED
       streaming: TYPED_BULK

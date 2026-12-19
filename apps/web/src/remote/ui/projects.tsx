@@ -21,6 +21,19 @@ import type { CoordinationChange, CoordinationOperation } from "../queries"
 import { moveRadio } from "./settings"
 import { DotTrail } from "./dot-trail"
 import { RemotePathPicker, type PathSelection } from "./path-picker"
+import {
+  createEmptyArchiveState,
+  isShellRunning,
+  isTaskRunning,
+  projectScopedTargets,
+  removeProjectFromList,
+  restoreProjectToList,
+  type OpsArchiveState,
+  type ProjectScreenTarget,
+} from "./team-ops"
+import type { TeamActionOutcome, TeamPanelData } from "./team-model"
+import { OpsShellRow, OpsTaskRow } from "./team-ops-views"
+import { shellOwnerLabel } from "./team-model"
 import { SwarmBoard, swarmBoardView } from "./swarm-board"
 import { ProjectConversationAction, ProjectHome } from "./project-home"
 import "./projects.css"
@@ -134,19 +147,142 @@ function Sparkline(props: { readonly project: ProjectDetail; readonly now: numbe
 const projectTabs = ["home", "sessions", "execution", "settings"] as const
 type ProjectDetailTab = (typeof projectTabs)[number]
 
+export type ProjectScreenTransition =
+  | { readonly creating: true }
+  | {
+      readonly creating: false
+      readonly selectProjectID?: string
+      readonly selection?: { readonly id: string; readonly tab: ProjectDetailTab }
+      readonly pendingTab?: ProjectDetailTab
+    }
+
+export type ProjectScreenEventResolution =
+  | { readonly kind: "overview" }
+  | { readonly kind: "create" }
+  | { readonly kind: "empty"; readonly pendingTab: ProjectDetailTab }
+  | { readonly kind: "detail"; readonly selectProjectID?: string; readonly selection: { readonly id: string; readonly tab: ProjectDetailTab } }
+
+const projectViewCopy: Readonly<Record<"overview" | ProjectDetailTab, {
+  readonly eyebrow: string
+  readonly title: string
+  readonly description: string
+  readonly emptyTitle: string
+  readonly emptyNote: string
+}>> = {
+  overview: {
+    eyebrow: "Coordination · Projects",
+    title: "Projects",
+    description: "Follow outcomes and work in the Master conversation.",
+    emptyTitle: "No projects",
+    emptyNote: "Group a master Session with worker Sessions across repositories to coordinate progress and approvals.",
+  },
+  home: {
+    eyebrow: "Coordination · Project Home",
+    title: "Project Home",
+    description: "Review outcomes, next step, priorities, inbox, responsibilities, and decisions.",
+    emptyTitle: "No project yet",
+    emptyNote: "Create a project to inspect its outcome, next step, priorities, inbox, and recorded decisions.",
+  },
+  sessions: {
+    eyebrow: "Coordination · Project members",
+    title: "Project members",
+    description: "Open, attach, start, or detach member Sessions while keeping their histories.",
+    emptyTitle: "No project yet",
+    emptyNote: "Create a project to attach existing Sessions, start new members, or manage the Master.",
+  },
+  settings: {
+    eyebrow: "Coordination · Project settings",
+    title: "Project settings",
+    description: "Manage concurrency limits, delegated decisions, and notification scope.",
+    emptyTitle: "No project yet",
+    emptyNote: "Create a project to configure concurrency, delegation rules, and notification recipients.",
+  },
+  execution: {
+    eyebrow: "Coordination · Swarm board",
+    title: "Swarm board",
+    description: "Inspect assigned, active, blocked, and finished work with owner links.",
+    emptyTitle: "No project yet",
+    emptyNote: "Create a project to inspect Swarm board lanes, owners, handoffs, and pending requests.",
+  },
+}
+
+export function resolveProjectScreenEvent(
+  detail: unknown,
+  openProjectID: string | undefined,
+  firstAvailableID: string | undefined,
+): ProjectScreenEventResolution | undefined {
+  if (detail === 7) return { kind: "overview" }
+  if (detail === 82) return { kind: "create" }
+  const tab: ProjectDetailTab | undefined =
+    detail === 83 ? "home"
+      : detail === 84 ? "sessions"
+        : detail === 85 ? "settings"
+          : detail === 86 ? "execution"
+            : undefined
+  if (tab === undefined) return undefined
+  if (openProjectID !== undefined) {
+    return { kind: "detail", selection: { id: openProjectID, tab } }
+  }
+  if (firstAvailableID !== undefined) {
+    return { kind: "detail", selectProjectID: firstAvailableID, selection: { id: firstAvailableID, tab } }
+  }
+  return { kind: "empty", pendingTab: tab }
+}
+
+export function applyProjectScreenTarget(
+  target: Extract<ProjectScreenTarget, { readonly surface: "projects" }>,
+  selectedID: string | undefined,
+  firstAvailableID: string | undefined,
+): ProjectScreenTransition {
+  if (target.creating) return { creating: true }
+  if (selectedID !== undefined) {
+    return { creating: false, selection: { id: selectedID, tab: target.tab } }
+  }
+  if (firstAvailableID !== undefined) {
+    return {
+      creating: false,
+      selectProjectID: firstAvailableID,
+      selection: { id: firstAvailableID, tab: target.tab },
+    }
+  }
+  return { creating: false, pendingTab: target.tab }
+}
+
+export function resolveCreatedProjectTarget(
+  groups: ReturnType<ProjectsData["groups"]>,
+  masterSessionID: string,
+): { readonly kind: "project-home"; readonly groupID: string } | { readonly kind: "session"; readonly sessionID: string } {
+  const match = projectOf(groups, masterSessionID)
+  if (match !== undefined) return { kind: "project-home", groupID: match.detail.id }
+  return { kind: "session", sessionID: masterSessionID }
+}
+
 export function ProjectsPage(props: {
   readonly data: ProjectsData
   readonly phoneLayout?: boolean
   readonly active?: boolean
   readonly projectID?: string
+  readonly initialTab?: ProjectDetailTab
   readonly onSelectProject?: (groupID: string | undefined, replace?: boolean) => void
+  readonly team?: () => TeamPanelData | undefined
+  readonly onOpenTeam?: (projectID: string) => void
+  readonly onStopProjectTasks?: (projectID: string) => Promise<TeamActionOutcome>
+  readonly onRestartProjectTasks?: (projectID: string) => Promise<TeamActionOutcome>
 }) {
   const data = props.data
   const isPhone = () => props.phoneLayout === true
   const groups = createMemo(() => new Map(data.groups().map((group) => [group.detail.id, group.detail])))
   const [filter, setFilter] = createSignal("")
-  const [activeSelection, setActiveSelection] = createSignal<{ readonly id: string; readonly tab: ProjectDetailTab }>()
+  const [activeSelection, setActiveSelection] = createSignal<{ readonly id: string; readonly tab: ProjectDetailTab } | undefined>(
+    props.projectID !== undefined && props.initialTab !== undefined ? { id: props.projectID, tab: props.initialTab } : undefined,
+  )
+  const [pendingTab, setPendingTab] = createSignal<ProjectDetailTab | undefined>(
+    props.projectID === undefined ? props.initialTab : undefined,
+  )
   const [closingInspectionID, setClosingInspectionID] = createSignal<string>()
+  const [archive, setArchive] = createSignal<OpsArchiveState>(createEmptyArchiveState())
+  const [overviewError, setOverviewError] = createSignal<string>()
+  const [removingID, setRemovingID] = createSignal<string>()
   const projectTriggers = new Map<string, HTMLButtonElement>()
   let filterField: HTMLInputElement | undefined
 
@@ -156,20 +292,222 @@ export function ProjectsPage(props: {
   })
   const selectedID = createMemo(() => props.projectID === closingInspectionID() && closingInspectionID() !== undefined ? undefined : props.projectID ?? (isPhone() ? undefined : groups().keys().next().value))
   const selectedProject = () => groups().get(selectedID() ?? "")
+  const inspectingDetail = () => props.projectID !== undefined && closingInspectionID() !== props.projectID && selectedProject() !== undefined
   const landingMissing = () => props.projectID !== undefined && closingInspectionID() === undefined && !selectedProject() && data.ready() !== undefined && !data.query().isFetching
+  const visibleOverviewIDs = createMemo(() => filteredIDs().filter((id) => !archive().archivedProjectIDs.has(id)))
+  const archivedProjects = createMemo(() => [...archive().archivedProjectIDs].map((id) => groups().get(id)).filter((item): item is ProjectDetail => item !== undefined))
+  const runOverviewAction = async (projectID: string, handler: (id: string) => Promise<TeamActionOutcome>) => {
+    setOverviewError(undefined)
+    const outcome = await handler(projectID)
+    if (outcome.status !== "ok") setOverviewError(outcome.message)
+    return outcome
+  }
+  const removeProjectCard = async (project: ProjectDetail) => {
+    setOverviewError(undefined)
+    setRemovingID(project.id)
+    try {
+      if (props.onStopProjectTasks) {
+        const team = props.team?.()
+        const sessionIDs = [project.master.sessionID, ...project.members.map((member) => member.sessionID)]
+        const scoped = team ? projectScopedTargets(project.id, sessionIDs, team.tasks, team.shells) : { taskIDs: [], shellIDs: [] }
+        const hasRunning = team !== undefined && (
+          team.tasks.some((task) => scoped.taskIDs.includes(task.sessionID) && isTaskRunning(task)) ||
+          team.shells.some((shell) => scoped.shellIDs.includes(shell.id) && isShellRunning(shell))
+        )
+        if (hasRunning) {
+          const outcome = await props.onStopProjectTasks(project.id)
+          if (outcome.status !== "ok") { setOverviewError(outcome.message); return }
+        }
+      }
+      setArchive((current) => removeProjectFromList(current, project.id))
+    } finally {
+      setRemovingID(undefined)
+    }
+  }
   const activeTab = () => activeSelection()?.id === selectedID() ? activeSelection()?.tab ?? "home" : "home"
   const setActiveTab = (tab: ProjectDetailTab) => { const id = selectedID(); if (id !== undefined) setActiveSelection({ id, tab }) }
+  const currentViewMeta = () => {
+    if (inspectingDetail()) return projectViewCopy[activeTab()]
+    const queued = pendingTab()
+    return queued !== undefined ? projectViewCopy[queued] : projectViewCopy.overview
+  }
   createEffect(on(() => props.projectID, () => setClosingInspectionID(undefined), { defer: true }))
+  createEffect(() => {
+    if (typeof window === "undefined") return
+    const handler = (event: Event) => {
+      if (!(event instanceof CustomEvent)) return
+      const resolved = resolveProjectScreenEvent(event.detail, props.projectID, groups().keys().next().value)
+      if (!resolved) return
+      if (resolved.kind === "overview") {
+        setPendingTab(undefined)
+        setActiveSelection(undefined)
+        setClosingInspectionID(undefined)
+        data.setCreating(false)
+        props.onSelectProject?.(undefined, true)
+        return
+      }
+      if (resolved.kind === "create") {
+        setPendingTab(undefined)
+        data.setCreating(true)
+        return
+      }
+      data.setCreating(false)
+      setClosingInspectionID(undefined)
+      if (resolved.kind === "empty") {
+        setPendingTab(resolved.pendingTab)
+        return
+      }
+      setPendingTab(undefined)
+      if (resolved.selectProjectID !== undefined) props.onSelectProject?.(resolved.selectProjectID, true)
+      setActiveSelection(resolved.selection)
+    }
+    window.addEventListener("ycoding-screen", handler)
+    onCleanup(() => window.removeEventListener("ycoding-screen", handler))
+  })
+  createEffect(() => {
+    const queued = pendingTab()
+    if (queued === undefined) return
+    const targetID = props.projectID ?? groups().keys().next().value
+    if (targetID === undefined) return
+    setPendingTab(undefined)
+    if (props.projectID === undefined) props.onSelectProject?.(targetID, true)
+    setActiveSelection({ id: targetID, tab: queued })
+  })
   const activeCount = createMemo(() => data.groups().filter((group) => group.detail.active).length)
-  const closeInspection = () => { if (isPhone()) setClosingInspectionID(props.projectID); props.onSelectProject?.(undefined, true) }
-  const openInspection = (id: string) => { setActiveSelection(undefined); props.onSelectProject?.(id) }
+  const closeInspection = () => {
+    setPendingTab(undefined)
+    setActiveSelection(undefined)
+    if (isPhone()) setClosingInspectionID(props.projectID)
+    props.onSelectProject?.(undefined, true)
+  }
+  const openInspection = (id: string) => { setPendingTab(undefined); setActiveSelection(undefined); props.onSelectProject?.(id) }
+  const openCreatedProject = (masterSessionID: string) => {
+    const target = resolveCreatedProjectTarget(data.groups(), masterSessionID)
+    if (target.kind === "project-home") {
+      setPendingTab(undefined)
+      setClosingInspectionID(undefined)
+      setActiveSelection({ id: target.groupID, tab: "home" })
+      props.onSelectProject?.(target.groupID, false)
+      return
+    }
+    data.open(target.sessionID)
+  }
 
-  return <div class="projects"><Show when={!data.creating()} fallback={<CreateProject data={data} />}>
-    <header class="project-pagehead"><div class="project-pagehead__copy"><span class="project-pagehead__eyebrow">Coordination · Projects</span><h1>Projects</h1><p>Follow outcomes and work in the Master conversation.</p></div><div class="project-actions"><ProjectFreshness data={data} /><button class="button button--ghost button--icon" aria-label="Refresh" data-tooltip="Refresh" disabled={!data.connected() || data.query().isFetching} onClick={data.refresh}><Icon name="refresh" size={16} /></button><button type="button" class="button button--primary button--small" disabled={!data.ready() || data.pending()} onClick={() => data.setCreating(true)}><Icon name="plus" size={16} />New project</button></div></header>
+  return <div class="projects"><Show when={!data.creating()} fallback={<CreateProject data={data} onCreated={openCreatedProject} />}>
+    <header class="project-pagehead"><div class="project-pagehead__copy"><span class="project-pagehead__eyebrow">{currentViewMeta().eyebrow}</span><h1>{currentViewMeta().title}</h1><p>{currentViewMeta().description}</p></div><div class="project-actions"><ProjectFreshness data={data} /><button class="button button--ghost button--icon" aria-label="Refresh" data-tooltip="Refresh" disabled={!data.connected() || data.query().isFetching} onClick={data.refresh}><Icon name="refresh" size={16} /></button><button type="button" class="button button--primary button--small" disabled={!data.ready() || data.pending()} onClick={() => data.setCreating(true)}><Icon name="plus" size={16} />New project</button></div></header>
     <Feedback data={data} />
     <ProjectState data={data}>
       <Show when={landingMissing()}><div class="project-empty" role="status"><h2>Project unavailable</h2><p>This Project is not in the machine’s reported roster.</p><button type="button" class="button button--secondary" onClick={closeInspection}>Back to Projects</button></div></Show>
-      <Show when={data.groups().length > 0} fallback={<div class="project-empty"><h2>No projects</h2><p class="project-empty-note">Group a master Session with worker Sessions across repositories to coordinate progress and approvals.</p></div>}>
+      <Show when={data.groups().length > 0} fallback={<div class="project-empty" data-view={pendingTab() ?? "overview"}><h2>{currentViewMeta().emptyTitle}</h2><p class="project-empty-note">{currentViewMeta().emptyNote}</p><Show when={pendingTab() !== undefined}><button type="button" class="button button--secondary button--small" onClick={closeInspection}><Icon name="arrow-left" size={14} />Back to Projects</button></Show></div>}>
+      <Show when={inspectingDetail()} fallback={
+        <div class="project-overview">
+          <Show when={overviewError()}>{(message) => <p class="projects__notice" data-tone="danger" role="alert">{message()}</p>}</Show>
+          <div class="project-overview__bar">
+            <div class="projects-rail__meta">
+              <span>PROJECTS ({visibleOverviewIDs().length})</span>
+              <span>{activeCount()} ACTIVE</span>
+            </div>
+            <label class="projects-rail__search">
+              <Icon name="search" size={14} />
+              <input
+                ref={filterField}
+                type="search"
+                aria-label="Filter projects"
+                placeholder="Filter projects"
+                value={filter()}
+                onInput={(event) => setFilter(event.currentTarget.value)}
+              />
+            </label>
+          </div>
+          <Show when={visibleOverviewIDs().length > 0} fallback={<p class="projects-rail__empty" role="status">No projects match that filter.</p>}>
+            <div class="project-grid" data-view="project-grid">
+              <For each={visibleOverviewIDs()}>{(id) => {
+                const group = () => groups().get(id)!
+                const projectSessions = () => [group().master, ...group().members]
+                const scopedTeam = () => {
+                  const team = props.team?.()
+                  if (!team) return { team: undefined as TeamPanelData | undefined, tasks: [], shells: [], runningCount: 0, machineName: undefined as string | undefined, branch: undefined as string | undefined }
+                  const sessionIDs = projectSessions().map((entry) => entry.sessionID)
+                  const targets = projectScopedTargets(group().id, sessionIDs, team.tasks, team.shells)
+                  const taskSet = new Set(targets.taskIDs)
+                  const shellSet = new Set(targets.shellIDs)
+                  const tasks = team.tasks.filter((task) => taskSet.has(task.sessionID))
+                  const shells = team.shells.filter((shell) => shellSet.has(shell.id))
+                  const runningCount = tasks.filter(isTaskRunning).length + shells.filter(isShellRunning).length
+                  const machineName = tasks.find((task) => task.machineName)?.machineName ?? shells.find((shell) => shell.machineName)?.machineName
+                  const branch = tasks.find((task) => task.branch)?.branch
+                  return { team, tasks, shells, runningCount, machineName, branch }
+                }
+                const projectRefs = () => [{ id: group().id, name: group().name, directory: group().master.directory, branch: scopedTeam().branch }]
+                return <section class="project-box" data-project-id={group().id} aria-label={`Project ${group().name}`}>
+                  <header class="project-box__head">
+                    <div class="project-box__title">
+                      <Icon name="git-branch" size={18} />
+                      <h2>{group().name}</h2>
+                    </div>
+                    <div class="project-box__head-end">
+                      <ProjectStatus project={group()} data={data} />
+                      <button
+                        type="button"
+                        class="button button--ghost button--icon"
+                        aria-label={`Remove ${group().name} from list`}
+                        disabled={removingID() === group().id}
+                        onClick={() => void removeProjectCard(group())}
+                      >
+                        <Icon name="archive" size={15} />
+                      </button>
+                    </div>
+                  </header>
+                  <p class="project-box__path">{group().master.directory}{scopedTeam().branch ? ` · ${scopedTeam().branch}` : ""}</p>
+                  <div class="project-box__status">
+                    <span>{scopedTeam().machineName ?? `${projectSessions().length} session${projectSessions().length === 1 ? "" : "s"}`}</span>
+                    <span class="project-box__running">{scopedTeam().runningCount} running</span>
+                  </div>
+                  <button
+                    type="button"
+                    class="project-box__link project-box__link--accent"
+                    onClick={() => { setActiveSelection({ id: group().id, tab: "home" }); openInspection(group().id) }}
+                  >
+                    <Icon name="sessions" size={14} />
+                    <span class="project-box__link-label">Project Home</span>
+                    <Icon name="arrow-right" size={14} />
+                  </button>
+                  <h3 class="project-box__eyebrow">Sessions</h3>
+                  <ul class="project-box__list">
+                    <li><ProjectConversationAction project={group()} data={data} /></li>
+                    <For each={group().members}>{(entry) => <li>
+                      <button type="button" class="project-box__link" aria-label={`Open session ${entry.title}`} onClick={() => data.open(entry.sessionID)}>
+                        <Icon name="chat" size={14} />
+                        <span class="project-box__link-label">{entry.title}</span>
+                        <Icon name="arrow-up-right" size={14} />
+                      </button>
+                    </li>}</For>
+                  </ul>
+                  <h3 class="project-box__eyebrow">Team &amp; processes</h3>
+                  <Show when={scopedTeam().tasks.length > 0 || scopedTeam().shells.length > 0} fallback={<p class="project-box__empty">No processes</p>}>
+                    <div class="project-box__list">
+                      <For each={scopedTeam().tasks}>{(task) => <OpsTaskRow task={task} compact projects={projectRefs()} now={data.now} onSelect={() => props.onOpenTeam?.(group().id)} />}</For>
+                      <For each={scopedTeam().shells}>{(shell) => <OpsShellRow shell={shell} ownerLabel={scopedTeam().team ? shellOwnerLabel(shell, scopedTeam().team!) : shell.ownerID} compact projects={projectRefs()} now={data.now} onSelect={() => props.onOpenTeam?.(group().id)} />}</For>
+                    </div>
+                  </Show>
+                  <footer class="project-box__actions">
+                    <Show when={props.onOpenTeam}>{(openTeam) => <button type="button" class="button button--secondary button--small" onClick={() => openTeam()(group().id)}>View team</button>}</Show>
+                    <div class="project-actions">
+                      <Show when={props.onStopProjectTasks}>{(stop) => <button type="button" class="button button--danger button--small" disabled={data.pending()} onClick={() => void runOverviewAction(group().id, stop())}>Stop tasks</button>}</Show>
+                      <Show when={props.onRestartProjectTasks}>{(restart) => <button type="button" class="button button--secondary button--small" disabled={data.pending()} onClick={() => void runOverviewAction(group().id, restart())}>Restart tasks</button>}</Show>
+                    </div>
+                  </footer>
+                </section>
+              }}</For>
+            </div>
+          </Show>
+          <Show when={archivedProjects().length > 0}>
+            <div class="project-box__restore">
+              <For each={archivedProjects()}>{(project) => <button type="button" class="button button--ghost button--small" onClick={() => setArchive((current) => restoreProjectToList(current, project.id))}><Icon name="undo" size={14} />Restore {project.name}</button>}</For>
+            </div>
+          </Show>
+        </div>
+      }>
       <div class="projects-shell">
         <aside class="projects-rail" aria-label="Projects register">
           <div class="projects-rail__bar">
@@ -226,13 +564,17 @@ export function ProjectsPage(props: {
                 </div>
                 <div class="project-actions project-card__master"><span class="project-badge project-badge--master">◆ Master</span><span>{group().master.title}</span></div>
                 <p class="project-meta">{summaryLine(liveCounts(group()))} · {sessionsLabel(group())}</p>
+                <div class="project-actions">
+                  <button type="button" class="button button--ghost button--small" onClick={() => { setActiveSelection({ id, tab: "home" }); props.onSelectProject?.(id) }}>Project Home</button>
+                  <Show when={props.onOpenTeam}>{(openTeam) => <button type="button" class="button button--ghost button--small" onClick={() => openTeam()(id)}>Team</button>}</Show>
+                </div>
               </li>
             }}</For></ul>
           </Show>
         </aside>
         <For each={selectedProject() ? [selectedProject()!.id] : []}>{(id) => {
           const project = () => groups().get(id)!
-          const renderDetail = (inSheet: boolean, onManage?: () => HTMLElement) => <ProjectDetails data={data} project={project()} inSheet={inSheet} active={props.active !== false} activeTab={activeTab()} onTabChange={setActiveTab} onManage={onManage} />
+          const renderDetail = (inSheet: boolean, onManage?: () => HTMLElement) => <ProjectDetails data={data} project={project()} inSheet={inSheet} active={props.active !== false} activeTab={activeTab()} onTabChange={setActiveTab} onBack={closeInspection} onManage={onManage} onOpenTeam={props.onOpenTeam} onStopProjectTasks={props.onStopProjectTasks} onRestartProjectTasks={props.onRestartProjectTasks} />
           return <Show when={isPhone()} fallback={renderDetail(false)}>
             <Modal class="overlay--sheet project-sheet project-sheet--home" label={project().name} returnFocus={projectTriggers.get(id) ?? filterField!} onClose={closeInspection}>
               <div class="project-sheet__handle" aria-hidden="true" />
@@ -241,6 +583,7 @@ export function ProjectsPage(props: {
           </Show>
         }}</For>
       </div>
+      </Show>
       </Show>
     </ProjectState>
   </Show></div>
@@ -253,7 +596,11 @@ function ProjectDetails(props: {
   readonly active: boolean
   readonly activeTab: ProjectDetailTab
   readonly onTabChange: (tab: ProjectDetailTab) => void
+  readonly onBack?: () => void
   readonly onManage?: () => HTMLElement
+  readonly onOpenTeam?: (projectID: string) => void
+  readonly onStopProjectTasks?: (projectID: string) => Promise<TeamActionOutcome>
+  readonly onRestartProjectTasks?: (projectID: string) => Promise<TeamActionOutcome>
 }) {
   const data = props.data
   const project = () => props.project
@@ -263,6 +610,7 @@ function ProjectDetails(props: {
   const tabs = new Map<ProjectDetailTab, HTMLButtonElement>()
   const [removed, setRemoved] = createSignal<ParticipantView>()
   const [selectedCoordMember, setSelectedCoordMember] = createSignal<string>()
+  const [taskActionError, setTaskActionError] = createSignal<string>()
   const counts = createMemo(() => liveCounts(project()))
   const participants = createMemo(() => new Map([project().master, ...project().members].map((entry) => [entry.sessionID, entry])))
   const inspectedMember = () => participants().get(selectedCoordMember() ?? "")
@@ -273,14 +621,27 @@ function ProjectDetails(props: {
   const removeFromDetail = async (project: ProjectDetail, entry: ParticipantView) => {
     if (await data.run("coordination.detach", removeMemberInput(project, entry.sessionID), `${entry.title} removed. The Session keeps its history. Removal does not wake it.`)) setRemoved(entry)
   }
+  const runProjectTaskAction = async (handler: (projectID: string) => Promise<TeamActionOutcome>) => {
+    setTaskActionError(undefined)
+    const outcome = await handler(project().id)
+    if (outcome.status !== "ok") setTaskActionError(outcome.message)
+  }
   return <article class="projects-detail" aria-label={`Project ${project().name}`}>
     <header class="projects-detail__header">
       <div class="projects-detail__identity">
         <div class="projects-detail__title-row"><Show when={!props.inSheet}><h2>{project().name}</h2></Show><ProjectStatus project={project()} data={data} /></div>
         <div class="project-actions"><span class="project-badge project-badge--master">◆ Master</span><strong>{project().master.title}</strong></div>
       </div>
-      <Show when={activeTab() !== "home"}><ProjectConversationAction data={data} project={project()} /></Show>
+      <div class="project-actions">
+        <Show when={props.onBack}>{(back) => <button type="button" class="button button--ghost button--small" onClick={back()}><Icon name="arrow-left" size={14} />All projects</button>}</Show>
+        <Show when={activeTab() !== "home"}><button type="button" class="button button--secondary button--small" onClick={() => setActiveTab("home")}>Project Home</button></Show>
+        <Show when={props.onOpenTeam}>{(openTeam) => <button type="button" class="button button--secondary button--small" onClick={() => openTeam()(project().id)}>View team</button>}</Show>
+        <Show when={props.onStopProjectTasks}>{(stop) => <button type="button" class="button button--danger button--small" disabled={data.pending()} onClick={() => void runProjectTaskAction(stop())}>Stop tasks</button>}</Show>
+        <Show when={props.onRestartProjectTasks}>{(restart) => <button type="button" class="button button--secondary button--small" disabled={data.pending()} onClick={() => void runProjectTaskAction(restart())}>Restart tasks</button>}</Show>
+        <Show when={activeTab() !== "home"}><ProjectConversationAction data={data} project={project()} /></Show>
+      </div>
     </header>
+    <Show when={taskActionError()}>{(message) => <p class="projects__notice" data-tone="danger" role="alert">{message()}</p>}</Show>
     <div class="projects-detail__tabs" role="tablist" aria-label="Project sections">
       <For each={projectTabs}>{(tab, index) => <button ref={(button) => tabs.set(tab, button)} type="button" role="tab" class="projects-detail__tab" id={`${tabID}-${tab}`} aria-controls={`${tabID}-pane`} aria-selected={activeTab() === tab} tabIndex={activeTab() === tab ? 0 : -1} onClick={() => setActiveTab(tab)} onKeyDown={(event) => {
         const count = projectTabs.length
@@ -291,7 +652,7 @@ function ProjectDetails(props: {
       }}>{label(tab)}</button>}</For>
     </div>
     <div role="tabpanel" id={`${tabID}-pane`} aria-labelledby={`${tabID}-${activeTab()}`} tabIndex={0}>
-      <Show when={activeTab() === "home"}><ProjectHome data={data} project={project()} active={props.active} /></Show>
+      <Show when={activeTab() === "home"}><ProjectHome data={data} project={project()} active={props.active} onNavigateSection={(tab) => { setActiveTab(tab); tabs.get(tab)?.focus() }} /></Show>
       <Show when={activeTab() === "sessions"}>
         <div class="projects-detail__pane">
           <div class="projects-section__head">
@@ -395,6 +756,7 @@ function ProjectDetails(props: {
             project={project()}
             onMaster={(trigger) => openDialog("master", trigger)}
             onMembers={() => { setActiveTab("sessions"); tabs.get("sessions")?.focus() }}
+            onDone={() => { setActiveTab("home"); tabs.get("home")?.focus() }}
           />
           <section class="projects-section project-settings-delete"><h3>Delete project</h3><p class="field__hint">Sessions keep running and keep their histories.</p><button class="button button--danger button--small" disabled={data.pending()} aria-label={`Delete project ${project().name}`} onClick={(event) => openDialog("delete-project", event.currentTarget)}>Delete…</button></section>
         </div>
@@ -471,7 +833,7 @@ function TitleField(props: { readonly value: string; readonly onChange: (value: 
   return <label class="field"><span class="field__label">Session title</span><input class="input" value={props.value} placeholder={props.placeholder} onInput={(event) => props.onChange(event.currentTarget.value)} /><span class="field__hint">{props.hint}</span></label>
 }
 
-function CreateProject(props: { readonly data: ProjectsData }) {
+function CreateProject(props: { readonly data: ProjectsData; readonly onCreated: (masterSessionID: string) => void }) {
   const data = props.data
   const [name, setName] = createSignal("")
   const [source, setSource] = createSignal<"existing" | "new">("existing")
@@ -504,7 +866,7 @@ function CreateProject(props: { readonly data: ProjectsData }) {
       setCreated(id)
     }
     if (!id) return
-    if (await data.run("coordination.create", createProjectInput(parsed.value, id), "Project created.")) { data.setCreating(false); data.open(id) }
+    if (await data.run("coordination.create", createProjectInput(parsed.value, id), "Project created.")) { data.setCreating(false); props.onCreated(id) }
     else if (data.notice()?.tone === "attention") setUnconfirmed(true)
   }
   return <form class="project-create" onSubmit={(event) => void save(event)}><header class="project-pagehead"><div><h1>New project</h1><p>Name it, then choose the master. Add other Sessions afterwards.</p></div></header><Feedback data={data} />
@@ -626,11 +988,16 @@ function ProjectBoard(props: { readonly data: ProjectsData; readonly project: Pr
   </>
 }
 
-function ProjectSettings(props: { readonly data: ProjectsData; readonly project: ProjectDetail; readonly onMaster: (trigger: HTMLElement) => void; readonly onMembers: () => void }) {
+function ProjectSettings(props: { readonly data: ProjectsData; readonly project: ProjectDetail; readonly onMaster: (trigger: HTMLElement) => void; readonly onMembers: () => void; readonly onDone?: () => void }) {
   const data = props.data
   const [name, setName] = createSignal(props.project.name)
   const [capped, setCapped] = createSignal(props.project.settings.concurrency !== null)
   const [limit, setLimit] = createSignal(String(props.project.settings.concurrency ?? 1))
+  createEffect(on(() => [props.project.id, props.project.revision, props.project.name, props.project.settings.concurrency] as const, ([, , nextName, nextConcurrency]) => {
+    setName(nextName)
+    setCapped(nextConcurrency !== null)
+    setLimit(String(nextConcurrency ?? 1))
+  }, { defer: true }))
   const current = props.project.settings.delegatedDecisions
   const [narrow, setNarrow] = createSignal(current !== undefined)
   const [categories, setCategories] = createSignal(current?.categories ?? data.ready()?.central?.categories ?? [])
@@ -661,7 +1028,7 @@ function ProjectSettings(props: { readonly data: ProjectsData; readonly project:
     <section class="project-setting"><h3>Members</h3><p>{sessionsLabel(props.project)}, including the Master.</p><button class="button button--secondary button--small" onClick={props.onMembers}>Manage Sessions</button></section>
     <section class="project-setting"><h3>Concurrency limit</h3><Segmented label="Concurrency limit" value={capped() ? "limit" : "none"} options={[{ id: "none", label: "No limit" }, { id: "limit", label: "Set a limit" }]} onChange={(value) => setCapped(value === "limit")} /><Show when={capped()}><label class="field"><span class="field__label">Members running at once</span><input class="input" inputMode="numeric" value={limit()} onInput={(event) => setLimit(event.currentTarget.value)} /></label></Show><p class="field__hint">When the limit is reached the master cannot message an idle member.</p><button class="button button--secondary button--small" disabled={data.pending()} onClick={saveLimit}>Save concurrency</button></section>
     <section class="project-setting"><h3>Delegated decisions</h3><p class="field__hint">{centralPolicyNote(data.ready()?.central)}</p><Segmented label="Delegation" value={narrow() ? "narrow" : "inherit"} disabled={!data.ready()?.central?.enabled} options={[{ id: "inherit", label: "Inherit central policy" }, { id: "narrow", label: "Narrow for this project" }]} onChange={(value) => setNarrow(value === "narrow")} /><Show when={narrow()}><div class="project-switches"><For each={delegatedCategories}>{(category) => <label class="switch"><input type="checkbox" checked={categories().includes(category)} disabled={!data.ready()?.central?.categories.includes(category)} onChange={() => setCategories(categories().includes(category) ? categories().filter((entry) => entry !== category) : [...categories(), category])} /><span>{category}</span></label>}</For></div><label class="field"><span class="field__label">Action patterns</span><textarea class="textarea" rows={2} value={actions()} onInput={(event) => setActions(event.currentTarget.value)} /></label><label class="field"><span class="field__label">Resource patterns</span><textarea class="textarea" rows={2} value={resources()} onInput={(event) => setResources(event.currentTarget.value)} /></label><CustomSelect label="Expires" placeholder="No expiry" value={expiry()} options={[...(current?.expiresAt === undefined ? [] : [{ value: "keep", label: "Keep current expiry" }]), ...expiryChoices.map((entry) => ({ value: entry.id, label: entry.label }))]} onChange={(value) => { const choice = value === "keep" ? "keep" : expiryChoices.find((entry) => entry.id === value)?.id; if (choice !== undefined) setExpiry(choice) }} /></Show><p class="field__hint">Effective categories: {effectiveDelegation(data.ready()?.central, props.project.settings.delegatedDecisions).categories.join(", ") || "none"}.</p><button class="button button--secondary button--small" disabled={data.pending() || !data.ready()?.central?.enabled} onClick={saveDelegation}>Save delegation</button></section>
-    <NotificationFilter data={data} /><Show when={error()}><p class="projects__notice" data-tone="danger" role="alert">{error()}</p></Show>
+    <NotificationFilter data={data} /><Show when={props.onDone}>{(done) => <div class="project-actions project-actions--end"><button type="button" class="button button--primary button--small" onClick={() => done()()}>Done</button></div>}</Show><Show when={error()}><p class="projects__notice" data-tone="danger" role="alert">{error()}</p></Show>
   </div>
 }
 

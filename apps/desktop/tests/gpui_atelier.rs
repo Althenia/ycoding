@@ -316,13 +316,7 @@ fn assert_top_bar(scene: &Capture) {
         "the top bar spans the window edge to edge: {header:?} in {:?}",
         scene.viewport
     );
-    let expected = if scene.viewport.0 <= 590. {
-        54.
-    } else if scene.viewport.1 <= 830. {
-        58.
-    } else {
-        66.
-    };
+    let expected = if scene.viewport.0 <= 700. { 54. } else { 65. };
     assert_eq!(
         header[3], expected,
         "the top bar is {expected}pt at {:?}: {header:?}",
@@ -452,7 +446,7 @@ fn wide_canvas_staggers_the_real_sheets_and_docks_map_and_zoom() {
         );
     }
     let composer = scene.rect("composer-dock");
-    assert!((composer[2] - 640.).abs() <= 2.);
+    assert!((composer[2] - 850.).abs() <= 2.);
     assert!((left(composer) + right(composer) - scene.viewport.0).abs() <= 1.);
     for sheet in lanes.iter().chain([&prompt, &agent, &gate]) {
         assert!(
@@ -562,10 +556,10 @@ fn a_wide_but_short_window_keeps_the_stagger_and_drops_the_map() {
 }
 
 #[test]
-fn default_view_follows_the_window_width() {
+fn first_open_defaults_to_focus_at_both_widths() {
     assert_eq!(
         capture("atelier-default", (1440, 900)).view.as_deref(),
-        Some("Board")
+        Some("Focus")
     );
     let compact = capture("atelier-default", (1100, 800));
     assert_eq!(compact.view.as_deref(), Some("Focus"));
@@ -887,7 +881,7 @@ fn focus_and_timeline_replace_the_canvas_controls_with_their_own_surfaces() {
     assert_view_tabs(&timeline);
     let graph = timeline.rect("atelier-timeline-graph");
     assert!((graph[2] - 848.).abs() <= 1.);
-    assert!((timeline.rect("composer-dock")[2] - 768.).abs() <= 2.);
+    assert!((timeline.rect("composer-dock")[2] - 850.).abs() <= 2.);
     assert!(timeline.has("timeline-gate-actions"));
     assert!(timeline.has("timeline-latest"));
     assert!(focus.has("reading-mark"));
@@ -1029,10 +1023,14 @@ fn only_the_active_view_page_and_open_overlays_are_built() {
 
     let settings = capture("atelier-settings", (1440, 900));
     assert!(settings.has("settings-body"));
+    assert!(settings.has("settings-appearance"));
+    assert!(!settings.has("toggle-latency-log") && !settings.has("settings-voice-summary"));
+    let settings = capture("settings-diagnostics", (1440, 900));
     assert!(settings.has("toggle-latency-log"));
     assert!(!settings.has("latency-samples"));
     assert!(settings.has("toggle-monitoring"));
     assert!(!settings.has("monitoring-log"));
+    let settings = capture("settings-voice", (1440, 900));
     assert!(
         settings.has("settings-voice-summary") && settings.has("voice-lab-open"),
         "Settings offers the Voice & audio summary and dialog"
@@ -1530,43 +1528,72 @@ fn the_timeline_and_the_landing_request_frames_only_while_animated_and_visible()
     );
 
     let home = capture("atelier-home-v2", (1280, 840));
-    assert!(home.paint_order.iter().any(|name| name == "living-canvas"));
-    assert_eq!(home.animating, 0, "animations off draw one composed still");
+    assert!(
+        home.has("empty-focus-view") && home.has("empty-scenery"),
+        "the v3 empty Focus landing renders the scenery banner"
+    );
+    assert!(
+        !home.paint_order.iter().any(|name| name == "living-canvas") && !home.has("living-canvas"),
+        "the retired living canvas is absent from the landing"
+    );
+    assert_eq!(home.animating, 0, "animations off request no frames");
     let playing = capture("atelier-home-v2-motion", (1280, 840));
     assert!(
-        playing.animating >= 1,
-        "the living canvas animates: {}",
+        playing.has("empty-focus-view") && playing.has("empty-scenery"),
+        "the v3 empty Focus landing renders with motion enabled"
+    );
+    assert!(
+        !playing
+            .paint_order
+            .iter()
+            .any(|name| name == "living-canvas")
+            && !playing.has("living-canvas"),
+        "the retired living canvas stays absent with motion enabled"
+    );
+    assert_eq!(
+        playing.animating, 0,
+        "an idle v3 landing holds still without looping frames: {}",
         playing.animating
     );
     for inactive in ["atelier-settings-motion", "atelier-canvas"] {
         let away = capture(inactive, (1280, 840));
         assert!(
             !away.paint_order.iter().any(|name| name == "living-canvas")
-                && !away.has("living-canvas"),
-            "{inactive} builds no living canvas"
+                && !away.has("living-canvas")
+                && !away.has("empty-scenery"),
+            "{inactive} builds no landing backdrop"
         );
     }
 }
 
 #[test]
-fn the_living_canvas_sits_behind_the_centered_signal_landing_at_both_widths() {
-    let wide = capture("atelier-home-v2", (1440, 900));
-    let (living, composer) = (wide.rect("living-canvas"), wide.rect("composer-dock"));
-    assert!(
-        left(living) <= left(composer)
-            && right(living) >= right(composer)
-            && (left(composer) + right(composer) - wide.viewport.0).abs() <= 1.
-            && (composer[2] - 768.).abs() <= 2.,
-        "{living:?} backs the centered composer {composer:?}"
-    );
-    assert!(right(living) <= wide.viewport.0 + 1. && bottom(living) <= wide.viewport.1 + 1.);
-    let narrow = capture("atelier-home-v2", (1000, 700));
-    let (living, stage) = (narrow.rect("living-canvas"), narrow.rect("landing"));
-    assert!(
-        left(living) <= left(stage) && right(living) >= right(stage),
-        "a backdrop behind the hero"
-    );
-    assert!(narrow.has("composer-dock"));
+fn landing_scenery_and_composer_share_the_same_centered_measure() {
+    for viewport in [(1440, 900), (1000, 700)] {
+        let scene = capture("atelier-home-v2", viewport);
+        assert!(
+            !scene.has("living-canvas"),
+            "{viewport:?}: retired living canvas is absent"
+        );
+        let (stage, scenery, composer) = (
+            scene.rect("empty-focus-view"),
+            scene.rect("empty-scenery"),
+            scene.rect("composer-dock"),
+        );
+        assert_inside(scenery, scene.rect("landing"), "empty scenery banner");
+        assert_inside(composer, stage, "bottom composer dock");
+        let expected_width = (stage[2] * 0.91).min(850.);
+        assert!(
+            (left(composer) + right(composer) - (left(stage) + right(stage))).abs() <= 2.
+                && (composer[2] - expected_width).abs() <= 2.,
+            "{viewport:?}: composer {composer:?} centers inside {stage:?} at {expected_width}"
+        );
+        assert!(
+            (left(scenery) + right(scenery) - (left(stage) + right(stage))).abs() <= 2.
+                && (scenery[2] - expected_width).abs() <= 2.,
+            "{viewport:?}: scenery {scenery:?} centers inside {stage:?} at {expected_width}"
+        );
+        assert!(right(stage) <= scene.viewport.0 + 1. && bottom(stage) <= scene.viewport.1 + 1.);
+    }
 }
 
 #[test]
@@ -1780,27 +1807,67 @@ fn the_daylight_command_palette_keeps_the_dark_geometry() {
 }
 
 #[test]
-fn signal_settings_stacks_anchored_sections_and_collapses_the_rail_at_the_width_floor() {
-    let wide = capture("atelier-settings", (1360, 900));
-    let machine = wide.rect("settings-machine");
-    let updates = wide.rect("settings-updates");
-    let rail = wide.rect("settings-index");
-    assert!(right(rail) <= left(machine));
-    assert_inside(wide.rect("jump-settings-updates"), rail, "Updates link");
-    assert_eq!(left(machine), left(updates));
-    assert!(bottom(machine) < top(updates));
-    for (name, section) in [("Machine", machine), ("Updates", updates)] {
-        assert_inside(section, wide.rect("settings-card"), name);
+fn compact_workspace_navigation_uses_four_columns_and_a_double_width_launcher() {
+    for height in [480, 720] {
+        let scene = capture("atelier-home", (640, height));
+        let bar = scene.rect("ops-nav");
+        assert_eq!(bar[3] + 1., 80.);
+        let first = scene.rect("ops-nav-projects");
+        let second = scene.rect("ops-nav-context");
+        let screens = scene.rect("open-screen-index");
+        assert!(bottom(first) <= top(second));
+        for (key, row) in [
+            ("projects", first),
+            ("team", first),
+            ("subagents", first),
+            ("shells", first),
+            ("context", second),
+            ("usage", second),
+        ] {
+            let item = scene.rect(&format!("ops-nav-{key}"));
+            assert_inside(item, bar, key);
+            assert_eq!(top(item), top(row));
+            assert!((item[2] - first[2]).abs() <= 1.);
+        }
+        assert_inside(screens, bar, "Screens");
+        assert_eq!(top(screens), top(second));
+        assert!((screens[2] - (2. * first[2] + 4.)).abs() <= 2.);
     }
+}
 
-    let narrow = capture("atelier-settings-daylight", (1000, 900));
-    assert!(!narrow.has("settings-index"));
-    let machine = narrow.rect("settings-machine");
-    let updates = narrow.rect("settings-updates");
-    let appearance = narrow.rect("settings-appearance");
-    assert_eq!(left(machine), left(updates));
-    assert!(bottom(machine) <= top(updates));
-    assert!(bottom(updates) <= top(appearance));
+#[test]
+fn settings_search_and_categories_keep_a_single_active_detail() {
+    for (name, width) in [
+        ("atelier-settings", 1360),
+        ("atelier-settings-daylight", 1000),
+    ] {
+        let frame = capture(name, (width, 900));
+        let rail = frame.rect("settings-index");
+        let body = frame.rect("settings-body");
+        assert_eq!(
+            rail[2] + 1.,
+            (width as f32 * 0.22).clamp(240., 304.).round()
+        );
+        assert!(right(rail) <= left(body));
+        assert_inside(frame.rect("settings-search"), rail, "Search settings");
+        assert_inside(
+            frame.rect("settings-appearance"),
+            frame.rect("settings-card"),
+            "Appearance",
+        );
+        let dark = frame.rect("appearance-dark");
+        let light = frame.rect("appearance-light");
+        let system = frame.rect("appearance-system");
+        assert!(right(dark) < left(light) && right(light) < left(system));
+        assert!((dark[2] - system[2]).abs() <= 1.);
+        for card in [dark, light, system] {
+            assert_inside(card, body, "scheme card");
+            assert!(card[2] > 170. && card[3] > 100.);
+        }
+        assert!(bottom(dark) < top(frame.rect("accent-Mint")));
+        assert!(!frame.has("settings-machine"));
+        assert!(!frame.has("settings-updates"));
+    }
 }
 
 #[test]
@@ -2050,7 +2117,7 @@ fn landing_slash_fits_the_visible_desk_without_moving_the_draft() {
         let scene = capture("atelier-slash-home", viewport);
         let menu = scene.rect("composer-completion");
         let dock = scene.rect("composer-dock");
-        let desk = scene.rect("living-canvas");
+        let desk = scene.rect("empty-focus-view");
         let header = scene.rect("main-header");
         let footer = scene.rect("status-footer");
         assert!(
@@ -2059,18 +2126,10 @@ fn landing_slash_fits_the_visible_desk_without_moving_the_draft() {
             "{viewport:?}: complete slash panel {menu:?} must clear the header {header:?} and stay inside {desk:?}"
         );
         assert!(
-            bottom(menu) <= top(dock) - 8. || top(menu) >= bottom(dock) + 8.,
-            "{menu:?} must clear {dock:?}"
+            bottom(menu) <= top(dock) - 8.,
+            "{viewport:?}: {menu:?} must open above the bottom dock {dock:?}"
         );
         assert!((left(menu) - left(dock)).abs() <= 1. && (right(menu) - right(dock)).abs() <= 1.);
-        if viewport.1 == 600 {
-            assert!(top(menu) >= bottom(dock) && bottom(menu) <= top(scene.rect("landing-recent")));
-        } else {
-            assert!(
-                bottom(menu) <= top(dock),
-                "preserve the starters when room permits"
-            );
-        }
         let title = scene.rect("composer-completion-title");
         let hints = scene.rect("composer-completion-hints");
         assert_inside(title, menu, "command group and result count");
@@ -2086,7 +2145,7 @@ fn landing_slash_fits_the_visible_desk_without_moving_the_draft() {
         );
         assert!(rows.windows(2).all(|pair| bottom(pair[0]) <= top(pair[1])));
         let closed = capture("atelier-home", viewport);
-        for id in ["composer-dock", "landing-brand", "landing-suggestion-1"] {
+        for id in ["composer-dock", "empty-scenery", "landing-suggestion-1"] {
             assert_eq!(
                 scene.rect(id),
                 closed.rect(id),
@@ -2278,7 +2337,7 @@ fn animated_reading_panels_dock_sessions_beside_the_conversation() {
             );
         }
         let panel = both.rect("workbench-inspector");
-        assert_eq!(top(panel), 0.);
+        assert_eq!(top(panel), bottom(both.rect("ops-nav")) + 1.);
         assert!((right(panel) - width as f32).abs() <= 1.);
         assert_inside(both.rect("reading-changes"), panel, "Changes");
         for id in ["composer-dock", "focus-manuscript"] {
@@ -2498,16 +2557,13 @@ fn focus_is_one_continuous_chat_without_prompt_pages() {
             right(chip) >= right(manuscript) - 2.,
             "{name}: tool rows run to the manuscript's edge, nothing is reserved for the map: {chip:?} {manuscript:?}"
         );
-        let track = if scene.viewport.0 >= 1600. {
-            1080.
-        } else {
-            1000.
-        };
+        let track = (scene.viewport.0 * 0.91).min(850.);
         assert!(
-            page[2] == scene.viewport.0.min(track + 70.)
+            (page[2] - scene.viewport.0.min(track + 70.)).abs() <= 1.
                 && (left(page) + right(page) - scene.viewport.0).abs() <= 1.
-                && right(manuscript) >= right(page) - 64.,
-            "{name}: the manuscript spans the centered Signal track: {manuscript:?} {page:?}"
+                && (manuscript[2] - track).abs() <= 1.
+                && (left(manuscript) + right(manuscript) - scene.viewport.0).abs() <= 1.,
+            "{name}: the manuscript shares the centered composer track: {manuscript:?} {page:?}"
         );
     }
 }

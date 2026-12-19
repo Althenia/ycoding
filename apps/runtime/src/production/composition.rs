@@ -191,7 +191,7 @@ impl Wake {
         self.notify_usage()
     }
 
-    fn notify_quota(&self) {
+    pub(super) fn notify_quota(&self) {
         if !self.stopped.load(Ordering::Acquire) {
             let _ = self.quota.try_send(());
         }

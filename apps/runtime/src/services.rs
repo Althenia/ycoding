@@ -28,6 +28,9 @@ pub struct Identity {
     pub source_epoch: String,
 }
 
+type QuotaScheduleReload =
+    Arc<dyn Fn(&ycoding_core::resources::config::Configuration) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Core {
     pub(crate) voice_media: Arc<crate::voice_media::Registry>,
@@ -67,6 +70,7 @@ pub struct Core {
     pub telemetry: ycoding_core::telemetry::Service,
     pub keep_awake: ycoding_core::platform::keep_awake::Service,
     pub provider_usage: Option<ProviderUsageResolver>,
+    pub(crate) refresh_quota_schedule: Option<QuotaScheduleReload>,
     pub retention: Retention,
     pub state: std::path::PathBuf,
     pub(crate) maintenance: Option<Arc<crate::production::Maintenance>>,
@@ -201,6 +205,7 @@ impl Core {
             telemetry: ycoding_core::telemetry::Service::new(client.clone(), retention.clone()),
             keep_awake: ycoding_core::platform::keep_awake::Service::new(),
             provider_usage: None,
+            refresh_quota_schedule: None,
             retention,
             remote: None,
             dots: None,

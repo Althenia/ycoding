@@ -1100,3 +1100,77 @@ fn live_control_drops_each_invalid_setting_without_discarding_valid_siblings() {
     );
     recover(r#"{"live_control":true}"#, "{}", &["$.live_control"]);
 }
+
+#[test]
+fn provider_usage_refresh_reads_defaults_writes_only_interval_and_preserves_siblings() {
+    let home = std::env::temp_dir().join(format!(
+        "ycoding-provider-usage-refresh-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let roots = ycoding_core::resources::config::Roots::development(&home).unwrap();
+    std::fs::create_dir_all(&roots.config).unwrap();
+    let path = roots.config.join("ycoding.jsonc");
+    std::fs::write(
+        &path,
+        r#"{
+  // preserved comment
+  "username": "kept",
+  "provider_usage": {
+    "codex_app_server": { "command": "codex", "timeout_ms": 5000 }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let config = ycoding_core::resources::config::Configuration::load(
+        ycoding_core::resources::config::LoadOptions {
+            directory: roots.home.clone(),
+            roots: roots.clone(),
+            project: false,
+            file: None,
+            content: None,
+            env: Default::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        config.provider_usage_refresh().unwrap(),
+        ycoding_core::resources::config::ProviderUsageRefresh {
+            refresh_interval_seconds: 300,
+            configured: false,
+        }
+    );
+    assert_eq!(
+        config.write_provider_usage_refresh_interval(0),
+        Err(ycoding_core::resources::config::WriteError::InvalidConfig)
+    );
+    assert_eq!(
+        config.write_provider_usage_refresh_interval(86_401),
+        Err(ycoding_core::resources::config::WriteError::InvalidConfig)
+    );
+    use ycoding_core::resources::config::{Mutation, MutationPolicy, Scope, WriteError};
+    assert_eq!(
+        config.write_provider_usage_refresh_interval(600),
+        Err(WriteError::ScopeNotAllowed)
+    );
+    let config = config.with_mutation_policy(MutationPolicy(std::sync::Arc::new(|mutation| {
+        matches!(mutation, Mutation::Configuration(target) if target.scope == Scope::Global)
+    })));
+    config.write_provider_usage_refresh_interval(600).unwrap();
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(after.contains("// preserved comment"));
+    assert!(after.contains(r#""username": "kept""#));
+    assert!(after.contains(r#""codex_app_server""#));
+    assert_eq!(
+        config.provider_usage_refresh().unwrap(),
+        ycoding_core::resources::config::ProviderUsageRefresh {
+            refresh_interval_seconds: 600,
+            configured: true,
+        }
+    );
+    std::fs::remove_dir_all(&home).unwrap();
+}

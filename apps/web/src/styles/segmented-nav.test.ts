@@ -6,12 +6,23 @@ const declarations = (rules: readonly Rule[], selector: string, conditions: read
   rules.filter((rule) => rule.header.split(",").map((part) => part.trim()).includes(selector) && rule.conditions.join("|") === conditions.join("|"))
     .reduce((all, rule) => ({ ...all, ...rule.declarations }), {} as Record<string, string>)
 
-describe("segmented view navigation (reference #tabs: 4px well, 13px radius, 32px segments, 9px raised mark)", async () => {
+describe("segmented view navigation (v3 #top .tabs: centered 339x42 well, 3 equal text segments, no icons)", async () => {
   const bar = (await ui("top-bar.css")).rules
 
-  test("the tab list is one bordered well with a 4px inset and 2px between segments, on the recess plane", () => {
+  test("the tab list is a centered 339x42 bordered grid well with a 4px inset and 12px radius", () => {
     expect(declarations(bar, ".atelier-tabs")).toMatchObject({
-      padding: "4px", gap: "2px", "border-radius": "13px", background: "var(--yc-plane-recess)", isolation: "isolate",
+      position: "absolute",
+      "inset-inline-start": "50%",
+      translate: "-50% 0",
+      display: "grid",
+      "grid-template-columns": "repeat(3, minmax(0, 1fr))",
+      "inline-size": "339px",
+      "block-size": "42px",
+      padding: "4px",
+      gap: "2px",
+      "border-radius": "12px",
+      background: "var(--yc-plane-recess)",
+      isolation: "isolate",
       border: "var(--yc-border-width) solid var(--yc-line-divider)",
     })
   })
@@ -26,21 +37,24 @@ describe("segmented view navigation (reference #tabs: 4px well, 13px radius, 32p
     expect(declarations(bar, ".atelier-tabs__indicator--ready").transition).toContain("translate var(--yc-motion-spatial-dur)")
   })
 
-  test("each segment is a 32px Geist label with a 16px icon, tertiary ink, tight tracking and no uppercase", () => {
+  test("each segment is a 32px 15px Geist text label with no icons, tertiary ink, tight tracking and no uppercase", () => {
     const tab = declarations(bar, ".atelier-tabs__tab")
     expect(tab).toMatchObject({
-      "min-block-size": "32px", gap: "8px", "border-radius": "9px", color: "var(--yc-ink-tertiary)", "letter-spacing": "var(--yc-tracking-tight)",
-      "justify-content": "center", "white-space": "nowrap",
+      "min-block-size": "32px",
+      "border-radius": "9px",
+      color: "var(--yc-ink-tertiary)",
+      "letter-spacing": "var(--yc-tracking-tight)",
+      "justify-content": "center",
+      "white-space": "nowrap",
     })
-    expect(tab.font).toContain("var(--yc-size-sm)")
+    expect(tab.font).toContain("15px")
     expect(tab.font).toContain("var(--yc-font-sans)")
     expect(tab["text-transform"]).toBeUndefined()
-    expect(declarations(bar, ".atelier-tabs__tab", ["@media (min-width: 841px)"])["min-inline-size"]).toBe("107px")
+    expect(bar.filter((rule) => rule.header.includes(".atelier-tabs__icon"))).toEqual([])
   })
 
-  test("the selected segment is bold ink with a green icon, and hover tints any segment", () => {
+  test("the selected segment is bold ink and hover tints any segment", () => {
     expect(declarations(bar, '.atelier-tabs__tab[aria-selected="true"]')).toMatchObject({ color: "var(--yc-ink)", "font-weight": "var(--yc-weight-bold)" })
-    expect(declarations(bar, '.atelier-tabs__tab[aria-selected="true"] .atelier-tabs__icon').color).toBe("var(--yc-accent-graphic)")
     expect(declarations(bar, ".atelier-tabs__tab:hover", ["@media (hover: hover)"]).color).toBe("var(--yc-ink)")
   })
 
@@ -55,10 +69,10 @@ describe("segmented view navigation (reference #tabs: 4px well, 13px radius, 32p
     expect(reading.filter((rule) => rule.header === ".top-bar .atelier-tabs" && "gap" in rule.declarations)).toEqual([])
   })
 
-  test("compact widths narrow the segments, then drop the icons, then tighten the type, as the reference does", () => {
-    expect(declarations(bar, ".atelier-tabs__tab", ["@media (max-width: 840px)"])).toMatchObject({ "min-inline-size": "87px", gap: "6px", "font-size": "13px" })
-    expect(declarations(bar, ".atelier-tabs__tab", ["@media (max-width: 590px)"])).toMatchObject({ "min-inline-size": "0", "min-block-size": "30px" })
-    expect(declarations(bar, ".atelier-tabs__icon", ["@media (max-width: 590px)"]).display).toBe("none")
+  test("compact widths return the tabs to flow and tighten sizing without clipping", () => {
+    expect(declarations(bar, ".atelier-tabs", ["@media (max-width: 1099px)"])).toMatchObject({ position: "relative", "inset-inline-start": "auto", translate: "none" })
+    expect(declarations(bar, ".atelier-tabs__tab", ["@media (max-width: 840px)"])).toMatchObject({ "font-size": "13px" })
+    expect(declarations(bar, ".atelier-tabs__tab", ["@media (max-width: 700px)"])).toMatchObject({ "min-inline-size": "0", "min-block-size": "30px" })
     expect(declarations(bar, ".atelier-tabs__tab", ["@media (max-width: 400px)"])).toMatchObject({ "padding-inline": "7px", "font-size": "12px" })
   })
 })

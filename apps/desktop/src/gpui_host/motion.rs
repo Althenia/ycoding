@@ -50,6 +50,26 @@ fn settle<E: IntoElement + gpui::Styled + 'static>(
         .into_any_element()
 }
 
+pub(super) fn directory(
+    element: impl IntoElement + gpui::Styled + 'static,
+    width: f32,
+    height: f32,
+) -> AnyElement {
+    settle(
+        element,
+        "screen-index-enter".into(),
+        (Duration::from_millis(200), Some([0.2, 0.82, 0.26, 1.])),
+        move |element, progress| {
+            let scale = 0.969 + 0.031 * progress;
+            element
+                .w(px(width * scale))
+                .h(px(height * scale))
+                .top(px(4. * (1. - progress)))
+                .opacity(progress)
+        },
+    )
+}
+
 const STANDARD: (Duration, Option<[f32; 4]>) = (BASE, None);
 
 /// An incoming Board, Focus or Timeline surface: 330ms on the reference curve, or 390ms on the

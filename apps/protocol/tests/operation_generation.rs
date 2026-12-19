@@ -212,8 +212,18 @@ message Checked {{ required LosslessString value = 1 [(ycoding.v5.constraints) =
 fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
     use std::collections::BTreeMap;
     let operations = &*ycoding_protocol::OPERATIONS;
-    assert_eq!(operations.len(), 292);
+    assert_eq!(operations.len(), 298);
     for (name, id, roles) in [
+        ("providerUsage.refreshInterval.get", 2089, &[1][..]),
+        ("providerUsage.refreshInterval.set", 2090, &[1][..]),
+        ("session.skills", 4062, &[1, 2, 3][..]),
+        ("session.resolveSkillConflict", 4056, &[1, 2, 3][..]),
+        ("session.team.shell.list", 5014, &[1, 2, 3][..]),
+        ("session.team.shell.control", 5061, &[1, 2, 3][..]),
+        ("session.rename", 4055, &[1, 2, 3][..]),
+        ("session.fork", 4022, &[1, 2, 3][..]),
+        ("session.move", 4042, &[1][..]),
+        ("session.relocate", 5062, &[2, 3][..]),
         ("mcp.app.call", 2087, &[1, 2, 3][..]),
         ("mcp.app.resource", 2088, &[1, 2, 3][..]),
         ("incident.report", 2064, &[1, 2, 3][..]),
@@ -345,8 +355,8 @@ fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
     assert_eq!(
         patterns,
         BTreeMap::from([
-            (vec![1], 154),
-            (vec![1, 2, 3], 120),
+            (vec![1], 148),
+            (vec![1, 2, 3], 132),
             (vec![2, 3], 14),
             (vec![2], 4),
         ]),
@@ -503,6 +513,8 @@ fn meeting_descriptors_are_location_scoped_locally_and_workspace_only_remotely()
         (7006, "Speak", MutationClass::Mutation, "Snapshot"),
         (7007, "Leave", MutationClass::Mutation, "Snapshot"),
         (7008, "Intelligence", MutationClass::Read, "Intelligence"),
+        (7009, "List", MutationClass::Read, "List"),
+        (7010, "Rename", MutationClass::Mutation, "Summary"),
     ] {
         let name = format!("meeting.{}", action.to_ascii_lowercase());
         let operation = ycoding_protocol::OPERATIONS

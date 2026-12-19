@@ -1,0 +1,500 @@
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { Portal } from "solid-js/web"
+import { Icon, type IconName } from "../../ui/icon"
+import { formatArtifactSize, previewBlocked, tableRows } from "../artifact"
+import { useRemote } from "../context"
+import { ArtifactPreview, hasBinaryNulByte, type PreviewTarget } from "./artifact-preview"
+import {
+  LOCAL_TEXT_PREVIEW_LIMIT,
+  classifyDisplayKind,
+  classifyLocalPreview,
+  collectSessionArtifacts,
+  createLocalUrlRegistry,
+  displayKindLabel,
+  isolatedLocalHtmlDocument,
+  type ArtifactDisplayKind,
+  type DockArtifactEntry,
+  type LocalFileItem,
+} from "./artifact-dock-model"
+import { Markdown } from "./markdown"
+import "./artifact-dock.css"
+
+function iconForKind(kind: ArtifactDisplayKind): IconName {
+  if (kind === "folder") return "folder"
+  if (kind === "audio") return "audio-lines"
+  if (kind === "code") return "code"
+  if (kind === "html") return "globe"
+  if (kind === "archive") return "package"
+  return "file"
+}
+
+export function ArtifactDock(): JSX.Element {
+  const remote = useRemote()
+  const [preview, setPreview] = createSignal<PreviewTarget>()
+  const [notice, setNotice] = createSignal<string>()
+  const [localFiles, setLocalFiles] = createSignal<readonly LocalFileItem[]>([])
+  const [activeLocal, setActiveLocal] = createSignal<{ readonly item: LocalFileItem; readonly opener: Element | null }>()
+  let fileInput: HTMLInputElement | undefined
+  let nextLocalId = 0
+
+  const sessionID = () => remote.state().activeSessionID
+  const deviceID = () => remote.state().activeDeviceID
+  const generation = () => remote.state().generation
+
+  const sessionDirectory = createMemo(() => {
+    const state = remote.state()
+    if (state.selectedSessionInfo?.id === state.activeSessionID && state.selectedSessionInfo?.directory) {
+      return state.selectedSessionInfo.directory
+    }
+    return state.sessions.find((session) => session.id === state.activeSessionID)?.directory
+  })
+
+  const scopedView = createMemo(() => {
+    const state = remote.state()
+    if (!state.activeSessionID || state.view?.id !== state.activeSessionID) return undefined
+    return state.view
+  })
+
+  const scopedTasks = createMemo(() => {
+    const state = remote.state()
+    const team = state.team
+    if (!team || !state.activeSessionID) return undefined
+    if (team.rootID === state.activeSessionID || team.tasks.some((task) => task.sessionID === state.activeSessionID)) {
+      return team.tasks
+    }
+    return undefined
+  })
+
+  const artifacts = createMemo(() =>
+    collectSessionArtifacts({
+      sessionID: sessionID(),
+      sessionDirectory: sessionDirectory(),
+      messages: scopedView()?.messages ?? [],
+      capturedChanges: scopedView()?.capturedChanges,
+      tasks: scopedTasks(),
+    }),
+  )
+
+  const scopeKey = () => `${deviceID() ?? ""}:${sessionID() ?? ""}:${generation()}`
+  let lastScope = scopeKey()
+  createEffect(() => {
+    const current = scopeKey()
+    if (current === lastScope) return
+    lastScope = current
+    setPreview(undefined)
+    setNotice(undefined)
+  })
+
+  const openRemoteArtifact = (entry: DockArtifactEntry, opener: Element | null) => {
+    const state = remote.state()
+    if (!state.activeDeviceID || !state.activeSessionID) {
+      setNotice("Open a Session to inspect its artifacts.")
+      return
+    }
+    if (previewBlocked(state)) {
+      setNotice(`Cannot open ${entry.label}: the machine is offline or reconnecting. Try again in a moment.`)
+      return
+    }
+    setNotice(undefined)
+    setActiveLocal(undefined)
+    setPreview({
+      reference: entry.reference,
+      deviceID: state.activeDeviceID,
+      sessionID: state.activeSessionID,
+      generation: state.generation,
+      opener,
+      changed: entry.changed,
+    })
+  }
+
+  const openLocalFile = (item: LocalFileItem, opener: Element | null) => {
+    setNotice(undefined)
+    setPreview(undefined)
+    setActiveLocal({ item, opener })
+  }
+
+  const removeLocalFile = (id: string) => {
+    setLocalFiles((current) => current.filter((item) => item.id !== id))
+    setActiveLocal((current) => (current?.item.id === id ? undefined : current))
+  }
+
+  const handleSelectedFiles = (event: Event) => {
+    const input = event.currentTarget
+    if (!(input instanceof HTMLInputElement) || !input.files || input.files.length === 0) return
+    const selected = Array.from(input.files)
+    const added: LocalFileItem[] = selected.map((file) => {
+      const classified = classifyLocalPreview(file.name, file.type)
+      return {
+        id: `local-${++nextLocalId}`,
+        file,
+        kind: classified.kind,
+        displayKind: classifyDisplayKind(file.name, classified.effectiveMime),
+        mime: classified.effectiveMime,
+      }
+    })
+    input.value = ""
+    setLocalFiles((current) => [...current, ...added])
+    if (added[0]) openLocalFile(added[0], document.activeElement)
+  }
+
+  const renderRow = (entry: DockArtifactEntry) => {
+    const isActive = () => preview()?.reference.resolvedPath === entry.path
+    return (
+      <li class="artifact-dock__item">
+        <button
+          type="button"
+          class="artifact-dock__row"
+          aria-pressed={isActive()}
+          title={entry.path}
+          onClick={(event) => openRemoteArtifact(entry, event.currentTarget)}
+        >
+          <span class="artifact-dock__row-icon">
+            <Icon name={iconForKind(entry.kind)} size={15} />
+          </span>
+          <span class="artifact-dock__row-body">
+            <span class="artifact-dock__row-label">{entry.label}</span>
+            <span class="artifact-dock__row-meta">
+              <span>{displayKindLabel(entry.kind)}</span>
+              <Show when={entry.ownerLabel}>{(owner) => <span>· {owner()}</span>}</Show>
+              <Show when={entry.changed}><span class="artifact-dock__badge">Changed</span></Show>
+            </span>
+          </span>
+        </button>
+      </li>
+    )
+  }
+
+  return (
+    <div class="artifact-dock" data-artifact-dock="true">
+      <Show when={notice()}>{(message) => <p class="artifact-dock__notice" role="status">{message()}</p>}</Show>
+
+      <Show
+        when={sessionID() !== undefined}
+        fallback={<p class="artifact-dock__empty">Open a Session to inspect its artifacts.</p>}
+      >
+        <Show
+          when={artifacts().session.length > 0 || artifacts().childTasks.length > 0}
+          fallback={<p class="artifact-dock__empty">No artifact links in this Session yet.</p>}
+        >
+          <Show when={artifacts().session.length > 0}>
+            <section class="artifact-dock__section" aria-label="Session artifacts">
+              <h3 class="artifact-dock__heading">Session artifacts</h3>
+              <ul class="artifact-dock__list" role="list">
+                <For each={artifacts().session}>{renderRow}</For>
+              </ul>
+            </section>
+          </Show>
+
+          <Show when={artifacts().childTasks.length > 0}>
+            <section class="artifact-dock__section" aria-label="Child tasks">
+              <h3 class="artifact-dock__heading">Child tasks</h3>
+              <ul class="artifact-dock__list" role="list">
+                <For each={artifacts().childTasks}>{renderRow}</For>
+              </ul>
+            </section>
+          </Show>
+        </Show>
+      </Show>
+
+      <section class="artifact-dock__section" aria-label="Local previews">
+        <h3 class="artifact-dock__heading">Local previews</h3>
+        <Show when={localFiles().length > 0}>
+          <ul class="artifact-dock__list" role="list">
+            <For each={localFiles()}>{(item) => (
+              <li class="artifact-dock__item">
+                <button
+                  type="button"
+                  class="artifact-dock__row"
+                  aria-pressed={activeLocal()?.item.id === item.id}
+                  title={item.file.name}
+                  onClick={(event) => openLocalFile(item, event.currentTarget)}
+                >
+                  <span class="artifact-dock__row-icon">
+                    <Icon name={iconForKind(item.displayKind)} size={15} />
+                  </span>
+                  <span class="artifact-dock__row-body">
+                    <span class="artifact-dock__row-label">{item.file.name}</span>
+                    <span class="artifact-dock__row-meta">
+                      <span>{displayKindLabel(item.displayKind)}</span>
+                      <span>· {formatArtifactSize(item.file.size)}</span>
+                    </span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  class="artifact-dock__remove"
+                  aria-label={`Remove ${item.file.name}`}
+                  title={`Remove ${item.file.name}`}
+                  onClick={() => removeLocalFile(item.id)}
+                >
+                  <Icon name="close" size={14} />
+                </button>
+              </li>
+            )}</For>
+          </ul>
+        </Show>
+        <input
+          ref={fileInput}
+          type="file"
+          multiple
+          hidden
+          aria-label="Choose local files to preview"
+          onChange={handleSelectedFiles}
+        />
+        <button
+          type="button"
+          class="artifact-dock__open-btn"
+          onClick={() => fileInput?.click()}
+        >
+          <Icon name="folder" size={15} />
+          <span>Open file</span>
+        </button>
+        <p class="artifact-dock__note">Files stay in this tab. Closing or reloading clears them.</p>
+      </section>
+
+      <Show when={preview()} keyed>{(target) => <ArtifactPreview target={target} close={() => setPreview(undefined)} />}</Show>
+      <Show when={activeLocal()} keyed>{(selected) => (
+        <LocalFilePreview
+          item={selected.item}
+          opener={selected.opener}
+          close={() => setActiveLocal(undefined)}
+        />
+      )}</Show>
+    </div>
+  )
+}
+
+function LocalFilePreview(props: {
+  readonly item: LocalFileItem
+  readonly opener: Element | null
+  readonly close: () => void
+}): JSX.Element {
+  const [expanded, setExpanded] = createSignal(false)
+  const [source, setSource] = createSignal(false)
+  const [zoom, setZoom] = createSignal(false)
+  const [downloadUrl, setDownloadUrl] = createSignal<string>()
+  const [previewUrl, setPreviewUrl] = createSignal<string>()
+  const [text, setText] = createSignal<string>()
+  const [truncated, setTruncated] = createSignal(false)
+  const [error, setError] = createSignal<string>()
+  let closeButton: HTMLButtonElement | undefined
+
+  const canToggleSource = () =>
+    props.item.kind === "html" || props.item.kind === "markdown" || props.item.kind === "csv" || props.item.kind === "tsv"
+
+  createEffect(() => {
+    const { file, kind, mime } = props.item
+    const registry = createLocalUrlRegistry()
+    const controller = new AbortController()
+    const signal = controller.signal
+    setDownloadUrl(undefined)
+    setPreviewUrl(undefined)
+    setText(undefined)
+    setTruncated(false)
+    setError(undefined)
+    setSource(false)
+    setZoom(false)
+
+    const download = registry.create(file)
+    setDownloadUrl(download)
+
+    if (kind === "image" && mime === "image/svg+xml") {
+      void file.text().then((raw) => {
+        if (signal.aborted) return
+        setPreviewUrl(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(raw)}`)
+      }, () => {
+        if (!signal.aborted) setError("Could not read this SVG file. Download the original instead.")
+      })
+    }
+    if (kind === "image" && mime !== "image/svg+xml" || kind === "audio" || kind === "video" || kind === "pdf") {
+      setPreviewUrl(download)
+    }
+    if (kind === "html" || kind === "markdown" || kind === "csv" || kind === "tsv" || kind === "text") {
+      const slice = file.slice(0, LOCAL_TEXT_PREVIEW_LIMIT)
+      void slice.arrayBuffer().then((buffer) => {
+        if (signal.aborted) return
+        if (kind === "text" && hasBinaryNulByte(new Uint8Array(buffer))) {
+          setError("Preview unavailable for this binary file. Download the original instead.")
+          return
+        }
+        const content = new TextDecoder().decode(buffer)
+        const isTruncated = file.size > LOCAL_TEXT_PREVIEW_LIMIT
+        setTruncated(isTruncated)
+        setText(isTruncated ? `${content}\n\nShowing the first 512 KB.` : content)
+      }, () => {
+        if (!signal.aborted) setError("Could not read this file. Download the original instead.")
+      })
+    }
+
+    onCleanup(() => {
+      controller.abort()
+      registry.revokeAll()
+    })
+  })
+
+  onMount(() => {
+    closeButton?.focus({ preventScroll: true })
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return
+      event.stopPropagation()
+      props.close()
+    }
+    window.addEventListener("keydown", onKeyDown, true)
+    onCleanup(() => {
+      window.removeEventListener("keydown", onKeyDown, true)
+      if (props.opener instanceof HTMLElement && props.opener.isConnected) {
+        props.opener.focus({ preventScroll: true })
+      }
+    })
+  })
+
+  const metaText = () =>
+    `${displayKindLabel(props.item.displayKind)} · ${formatArtifactSize(props.item.file.size)}${truncated() ? " · First 512 KB" : ""}`
+
+  return (
+    <Portal>
+      <section class="artifact-dock__viewer" data-expanded={expanded()} aria-label={`Preview ${props.item.file.name}`}>
+        <header class="artifact-dock__viewer-header">
+          <div class="artifact-dock__viewer-title">
+            <strong title={props.item.file.name}>{props.item.file.name}</strong>
+            <span class="artifact-dock__viewer-meta">{metaText()}</span>
+          </div>
+          <button
+            type="button"
+            class="button button--ghost button--icon"
+            aria-label="Full window"
+            title="Full window"
+            aria-pressed={expanded()}
+            onClick={() => setExpanded(!expanded())}
+          >
+            <Icon name="maximize" />
+          </button>
+          <Show when={downloadUrl()}>{(url) => (
+            <a
+              class="button button--ghost button--icon"
+              aria-label="Download original"
+              title="Download original"
+              href={url()}
+              download={props.item.file.name}
+            >
+              <Icon name="download" />
+            </a>
+          )}</Show>
+          <button
+            type="button"
+            ref={closeButton}
+            class="button button--ghost button--icon"
+            aria-label="Close preview"
+            title="Close"
+            onClick={props.close}
+          >
+            <Icon name="close" />
+          </button>
+        </header>
+
+        <Show when={error()}>{(message) => <p class="artifact-dock__viewer-alert" role="alert">{message()}</p>}</Show>
+
+        <div class="artifact-dock__viewer-body">
+          <Switch fallback={
+            <div class="artifact-dock__viewer-fallback">
+              <p>Preview unavailable for this type. {props.item.file.name} · {formatArtifactSize(props.item.file.size)}</p>
+              <Show when={downloadUrl()}>{(url) => (
+                <a class="button" href={url()} download={props.item.file.name}>Download original</a>
+              )}</Show>
+            </div>
+          }>
+            <Match when={props.item.kind === "image" && previewUrl() !== undefined}>
+              <button
+                type="button"
+                class="artifact-dock__viewer-image"
+                aria-label="Zoom image"
+                aria-pressed={zoom()}
+                onClick={() => setZoom(!zoom())}
+              >
+                <img
+                  src={previewUrl()}
+                  alt={props.item.file.name}
+                  onError={() => setError("This format could not be displayed here. The original file is unchanged.")}
+                />
+              </button>
+            </Match>
+            <Match when={(props.item.kind === "audio" || props.item.kind === "video") && previewUrl() !== undefined}>
+              <LocalMediaPlayer
+                src={previewUrl()!}
+                type={props.item.kind === "video" ? "video" : "audio"}
+                onFail={() => setError("This format could not be played here. The original file is unchanged.")}
+              />
+            </Match>
+            <Match when={props.item.kind === "pdf" && previewUrl() !== undefined}>
+              <iframe title={props.item.file.name} src={previewUrl()} />
+            </Match>
+            <Match when={text() !== undefined && source()}>
+              <pre tabindex="0">{text()}</pre>
+            </Match>
+            <Match when={props.item.kind === "html" && text() !== undefined}>
+              <iframe
+                title={`Static HTML preview: ${props.item.file.name}`}
+                sandbox=""
+                referrerpolicy="no-referrer"
+                srcdoc={isolatedLocalHtmlDocument(text()!)}
+              />
+            </Match>
+            <Match when={props.item.kind === "markdown" && text() !== undefined}>
+              <Markdown text={text()!} />
+            </Match>
+            <Match when={(props.item.kind === "csv" || props.item.kind === "tsv") && text() !== undefined}>
+              <LocalDataTable text={text()!} separator={props.item.kind === "csv" ? "," : "\t"} />
+            </Match>
+            <Match when={props.item.kind === "text" && text() !== undefined}>
+              <pre tabindex="0">{text()}</pre>
+            </Match>
+            <Match when={props.item.kind !== "unsupported" && !error()}>
+              <p class="artifact-dock__viewer-status" role="status">Loading {props.item.file.name}…</p>
+            </Match>
+          </Switch>
+        </div>
+
+        <Show when={canToggleSource() && text() !== undefined}>
+          <div class="artifact-dock__viewer-actions">
+            <button type="button" class="button button--ghost" aria-pressed={source()} onClick={() => setSource(!source())}>
+              {source() ? "Rendered" : "Source"}
+            </button>
+          </div>
+        </Show>
+      </section>
+    </Portal>
+  )
+}
+
+function LocalMediaPlayer(props: {
+  readonly src: string
+  readonly type: "audio" | "video"
+  readonly onFail: () => void
+}): JSX.Element {
+  let element: HTMLMediaElement | undefined
+  onCleanup(() => {
+    if (!element) return
+    element.pause()
+    element.removeAttribute("src")
+    element.load()
+  })
+  return props.type === "video"
+    ? <video ref={(el) => { element = el }} controls playsinline preload="metadata" src={props.src} onError={props.onFail} />
+    : <audio ref={(el) => { element = el }} controls preload="metadata" src={props.src} onError={props.onFail} />
+}
+
+function LocalDataTable(props: { readonly text: string; readonly separator: "," | "\t" }): JSX.Element {
+  const rows = tableRows(props.text, props.separator)
+  if (!rows) return <pre tabindex="0">{props.text}</pre>
+  return (
+    <table>
+      <tbody>
+        <For each={rows}>{(row, i) => (
+          <tr>
+            <For each={row}>{(cell) => (i() === 0 ? <th>{cell}</th> : <td>{cell}</td>)}</For>
+          </tr>
+        )}</For>
+      </tbody>
+    </table>
+  )
+}

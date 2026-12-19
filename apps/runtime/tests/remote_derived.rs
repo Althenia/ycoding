@@ -1360,7 +1360,79 @@ async fn family_shells_use_recorded_locations_filter_foreign_owners_and_fail_clo
 }
 
 #[compio::test]
-async fn family_shell_list_preserves_parallel_owners_and_omits_completed_commands() {
+async fn family_shell_stop_retains_output_and_undo_does_not_launch_another_process() {
+    let fixture = Fixture::new().await;
+    let mut harness = Harness::new(fixture.environment(true)).await;
+    let owned = remote_derived_support::owned_shell(
+        &fixture.platform,
+        Some(&fixture.root),
+        "printf before; sleep 30",
+    )
+    .await;
+    let JsonValue::String(id) = owned.id.encode() else {
+        unreachable!()
+    };
+    let command = |action: &str| v5::SessionTeamShellControlRequest {
+        payload: v5::SessionTeamShellControlRequestPayload {
+            shell_id: text(id.as_str().unwrap()),
+            action: text(action),
+        },
+    };
+    let operation = "session.team.shell.control";
+    harness
+        .refuse(
+            operation,
+            session_scope(&fixture.root),
+            command("remove"),
+            7,
+        )
+        .await;
+    harness
+        .refuse(operation, session_scope(&fixture.child), command("stop"), 7)
+        .await;
+    let _: v5::SessionTeamShellControlResult = harness
+        .ask(operation, session_scope(&fixture.root), command("stop"))
+        .await;
+    let stopped = fixture.platform.shell.get(&owned.id).await.unwrap();
+    assert_eq!(stopped.status, shell::Status::Killed);
+    assert!(stopped.time.completed.is_some());
+    let output = fixture
+        .platform
+        .shell
+        .output(&owned.id, 0, 1024)
+        .await
+        .unwrap();
+    for (action, count) in [("remove", 0), ("restore", 1)] {
+        let _: v5::SessionTeamShellControlResult = harness
+            .ask(operation, session_scope(&fixture.root), command(action))
+            .await;
+        let list: v5::SessionTeamShellListResult = harness
+            .ask(
+                NAMES[14],
+                session_scope(&fixture.root),
+                v5::SessionTeamShellListRequest {},
+            )
+            .await;
+        assert_eq!(list.data.items.len(), count);
+        assert!(fixture.platform.shell.list().is_empty());
+    }
+    assert_eq!(
+        fixture.platform.shell.get(&owned.id).await.unwrap(),
+        stopped
+    );
+    let restored = fixture
+        .platform
+        .shell
+        .output(&owned.id, 0, 1024)
+        .await
+        .unwrap();
+    assert_eq!(restored.output, output.output);
+    harness.close().await;
+    fixture.close().await;
+}
+
+#[compio::test]
+async fn family_shell_list_keeps_completed_output_scoped_to_each_parallel_owner() {
     let fixture = Fixture::new().await;
     let mut harness = Harness::new(fixture.environment(true)).await;
     let running =
@@ -1430,7 +1502,31 @@ async fn family_shell_list_preserves_parallel_owners_and_omits_completed_command
         )
         .await;
     assert!(!completed.truncated);
-    assert!(completed.data.items.is_empty());
+    assert_eq!(completed.data.items.len(), 2);
+    for (job, owner) in [(&first, &fixture.root), (&second, &fixture.child)] {
+        let JsonValue::String(id) = job.id.encode() else {
+            unreachable!()
+        };
+        let entry = completed
+            .data
+            .items
+            .iter()
+            .find(|entry| units(&entry.id) == id.as_str().unwrap())
+            .unwrap();
+        assert_eq!(units(&entry.owner_id), *owner);
+        assert_eq!(units(&entry.status), "exited");
+        assert_eq!(entry.exit, Some(0.0));
+        assert_eq!(entry.pid, job.pid.map(|value| value.get() as u64));
+        assert_eq!(
+            units(entry.cwd.as_ref().unwrap()),
+            job.cwd.as_str().unwrap()
+        );
+        assert_eq!(
+            units(entry.shell.as_ref().unwrap()),
+            job.shell.as_str().unwrap()
+        );
+        assert!(entry.completed_at.is_some());
+    }
     harness.close().await;
     fixture.close().await;
 }
@@ -3033,6 +3129,51 @@ async fn fs_browse_and_workspace_open_manage_arbitrary_directories() {
     let opened_dir = utf8(&created.data.workspace.directory);
     assert!(opened_dir.ends_with("beta"));
 
+    let registered: v5::WorkspaceOpenResult = harness
+        .ask(
+            "workspace.open",
+            machine(),
+            v5::WorkspaceOpenRequest {
+                payload: v5::WorkspaceOpenRequestPayload {
+                    directory: None,
+                    parent: Some(text(&fixture.directory)),
+                    name: Some(text("screen-review")),
+                    create: None,
+                },
+            },
+        )
+        .await;
+    remote_derived_support::settle_views().await;
+    let listed: v5::WorkspaceListResult = harness
+        .ask(
+            "workspace.list",
+            machine(),
+            v5::WorkspaceListRequest::default(),
+        )
+        .await;
+    assert!(
+        listed
+            .data
+            .items
+            .iter()
+            .any(|row| row.id == registered.data.workspace.id
+                && row.directory == registered.data.workspace.directory)
+    );
+    assert!(
+        !listed
+            .data
+            .items
+            .iter()
+            .any(|row| row.id == created.data.workspace.id)
+    );
+    let _: v5::CatalogGetResult = harness
+        .ask(
+            "catalog.get",
+            workspace(&utf8(&registered.data.workspace.id)),
+            v5::CatalogGetRequest::default(),
+        )
+        .await;
+
     let bad = harness
         .payload(
             "workspace.open",
@@ -3053,4 +3194,104 @@ async fn fs_browse_and_workspace_open_manage_arbitrary_directories() {
     harness.close().await;
     fixture.close().await;
     let _ = std::fs::remove_dir_all(&temp);
+}
+
+#[compio::test]
+async fn managing_a_root_over_the_connector_keeps_forks_idle_and_requires_an_advertised_workspace()
+{
+    let fixture = Fixture::new().await;
+    let mut harness = Harness::new(fixture.environment(true)).await;
+    let id = session::Id::new(fixture.root.as_str()).unwrap();
+    let rename = |target: &str| v5::SessionRenameRequest {
+        params: v5::SessionRenameRequestParams {
+            session_id: text(target),
+        },
+        payload: v5::SessionRenameRequestPayload {
+            title: text("Release notes"),
+        },
+    };
+    let _: v5::SessionRenameResult = harness
+        .ask(
+            "session.rename",
+            session_scope(&fixture.root),
+            rename(&fixture.root),
+        )
+        .await;
+    assert_eq!(
+        world()
+            .core
+            .sessions
+            .get_async(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .title
+            .as_str(),
+        Some("Release notes")
+    );
+    let denied = harness
+        .payload(
+            "session.rename",
+            session_scope(&fixture.child),
+            rename(&fixture.child).encode_to_vec(),
+        )
+        .await;
+    assert_ne!(denied.type_name, v5::SessionRenameResult::full_name());
+    let fork: v5::SessionForkResult = harness
+        .ask(
+            "session.fork",
+            session_scope(&fixture.root),
+            v5::SessionForkRequest {
+                params: v5::SessionForkRequestParams {
+                    session_id: text(&fixture.root),
+                },
+                payload: v5::SessionForkRequestPayload { message_id: None },
+            },
+        )
+        .await;
+    let fork_id = session::Id::new(units(&fork.data.id).as_str()).unwrap();
+    assert_ne!(fork_id, id);
+    assert!(!world().core.execution.is_active(&fork_id));
+    let relocate = |workspace_id| v5::SessionRelocateRequest {
+        params: v5::SessionRelocateRequestParams {
+            session_id: text(&fixture.root),
+        },
+        payload: v5::SessionRelocateRequestPayload { workspace_id },
+    };
+    harness
+        .refuse(
+            "session.relocate",
+            session_scope(&fixture.root),
+            relocate(text(&fixture.child_directory)),
+            1,
+        )
+        .await;
+    let list: v5::WorkspaceListResult = harness
+        .ask(
+            "workspace.list",
+            machine(),
+            v5::WorkspaceListRequest::default(),
+        )
+        .await;
+    let current = list
+        .data
+        .items
+        .into_iter()
+        .find(|row| units(&row.directory) == fixture.directory)
+        .unwrap();
+    let _: v5::SessionRelocateResult = harness
+        .ask(
+            "session.relocate",
+            session_scope(&fixture.root),
+            relocate(current.id),
+        )
+        .await;
+    let info = world().core.sessions.get_async(&id).await.unwrap().unwrap();
+    assert_eq!(
+        info.location.directory.as_lossless().as_str(),
+        Some(fixture.directory.as_str())
+    );
+    assert!(!world().core.execution.is_active(&id));
+    harness.close().await;
+    fixture.close().await;
 }

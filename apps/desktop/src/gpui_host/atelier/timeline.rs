@@ -194,7 +194,7 @@ fn paint_graph(
                     );
                 }
             }
-            None if lane.state == Phase::Running => {
+            None if matches!(lane.state, Phase::Running | Phase::Waiting) => {
                 let fork = &line.rows[lane.fork];
                 let last = line.rows[lane.fork..]
                     .iter()
@@ -285,6 +285,7 @@ fn kicker_color(event: Event, state: Option<Phase>, palette: ShellPalette) -> u3
         Event::Gate => palette.warning_ink,
         Event::Artifact => palette.note_graphic,
         Event::Tool => palette.tool_graphic,
+        Event::Cap if state == Some(Phase::Interrupted) => palette.secondary_ink,
         Event::Cap => palette.danger_ink,
         _ if state == Some(Phase::Running) => palette.current_ink,
         _ => state.map_or(palette.tertiary_ink, |state| color_of(state, palette)),

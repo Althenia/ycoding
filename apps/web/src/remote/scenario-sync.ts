@@ -14,11 +14,21 @@ export type ScenarioEntry = {
 export type ScenarioBlock = ScenarioKey & { readonly head: number; readonly current?: string; readonly entries: readonly ScenarioEntry[] }
 export type ScenarioIndex = Readonly<Record<string, ScenarioBlock>>
 export type ScenarioOutcome = "saved" | "count" | "bytes" | "conflict" | "offline" | "stale" | "unknown" | "failed"
+export type ScenarioCamera = {
+  readonly target: readonly [number, number, number]
+  readonly yaw: number
+  readonly pitch: number
+  readonly distance: number
+}
 export type ScenarioContent = {
   readonly values: Readonly<Record<string, number | string | boolean>>
-  readonly selected?: string
+  readonly selected?: string | null
   readonly inputs: readonly { readonly id: string; readonly label: string; readonly text: string }[]
   readonly result?: { readonly id: string; readonly label: string; readonly value: string; readonly amount?: number }
+  readonly hidden?: readonly string[]
+  readonly isolated?: boolean
+  readonly explode?: number
+  readonly camera?: ScenarioCamera | null
 }
 
 const record = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
@@ -39,6 +49,30 @@ const isResult = (value: unknown): value is NonNullable<ScenarioContent["result"
   (value.amount === undefined || typeof value.amount === "number" && Number.isFinite(value.amount))
 
 const none = (value: unknown) => value === undefined || value === null
+const isFiniteNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value)
+
+export const isScenarioValues = (value: unknown): value is ScenarioContent["values"] =>
+  record(value) && Object.values(value).every(entry => typeof entry === "string" || typeof entry === "boolean" || isFiniteNumber(entry))
+
+export const isScenarioHidden = (value: unknown): value is readonly string[] =>
+  Array.isArray(value) && value.every(entry => typeof entry === "string")
+
+export const isScenarioExplode = (value: unknown): value is number =>
+  isFiniteNumber(value) && value >= 0 && value <= 1
+
+export const isScenarioCamera = (value: unknown): value is ScenarioCamera =>
+  record(value) &&
+  Array.isArray(value.target) && value.target.length === 3 && value.target.every(isFiniteNumber) &&
+  isFiniteNumber(value.yaw) &&
+  isFiniteNumber(value.pitch) &&
+  isFiniteNumber(value.distance) && value.distance > 0
+
+const copyCamera = (camera: ScenarioCamera): ScenarioCamera => ({
+  target: [camera.target[0], camera.target[1], camera.target[2]],
+  yaw: camera.yaw,
+  pitch: camera.pitch,
+  distance: camera.distance,
+})
 
 export function decodeScenarioContent(text: string): ScenarioContent | undefined {
   const parsed: unknown = (() => {
@@ -55,11 +89,19 @@ export function decodeScenarioContent(text: string): ScenarioContent | undefined
   if (!none(parsed.inputs) && (!Array.isArray(parsed.inputs) || !parsed.inputs.every(isInput))) return undefined
   if (!none(parsed.selected) && typeof parsed.selected !== "string") return undefined
   if (!none(parsed.result) && !isResult(parsed.result)) return undefined
+  if (parsed.hidden !== undefined && !isScenarioHidden(parsed.hidden)) return undefined
+  if (parsed.isolated !== undefined && typeof parsed.isolated !== "boolean") return undefined
+  if (parsed.explode !== undefined && !isScenarioExplode(parsed.explode)) return undefined
+  if (parsed.camera !== undefined && parsed.camera !== null && !isScenarioCamera(parsed.camera)) return undefined
   return {
     values: Object.fromEntries(values),
-    ...(typeof parsed.selected === "string" ? { selected: parsed.selected } : {}),
+    ...(parsed.selected === null || typeof parsed.selected === "string" ? { selected: parsed.selected } : {}),
     inputs: Array.isArray(parsed.inputs) ? parsed.inputs.filter(isInput) : values.map(([id, value]) => ({ id, label: id, text: String(value) })),
     ...(isResult(parsed.result) ? { result: parsed.result } : {}),
+    ...(parsed.hidden !== undefined ? { hidden: [...parsed.hidden] } : {}),
+    ...(parsed.isolated !== undefined ? { isolated: parsed.isolated } : {}),
+    ...(parsed.explode !== undefined ? { explode: parsed.explode } : {}),
+    ...(parsed.camera === null ? { camera: null } : isScenarioCamera(parsed.camera) ? { camera: copyCamera(parsed.camera) } : {}),
   }
 }
 

@@ -1,12 +1,16 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value as Json};
 use ycoding_client::atelier::{
     eval::{self, State},
     spec::{Spec, Value},
 };
 
-use super::state::{Live, Origin, SAVED_LIMIT, Saved, fresh_id};
+use super::{
+    bridge,
+    state::{Live, Origin, SAVED_LIMIT, Saved, fresh_id},
+};
 
 const VERSION: u32 = 1;
 const SCHEMA: u32 = 2;
@@ -38,7 +42,8 @@ struct Scenario {
     values: BTreeMap<String, Stored>,
     #[serde(default)]
     summary: String,
-    selected: Option<String>,
+    #[serde(flatten)]
+    scene: Map<String, Json>,
     #[serde(default)]
     origin: StoredOrigin,
     #[serde(default)]
@@ -127,7 +132,8 @@ impl Disk {
                 .saved
                 .iter()
                 .skip(skipped)
-                .map(|scenario| {
+                .filter_map(|scenario| {
+                    let scene = bridge::decode_scene(&scenario.scene)?;
                     let values = loaded(&scenario.values);
                     let summary = match scenario.summary.as_str() {
                         "" if scenario.revision == live.revision => {
@@ -136,7 +142,7 @@ impl Disk {
                         "" => format!("result from revision {} not recorded", scenario.revision),
                         summary => summary.to_owned(),
                     };
-                    Saved {
+                    Some(Saved {
                         id: match scenario.id.as_str() {
                             "" => fresh_id(),
                             id => id.to_owned(),
@@ -145,14 +151,14 @@ impl Disk {
                         revision: scenario.revision,
                         values,
                         summary,
-                        selected: scenario.selected.clone(),
+                        scene,
                         origin: match scenario.origin {
                             StoredOrigin::Save => Origin::Save,
                             StoredOrigin::Fork => Origin::Fork,
                             StoredOrigin::Restore => Origin::Restore,
                         },
                         from: scenario.from,
-                    }
+                    })
                 })
                 .collect();
         }
@@ -182,19 +188,23 @@ impl Disk {
         } else {
             live.saved
                 .iter()
-                .map(|saved| Scenario {
-                    id: saved.id.clone(),
-                    number: saved.number,
-                    revision: saved.revision,
-                    values: stored(&saved.values),
-                    summary: saved.summary.clone(),
-                    selected: saved.selected.clone(),
-                    origin: match saved.origin {
-                        Origin::Save => StoredOrigin::Save,
-                        Origin::Fork => StoredOrigin::Fork,
-                        Origin::Restore => StoredOrigin::Restore,
-                    },
-                    from: saved.from,
+                .map(|saved| {
+                    let mut scene = Map::new();
+                    bridge::encode_scene_into(&mut scene, &saved.scene);
+                    Scenario {
+                        id: saved.id.clone(),
+                        number: saved.number,
+                        revision: saved.revision,
+                        values: stored(&saved.values),
+                        summary: saved.summary.clone(),
+                        scene,
+                        origin: match saved.origin {
+                            Origin::Save => StoredOrigin::Save,
+                            Origin::Fork => StoredOrigin::Fork,
+                            Origin::Restore => StoredOrigin::Restore,
+                        },
+                        from: saved.from,
+                    }
                 })
                 .collect()
         };

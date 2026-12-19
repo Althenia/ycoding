@@ -346,7 +346,7 @@ impl Desktop {
             cx.window_appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
-        let palette = presentation::shell_palette(self.appearance.theme, dark);
+        let palette = self.appearance.palette(dark);
         let name = view::safe_text(&target.attachment.name);
         let intent = Intent::PreviewImage {
             revision: target.revision,

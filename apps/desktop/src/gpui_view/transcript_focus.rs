@@ -1419,8 +1419,8 @@ pub fn focus_sheet(
                     .flex_col()
                     .gap_2()
                     .min_w_0()
-                    .text_size(px(14.))
-                    .line_height(px(22.))
+                    .text_size(px(presentation.text_size.points()))
+                    .line_height(px(presentation.text_size.points() * 1.45))
                     .text_color(rgb(palette.ink))
                     .children(prompt_images(
                         state,
@@ -1692,8 +1692,8 @@ pub fn focus_sheet(
                                     .w_full()
                                     .scene_probe("focus-reply-text")
                                     .scene_probe(&format!("focus-reply-text-{}", message.id))
-                                    .text_size(px(14.))
-                                    .line_height(px(22.))
+                                    .text_size(px(presentation.text_size.points()))
+                                    .line_height(px(presentation.text_size.points() * 1.45))
                                     .text_color(rgb(palette.ink))
                                     .child(native.unwrap_or_else(|| {
                                         scoped_markdown(
@@ -1872,8 +1872,8 @@ pub fn focus_sheet(
         .w_full()
         .min_w_0()
         .pt_3()
-        .text_size(px(14.))
-        .line_height(px(22.))
+        .text_size(px(presentation.text_size.points()))
+        .line_height(px(presentation.text_size.points() * 1.45))
         .debug_selector(|| "focus-manuscript".into())
         .scene_probe("focus-manuscript")
         .children(

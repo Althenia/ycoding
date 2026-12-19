@@ -120,6 +120,7 @@ function lanePath(lane: TimelineLane, last: number, open: boolean, y: (row: numb
   const bend = ROW * 0.55
   const start = y(lane.from)
   const fork = `M ${x(0)} ${start} C ${x(0)} ${start + bend * 0.7}, ${lx} ${start + bend * 0.3}, ${lx} ${start + bend}`
+  if (lane.state === "failed") return `${fork} L ${lx} ${y(lane.to)}`
   const end = lane.merged ? y(lane.to) - bend : y(open ? last : lane.to)
   const merge = lane.merged ? ` C ${lx} ${end + bend * 0.7}, ${x(0)} ${end + bend * 0.3}, ${x(0)} ${y(lane.to)}` : ""
   return `${fork} L ${lx} ${end}${merge}`
@@ -177,17 +178,17 @@ export function SwimlaneGraph(props: { readonly selectedKey?: string; readonly l
   const y = (row: number) => centers()[row] ?? (tops()[row] ?? row * ROW) + ROW / 2
   const gate = (node: TimelineNode) => node.kind === "gate" ? node.gateKey : undefined
   const last = () => Math.max(props.lanes.nodes.length - 1, 0)
-  const columns = () => Math.max(...props.lanes.lanes.map((lane) => lane.column)) + 1
+  const columns = () => Math.max(0, ...props.lanes.lanes.map((lane) => lane.column)) + 1
   const width = () => ORIGIN * 2 + (columns() - 1) * COLUMN + 16
   const height = () => tops()[props.lanes.nodes.length] ?? props.lanes.nodes.length * ROW
   const openLane = (lane: TimelineLane) => !lane.merged && (lane.column === 0 ? props.lanes.running : lane.state === "running" || lane.state === "waiting")
   return <section class="swimlanes" aria-label="Timeline" style={{ "--graph-width": `${width()}px`, "--row": `${ROW}px` }}>
     <svg class="swimlanes__graph" width={width()} height={height()} aria-hidden="true">
       <For each={props.lanes.lanes}>{(lane) => <g class="swimlanes__lane" data-lane={lane.column === 0 ? "root" : "child"} data-state={lane.state}>
-        <path class="swimlanes__glow" d={lanePath(lane, last(), openLane(lane), y)} />
+        <Show when={lane.column > 0 && openLane(lane)}><path class="swimlanes__glow" d={lanePath(lane, last(), true, y)} /></Show>
         <path class="swimlanes__thread" d={lanePath(lane, last(), openLane(lane), y)} />
         <Show when={openLane(lane)}><path class="swimlanes__tip" d={`M ${x(lane.column)} ${y(last())} L ${x(lane.column)} ${y(last()) + ROW / 2}`} /></Show>
-        <Show when={lane.state === "failed" && lane.column > 0}><rect class="swimlanes__cap" x={x(lane.column) - 5} y={(lane.merged ? y(lane.to) - ROW * 0.55 : y(lane.to)) - 1.5} width="10" height="3" rx="1.5" /></Show>
+        <Show when={lane.state === "failed" && lane.column > 0}><rect class="swimlanes__cap" x={x(lane.column) - 5} y={y(lane.to) - 1.5} width="10" height="3" rx="1.5" /></Show>
       </g>}</For>
       <For each={props.lanes.nodes}>{(node, row) => <>
         <path class="swimlanes__leader" d={`M ${x(node.column) + 9} ${y(row())} L ${width()} ${y(row())}`} />
@@ -195,10 +196,11 @@ export function SwimlaneGraph(props: { readonly selectedKey?: string; readonly l
       </>}</For>
     </svg>
     <ol ref={list} class="swimlanes__rows" onKeyDown={event => {
-      if (event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return
+      if (event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || !["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return
       if (!(event.target instanceof HTMLButtonElement) || !event.target.matches(".swimlanes__card")) return
       const cards = [...event.currentTarget.querySelectorAll<HTMLButtonElement>(".swimlanes__card")]
-      const next = cards[cards.indexOf(event.target) + (event.key === "ArrowUp" ? -1 : 1)]
+      const index = event.key === "Home" ? 0 : event.key === "End" ? cards.length - 1 : cards.indexOf(event.target) + (event.key === "ArrowUp" ? -1 : 1)
+      const next = cards[index]
       if (!next) return
       event.preventDefault()
       next.focus()

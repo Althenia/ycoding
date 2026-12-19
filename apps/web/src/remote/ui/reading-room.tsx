@@ -214,10 +214,10 @@ export function ReaderPanels(props: { readonly room: ReadingRoom; readonly sessi
   </Show>}</For></>
 }
 
-export function CompanionPanel(props: { readonly room: ReadingRoom; readonly open: boolean; readonly class: string; readonly ref: (element: HTMLElement) => void; readonly onClose: () => void; readonly children: JSX.Element }): JSX.Element {
+export function CompanionPanel(props: { readonly title?: string; readonly room: ReadingRoom; readonly open: boolean; readonly class: string; readonly ref: (element: HTMLElement) => void; readonly onClose: () => void; readonly onDockSide?: (side: "left" | "right") => void; readonly children: JSX.Element }): JSX.Element {
   const [workarea, area] = createWorkarea()
   return <>
     <div ref={area} class="reader-workarea" aria-hidden="true" style={workarea() ? { "block-size": `${workarea()!.height}px` } : undefined} />
-    <WorkbenchPanelFrame room={props.room} side="companion" workarea={workarea} id="session-companion-panel" class={props.class} ref={props.ref} inert={!props.open} onClose={props.onClose}>{props.children}</WorkbenchPanelFrame>
+    <WorkbenchPanelFrame title={props.title} room={props.room} side="companion" workarea={workarea} id="session-companion-panel" class={props.class} ref={props.ref} inert={!props.open} onClose={props.onClose} onDockSide={props.onDockSide}>{props.children}</WorkbenchPanelFrame>
   </>
 }

@@ -88,3 +88,12 @@ test("the floating pill takes its grab, grabbing and dock cursors from the share
   expect(base('.interaction-control--floating[data-moving="true"]')).toBe("var(--yc-cursor-panning)")
   expect(base(".interaction-control--floating .interaction-pill__dock")).toBe("var(--yc-cursor-surface)")
 })
+
+test("the pill defines blocked and drawing toolbar styles for screens 43 and 48", async () => {
+  const sheet = await readStylesheet("../remote/ui/interaction-control.css")
+  const blocked = declarationsWhere(sheet, (rule) => rule.header === '.interaction-control--floating[data-blocked="true"]' && rule.conditions.length === 0)
+  expect(blocked.background).toBeDefined()
+  const tools = declarationsWhere(sheet, (rule) => rule.header === ".interaction-draw-tools" && rule.conditions.length === 0)
+  expect(tools.position).toBe("fixed")
+  expect(tools["border-radius"]).toBe("25px")
+})

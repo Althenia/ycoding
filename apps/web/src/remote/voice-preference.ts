@@ -132,11 +132,22 @@ const [voiceSettingsOpen, setVoiceSettingsOpen] = createSignal(false)
 
 export { voiceSettingsOpen, setVoiceSettingsOpen }
 
+export const SESSIONLESS_PREVIEW_ID = "__preview__"
+
+export function cloudPreviewDisclosureKey(connectionKey: string | undefined, provider: VoiceChoice, profile?: string) {
+  if (!connectionKey) return undefined
+  return JSON.stringify([connectionKey, provider, profile ?? ""])
+}
+
 export type VoicePreviewRoute = { readonly sessionID: string; readonly start: (input: VoiceOptions) => Promise<VoiceStream> }
 
 const [voicePreviewRoute, setVoicePreviewRoute] = createSignal<VoicePreviewRoute | undefined>()
 
 export { voicePreviewRoute, setVoicePreviewRoute }
+
+const [voiceSessionlessPreviewRoute, setVoiceSessionlessPreviewRoute] = createSignal<VoicePreviewRoute | undefined>()
+
+export { voiceSessionlessPreviewRoute, setVoiceSessionlessPreviewRoute }
 
 const [voiceBusy, setVoiceBusy] = createSignal(false)
 export { voiceBusy, setVoiceBusy }
@@ -181,7 +192,7 @@ export function clampVoicePreferences(preferences: VoicePreferences, readiness?:
 }
 
 export type VoiceChatPlan =
-  | { readonly kind: "cloud"; readonly provider: VoiceChoice; readonly key: string; readonly disclosure: string }
+  | { readonly kind: "cloud"; readonly provider: VoiceChoice; readonly profile?: string; readonly key: string; readonly disclosure: string }
   | { readonly kind: "local"; readonly message: string }
   | { readonly kind: "disabled"; readonly message: string }
 
@@ -196,6 +207,7 @@ export function voiceChatPlan(preferences: VoicePreferences, machine: string | u
   return {
     kind: "cloud",
     provider,
+    ...(profile ? { profile } : {}),
     key: JSON.stringify([provider, voice, profile ?? "", where]),
     disclosure: `Voice chat sends your microphone audio from ${where} to ${routes[provider].label} (voice ${voice}, ${profile ? `API key profile “${profile}”` : "the configured profile"}). This is cloud speech and may be charged to that account. Press the microphone again to start.`,
   }
@@ -220,6 +232,9 @@ export function createVoiceDisclosureGate() {
       if (shown === key) return "start"
       shown = key
       return "disclose"
+    },
+    reset() {
+      shown = undefined
     },
   }
 }

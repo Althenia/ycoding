@@ -64,11 +64,11 @@ function pendingRequests(project: ProjectDetail) {
   return [project.master, ...project.members].flatMap((participant: ParticipantView) => participant.pending.map((request) => ({ participant, request })))
 }
 
-export function ProjectHome(props: { readonly data: ProjectsData; readonly project: ProjectDetail; readonly active: boolean }) {
+export function ProjectHome(props: { readonly data: ProjectsData; readonly project: ProjectDetail; readonly active: boolean; readonly onNavigateSection?: (tab: "sessions" | "execution" | "settings") => void }) {
   const data = props.data
   const enabled = () => props.active && data.connected()
   const read = isServer ? undefined : createRemoteQuery(data.remote.store.queryClient, () => data.remote.queries.projectContinuity(data.remote.scope(), enabled(), props.project))
-  return <ProjectHomeView data={data} project={props.project} deviceID={isServer ? undefined : data.remote.scope()?.deviceID} publication={read?.().data} error={read?.().error} fetching={read?.().isFetching} readAt={read?.().dataUpdatedAt} enabled={enabled()} onRefresh={() => { data.refresh(); void read?.().refetch() }} />
+  return <ProjectHomeView data={data} project={props.project} deviceID={isServer ? undefined : data.remote.scope()?.deviceID} publication={read?.().data} error={read?.().error} fetching={read?.().isFetching} readAt={read?.().dataUpdatedAt} enabled={enabled()} onRefresh={() => { data.refresh(); void read?.().refetch() }} onNavigateSection={props.onNavigateSection} />
 }
 
 export function ProjectHomeView(props: {
@@ -81,6 +81,7 @@ export function ProjectHomeView(props: {
   readonly readAt?: number
   readonly enabled: boolean
   readonly onRefresh: () => void
+  readonly onNavigateSection?: (tab: "sessions" | "execution" | "settings") => void
 }) {
   const data = props.data
   const stale = () => !data.connected() || data.query().isError || !!props.error
@@ -145,7 +146,13 @@ export function ProjectHomeView(props: {
     </HomeSection>
     <HomeSection title="Next" kind="next">
       <p>{inboxCurrent() && inbox().length > 0 ? "Review the pending requests in Inbox." : outcome() ? "Review acceptance in the Master conversation." : "Discuss the next outcome in the Master conversation."}</p>
-      <ProjectConversationAction data={data} project={props.project} />
+      <div class="project-actions">
+        <ProjectConversationAction data={data} project={props.project} />
+        <Show when={props.onNavigateSection}>{(go) => <>
+          <button type="button" class="button button--ghost button--small" onClick={() => go()("sessions")}>Members</button>
+          <button type="button" class="button button--ghost button--small" onClick={() => go()("settings")}>Settings</button>
+        </>}</Show>
+      </div>
       <Show when={!props.project.active}><p class="field__hint">This Project is paused. Opening the conversation does not resume it.</p></Show>
     </HomeSection>
     <HomeSection title="Inbox" kind="inbox">
@@ -158,6 +165,7 @@ export function ProjectHomeView(props: {
       <HomeRows rows={outcomes().filter((entry) => entry.state !== "verified" && entry.state !== "cancelled" && !responsibility(entry))} identity={(entry) => entry.workID} empty={missing("No current priorities or blocks reported.")}>
         {(entry) => <OutcomeRecord entry={entry()} titleFor={titleFor} />}
       </HomeRows>
+      <Show when={props.onNavigateSection}>{(go) => <div class="project-actions"><button type="button" class="button button--secondary button--small" onClick={() => go()("execution")}>Open board</button></div>}</Show>
     </HomeSection>
     <HomeSection title="Responsibilities" kind="responsibilities">
       <Show when={outcomes().some(responsibility)}><HomeRows rows={outcomes().filter(responsibility)} identity={(entry) => entry.workID} empty="">

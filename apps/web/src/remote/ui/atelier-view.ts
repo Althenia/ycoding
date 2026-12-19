@@ -185,7 +185,7 @@ export function createAtelierView(_phone: () => boolean, storage: StorageLike | 
       setCreated(undefined)
       if (view() !== from) setViewEpoch(value => value + 1)
     },
-    set: (next: AtelierView) => {
+    set: (next: AtelierView, immediate = false) => {
       const from = view()
       const apply = () => {
         if (next !== from) {
@@ -196,7 +196,7 @@ export function createAtelierView(_phone: () => boolean, storage: StorageLike | 
         setInitialFocus(false)
         writeStored(storage, ATELIER_VIEW_KEY, next)
       }
-      if (next === from) return apply()
+      if (immediate || next === from) return apply()
       transitionViewer(apply)
     },
     memory,

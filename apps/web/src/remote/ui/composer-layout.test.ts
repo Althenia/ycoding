@@ -88,7 +88,7 @@ test("Signal preserves attach and delivery actions before the footer pickers, wi
   expect(source).toContain('interrupt: "Interrupt the running step"')
   expect(source).toContain('<ComposerSubmit kind={interruptAction() ? "interrupt"')
   const controls = source.slice(source.indexOf('class="composer__attach"'))
-  const order = ['label="Agent"', "<ModelControl", 'class="composer__context"'].map((marker) => controls.indexOf(marker))
+  const order = ['screen={34}', '{modelPicker()}', 'aria-label="Open sessions"', 'screen={37}', 'screen={36}', '<ComposerSubmit', 'label="Agent"', 'class="composer__context"'].map((marker) => controls.indexOf(marker))
   expect(order.every((index) => index >= 0)).toBe(true)
   expect([...order].sort((left, right) => left - right)).toEqual(order)
   expect(source).not.toContain('class="composer__effort"')
@@ -188,15 +188,11 @@ test("tablet widths narrow the identity pickers so the action buttons stay on th
   expect(pick(".mini-composer__mount .composer__controls .model-control__trigger")["max-inline-size"]).toBe("10rem")
 })
 
-test("the draft field is one fixed-height non-wrapping line: typing or pasting never changes the composer height", async () => {
+test("long drafts wrap and grow up to four lines, then scroll without replacing the input", () => {
   const field = base(".composer__input, .composer__input:focus-visible")
-  expect(field).toMatchObject({ "block-size": "44px", "min-block-size": "44px", "max-block-size": "44px", "field-sizing": "fixed", resize: "none", "white-space": "pre", overflow: "hidden" })
-  expect(composer.rules.some((rule) => JSON.stringify(rule.declarations).includes("field-sizing:content") || "field-sizing" in rule.declarations && rule.declarations["field-sizing"] === "content")).toBe(false)
-  expect(source).toContain('wrap="off"')
-  expect(source).not.toContain("--yc-composer-input-max")
-  expect(composer.rules.some((rule) => JSON.stringify(rule.declarations).includes("--yc-composer-input-max"))).toBe(false)
-  const keyboard = declarationsWhere(composer, (rule) => rule.header === ":is(:root, .app)[data-keyboard-open] :is(.composer__input, .composer__input:focus-visible)")
-  expect(keyboard).toMatchObject({ "block-size": "var(--yc-hit-min)", "min-block-size": "var(--yc-hit-min)", "max-block-size": "var(--yc-hit-min)" })
+  expect(field).toMatchObject({ "block-size": "auto", "min-block-size": "26px", "max-block-size": "104px", "field-sizing": "content", resize: "none", "white-space": "pre-wrap", "overflow-y": "auto" })
+  expect(source).toContain('wrap="soft"')
+  expect(composer.rules.filter(rule => rule.header.includes("data-keyboard-open") && rule.header.includes(".composer__input") && "max-block-size" in rule.declarations).every(rule => rule.declarations["max-block-size"] === "104px")).toBe(true)
 })
 
 test("attachment thumbnails are fixed 40px cover images and an empty prediction slot never reserves a row", () => {

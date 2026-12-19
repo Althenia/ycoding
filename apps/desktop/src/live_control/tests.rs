@@ -505,3 +505,202 @@ fn listening_that_starts_mid_task_never_reads_the_summary_already_shown() {
         }]
     );
 }
+
+#[test]
+fn report_missing_capabilities_maps_only_missing_entries_to_system_settings_urls() {
+    let report = Report::parse(&json!({
+        "capabilities": {
+            "accessibility": "granted",
+            "screenRecording": "missing",
+            "microphone": "unknown"
+        }
+    }));
+    let missing = report.missing_capabilities();
+    assert_eq!(missing, vec![Capability::ScreenRecording]);
+    assert_eq!(missing[0].label(), "Screen Recording");
+    assert_eq!(
+        missing[0].settings_url(),
+        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+    );
+    assert_eq!(
+        Capability::Accessibility.settings_url(),
+        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+    );
+    assert_eq!(
+        Capability::Microphone.settings_url(),
+        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
+    );
+}
+
+#[test]
+fn pill_geometry_matches_v2_bounds_and_clamps_across_display_changes() {
+    let wide = (1280.0_f32, 800.0_f32);
+    assert_eq!(PillGeometry::size(false, wide.0), (302.0, 46.0));
+    assert_eq!(PillGeometry::size(true, wide.0), (444.0, 110.0));
+    assert_eq!(PillGeometry::place(None, wide, false), (640.0, 16.0));
+    let saved = PillAnchor::from_point(1200.0, 700.0, wide);
+    let clamped = PillGeometry::place(Some(saved), (600.0, 400.0), true);
+    assert!((clamped.0 - 366.0).abs() < 0.01);
+    assert!((clamped.1 - 281.0).abs() < 0.01);
+    let nudged = PillGeometry::nudge(None, 0.0, 16.0, wide, false);
+    assert!((PillGeometry::place(nudged, wide, false).1 - 32.0).abs() < 0.01);
+}
+
+#[test]
+fn ink_tracks_bounded_strokes_undo_clear_and_resets_when_scope_changes() {
+    let mut ink = Ink::default();
+    assert!(ink.set_scope(Some("gen-1|640x400".into())));
+    ink.begin(Point { x: 0.1, y: 0.2 });
+    ink.extend(Point { x: 0.4, y: 0.5 });
+    ink.end();
+    ink.begin(Point { x: 0.7, y: 0.3 });
+    ink.end();
+    assert_eq!(ink.strokes.len(), 2);
+    ink.undo();
+    assert_eq!(ink.strokes.len(), 1);
+    assert!(!ink.set_scope(Some("gen-1|640x400".into())));
+    assert_eq!(ink.strokes.len(), 1);
+    assert!(ink.set_scope(Some("gen-1|320x200".into())));
+    assert!(ink.strokes.is_empty());
+    ink.begin(Point { x: 0.2, y: 0.2 });
+    ink.end();
+    ink.clear();
+    assert!(ink.strokes.is_empty());
+    ink.begin(Point { x: 0.2, y: 0.2 });
+    ink.end();
+    assert!(ink.set_scope(None));
+    assert!(ink.strokes.is_empty());
+}
+
+#[test]
+fn required_capabilities_filter_to_selected_features() {
+    assert_eq!(
+        Capability::required_for(true, false, false),
+        vec![Capability::Accessibility, Capability::ScreenRecording]
+    );
+    assert_eq!(
+        Capability::required_for(false, true, false),
+        vec![Capability::Microphone]
+    );
+    assert_eq!(
+        Capability::required_for(false, false, true),
+        vec![Capability::ChromeExtension]
+    );
+    let report = Report::parse(&json!({
+        "pill": true,
+        "capabilities": {
+            "accessibility": "granted",
+            "screenRecording": "missing",
+            "microphone": "missing"
+        }
+    }));
+    let rows = report.rows_for(true, false, false);
+    assert_eq!(
+        rows.iter()
+            .map(|(cap, access)| (*cap, *access))
+            .collect::<Vec<_>>(),
+        vec![
+            (Capability::Accessibility, Access::Granted),
+            (Capability::ScreenRecording, Access::Missing),
+        ]
+    );
+}
+
+#[test]
+fn pill_v3_geometry_timing_and_palette_match_measured_reference() {
+    let wide = (1280.0_f32, 800.0_f32);
+    let narrow = (800.0_f32, 800.0_f32);
+    let tiny = (360.0_f32, 300.0_f32);
+
+    assert_eq!(PillGeometry::size_v3(false, wide.0), (302.0, 46.0));
+    assert_eq!(PillGeometry::size_v3(true, wide.0), (444.0, 110.0));
+    assert_eq!(PillGeometry::size_v3(true, tiny.0), (336.0, 110.0));
+
+    assert_eq!(
+        PillGeometry::place_v3(None, wide, false, false),
+        (640.0, 48.0)
+    );
+    assert_eq!(
+        PillGeometry::place_v3(None, narrow, false, false),
+        (400.0, 81.0)
+    );
+    assert_eq!(
+        PillGeometry::top_left_v3(None, wide, false, false),
+        (489.0, 48.0)
+    );
+
+    let clamped = PillGeometry::place_v3(
+        Some(PillAnchor { x: 0.99, y: 0.99 }),
+        (600.0, 220.0),
+        true,
+        true,
+    );
+    assert!((clamped.0 - 366.0).abs() < 0.01);
+    assert!((clamped.1 - (220.0 - 110.0 - 15.0 - 46.0)).abs() < 0.01);
+
+    let saved = PillAnchor::from_point(100.0, 120.0, wide);
+    let mut store = AnchorStore::default();
+    store.set("display-a", saved);
+    assert_eq!(store.get("display-a"), Some(saved));
+    assert_eq!(store.get("display-missing"), Some(saved));
+    store.reset("display-a");
+    assert_eq!(store.get("display-a"), None);
+
+    assert_eq!(PillGeometry::DRAG_THRESHOLD, 4.0);
+    assert!(!PillGeometry::drag_exceeds_threshold(
+        (10.0, 10.0),
+        (13.0, 12.0)
+    ));
+    assert!(PillGeometry::drag_exceeds_threshold(
+        (10.0, 10.0),
+        (14.0, 10.0)
+    ));
+
+    assert_eq!(PillTiming::ORBIT_MS, 2700);
+    assert_eq!(PillTiming::WIDTH_MS, 440);
+    assert_eq!(PillTiming::HEIGHT_MS, 400);
+    assert_eq!(PillTiming::MOVE_MS, 330);
+    assert_eq!(PillTiming::APPEAR_MS, 370);
+    assert_eq!(PillTiming::DRAW_TOOLS_POP_MS, 250);
+    assert_eq!(PillTiming::DONE_DISMISS_MS, 1400);
+    assert_eq!(PillTiming::DONE_HOLD_MS, 3000);
+    assert_eq!(PillTiming::CURVE, [0.2, 0.82, 0.26, 1.0]);
+
+    assert_eq!(PillPaletteV3::conic_hue(0.0), 0xFC91CF);
+    assert_eq!(PillPaletteV3::conic_hue(1.0), 0xFC91CF);
+    assert_eq!(PillPaletteV3::BLOCKED, 0xFF9089);
+    assert_eq!(PillPaletteV3::INK_STROKE, 0x73E3BD);
+    assert_eq!(PillPaletteV3::INK_WIDTH, 3.0);
+    assert_eq!(PillPaletteV3::RADIUS, 26.0);
+}
+
+#[test]
+fn ink_scope_tracks_display_origin_scale_and_viewport_and_converts_points() {
+    let mut ink = Ink::default();
+    let scope_a = Ink::scope_key(Some("gen-1"), (0.0, 0.0), 1.0, (1280.0, 800.0));
+    let scope_origin = Ink::scope_key(Some("gen-1"), (1440.0, 0.0), 1.0, (1280.0, 800.0));
+    let scope_scale = Ink::scope_key(Some("gen-1"), (0.0, 0.0), 2.0, (1280.0, 800.0));
+    let scope_size = Ink::scope_key(Some("gen-1"), (0.0, 0.0), 1.0, (1024.0, 768.0));
+    assert_ne!(scope_a, scope_origin);
+    assert_ne!(scope_a, scope_scale);
+    assert_ne!(scope_a, scope_size);
+
+    assert!(ink.set_scope(Some(scope_a)));
+    let p0 = Point::from_canvas((1760.0, 200.0), (1440.0, 0.0), (1280.0, 800.0));
+    assert!((p0.x - 0.25).abs() < 0.001);
+    assert!((p0.y - 0.25).abs() < 0.001);
+    assert_eq!(
+        p0.to_canvas((1440.0, 0.0), (1280.0, 800.0)),
+        (1760.0, 200.0)
+    );
+    let clamped = Point::from_canvas((50.0, 1200.0), (100.0, 0.0), (500.0, 400.0));
+    assert_eq!(clamped, Point { x: 0.0, y: 1.0 });
+
+    ink.begin(p0);
+    ink.extend(Point { x: 0.5, y: 0.5 });
+    ink.end();
+    assert_eq!(ink.strokes.len(), 1);
+    assert!(ink.set_scope(Some(scope_scale)));
+    assert!(ink.strokes.is_empty());
+    assert!(!ink.drawing);
+}

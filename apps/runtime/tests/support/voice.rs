@@ -22,7 +22,14 @@ impl VoiceHandler for Echo {
     ) -> Boxed<Result<(), VoiceError>> {
         assert_eq!(
             start.session_id,
-            context.session.id.as_lossless().to_utf8().unwrap()
+            context
+                .session
+                .as_ref()
+                .expect("echo requires a session")
+                .id
+                .as_lossless()
+                .to_utf8()
+                .unwrap()
         );
         assert_eq!(
             context.remote,

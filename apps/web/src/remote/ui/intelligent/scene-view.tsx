@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js"
 import { Icon } from "../../../ui/icon"
-import { blockState, updateBlock } from "./block-state"
+import { blockState, updateBlock, type BlockState } from "./block-state"
 import { entries, framing, member, partBounds, partRows, sceneBoxes, scaled, shown, spreadRows, type Camera, type RenderScene, type Viewport, type Visibility } from "./geometry"
 import type { Label, SceneRenderer } from "./scene-three"
 import { ASSEMBLE_MS, MODEL_MS, motionAllowed, settle } from "./settle"
@@ -35,12 +35,23 @@ const setFlag = (el: HTMLElement, key: string, on: boolean) => {
   delete el.dataset[key]
 }
 
-export function SceneView(props: { readonly scene: RenderScene; readonly title: string; readonly scope: string; readonly yaw?: number; readonly pitch?: number; readonly ask?: (part: string) => void }) {
+function EyeIcon(props: { readonly hidden: boolean }) {
+  return <svg style={{ "flex-shrink": 0 }} width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z" />
+    <circle cx="12" cy="12" r="3" />
+    <Show when={props.hidden}><path d="M3 3l18 18" /></Show>
+  </svg>
+}
+
+export type ScenePreview = Pick<BlockState, "selected" | "hidden" | "isolated" | "explode" | "camera">
+
+export function SceneView(props: { readonly scene: RenderScene; readonly title: string; readonly scope: string; readonly yaw?: number; readonly pitch?: number; readonly preview?: ScenePreview; readonly compact?: boolean; readonly registerReset?: (fn: (() => void) | undefined) => void; readonly ask?: (part: string) => void }) {
   const state = () => blockState(props.scope)
-  const patch = (next: Parameters<typeof updateBlock>[1], durable = false) => updateBlock(props.scope, next, durable)
-  const visibility = (): Visibility => ({ selected: state().selected, hidden: state().hidden, isolated: state().isolated, explode: state().explode })
+  const viewState = (): BlockState => props.preview ? { ...state(), ...props.preview } : state()
+  const patch = (next: Parameters<typeof updateBlock>[1], durable = false) => updateBlock(props.scope, state().viewing ? { ...next, viewing: undefined } : next, durable)
+  const visibility = (): Visibility => ({ selected: viewState().selected, hidden: viewState().hidden, isolated: viewState().isolated, explode: viewState().explode })
   const parts = createMemo(() => entries(props.scene))
-  const selected = createMemo(() => parts().find(part => part.id === state().selected))
+  const selected = createMemo(() => parts().find(part => part.id === viewState().selected))
   const owner = (id: string) => props.scene.parts.find(part => part.id === id)?.group ?? id
   const [fallback, setFallback] = createSignal<string>()
   const [labels, setLabels] = createSignal<readonly Label[]>([])
@@ -55,15 +66,15 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
   let renderer: SceneRenderer | undefined
   let observer: ResizeObserver | undefined
   let disposed = false
-  const leading = () => state().explode >= 0.05 && size().width >= LEADERS_MIN_WIDTH
+  const leading = () => viewState().explode >= 0.05 && size().width >= LEADERS_MIN_WIDTH
   const viewport = (): Viewport => {
     const { width, height } = size()
-    const ease = Math.min(1, state().explode * 3)
+    const ease = Math.min(1, viewState().explode * 3)
     return { width, height, left: 12, right: 12, top: 10 + (width < LEADERS_MIN_WIDTH ? 0 : ease * (LABEL_TOP - 10)), bottom: HINT + (width < LEADERS_MIN_WIDTH ? 0 : ease * LEADER_ROW) }
   }
   const frame = (bounds: ReturnType<typeof sceneBoxes>, yaw: number, pitch: number) => framing(bounds, yaw, pitch, viewport().width ? viewport() : undefined)
-  const home = () => frame(sceneBoxes(props.scene, { hidden: [], isolated: false, explode: state().explode }), (props.yaw ?? 30) * Math.PI / 180, (props.pitch ?? 20) * Math.PI / 180)
-  const camera = (): Camera => state().camera ?? home()
+  const home = () => frame(sceneBoxes(props.scene, { hidden: [], isolated: false, explode: viewState().explode }), (props.yaw ?? 30) * Math.PI / 180, (props.pitch ?? 20) * Math.PI / 180)
+  const camera = (): Camera => viewState().camera ?? home()
   const refresh = () => {
     if (!renderer) return
     renderer.setVisibility(visibility())
@@ -73,8 +84,8 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
     setTriangles(renderer.triangles())
     setGeometries(renderer.geometries())
   }
-  const setCamera = (next: Camera) => {
-    patch({ camera: next })
+  const setCamera = (next: Camera, durable = false) => {
+    patch({ camera: next }, durable)
     refresh()
   }
   const [flying, setFlying] = createSignal(false)
@@ -87,13 +98,13 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
   const fly = (to: Camera) => {
     stopFlight()
     const from = camera()
-    if (!motionAllowed()) return setCamera(to)
+    if (!motionAllowed()) return setCamera(to, true)
     const start = performance.now()
     setFlying(true)
     const step = (now: number) => {
       const elapsed = motionAllowed() ? now - start : MODEL_MS
       const along = (a: number, b: number) => settle(a, b, elapsed, MODEL_MS)
-      setCamera(elapsed >= MODEL_MS ? to : { yaw: along(from.yaw, to.yaw), pitch: along(from.pitch, to.pitch), distance: along(from.distance, to.distance), target: [along(from.target[0], to.target[0]), along(from.target[1], to.target[1]), along(from.target[2], to.target[2])] })
+      setCamera(elapsed >= MODEL_MS ? to : { yaw: along(from.yaw, to.yaw), pitch: along(from.pitch, to.pitch), distance: along(from.distance, to.distance), target: [along(from.target[0], to.target[0]), along(from.target[1], to.target[1]), along(from.target[2], to.target[2])] }, elapsed >= MODEL_MS)
       if (elapsed >= MODEL_MS) return stopFlight()
       flight = requestAnimationFrame(step)
     }
@@ -102,11 +113,11 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
   onCleanup(stopFlight)
   const orbit = (dx: number, dy: number) => {
     stopFlight()
-    setCamera({ ...camera(), yaw: camera().yaw - dx * 0.01, pitch: clamp(camera().pitch + dy * 0.008, -1.45, 1.45) })
+    setCamera({ ...camera(), yaw: camera().yaw - dx * 0.01, pitch: clamp(camera().pitch + dy * 0.008, -1.45, 1.45) }, true)
   }
   const zoom = (factor: number) => {
     stopFlight()
-    setCamera({ ...camera(), distance: clamp(camera().distance / factor, 0.05, 2000) })
+    setCamera({ ...camera(), distance: clamp(camera().distance / factor, 0.05, 2000) }, true)
   }
   const pan = (dx: number, dy: number) => {
     stopFlight()
@@ -114,16 +125,22 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
     const step = view.distance * 0.0016
     const right = [Math.cos(view.yaw), 0, -Math.sin(view.yaw)] as const
     const up = [-Math.sin(view.pitch) * Math.sin(view.yaw), Math.cos(view.pitch), -Math.sin(view.pitch) * Math.cos(view.yaw)] as const
-    setCamera({ ...view, target: [view.target[0] - (right[0] * dx - up[0] * dy) * step, view.target[1] - (right[1] * dx - up[1] * dy) * step, view.target[2] - (right[2] * dx - up[2] * dy) * step] })
+    setCamera({ ...view, target: [view.target[0] - (right[0] * dx - up[0] * dy) * step, view.target[1] - (right[1] * dx - up[1] * dy) * step, view.target[2] - (right[2] * dx - up[2] * dy) * step] }, true)
   }
   const fit = () => {
-    const only = state().selected
+    const only = viewState().selected
     const bounds = sceneBoxes(props.scene, visibility(), only)
     fly(frame(bounds, camera().yaw, camera().pitch))
   }
   const reset = () => fly(home())
+  createEffect(() => {
+    const register = props.registerReset
+    if (!register) return
+    register(reset)
+    onCleanup(() => register(undefined))
+  })
   const select = (id: string | undefined) => patch({ selected: id, isolated: id ? state().isolated : false }, true)
-  const toggleHidden = (id: string) => patch({ hidden: state().hidden.includes(id) ? state().hidden.filter(entry => entry !== id) : [...state().hidden, id], selected: state().selected === id ? undefined : state().selected, isolated: false })
+  const toggleHidden = (id: string) => patch({ hidden: state().hidden.includes(id) ? state().hidden.filter(entry => entry !== id) : [...state().hidden, id], selected: state().selected === id ? undefined : state().selected, isolated: false }, true)
   let glide: number | undefined
   const stopGlide = () => {
     if (glide !== undefined) cancelAnimationFrame(glide)
@@ -132,19 +149,19 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
   }
   const explode = (value: number) => {
     stopGlide()
-    return Number.isFinite(value) && patch({ explode: clamp(value, 0, 1) })
+    return Number.isFinite(value) && patch({ explode: clamp(value, 0, 1) }, true)
   }
   const [assembling, setAssembling] = createSignal(false)
   const move = (target: number) => {
     stopGlide()
-    const from = state().explode
+    const from = viewState().explode
     if (from === target) return
-    if (!motionAllowed()) return patch({ explode: target })
+    if (!motionAllowed()) return patch({ explode: target }, true)
     const start = performance.now()
     setAssembling(true)
     const step = (now: number) => {
       const value = motionAllowed() ? settle(from, target, now - start, ASSEMBLE_MS) : target
-      patch({ explode: value })
+      patch({ explode: value }, value === target)
       glide = value === target ? undefined : requestAnimationFrame(step)
       if (glide === undefined) setAssembling(false)
     }
@@ -209,7 +226,7 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
   const cycle = (delta: number) => {
     const all = parts()
     if (!all.length) return
-    const at = all.findIndex(part => part.id === state().selected)
+    const at = all.findIndex(part => part.id === viewState().selected)
     select(all[((at < 0 ? (delta > 0 ? -1 : 0) : at) + delta + all.length) % all.length]!.id)
   }
   const key = (event: KeyboardEvent) => {
@@ -224,7 +241,7 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
     const moves: Record<string, () => void> = {
       ArrowLeft: () => step ? orbit(-step, 0) : pan(-24, 0), ArrowRight: () => step ? orbit(step, 0) : pan(24, 0),
       ArrowUp: () => step ? orbit(0, -step) : pan(0, -24), ArrowDown: () => step ? orbit(0, step) : pan(0, 24),
-      "+": () => zoom(1.15), "=": () => zoom(1.15), "-": () => zoom(1 / 1.15), f: fit, F: fit, "0": reset, Escape: () => select(undefined), "]": () => cycle(1), "[": () => cycle(-1), e: () => move(state().explode < 0.5 ? 1 : 0), E: () => move(state().explode < 0.5 ? 1 : 0),
+      "+": () => zoom(1.15), "=": () => zoom(1.15), "-": () => zoom(1 / 1.15), f: fit, F: fit, "0": reset, Escape: () => select(undefined), "]": () => cycle(1), "[": () => cycle(-1), e: () => move(viewState().explode < 0.5 ? 1 : 0), E: () => move(viewState().explode < 0.5 ? 1 : 0),
     }
     const run = moves[event.key]
     if (!run) return
@@ -341,12 +358,12 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
     renderer?.dispose()
     renderer = undefined
   })
-  createEffect(on(() => [state().selected, state().hidden, state().isolated, state().explode, state().camera], refresh, { defer: true }))
+  createEffect(on(() => [viewState().selected, viewState().hidden, viewState().isolated, viewState().explode, viewState().camera], refresh, { defer: true }))
   createEffect(on(() => props.scene, scene => {
     renderer?.setScene(scene)
     refresh()
   }, { defer: true }))
-  const selectedLabel = () => labels().find(label => label.visible && member(props.scene.parts.find(part => part.id === label.id)!, state().selected))
+  const selectedLabel = () => labels().find(label => label.visible && member(props.scene.parts.find(part => part.id === label.id)!, viewState().selected))
   const valueLabels = () => labels().flatMap(label => {
     const part = props.scene.parts.find(entry => entry.id === label.id)
     return part?.value && label.visible ? [{ ...label, text: part.value }] : []
@@ -381,82 +398,141 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
   }
   const missing = () => props.scene.parts.filter(part => part.missing)
   const connected = () => (selected()?.connects ?? []).flatMap(id => parts().find(part => part.id === id) ?? [])
-  const hiddenParts = () => parts().filter(part => state().hidden.includes(part.id))
+  const hiddenParts = () => parts().filter(part => viewState().hidden.includes(part.id))
 
-  return <div class="scene-view" data-renderer={fallback() ? "vector" : "webgl"}>
-    <div class="scene-view__bar">
-      <div class="scene-view__parts" role="group" aria-label={`Parts of ${props.title}`}>
-        <For each={parts()}>{part =>
-          <button type="button" class="scene-view__part" aria-pressed={state().selected === part.id} data-part={part.id} data-hidden={state().hidden.includes(part.id) || undefined}
-            onClick={() => select(state().selected === part.id ? undefined : part.id)}>{part.label}</button>}
-        </For>
+  const stageContent = () => <Show when={!fallback()} fallback={<VectorView scene={props.scene} visibility={visibility()} select={select} title={props.title} />}>
+    <Show when={selectedLabel()}>{label =>
+      <span class="scene-view__label" data-label={viewState().selected} style={{ transform: `translate(${Math.round(inside(label()).x)}px, ${Math.round(inside(label()).y)}px)` }}>{selected()?.label}</span>}
+    </Show>
+    <Show when={leaders().length}>
+      <svg class="scene-view__leaders" aria-hidden="true"><For each={leaders()}>{item => <polyline data-leader={item.id} points={`${Math.round(item.x)},${Math.round(item.y)} ${Math.round(item.joinX)},${Math.round(item.joinY)}`} />}</For></svg>
+      <For each={leaders()}>{item => <button type="button" class="scene-view__leader" data-row={item.row} data-leader-label={item.id} tabindex="-1" style={{ transform: `translate(${Math.round(item.left)}px, ${Math.round(item.ty)}px)`, "inline-size": `${leaderWidth(size().width)}px` }}
+        onClick={() => select(item.id)}>{item.text}</button>}</For>
+    </Show>
+    <For each={valueLabels()}>{label =>
+      <span class="scene-view__label scene-view__label--value" data-value-label={label.id} style={{ transform: `translate(${Math.round(inside(label).x)}px, ${Math.round(inside(label).y)}px)` }}>{label.text}</span>}
+    </For>
+    <span class="scene-view__hint">{props.compact ? "Drag to rotate" : (active() ? "Scroll to zoom · Shift-drag to pan" : "Drag to rotate · Select the scene to zoom with scroll")}</span>
+    <Show when={props.compact}>
+      <div class="scene-view__camera-tools" role="toolbar" aria-label="Zoom controls">
+        <button type="button" class="button button--ghost button--icon" aria-label="Zoom out" title="Zoom out" onClick={() => zoom(1 / 1.2)}><Icon name="minus" size={16} /></button>
+        <button type="button" class="button button--ghost button--icon" aria-label="Zoom in" title="Zoom in" onClick={() => zoom(1.2)}><Icon name="plus" size={16} /></button>
       </div>
-      <div class="scene-view__camera" role="toolbar" aria-label="Model">
-        <div class="scene-view__pose" role="group" aria-label="Pose">
-          <button type="button" class="scene-view__pose-option" data-action="explode" aria-pressed={state().explode === 1} onClick={() => move(1)}>Exploded</button>
-          <button type="button" class="scene-view__pose-option" data-action="assemble" aria-pressed={state().explode === 0} onClick={() => move(0)}>Assembled</button>
+    </Show>
+  </Show>
+
+  const fallbackBlock = () => <Show when={fallback()}>{reason => <>
+    <p class="scene-view__notice" role="status">{reason()}</p>
+    <table class="scene-view__data" data-fallback="parts" aria-label={`Parts of ${props.title} as data`}>
+      <thead><tr><th scope="col">Part</th><th scope="col">Group</th><th scope="col">State</th><th scope="col">Value</th></tr></thead>
+      <tbody><For each={partRows(props.scene, visibility())}>{row =>
+        <tr data-part={row.id} data-selected={member(props.scene.parts.find(part => part.id === row.id)!, viewState().selected) || undefined}>
+          <th scope="row"><button type="button" class="scene-view__link" onClick={() => select(owner(row.id))}>{row.label}</button></th><td>{row.group}</td><td>{row.state}</td><td>{row.value}</td>
+        </tr>}
+      </For></tbody>
+    </table>
+  </>}</Show>
+
+  const hiddenRecovery = () => <Show when={viewState().hidden.length || viewState().isolated}>
+    <p class="scene-view__links">{hiddenParts().length ? <>Hidden: <For each={hiddenParts()}>{hiddenPart => <button type="button" class="button button--ghost button--small" data-action="show-part" data-part={hiddenPart.id} onClick={() => toggleHidden(hiddenPart.id)}>Show {hiddenPart.label}</button>}</For></> : "Showing the selected part only"}
+      <button type="button" class="button button--ghost button--small" onClick={() => patch({ hidden: [], isolated: false }, true)}>Show all</button></p>
+  </Show>
+
+  return <Show when={!props.compact} fallback={<div class="scene-view scene-view--compact" data-renderer={fallback() ? "vector" : "webgl"}>
+    <div class="scene-view__layout">
+      <div class="scene-view__stage" ref={stage} data-active={active() || undefined}>
+        {stageContent()}
+      </div>
+      <aside class="scene-view__inspector" aria-label={`${props.title} controls`}>
+        <div class="scene-view__explode">
+          <div class="scene-view__explode-head">
+            <label for={`${props.scope}-explode`}>Explode</label>
+            <span class="scene-view__explode-value">{Math.round(viewState().explode * 100)}%</span>
+          </div>
+          <input id={`${props.scope}-explode`} type="range" min="0" max="100" step="1" aria-label="Explode assembly"
+            value={Math.round(viewState().explode * 100)} aria-valuetext={`${Math.round(viewState().explode * 100)}% separated`}
+            style={{ "--progress": `${Math.round(viewState().explode * 100)}%` }} onInput={event => explode(event.currentTarget.valueAsNumber / 100)} />
         </div>
-        <Show when={!fallback()}>
-          <button type="button" class="button button--ghost button--icon" aria-label="Zoom in" data-tooltip="Zoom in" onClick={() => zoom(1.2)}><Icon name="plus" size={16} /></button>
-          <button type="button" class="button button--ghost button--icon" aria-label="Zoom out" data-tooltip="Zoom out" onClick={() => zoom(1 / 1.2)}><Icon name="minus" size={16} /></button>
-          <button type="button" class="button button--ghost button--icon" aria-label={state().selected ? "Fit selected part" : "Fit assembly"} data-tooltip="Fit" onClick={fit}><Icon name="crosshair" size={16} /></button>
-          <button type="button" class="button button--ghost button--icon" aria-label="Reset camera" data-tooltip="Reset camera" onClick={reset}><Icon name="reset" size={16} /></button>
-        </Show>
-      </div>
+        <div class="scene-view__parts-list" role="group" aria-label={`Parts of ${props.title}`}>
+          <For each={parts()}>{part => {
+            const isHidden = () => viewState().hidden.includes(part.id)
+            return <div class="scene-view__part-row">
+              <button type="button" class="scene-view__part" aria-pressed={viewState().selected === part.id} data-part={part.id} data-hidden={isHidden() || undefined}
+                onClick={() => select(viewState().selected === part.id ? undefined : part.id)}>{part.label}</button>
+              <button type="button" class="button button--ghost button--icon scene-view__visibility" data-action="toggle-visibility" data-part={part.id}
+                aria-pressed={isHidden()} aria-label={`${isHidden() ? "Show" : "Hide"} ${part.label}`} title={`${isHidden() ? "Show" : "Hide"} ${part.label}`}
+                onClick={() => toggleHidden(part.id)}><EyeIcon hidden={isHidden()} /></button>
+            </div>
+          }}</For>
+        </div>
+      </aside>
     </div>
-    <div class="scene-view__stage" ref={stage} data-active={active() || undefined}>
-      <Show when={!fallback()} fallback={<VectorView scene={props.scene} visibility={visibility()} select={select} title={props.title} />}>
-        <Show when={selectedLabel()}>{label =>
-          <span class="scene-view__label" data-label={state().selected} style={{ transform: `translate(${Math.round(inside(label()).x)}px, ${Math.round(inside(label()).y)}px)` }}>{selected()?.label}</span>}
-        </Show>
-        <Show when={leaders().length}>
-          <svg class="scene-view__leaders" aria-hidden="true"><For each={leaders()}>{item => <polyline data-leader={item.id} points={`${Math.round(item.x)},${Math.round(item.y)} ${Math.round(item.joinX)},${Math.round(item.joinY)}`} />}</For></svg>
-          <For each={leaders()}>{item => <button type="button" class="scene-view__leader" data-row={item.row} data-leader-label={item.id} tabindex="-1" style={{ transform: `translate(${Math.round(item.left)}px, ${Math.round(item.ty)}px)`, "inline-size": `${leaderWidth(size().width)}px` }}
-            onClick={() => select(item.id)}>{item.text}</button>}</For>
-        </Show>
-        <For each={valueLabels()}>{label =>
-          <span class="scene-view__label scene-view__label--value" data-value-label={label.id} style={{ transform: `translate(${Math.round(inside(label).x)}px, ${Math.round(inside(label).y)}px)` }}>{label.text}</span>}
-        </For>
-        <span class="scene-view__hint">{active() ? "Scroll to zoom · Shift-drag to pan" : "Drag to rotate · Select the scene to zoom with scroll"}</span>
-      </Show>
-    </div>
-    <Show when={fallback()}>{reason => <>
-      <p class="scene-view__notice" role="status">{reason()}</p>
-      <table class="scene-view__data" data-fallback="parts" aria-label={`Parts of ${props.title} as data`}>
-        <thead><tr><th scope="col">Part</th><th scope="col">Group</th><th scope="col">State</th><th scope="col">Value</th></tr></thead>
-        <tbody><For each={partRows(props.scene, visibility())}>{row =>
-          <tr data-part={row.id} data-selected={member(props.scene.parts.find(part => part.id === row.id)!, state().selected) || undefined}>
-            <th scope="row"><button type="button" class="scene-view__link" onClick={() => select(owner(row.id))}>{row.label}</button></th><td>{row.group}</td><td>{row.state}</td><td>{row.value}</td>
-          </tr>}
-        </For></tbody>
-      </table>
-    </>}</Show>
+    {fallbackBlock()}
     <For each={missing()}>{part => <p class="scene-view__notice" role="status">{part.label}: {part.missing}</p>}</For>
     <div class="scene-view__detail" id={`${props.scope}-detail`} aria-live="polite">
-      <Show when={selected()} fallback={<p>{props.scene.illustrative ? "Illustrative reconstruction from the answer's description, not measured geometry. " : ""}Select a part to see what it does.</p>}>{part => <>
-        <div class="scene-view__detail-head">
+      <div class="scene-view__detail-copy">
+        <Show when={selected()} fallback={<p>{props.scene.illustrative ? "Illustrative reconstruction from the answer's description, not measured geometry. " : ""}Select a part to see what it does.</p>}>{part => <>
           <h4>{part().label}</h4>
-          <button type="button" class="button button--ghost button--small" aria-pressed={state().isolated} onClick={() => patch({ isolated: !state().isolated })}>Isolate</button>
-          <button type="button" class="button button--ghost button--small" onClick={() => toggleHidden(part().id)}>Hide</button>
-          <Show when={props.ask}>{ask => <button type="button" class="button button--ghost button--small" data-ask="part" onClick={() => ask()(part().id)}>Ask about {part().label}</button>}</Show>
+          <p>{part().description}</p>
+          <Show when={connected().length}><p class="scene-view__links">Connected to <For each={connected()}>{other => <button type="button" class="scene-view__link" onClick={() => select(other.id)}>{other.label}</button>}</For></p></Show>
+        </>}</Show>
+        {hiddenRecovery()}
+      </div>
+      <Show when={selected()}>{part => <div class="scene-view__detail-actions">
+        <button type="button" class="button button--ghost button--small" aria-pressed={viewState().isolated} onClick={() => patch({ isolated: !viewState().isolated }, true)}>Isolate</button>
+        <Show when={props.ask}>{ask => <button type="button" class="button button--secondary button--small" data-ask="part" aria-label={`Ask about ${part().label}`} onClick={() => ask()(part().id)}>Ask about this</button>}</Show>
+      </div>}</Show>
+    </div>
+  </div>}>
+    <div class="scene-view" data-renderer={fallback() ? "vector" : "webgl"}>
+      <div class="scene-view__bar">
+        <div class="scene-view__parts" role="group" aria-label={`Parts of ${props.title}`}>
+          <For each={parts()}>{part =>
+            <button type="button" class="scene-view__part" aria-pressed={viewState().selected === part.id} data-part={part.id} data-hidden={viewState().hidden.includes(part.id) || undefined}
+              onClick={() => select(viewState().selected === part.id ? undefined : part.id)}>{part.label}</button>}
+          </For>
         </div>
-        <p>{part().description}</p>
-        <Show when={connected().length}><p class="scene-view__links">Connected to <For each={connected()}>{other => <button type="button" class="scene-view__link" onClick={() => select(other.id)}>{other.label}</button>}</For></p></Show>
-      </>}</Show>
-      <Show when={state().hidden.length || state().isolated}>
-        <p class="scene-view__links">{hiddenParts().length ? `Hidden: ${hiddenParts().map(part => part.label).join(", ")}` : "Showing the selected part only"}
-          <button type="button" class="button button--ghost button--small" onClick={() => patch({ hidden: [], isolated: false })}>Show all</button></p>
-      </Show>
+        <div class="scene-view__camera" role="toolbar" aria-label="Model">
+          <div class="scene-view__pose" role="group" aria-label="Pose">
+            <button type="button" class="scene-view__pose-option" data-action="explode" aria-pressed={viewState().explode === 1} onClick={() => move(1)}>Exploded</button>
+            <button type="button" class="scene-view__pose-option" data-action="assemble" aria-pressed={viewState().explode === 0} onClick={() => move(0)}>Assembled</button>
+          </div>
+          <Show when={!fallback()}>
+            <button type="button" class="button button--ghost button--icon" aria-label="Zoom in" data-tooltip="Zoom in" onClick={() => zoom(1.2)}><Icon name="plus" size={16} /></button>
+            <button type="button" class="button button--ghost button--icon" aria-label="Zoom out" data-tooltip="Zoom out" onClick={() => zoom(1 / 1.2)}><Icon name="minus" size={16} /></button>
+            <button type="button" class="button button--ghost button--icon" aria-label={viewState().selected ? "Fit selected part" : "Fit assembly"} data-tooltip="Fit" onClick={fit}><Icon name="crosshair" size={16} /></button>
+            <button type="button" class="button button--ghost button--icon" aria-label="Reset camera" data-tooltip="Reset camera" onClick={reset}><Icon name="reset" size={16} /></button>
+          </Show>
+        </div>
+      </div>
+      <div class="scene-view__stage" ref={stage} data-active={active() || undefined}>
+        {stageContent()}
+      </div>
+      {fallbackBlock()}
+      <For each={missing()}>{part => <p class="scene-view__notice" role="status">{part.label}: {part.missing}</p>}</For>
+      <div class="scene-view__detail" id={`${props.scope}-detail`} aria-live="polite">
+        <Show when={selected()} fallback={<p>{props.scene.illustrative ? "Illustrative reconstruction from the answer's description, not measured geometry. " : ""}Select a part to see what it does.</p>}>{part => <>
+          <div class="scene-view__detail-head">
+            <h4>{part().label}</h4>
+            <button type="button" class="button button--ghost button--small" aria-pressed={viewState().isolated} onClick={() => patch({ isolated: !viewState().isolated }, true)}>Isolate</button>
+            <button type="button" class="button button--ghost button--small" aria-pressed={viewState().hidden.includes(part().id)} onClick={() => toggleHidden(part().id)}>{viewState().hidden.includes(part().id) ? "Show" : "Hide"}</button>
+            <Show when={props.ask}>{ask => <button type="button" class="button button--ghost button--small" data-ask="part" onClick={() => ask()(part().id)}>Ask about {part().label}</button>}</Show>
+          </div>
+          <p>{part().description}</p>
+          <Show when={connected().length}><p class="scene-view__links">Connected to <For each={connected()}>{other => <button type="button" class="scene-view__link" onClick={() => select(other.id)}>{other.label}</button>}</For></p></Show>
+        </>}</Show>
+        {hiddenRecovery()}
+      </div>
+      <div class="scene-view__explode">
+        <label for={`${props.scope}-explode`}>Exploded view</label>
+        <input id={`${props.scope}-explode`} type="range" min="0" max="100" step="1" value={Math.round(viewState().explode * 100)} aria-valuetext={`${Math.round(viewState().explode * 100)}% separated`}
+          style={{ "--progress": `${Math.round(viewState().explode * 100)}%` }} onInput={event => explode(event.currentTarget.valueAsNumber / 100)} />
+        <input type="number" class="input" min="0" max="100" step="1" aria-label="Exploded view percent" value={Math.round(viewState().explode * 100)}
+          onChange={event => explode(event.currentTarget.valueAsNumber / 100)} />
+        <span aria-hidden="true">%</span>
+      </div>
     </div>
-    <div class="scene-view__explode">
-      <label for={`${props.scope}-explode`}>Exploded view</label>
-      <input id={`${props.scope}-explode`} type="range" min="0" max="100" step="1" value={Math.round(state().explode * 100)} aria-valuetext={`${Math.round(state().explode * 100)}% separated`}
-        style={{ "--progress": `${Math.round(state().explode * 100)}%` }} onInput={event => explode(event.currentTarget.valueAsNumber / 100)} />
-      <input type="number" class="input" min="0" max="100" step="1" aria-label="Exploded view percent" value={Math.round(state().explode * 100)}
-        onChange={event => explode(event.currentTarget.valueAsNumber / 100)} />
-      <span aria-hidden="true">%</span>
-    </div>
-  </div>
+  </Show>
 }
 
 function VectorView(props: { readonly scene: RenderScene; readonly visibility: Visibility; readonly select: (id: string) => void; readonly title: string }) {

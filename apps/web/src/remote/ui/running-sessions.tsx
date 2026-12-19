@@ -6,7 +6,12 @@ import { Icon } from "../../ui/icon"
 import { LoadingPlaceholder } from "./loading"
 import { sessionOriginChip } from "./shell-model"
 import { createDocumentVisibility } from "./visibility"
+import type { TeamPanelData } from "./team-model"
+import { filterShells, filterSubagents, defaultOpsFilters, type OpsArchiveState, type OpsProjectRef } from "./team-ops"
+import { OpsShellRow, OpsTaskRow } from "./team-ops-views"
+import { shellOwnerLabel } from "./team-model"
 import "./running-sessions.css"
+import "./team-ops.css"
 
 export function RunningSessions(props: {
   readonly sessions: readonly (SessionInfoView & { readonly workspaceName: string })[]
@@ -123,4 +128,62 @@ export function RunningSessions(props: {
       </div></Show>
     </section>
   </Show>
+}
+
+export function RunningOpsDock(props: {
+  readonly data: () => TeamPanelData
+  readonly projects: readonly OpsProjectRef[]
+  readonly archive: OpsArchiveState
+  readonly now: () => number
+  readonly onSelectTask: (sessionID: string) => void
+  readonly onSelectShell: (shellID: string) => void
+  readonly onOpenTeam: () => void
+  readonly onOpenProjects: () => void
+  readonly onOpenSubagents?: () => void
+  readonly onOpenShells?: () => void
+}): JSX.Element {
+  const runningFilters = { ...defaultOpsFilters, state: "running" as const }
+  const tasks = () => filterSubagents(props.data().tasks, runningFilters, props.archive)
+  const shells = () => filterShells(props.data().shells, runningFilters, props.archive)
+  const total = () => tasks().length + shells().length
+  const projectCount = () => new Set([...tasks().map((t) => t.projectID), ...shells().map((s) => s.projectID)].filter((id): id is string => Boolean(id))).size
+  const machineCount = () => new Set([...tasks().map((t) => t.machineID), ...shells().map((s) => s.machineID)].filter((id): id is string => Boolean(id))).size
+  return <section class="team-ops__dock" data-ops-view="running" aria-label="Running tasks">
+    <div class="team-ops__scenery">
+      <svg class="team-ops__scenery-art" viewBox="0 0 300 100" preserveAspectRatio="none" aria-hidden="true">
+        <path fill="var(--yc-line-dot)" d="M0 68h42v-8h34v-10h36v12h38v-14h42v10h40v-12h68v54H0Z" />
+        <path fill="var(--yc-accent-line)" opacity="0.5" d="M0 78h56v-6h48v-8h58v8h52v-6h86v34H0Z" />
+        <path fill="var(--yc-accent-graphic)" opacity="0.35" d="M0 88h90v-4h74v-5h66v6h70v15H0Z" />
+      </svg>
+      <span class="team-ops__eyebrow">{total() > 0 ? "Running now" : "Workspace idle"}</span>
+      <h3>{total() > 0 ? `${total()} active task${total() === 1 ? "" : "s"}` : "All tasks stopped"}</h3>
+      <p>{projectCount()} project{projectCount() === 1 ? "" : "s"} · {machineCount()} machine{machineCount() === 1 ? "" : "s"}</p>
+    </div>
+    <Show when={tasks().length > 0}>
+      <div class="team-ops__card" aria-label="Active subagents">
+        <div class="team-ops__group-head">
+          <Show when={props.onOpenSubagents} fallback={<span class="team-ops__eyebrow">Subagents ({tasks().length})</span>}>
+            {(open) => <button type="button" class="team-ops__group-link" onClick={open()}><span>Subagents</span><small>{tasks().length}</small><Icon name="arrow-up-right" size={14} /></button>}
+          </Show>
+          <span class="team-ops__eyebrow">Elapsed</span>
+        </div>
+        <For each={tasks()}>{(task) => <OpsTaskRow task={task} compact projects={props.projects} now={props.now} onSelect={props.onSelectTask} />}</For>
+      </div>
+    </Show>
+    <Show when={shells().length > 0}>
+      <div class="team-ops__card" aria-label="Active shells">
+        <div class="team-ops__group-head">
+          <Show when={props.onOpenShells} fallback={<span class="team-ops__eyebrow">Shells ({shells().length})</span>}>
+            {(open) => <button type="button" class="team-ops__group-link" onClick={open()}><span>Shells</span><small>{shells().length}</small><Icon name="arrow-up-right" size={14} /></button>}
+          </Show>
+          <span class="team-ops__eyebrow">Elapsed</span>
+        </div>
+        <For each={shells()}>{(shell) => <OpsShellRow shell={shell} ownerLabel={shellOwnerLabel(shell, props.data())} compact projects={props.projects} now={props.now} onSelect={props.onSelectShell} />}</For>
+      </div>
+    </Show>
+    <div class="team-ops__dock-links">
+      <button type="button" class="team-view__button team-view__button--primary" onClick={props.onOpenTeam}>View team</button>
+      <button type="button" class="team-view__button" onClick={props.onOpenProjects}>View projects</button>
+    </div>
+  </section>
 }

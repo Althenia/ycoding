@@ -1,6 +1,9 @@
 import type { JSX } from "solid-js"
 
 export type IconName =
+  | "laptop"
+  | "play"
+  | "audio-lines"
   | "microphone"
   | "microphone-off"
   | "terminal"
@@ -84,6 +87,9 @@ export type IconName =
   | "history"
 
 const paths: Record<IconName, readonly string[]> = {
+  laptop: ["M4 17V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12M4 17h16l2 3H2z"],
+  play: ["M5 4a1 1 0 0 1 1.5-.86l14 8a1 1 0 0 1 0 1.72l-14 8A1 1 0 0 1 5 20z"],
+  "audio-lines": ["M2 10v4M6 6v12M10 3v18M14 8v8M18 5v14M22 10v4"],
   microphone: ["M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0V5z", "M5 10v1a7 7 0 0 0 14 0v-1M12 18v4m-3 0h6"],
   "microphone-off": ["M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0V5z", "M5 10v1a7 7 0 0 0 14 0v-1M12 18v4m-3 0h6", "M4 4l16 16"],
   terminal: ["M4 7l4 5-4 5", "M12 17h8"],

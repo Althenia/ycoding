@@ -127,7 +127,8 @@
 .usage-chart__today { display: table; margin: var(--yc-space-4) 0 0 auto !important; color: var(--yc-ink); font: var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); }
 .usage-chart > svg { display: block; width: 100%; height: 180px; margin-top: var(--yc-space-3); overflow: visible; }
 .usage-chart__axis { stroke: var(--yc-line-field); stroke-width: 1; }
-.usage-chart__bar { fill: var(--yc-line-field); transition: fill var(--yc-motion-feedback-dur) var(--yc-motion-ease); }
+.usage-chart__bar { fill: var(--yc-line-field); transform-box: fill-box; transform-origin: bottom; animation: usage-chart-bar-grow 480ms var(--yc-ease-out, ease-out) both; transition: fill var(--yc-motion-feedback-dur) var(--yc-motion-ease); }
+.usage-breakdown-row--selected { background: var(--yc-plane-selected); box-shadow: inset 2px 0 var(--yc-accent-graphic); }
 @media (hover: hover) { .usage-chart__bar:hover { fill: var(--yc-accent-graphic); } }
 .usage-chart__bar:focus-visible { fill: var(--yc-accent-graphic); }
 .usage-chart__bar--today { fill: var(--yc-ink); stroke: var(--yc-accent-graphic); stroke-width: var(--yc-border-width); }
@@ -239,8 +240,10 @@
 @keyframes usage-donut-enter { from { stroke-dasharray: 0 var(--usage-circumference); } to { stroke-dasharray: var(--usage-dash); } }
 @keyframes usage-tooltip-enter { from { opacity: 0; transform: translateY(var(--yc-space-1)); } to { opacity: 1; transform: translateY(0); } }
 @keyframes usage-refresh-spin { to { transform: rotate(360deg); } }
+@keyframes usage-chart-bar-grow { from { transform: scaleY(0.15); opacity: 0.35; } }
 @media (prefers-reduced-motion: reduce) {
   .usage-meter > span, .usage-donut__arc, .usage-chart__tooltip, .usage-distribution__tooltip { animation: none; }
+  .usage-chart__bar { animation: none; }
   .usage-refresh[aria-busy="true"] svg { animation: none; }
   .usage-toggle button { transition: none; }
 }

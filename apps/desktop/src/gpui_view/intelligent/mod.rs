@@ -3,6 +3,7 @@ mod block;
 mod blur;
 mod bridge;
 mod compare;
+pub(crate) use compare::ratio_text;
 mod controls;
 mod layout;
 mod mesh;
@@ -10,6 +11,7 @@ mod motion;
 mod persist;
 mod present;
 mod raster;
+mod rollout;
 mod scene;
 mod state;
 mod viewport;
@@ -30,7 +32,7 @@ use ycoding_client::atelier::{
 use crate::atelier::result_summary;
 
 pub(crate) use block::BlockView;
-pub use bridge::{sync_meshes, sync_scenarios};
+pub use bridge::{sync_meshes, sync_retry, sync_scenarios};
 
 use self::{
     assembly::Inspection,
@@ -44,6 +46,8 @@ pub(crate) const RESIDENT_SESSIONS: usize = 16;
 
 #[derive(Clone, Default)]
 pub(crate) struct Store(Rc<RefCell<Blocks>>);
+
+pub(crate) type RetryHook = Rc<dyn Fn(&str)>;
 
 #[derive(Default)]
 pub(crate) struct Blocks {
@@ -63,6 +67,7 @@ pub(crate) struct Blocks {
     expanded: HashSet<String>,
     asks: Vec<Ask>,
     sync: Option<Rc<dyn Fn(Outgoing)>>,
+    retry_hook: Option<RetryHook>,
     remote: bool,
     awaiting: Vec<(String, Origin, Option<String>)>,
     bindings: HashMap<String, crate::scenario_sync::Key>,
@@ -115,6 +120,9 @@ pub(crate) struct Ask {
     pub block: String,
     pub label: String,
     pub text: String,
+    pub revision: u32,
+    pub part: Option<String>,
+    pub stale: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -124,8 +132,7 @@ pub(crate) struct Outgoing {
     pub from: Option<String>,
     pub label: String,
     pub revision: u32,
-    pub values: State,
-    pub selected: Option<String>,
+    pub content: serde_json::Value,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -135,7 +142,7 @@ pub(crate) struct Incoming {
     pub from: Option<String>,
     pub revision: u32,
     pub values: State,
-    pub selected: Option<String>,
+    pub scene: assembly::SceneState,
 }
 
 #[derive(Default)]
@@ -377,6 +384,9 @@ impl Store {
             block: key.to_owned(),
             label,
             text,
+            revision: block.revision,
+            part: selected.map(str::to_owned),
+            stale: None,
         };
         let mut blocks = self.0.borrow_mut();
         let touched = blocks
@@ -487,13 +497,39 @@ impl Store {
 
     pub(crate) fn submit_asks(&self, message: &str) {
         let mut blocks = self.0.borrow_mut();
-        let carried: Vec<Carry> = blocks
-            .asks
-            .iter()
-            .filter_map(|ask| blocks.carries.get(&ask.key).cloned())
-            .collect();
-        blocks.asks.clear();
-        blocks.carries.clear();
+        let mut carried: Vec<Carry> = Vec::new();
+        let mut retained: Vec<Ask> = Vec::new();
+        for mut ask in std::mem::take(&mut blocks.asks) {
+            let reason = match (blocks.live.get(&ask.block), blocks.specs.get(&ask.block)) {
+                (Some(live), Some(spec)) => {
+                    if live.revision != ask.revision {
+                        Some(format!(
+                            "Target answer changed from revision {} to {}.",
+                            ask.revision, live.revision
+                        ))
+                    } else if let Some(part_id) = ask.part.as_deref()
+                        && !spec
+                            .scene
+                            .as_ref()
+                            .is_some_and(|scene| scene.parts.iter().any(|part| part.id == part_id))
+                    {
+                        Some(format!(
+                            "Selected part {part_id} is no longer in the answer."
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                _ => Some("Target answer is no longer available.".to_owned()),
+            };
+            if let Some(reason) = reason {
+                ask.stale = Some(reason);
+                retained.push(ask);
+            } else if let Some(carry) = blocks.carries.remove(&ask.key) {
+                carried.push(carry);
+            }
+        }
+        blocks.asks = retained;
         if carried.is_empty() {
             return;
         }
@@ -538,6 +574,31 @@ impl Store {
             .collect();
         blocks.lineage_session = session.map(str::to_owned);
         blocks.lineage_signature = Some(signature);
+    }
+
+    pub(crate) fn answer_targets(
+        &self,
+        state: &crate::ui::State,
+    ) -> Option<Vec<crate::ui::AnswerTarget>> {
+        let mut blocks = self.0.borrow_mut();
+        let targets = blocks
+            .asks
+            .iter()
+            .map(|ask| {
+                Some(crate::ui::AnswerTarget {
+                    key: blocks.bindings.get(&ask.block)?.clone(),
+                    revision: ask.revision,
+                    part: ask.part.clone(),
+                })
+            })
+            .collect::<Option<Vec<_>>>();
+        let current = targets.as_ref().is_some_and(|targets| {
+            crate::view::answer_targets_current(state, &blocks.session, targets)
+        });
+        for ask in &mut blocks.asks {
+            ask.stale = (!current).then(|| crate::view::STALE_ANSWER.to_owned());
+        }
+        targets.filter(|_| current)
     }
 
     pub(crate) fn answer_context(&self) -> String {
@@ -702,12 +763,38 @@ impl Store {
             .borrow()
             .live
             .get(key)
-            .map(|live| live.inspection.clone())
+            .map(Live::shown_inspection)
             .unwrap_or_default()
     }
 
     pub(crate) fn select(&self, key: &str, part: Option<String>) {
         self.with(key, |live, _| live.inspection.select(part));
+    }
+
+    pub(crate) fn hide_part(&self, key: &str, id: &str) {
+        self.with(key, |live, _| live.inspection.hide(id));
+    }
+
+    pub(crate) fn unhide_part(&self, key: &str, id: &str) {
+        self.with(key, |live, _| live.inspection.unhide(id));
+    }
+
+    pub(crate) fn set_retry_hook(&self, hook: Option<RetryHook>) {
+        self.0.borrow_mut().retry_hook = hook;
+    }
+
+    pub(crate) fn retry_update(&self, key: &str) {
+        let hook = self.0.borrow().retry_hook.clone();
+        match hook {
+            Some(hook) => {
+                self.0.borrow_mut().notices.remove(key);
+                self.forget_mesh_request();
+                hook(key);
+            }
+            None => {
+                self.fail(key, "Retry requires an active connection and open Session.");
+            }
+        }
     }
 
     pub(crate) fn fault(&self, key: &str) -> Option<(String, String)> {
@@ -1001,8 +1088,11 @@ impl Store {
                         from: None,
                         label: named("Saved", &result_summary(spec, &live.values)),
                         revision: live.revision,
-                        values: live.values.clone(),
-                        selected: live.inspection.selected.clone(),
+                        content: bridge::snapshot(
+                            spec,
+                            &live.values,
+                            &assembly::SceneState::from_inspection(&live.inspection),
+                        ),
                     },
                     Some(number) => {
                         let Some(saved) = live.saved.iter().find(|saved| {
@@ -1021,8 +1111,7 @@ impl Store {
                             from: Some(saved.id.clone()),
                             label: named(prefix, &saved.summary),
                             revision: live.revision,
-                            values: saved.values.clone(),
-                            selected: saved.selected.clone(),
+                            content: bridge::encode(&saved.values, &saved.scene),
                         }
                     }
                 };
@@ -1066,7 +1155,7 @@ impl Store {
                     revision: entry.revision,
                     values: entry.values,
                     summary: String::new(),
-                    selected: entry.selected,
+                    scene: entry.scene,
                     origin: entry.origin,
                     from,
                 },
@@ -1101,8 +1190,10 @@ impl Store {
     pub(crate) fn view_saved(&self, key: &str, number: Option<usize>) {
         self.with(key, |live, _| match number {
             Some(number) => {
-                live.presenter.hint(motion::PREVIEW_MS);
-                live.inspecting = Some(number)
+                if live.saved.iter().any(|saved| saved.number == number) {
+                    live.presenter.hint(motion::PREVIEW_MS);
+                    live.inspecting = Some(number);
+                }
             }
             None => {
                 live.presenter.hint(motion::LIVE_MS);
@@ -1187,6 +1278,35 @@ impl Store {
         self.with(key, |live, spec| live.compare(spec, number))
             .flatten()
             .unwrap_or_default()
+    }
+
+    pub(crate) fn saved_scene_label(&self, key: &str, number: usize) -> Option<String> {
+        let blocks = self.0.borrow();
+        let (live, spec) = (blocks.live.get(key)?, blocks.specs.get(key)?);
+        let saved = live.saved.iter().find(|saved| saved.number == number)?;
+        let part = saved
+            .scene
+            .selected
+            .as_ref()
+            .and_then(|selected| selected.as_deref())
+            .and_then(|id| {
+                spec.scene
+                    .as_ref()?
+                    .parts
+                    .iter()
+                    .find(|part| part.id == id)
+                    .map(|part| part.label.clone())
+            });
+        let pct = saved
+            .scene
+            .explode
+            .map(|explode| format!("{}%", (explode.clamp(0., 1.) * 100.).round() as i32));
+        Some(match (part, pct) {
+            (Some(part), Some(pct)) => format!("{part} · {pct}"),
+            (Some(part), None) => part,
+            (None, Some(pct)) => format!("Saved {number} · {pct}"),
+            (None, None) => format!("Saved {number}"),
+        })
     }
 }
 
@@ -1364,304 +1484,6 @@ pub(crate) fn board_lines(
                 .child(crate::view::safe_text(&format!("▸ {line}")))
         })
         .collect()
-}
-
-pub(crate) const LANE_WEIGHTS: [f32; 3] = [0.76, 1.8, 0.74];
-
-pub(crate) fn prompt_lanes(
-    ui: &super::TranscriptUi,
-    unit: &crate::atelier::Unit,
-    palette: crate::presentation::ShellPalette,
-    chips: Option<gpui::AnyElement>,
-) -> gpui::AnyElement {
-    use super::SceneProbe;
-    use gpui::{
-        FontWeight, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-        Styled, div, px, relative, rgb,
-    };
-    use ycoding_client::atelier::{Segment, compile};
-    let store = store(ui);
-    let compiled = compile(&unit.source);
-    let prose = compiled
-        .segments
-        .iter()
-        .filter_map(|segment| match segment {
-            Segment::Text(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let lane = |id: &str, weight: f32| {
-        let mut lane = div()
-            .scene_probe(&format!("board-lane-{id}"))
-            .id(format!("board-lane-{id}"))
-            .debug_selector({
-                let id = format!("board-lane-{id}");
-                move || id
-            })
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap_2();
-        let style = lane.style();
-        style.flex_grow = Some(weight);
-        style.flex_shrink = Some(1.);
-        style.flex_basis = Some(relative(0.).into());
-        lane
-    };
-    let heading = |text: &str| {
-        div()
-            .text_size(px(12.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(palette.secondary_ink))
-            .child(crate::view::safe_text(text))
-    };
-    let conversation = lane("conversation", LANE_WEIGHTS[0])
-        .child(heading("Conversation"))
-        .children(unit.prompt.as_ref().map(|prompt| {
-            div()
-                .rounded(px(10.))
-                .px_3()
-                .py_2()
-                .bg(rgb(palette.current))
-                .child(crate::view::safe_text(prompt))
-        }))
-        .children((!prose.is_empty()).then(|| {
-            div()
-                .text_size(px(14.))
-                .text_color(rgb(palette.ink))
-                .child(crate::view::safe_text(&prose))
-        }));
-    let mut result = lane("result", LANE_WEIGHTS[1]).child(heading("Working result"));
-    let mut variants = lane("variants", LANE_WEIGHTS[2]).child(heading("Saved variants"));
-    let mut ordered = unit.blocks.iter().collect::<Vec<_>>();
-    ordered.sort_by_key(|answer| answer.part);
-    for answer in ordered {
-        let Some(block) = compiled.block(&answer.block).cloned() else {
-            continue;
-        };
-        let key = store.key_for(&answer.message, answer.part, &answer.block);
-        result = result.child(BlockView {
-            store: store.clone(),
-            key: key.clone(),
-            block,
-            palette,
-            stale: false,
-        });
-        let viewing = store.viewing(&key);
-        let pinned = store.pinned(&key);
-        let bars = store.variant_bars(&key);
-        for row in store.saved(&key) {
-            let number = row.number;
-            let is_pinned = pinned.contains(&number);
-            let thumbnail = div()
-                .scene_probe(&format!("variant-thumbnail-{key}-{number}"))
-                .id(format!("variant-thumbnail-{key}-{number}"))
-                .debug_selector({
-                    let id = format!("variant-thumbnail-{key}-{number}");
-                    move || id
-                })
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .children(bars.get(&number).into_iter().flatten().map(|fraction| {
-                    div()
-                        .h(px(4.))
-                        .w_full()
-                        .rounded(px(2.))
-                        .bg(rgb(palette.recess))
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative(fraction.max(0.02)))
-                                .rounded(px(2.))
-                                .bg(rgb(palette.accent_graphic)),
-                        )
-                }));
-            let act =
-                |name: &str, text: &'static str, help: String, run: fn(&Store, &str, usize)| {
-                    let (store, key) = (store.clone(), key.clone());
-                    crate::gpui_host::shell::text_action(
-                        super::action_button_with_context(
-                            format!("variant-{name}-{key}-{number}"),
-                            text,
-                            help,
-                            (name == "open").then_some(viewing == Some(number)),
-                            std::rc::Rc::new(move |cx| {
-                                run(&store, &key, number);
-                                cx.refresh_windows();
-                            }),
-                        ),
-                        palette,
-                    )
-                };
-            let id = format!("variant-{key}-{number}={}", row.summary);
-            variants = variants.child(
-                div()
-                    .scene_probe(&id)
-                    .id(id.clone())
-                    .debug_selector(move || id)
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_2()
-                    .rounded(px(10.))
-                    .bg(rgb(if viewing == Some(number) {
-                        palette.current
-                    } else {
-                        palette.sheet
-                    }))
-                    .border_1()
-                    .border_color(rgb(palette.divider))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.ink))
-                            .child(crate::view::safe_text(&format!(
-                                "{} · r{}",
-                                row.label, row.revision
-                            ))),
-                    )
-                    .child(thumbnail)
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(palette.secondary_ink))
-                            .child(crate::view::safe_text(&row.summary)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .child({
-                                let (store, key) = (store.clone(), key.clone());
-                                crate::gpui_host::shell::text_action(
-                                    super::action_button_with_context(
-                                        format!("variant-pin-{key}-{number}"),
-                                        if is_pinned { "Unpin" } else { "Pin" },
-                                        if is_pinned {
-                                            format!("Unpin saved scenario {number} from the comparison")
-                                        } else {
-                                            format!("Pin saved scenario {number} to compare side by side")
-                                        },
-                                        Some(is_pinned),
-                                        std::rc::Rc::new(move |cx| {
-                                            store.pin_variant(&key, number);
-                                            cx.refresh_windows();
-                                        }),
-                                    ),
-                                    palette,
-                                )
-                            })
-                            .child(act(
-                                "open",
-                                "Open",
-                                format!("Open saved scenario {number} in the working result"),
-                                |s, k, n| s.view_saved(k, Some(n)),
-                            ))
-                            .child(act(
-                                "restore",
-                                "Restore",
-                                format!("Restore saved scenario {number} as a new revision"),
-                                Store::restore,
-                            ))
-                            .child(act(
-                                "fork",
-                                "Fork",
-                                format!("Fork a new branch from saved scenario {number}"),
-                                Store::fork,
-                            )),
-                    ),
-            );
-        }
-        if let Some((left, right, lines)) = store.pinned_comparison(&key) {
-            let cell = |text: String, strong: bool| {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(12.))
-                    .text_color(rgb(if strong {
-                        palette.ink
-                    } else {
-                        palette.secondary_ink
-                    }))
-                    .child(crate::view::safe_text(&text))
-            };
-            let summary = lines
-                .iter()
-                .map(|line| {
-                    format!(
-                        "{} {} → {} · {}",
-                        line.label,
-                        line.left,
-                        line.right,
-                        line.ratio.map_or_else(|| "—".into(), compare::ratio_text)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" | ");
-            let id = format!("variant-comparison-{key}");
-            result = result.child(
-                div()
-                    .scene_probe(&format!("{id}={summary}"))
-                    .id(id.clone())
-                    .debug_selector(move || id)
-                    .role(gpui::Role::Table)
-                    .aria_label(format!("Comparison of saved scenarios {left} and {right}"))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_2()
-                    .rounded(px(10.))
-                    .bg(rgb(palette.sheet))
-                    .border_1()
-                    .border_color(rgb(palette.divider))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(cell("Reading".into(), true))
-                            .child(cell(format!("Saved {left}"), true))
-                            .child(cell(format!("Saved {right}"), true))
-                            .child(cell("Change".into(), true)),
-                    )
-                    .children(lines.into_iter().map(|line| {
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(cell(line.label, false))
-                            .child(cell(line.left, true))
-                            .child(cell(line.right, true))
-                            .child(cell(
-                                line.ratio.map_or_else(|| "—".into(), compare::ratio_text),
-                                false,
-                            ))
-                    })),
-            );
-        }
-    }
-    div()
-        .scene_probe("board-prompt-lanes")
-        .id("board-prompt-lanes")
-        .debug_selector(|| "board-prompt-lanes".to_owned())
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .children(chips)
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_start()
-                .gap_4()
-                .child(conversation)
-                .child(result)
-                .child(variants),
-        )
-        .into_any_element()
 }
 
 #[derive(gpui::IntoElement)]
@@ -2263,6 +2085,82 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    #[test]
+    fn scene_state_persists_previews_and_restores_across_relaunch() {
+        let tower_md = concat!(
+            "```ycoding-ui\n",
+            r#"{"v":2,"op":"create","id":"tower","kind":"assembly","title":"Tower","fallback":"Two-part tower.","inputs":[],"nodes":[],"scene":{"units":"mm","parts":[{"id":"base","label":"Base","shape":{"type":"box","size":[10,10,10]},"tone":"metal"},{"id":"cap","label":"Cap","shape":{"type":"box","size":[6,4,6]},"position":[0,7,0],"tone":"glass"}]},"views":[{"id":"model","type":"scene","selected":"base"}]}"#,
+            "\n```",
+        );
+        let spec = compile(tower_md).block("tower").unwrap().spec.clone();
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-scene-scenarios-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let path = directory.join("scenarios.json");
+        let open = || {
+            let store = Store::default();
+            store.attach(path.clone());
+            store.runtime("own");
+            store.enter("ses_scene");
+            store.prepare("msg_t-tower", &spec, 1);
+            store
+        };
+        let saved_cam = raster::Camera {
+            target: [0.5, 1.0, -0.25],
+            distance: 9.5,
+            yaw: -1.1,
+            pitch: 0.6,
+            field_of_view: raster::FIELD_OF_VIEW,
+        };
+        let first = open();
+        first.select("msg_t-tower", Some("cap".into()));
+        first.hide_part("msg_t-tower", "base");
+        first.with("msg_t-tower", |live, _| {
+            live.inspection.isolated = true;
+            live.inspection.explode = 0.35;
+            live.inspection.camera = Some(saved_cam);
+        });
+        first.save("msg_t-tower");
+        first.with("msg_t-tower", |live, _| {
+            live.inspection = Inspection {
+                explode: 0.9,
+                ..Inspection::default()
+            };
+        });
+        first.flush();
+        drop(first);
+
+        let relaunched = open();
+        assert_eq!(
+            relaunched.inspection("msg_t-tower").selected.as_deref(),
+            Some("base")
+        );
+        assert!((relaunched.inspection("msg_t-tower").explode - 1.0).abs() < 1e-6);
+        relaunched.view_saved("msg_t-tower", Some(1));
+        let preview = relaunched.inspection("msg_t-tower");
+        assert_eq!(preview.selected.as_deref(), Some("cap"));
+        assert!(preview.hidden.contains("base"));
+        assert!(preview.isolated);
+        assert!((preview.explode - 0.35).abs() < 1e-6);
+        assert_eq!(preview.camera, Some(saved_cam));
+        relaunched.view_saved("msg_t-tower", None);
+        assert_eq!(
+            relaunched.inspection("msg_t-tower").selected.as_deref(),
+            Some("base")
+        );
+        assert_eq!(relaunched.inspection("msg_t-tower").camera, None);
+        relaunched.restore("msg_t-tower", 1);
+        let restored = relaunched.inspection("msg_t-tower");
+        assert_eq!(restored.selected.as_deref(), Some("cap"));
+        assert!(restored.hidden.contains("base"));
+        assert!(restored.isolated);
+        assert!((restored.explode - 0.35).abs() < 1e-6);
+        assert_eq!(restored.camera, Some(saved_cam));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
     fn summary_of(spec: &Spec, values: &State) -> String {
         result_summary(spec, values)
     }
@@ -2547,13 +2445,14 @@ mod tests {
     }
 
     fn echo(sent: &Outgoing, id: &str) -> Incoming {
+        let (values, scene) = bridge::decode(&sent.content).unwrap();
         Incoming {
             id: id.into(),
             origin: sent.origin,
             from: sent.from.clone(),
             revision: sent.revision,
-            values: sent.values.clone(),
-            selected: sent.selected.clone(),
+            values,
+            scene,
         }
     }
 
@@ -2570,6 +2469,21 @@ mod tests {
         assert_eq!(sent.borrow().len(), 1);
         let first = sent.borrow()[0].clone();
         assert_eq!(first.origin, Origin::Save);
+        let key = crate::scenario_sync::Key {
+            message: "msg_a".into(),
+            part: 0,
+            block: "cooler".into(),
+        };
+        let change = bridge::change(&first, key, 1, 1, "ses_a".into()).unwrap();
+        let crate::scenario_sync::Operation::Save { content, .. } = change.operation else {
+            panic!()
+        };
+        assert_eq!(content["result"]["id"], "temp");
+        assert_eq!(content["result"]["label"], "CPU temperature");
+        assert!(content["result"]["value"].as_str().unwrap().ends_with("°C"));
+        assert!(content["result"]["amount"].is_number());
+        assert_eq!(content["inputs"][1]["label"], "CPU power");
+        assert_eq!(content["inputs"][1]["text"], "80 W");
         assert!(first.label.starts_with("Saved ") && first.label.chars().count() <= 64);
         assert_eq!(
             store.apply_remote("msg_a-cooler", vec![echo(&first, "scn_1")]),
@@ -3026,5 +2940,65 @@ mod tests {
             plain,
             "cleared chips are never submitted"
         );
+    }
+
+    #[test]
+    fn retry_update_invokes_wired_hook_and_falls_back_to_notice_when_unwired() {
+        let store = Store::default();
+        store.retry_update("msg_45-bike");
+        assert!(
+            store
+                .notice("msg_45-bike")
+                .is_some_and(|text| text.contains("Retry"))
+        );
+
+        let seen: Rc<RefCell<Vec<String>>> = Rc::default();
+        let captured = seen.clone();
+        store.set_retry_hook(Some(Rc::new(move |key| {
+            captured.borrow_mut().push(key.to_owned());
+        })));
+        store.retry_update("msg_45-bike");
+        assert_eq!(seen.borrow().as_slice(), &["msg_45-bike"]);
+        assert!(store.notice("msg_45-bike").is_none());
+    }
+
+    #[test]
+    fn stale_ask_is_retained_and_not_submitted_when_revision_or_part_changes() {
+        let lens_rev = lens("ses_one");
+        lens_rev
+            .store
+            .ask_part(&lens_rev.key, &lens_rev.source, "front-element");
+        let next = lens_rev.source.spec.clone();
+        lens_rev.store.prepare(&lens_rev.key, &next, 2);
+        lens_rev.store.submit_asks("msg_t");
+        let retained = lens_rev.store.asks();
+        assert_eq!(retained.len(), 1);
+        assert!(retained[0].stale.is_some());
+        assert!(lens_rev.store.0.borrow().submitted.is_empty());
+
+        let lens_part = lens("ses_one");
+        lens_part
+            .store
+            .ask_part(&lens_part.key, &lens_part.source, "front-element");
+        let mut missing_part = lens_part.source.spec.clone();
+        if let Some(scene) = missing_part.scene.as_mut() {
+            scene.parts.retain(|part| part.id != "front-element");
+        }
+        lens_part
+            .store
+            .0
+            .borrow_mut()
+            .specs
+            .insert(lens_part.key.clone(), missing_part);
+        lens_part.store.submit_asks("msg_t");
+        let retained_part = lens_part.store.asks();
+        assert_eq!(retained_part.len(), 1);
+        assert!(
+            retained_part[0]
+                .stale
+                .as_deref()
+                .is_some_and(|reason| reason.contains("front-element"))
+        );
+        assert!(lens_part.store.0.borrow().submitted.is_empty());
     }
 }

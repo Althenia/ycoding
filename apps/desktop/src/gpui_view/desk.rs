@@ -7,8 +7,8 @@ use gpui::{
 
 use crate::presentation::{ShellPalette, tokens};
 
-pub(super) const MONO: &str = "Menlo";
-pub(super) const SERIF: &str = "Geist Pixel";
+pub(super) const MONO: &str = crate::fonts::MONO_FAMILY;
+pub(super) const SERIF: &str = crate::fonts::SANS_FAMILY;
 use crate::gpui_host::shell;
 
 pub(super) use shell::{lifted, paper_shadow as raised};

@@ -364,6 +364,20 @@ fn detail(
                                 .text_size(px(12.))
                                 .text_color(rgb(palette.tertiary_ink))
                                 .child(format!("project root {root}"))
+                        }))
+                        .children(field_text(row, "branch").map(|branch| {
+                            div()
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .text_color(rgb(palette.tertiary_ink))
+                                .child(format!("branch {branch}"))
+                        }))
+                        .children(field_text(row, "owner").map(|owner| {
+                            div()
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .text_color(rgb(palette.tertiary_ink))
+                                .child(format!("owner {owner}"))
                         })),
                 )
                 .children(open),

@@ -1,6 +1,6 @@
 import { For, Index, Show, createComputed, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from "solid-js"
 import { createStore, reconcile } from "solid-js/store"
-import { Icon, type IconName } from "../../ui/icon"
+import { Icon } from "../../ui/icon"
 import { useRemote } from "../context"
 import { parseUnifiedPatch } from "../file-change-diff"
 import { formatPartDuration } from "../projection"
@@ -21,8 +21,6 @@ import { AnswerBoard, AnswerLive } from "./intelligent/continuity"
 import { GroupWorkspace, closeWorkingGroup, hasTypedAnswer, openWorkingGroup, workingGroup } from "./intelligent/answer-workspace"
 
 const statusWord: Readonly<Record<UnitStatus, string>> = { running: "Running", done: "Done", failed: "Failed", interrupted: "Interrupted" }
-
-const viewIcon: Readonly<Record<AtelierView, IconName>> = { board: "columns", focus: "scan", timeline: "history" }
 
 /** The Session view tabs: automatic activation, so arrow keys move focus and show the view at once. The indicator slides to the selected tab. */
 export function AtelierViewTabs(props: { readonly value: AtelierView; readonly onChange: (view: AtelierView) => void }): JSX.Element {
@@ -54,7 +52,6 @@ export function AtelierViewTabs(props: { readonly value: AtelierView; readonly o
           props.onChange(target)
           document.getElementById(atelierTabID(target))?.focus()
         }}>
-        <Icon name={viewIcon[option.id]} size={16} class="atelier-tabs__icon" />
         <span class="atelier-tabs__label">{option.label}</span>
       </button>
     }</For>
@@ -384,6 +381,7 @@ export function CanvasView(props: {
   readonly position: () => number | undefined
   readonly zoom: number
   readonly onZoom: (zoom: number) => void
+  readonly autoReveal?: boolean
 }): JSX.Element {
   let root: HTMLDivElement | undefined
   let stage: HTMLDivElement | undefined
@@ -485,7 +483,7 @@ export function CanvasView(props: {
       const top = props.position()
       const target = scroller()
       if (top !== undefined && target) target.scrollTop = top
-      else pinned = !anchor && !query()
+      else pinned = (props.autoReveal ?? true) && !anchor && !query()
     }
     if (pinned) revealGroup(newestID())
     else hold()

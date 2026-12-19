@@ -850,7 +850,7 @@ export function sessionAvailabilityView(
   connection: RemoteConnectionState,
   sessionCount: number,
   listStatus: "idle" | "loading" | "ready" | "error" = "ready",
-  context: { readonly filtered?: boolean; readonly inventoryFailed?: boolean } = {},
+  context: { readonly filtered?: boolean; readonly inventoryFailed?: boolean; readonly hasUnlistedSessions?: boolean } = {},
 ): SessionAvailabilityView | undefined {
   if (sessionCount > 0) return undefined
   const status = context.inventoryFailed ? "error" : listStatus
@@ -868,6 +868,14 @@ export function sessionAvailabilityView(
     retryable: true,
   }
   if (connection.kind === "connected" && status === "ready" && !context.filtered) {
+    if (context.hasUnlistedSessions) {
+      return {
+        title: "No workspace folders listed",
+        body: "Recent Sessions exist on this machine, though no active workspace group was returned for them.",
+        loading: false,
+        retryable: true,
+      }
+    }
     return {
       title: "No Sessions yet",
       body: "Start YCoding in a project folder on this machine and it shows up here.",

@@ -30,33 +30,24 @@ afterAll(async () => {
 
 describe("remote shell layout", () => {
   test("Settings uses one balanced measure for machine, preference, and account rows", async () => {
-    const page = await fixture("view=settings", 1440, "Keep machine awake", "dark", 900)
+    const page = await fixture("view=settings#settings/machine", 1440, "Keep machine awake", "dark", 900)
     try {
-      const measure = () => page.evaluate(`(() => {
-        const settings = document.querySelector('.app--settings .route-panel:not([inert]) .settings'), pane = settings.closest('.pane'), main = settings.closest('.workspace__scroll'), heading = settings.closest('.route-panel').querySelector('.page-head');
+      const measure = (selectors: string[]) => page.evaluate(`(() => {
+        const settings = document.querySelector('.app--settings .route-panel:not([inert]) .settings'), pane = settings.closest('.preferences__inner'), main = settings.closest('.preferences__body'), heading = pane.querySelector('.preferences__heading');
         const bounds = node => node.getBoundingClientRect(), box = bounds(pane), parent = bounds(main);
-        const rows = ['.machine-row', '.machine-awake', '[aria-labelledby="appearance-settings"] .list'].map(selector => settings.querySelector(selector));
-        const cards = [...settings.children].filter(node => node.matches('section'));
+        const rows = ${JSON.stringify(selectors)}.map(selector => settings.querySelector(selector));
+        const cards = [...settings.children].filter(node => node.matches('section.settings__section'));
         const cardEdges = cards.map(card => ({ card: bounds(card), head: bounds(card.querySelector('.settings__head')), body: bounds(card.querySelector('.settings__body')), ink: getComputedStyle(card) }));
-        const ledger = innerWidth >= 1280;
-        return { centered: Math.abs((box.left - parent.left) - (parent.right - box.right)) <= 16, bounded: box.width < 1050, headline: Math.abs(bounds(heading).left - box.left) <= 1, fullRows: rows.every(row => { const body = row?.closest('.settings__body'); if (!row || !body) return false; const b = bounds(body), r = bounds(row); return Math.abs(r.left - b.left) <= 1 && Math.abs(b.right - r.right) <= 1; }), sections: cardEdges.every(({ card, head, body, ink }) => Math.abs(card.left - box.left) <= 1 && Math.abs(card.right - box.right) <= 1 && Math.abs(head.left - card.left) <= 1 && ink.backgroundColor === 'rgba(0, 0, 0, 0)' && (ledger ? body.left > head.right && Math.abs(body.right - card.right) <= 1 : Math.abs(body.left - card.left) <= 1 && Math.abs(body.right - card.right) <= 1 && body.top >= head.bottom - 1)), fits: document.documentElement.scrollWidth <= innerWidth && main.scrollWidth <= main.clientWidth };
+        return { centered: Math.abs((box.left - parent.left) - (parent.right - box.right)) <= 16, bounded: box.width < 1050, headline: Math.abs(bounds(heading).left - box.left) <= 1, fullRows: rows.every(row => { const body = row?.closest('.settings__body'); if (!row || !body) return false; const b = bounds(body), r = bounds(row); return Math.abs(r.left - b.left) <= 1 && Math.abs(b.right - r.right) <= 1; }), sections: cardEdges.every(({ card, head, body, ink }) => Math.abs(card.left - box.left) <= 1 && Math.abs(card.right - box.right) <= 1 && Math.abs(head.left - card.left) <= 1 && ink.backgroundColor === 'rgba(0, 0, 0, 0)' && Math.abs(body.left - card.left) <= 1 && Math.abs(body.right - card.right) <= 1 && body.top >= head.bottom - 1), fits: document.documentElement.scrollWidth <= innerWidth && main.scrollWidth <= main.clientWidth };
       })()`, decodeRecord)
-      const rhythm = () => page.evaluate(`(() => {
+      const machineRhythm = () => page.evaluate(`(() => {
         const machine = document.getElementById('machine-settings').closest('section');
         const awake = document.querySelector('.machine-awake');
-        const device = document.querySelector('.device-table .device');
-        const deviceHead = document.querySelector('.device-table__head');
         const rect = node => node.getBoundingClientRect();
-        return {
-          awakeInMachine: machine.contains(awake),
-          awakeGap: rect(awake).top - rect(document.getElementById('machine-row-scope')).bottom,
-          sectionGap: rect(document.getElementById('appearance-settings').closest('section')).top - rect(machine).bottom,
-          deviceInset: rect(device.firstElementChild).left - rect(device).left,
-          deviceColumnAligned: !deviceHead.getClientRects().length || Math.abs(rect(deviceHead.firstElementChild).left - rect(device.firstElementChild).left) <= 1,
-        };
+        return { awakeInMachine: machine.contains(awake), awakeGap: rect(awake).top - rect(document.getElementById('machine-row-scope')).bottom };
       })()`)
-      const desktop = await rhythm()
-      expect(await measure()).toEqual({ centered: true, bounded: true, headline: true, fullRows: true, sections: true, fits: true })
+      const desktopMachine = await machineRhythm()
+      expect(await measure([".machine-row", ".machine-awake"])).toEqual({ centered: true, bounded: true, headline: true, fullRows: true, sections: true, fits: true })
       expect(await page.evaluate(`(() => {
         const rows = [...document.querySelectorAll('.machine-row__item')];
         return rows.length > 0 && rows.every(row => {
@@ -69,11 +60,22 @@ describe("remote shell layout", () => {
       await page.setCoarsePointer(true)
       await page.setViewport(390, 844)
       await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`)
-      expect(await measure()).toEqual({ centered: true, bounded: true, headline: true, fullRows: true, sections: true, fits: true })
-      expect([desktop, await rhythm()]).toEqual([
-        { awakeInMachine: true, awakeGap: 16, sectionGap: 32, deviceInset: 12, deviceColumnAligned: true },
-        { awakeInMachine: true, awakeGap: 16, sectionGap: 24, deviceInset: 12, deviceColumnAligned: true },
+      expect(await measure([".machine-row", ".machine-awake"])).toEqual({ centered: true, bounded: true, headline: true, fullRows: true, sections: true, fits: true })
+      expect([desktopMachine, await machineRhythm()]).toEqual([
+        { awakeInMachine: true, awakeGap: 0 },
+        { awakeInMachine: true, awakeGap: 0 },
       ])
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings#settings/account`)
+      for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('.device-table .device') !== null`); attempt += 1) await Bun.sleep(50)
+      expect(await page.evaluate(`(() => {
+        const device = document.querySelector('.device-table .device');
+        const deviceHead = document.querySelector('.device-table__head');
+        const rect = node => node.getBoundingClientRect();
+        return {
+          deviceInset: rect(device.firstElementChild).left - rect(device).left,
+          deviceColumnAligned: !deviceHead.getClientRects().length || Math.abs(rect(deviceHead.firstElementChild).left - rect(device.firstElementChild).left) <= 1,
+        };
+      })()`)).toEqual({ deviceInset: 12, deviceColumnAligned: true })
     } finally { await page.close() }
   })
 
@@ -82,7 +84,7 @@ describe("remote shell layout", () => {
     try {
       await page.setCoarsePointer(true)
       await page.evaluate(`new Promise((resolve, reject) => { const end = performance.now() + 5000; const frame = () => { if (document.querySelector('#pending-requests .request') && document.querySelector('.transcript-message__text .transcript-md > p')) resolve(true); else if (performance.now() > end) reject(new Error('Conversation prose or pending request not mounted')); else requestAnimationFrame(frame); }; frame(); })`)
-      expect(await page.evaluate(`(() => { const transcript = document.querySelector('.transcript-navigation'), root = transcript.closest('.workspace__scroll'); const box = transcript.getBoundingClientRect(), host = root.getBoundingClientRect(); const spine = parseFloat(getComputedStyle(document.querySelector('.transcript-navigation__item')).paddingInlineStart); const differences = Object.fromEntries(['#pending-requests', '.composer__row', '.conversation-jump-slot', '.transcript-message__text .transcript-md > p'].map(selector => { const rect = document.querySelector(selector)?.getBoundingClientRect(); const start = selector.startsWith('.transcript-message') ? box.left + spine : box.left; return [selector, rect ? [Math.round(rect.left - start), Math.round(rect.right - box.right)] : null]; })); return { differences, balanced: Math.abs((box.left - host.left) - (host.left + root.clientWidth - box.right)) <= 1 && box.left > host.left, fits: root.scrollWidth <= root.clientWidth }; })()`, decodeRecord)).toEqual({ differences: { "#pending-requests": [0, 0], ".composer__row": [-8, 8], ".conversation-jump-slot": [0, 0], ".transcript-message__text .transcript-md > p": [0, 0] }, balanced: true, fits: true })
+      expect(await page.evaluate(`(() => { const transcript = document.querySelector('.transcript-navigation'), root = transcript.closest('.workspace__scroll'); const box = transcript.getBoundingClientRect(), host = root.getBoundingClientRect(); const spine = parseFloat(getComputedStyle(document.querySelector('.transcript-navigation__item')).paddingInlineStart); const body = document.querySelector('.composer__body')?.getBoundingClientRect(); const differences = Object.fromEntries(['#pending-requests', '.conversation-jump-slot', '.transcript-message__text .transcript-md > p'].map(selector => { const rect = document.querySelector(selector)?.getBoundingClientRect(); const start = selector.startsWith('.transcript-message') ? box.left + spine : box.left; return [selector, rect ? [Math.round(rect.left - start), Math.round(rect.right - box.right)] : null]; })); const bodySymmetric = !!body && Math.abs((body.left - box.left) - (box.right - body.right)) <= 1 && body.left >= box.left - 1 && body.right <= box.right + 1; return { differences, bodySymmetric, balanced: Math.abs((box.left - host.left) - (host.left + root.clientWidth - box.right)) <= 1 && box.left > host.left, fits: root.scrollWidth <= root.clientWidth }; })()`, decodeRecord)).toEqual({ differences: { "#pending-requests": [0, 0], ".conversation-jump-slot": [0, 0], ".transcript-message__text .transcript-md > p": [0, 0] }, bodySymmetric: true, balanced: true, fits: true })
     } finally { await page.close() }
   }, 20_000)
 
@@ -149,7 +151,7 @@ describe("remote shell layout", () => {
 
   test("keeps account-shared machine aliases in Settings and the command palette", async () => {
     const page = await requireBrowser().openPage()
-    const url = `http://127.0.0.1:${port}/verify/remote.html?view=settings`
+    const url = `http://127.0.0.1:${port}/verify/remote.html?view=settings#settings/machine`
     const row = `[aria-labelledby="machine-settings"] .machine-row`
     const nameOf = (name: string) => `[...document.querySelectorAll('${row}__item')].find(node => node.querySelector('.machine-row__name')?.textContent === ${JSON.stringify(name)})`
     try {
@@ -160,13 +162,13 @@ describe("remote shell layout", () => {
       await page.evaluate(`document.querySelector('${row}__item .machine-row__edit').click()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('${row}__input') !== null`); attempt += 1) await Bun.sleep(50)
       await page.evaluate(`(() => { const input = document.querySelector('${row}__input'); input.value = 'Studio Alias'; input.dispatchEvent(new InputEvent('input', { bubbles: true })); input.form.requestSubmit() })()`)
-      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.device__name')?.textContent?.trim() === 'Studio Alias'`); attempt += 1) await Bun.sleep(50)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate(`${nameOf("Studio Alias")} !== undefined`); attempt += 1) await Bun.sleep(50)
       const aliased = await page.evaluate(`(() => {
         const item = ${nameOf("Studio Alias")}
-        const name = document.querySelector('.device__name')
-        return { row: item?.querySelector('.machine-row__name')?.textContent?.trim() ?? '', rowHostnames: document.querySelectorAll('.machine-row__hostname').length, name: name?.textContent?.trim() ?? '', hostnames: document.querySelectorAll('.device__hostname').length, title: name?.getAttribute('data-tooltip') ?? null }
+        const name = document.querySelector('#machine-selected-name')
+        return { row: item?.querySelector('.machine-row__name')?.textContent?.trim() ?? '', rowHostnames: document.querySelectorAll('.machine-row__hostname').length, name: name?.textContent?.trim() ?? '' }
       })()`)
-      expect(aliased).toEqual({ row: "Studio Alias", rowHostnames: 0, name: "Studio Alias", hostnames: 0, title: "Studio Mac" })
+      expect(aliased).toEqual({ row: "Studio Alias", rowHostnames: 0, name: "Studio Alias" })
       await page.evaluate(`${nameOf("Laptop")}.querySelector('.machine-row__connect').click()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`${nameOf("Laptop")}?.getAttribute('aria-current') === 'true'`); attempt += 1) await Bun.sleep(50)
       await page.evaluate(`document.querySelector('[aria-label="Open command palette"]')?.click()`)
@@ -174,17 +176,21 @@ describe("remote shell layout", () => {
       expect(await page.evaluate(`[...document.querySelectorAll('dialog.overlay--command-palette [role=option] .command-palette__title')].map(title => title.textContent.trim())`)).toContain("Switch machine: Studio Alias")
       await page.pressEscape()
       for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('dialog.overlay--command-palette[open]') === null`); attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate(`document.querySelector('.device__name')?.textContent?.trim() ?? ''`)).toBe("Studio Alias")
+      await page.evaluate(`[...document.querySelectorAll('.preferences__rail button')].find(btn => btn.textContent?.trim() === 'Account & devices')?.click()`)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.device__name')?.textContent?.trim() === 'Studio Alias'`); attempt += 1) await Bun.sleep(50)
+      expect(await page.evaluate(`(() => { const name = document.querySelector('.device__name'); return { name: name?.textContent?.trim() ?? '', hostnames: document.querySelectorAll('.device__hostname').length, title: name?.getAttribute('data-tooltip') ?? null } })()`)).toEqual({ name: "Studio Alias", hostnames: 0, title: "Studio Mac" })
+      await page.evaluate(`[...document.querySelectorAll('.preferences__rail button')].find(btn => btn.textContent?.trim() === 'Machine & pairing')?.click()`)
+      for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('${row}__edit') !== null`); attempt += 1) await Bun.sleep(50)
       await page.evaluate(`${nameOf("Studio Alias")}.querySelector('.machine-row__edit').click()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('${row}__input') !== null`); attempt += 1) await Bun.sleep(50)
       await page.evaluate(`(() => { const input = document.querySelector('${row}__input'); input.value = ''; input.dispatchEvent(new InputEvent('input', { bubbles: true })); input.form.requestSubmit() })()`)
-      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.device__name')?.textContent?.trim() === 'Studio Mac'`); attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate(`(() => ({ name: document.querySelector('.device__name')?.textContent?.trim() ?? '', hostname: document.querySelector('.device__hostname') !== null, rowHostname: document.querySelector('${row}__hostname') !== null }))()`)).toEqual({ name: "Studio Mac", hostname: false, rowHostname: false })
+      for (let attempt = 0; attempt < 40 && !await page.evaluate(`${nameOf("Studio Mac")} !== undefined`); attempt += 1) await Bun.sleep(50)
+      expect(await page.evaluate(`(() => ({ row: ${nameOf("Studio Mac")}?.querySelector('.machine-row__name')?.textContent?.trim() ?? '', selected: document.querySelector('#machine-selected-name')?.textContent?.trim() ?? '', rowHostname: document.querySelector('${row}__hostname') !== null }))()`)).toEqual({ row: "Studio Mac", selected: "Laptop", rowHostname: false })
     } finally { await page.close() }
   }, 30_000)
 
   test("keeps saved latency pages bounded while navigating older samples", async () => {
-    const page = await fixture("view=settings&noSelection=1&latencyPages=1", 390, "System alerts")
+    const page = await fixture("view=settings&noSelection=1&latencyPages=1#settings/system", 390, "Web latency")
     try {
       await page.evaluate(`document.querySelector('button[aria-label="Read saved latency"]')?.click()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('button[aria-label="Load older latency"]') !== null`); attempt += 1) await Bun.sleep(25)
@@ -199,7 +205,7 @@ describe("remote shell layout", () => {
   }, 20_000)
 
   test("uploads a browser long task only to the connected machine and reads it back", async () => {
-    const page = await fixture("view=settings&noSelection=1&latencyUploadMs=20", 390, "System alerts")
+    const page = await fixture("view=settings&noSelection=1&latencyUploadMs=20#settings/system", 390, "Web latency")
     try {
       const supported = await page.evaluate(`JSON.parse(document.querySelector('textarea[aria-label="Web latency report"]').value).longTasksSupported`)
       if (!supported) return
@@ -222,13 +228,15 @@ describe("remote shell layout", () => {
       await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`)
       await openSheet(page)
       await page.evaluate(`document.querySelector('.overlay--sessions-sheet a[href="/remote/settings"]')?.click()`)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.preferences__rail') !== null`); attempt += 1) await Bun.sleep(25)
+      await page.evaluate(`[...document.querySelectorAll('.preferences__rail button')].find(btn => btn.textContent?.trim() === 'App & diagnostics')?.click()`)
       for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('#latency-report')?.value.includes('transcript.load') === true`); attempt += 1) await Bun.sleep(25)
       expect(await page.evaluate(`document.querySelector('#latency-report')?.value.includes('transcript.load') === true`)).toBe(true)
     } finally { await page.close() }
   }, 20_000)
 
   test("reads machine-stored latency without confusing Clear this tab with deletion", async () => {
-    const page = await fixture("view=settings&noSelection=1", 390, "System alerts")
+    const page = await fixture("view=settings&noSelection=1#settings/system", 390, "Web latency")
     try {
       await page.evaluate(`document.querySelector('button[aria-label="Read saved latency"]')?.click()`)
       for (let attempt = 0; attempt < 60 && !await page.evaluate(`document.querySelector('textarea[aria-label="Machine latency report"]')?.value.includes('session.list') === true`); attempt += 1) await Bun.sleep(25)
@@ -242,7 +250,7 @@ describe("remote shell layout", () => {
   }, 20_000)
 
   test("shows a private bounded latency report in Settings and clears it without affecting the connection", async () => {
-    const page = await fixture("view=settings&noSelection=1", 390, "System alerts")
+    const page = await fixture("view=settings&noSelection=1#settings/system", 390, "Web latency")
     try {
       const visibility = `['#latency-report', '[aria-label="Copy latency report"]', '#telemetry-consent-label'].map(selector => document.querySelector(selector).getClientRects().length > 0)`
       const toggle = `document.querySelector('[aria-controls="latency-samples"]')`
@@ -283,13 +291,13 @@ describe("remote shell layout", () => {
 
   test("scrolls Settings from the window edge with centered sections and readable explanations", async () => {
     for (const [width, height] of [[1440, 900], [1920, 1080]] as const) {
-      const page = await fixture("view=settings&noSelection=1", width, "System alerts", undefined, height)
+      const page = await fixture("view=settings&noSelection=1#settings/appearance", width, "Appearance", undefined, height)
       try {
         await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden'; })()`)
         const layout = await page.evaluate(`(() => {
-          const scroller = document.querySelector('.app--settings .workspace__scroll')
+          const scroller = document.querySelector('.app--settings .preferences__body')
           const box = scroller.getBoundingClientRect()
-          const pane = document.querySelector('.app--settings .workspace__scroll > .route-panel--active .pane').getBoundingClientRect()
+          const pane = document.querySelector('.app--settings .preferences__inner').getBoundingClientRect()
           const explanation = document.querySelector('section[aria-labelledby="appearance-settings"] p')
           if (!explanation) throw new Error('Appearance explanation missing')
           const probe = document.createElement('span')
@@ -348,6 +356,7 @@ describe("remote shell layout", () => {
       expect(await page.evaluate(`window.remoteMutationReport().find(item => item.operation === 'session.autonomy.set' && item.input.goal === null)`)).toEqual({ operation: "session.autonomy.set", input: { goal: null } })
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.session-status__goal-trigger')?.getAttribute('aria-label') === 'Goal off'`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate(`({ goal: document.querySelector('.session-status__goal-trigger')?.getAttribute('aria-label') ?? null, count: document.querySelector('.session-status__goal-count') !== null, approval: document.querySelector('.session-status__autonomous-label')?.textContent ?? '' })`)).toEqual({ goal: "Goal off", count: false, approval: "Auto" })
+      await page.evaluate(`document.querySelector('.workspace__main .composer-toolbar__more:not([hidden])')?.click()`)
       expect(await page.evaluate(labelAsymmetry(".workspace__main .session-status__goal-trigger"))).toBeLessThanOrEqual(1)
     } finally { await page.close() }
   }, 15_000)
@@ -552,7 +561,7 @@ describe("remote shell layout", () => {
         await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
         for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector(${JSON.stringify(container + " .session-row")}) !== null`); attempt += 1) await Bun.sleep(50)
         await page.evaluate(`Promise.all([...document.querySelector('.overlay--sessions-sheet .overlay__surface').getAnimations()].map(animation => animation.finished))`)
-        const geometry = await page.evaluate(`(() => { const overlay = document.querySelector('.overlay--sessions-sheet[open]'); const pane = overlay.querySelector('.pane'); const content = pane.getBoundingClientRect(); const style = getComputedStyle(pane); const search = pane.querySelector('input[placeholder="Search sessions"]').getBoundingClientRect(); const list = pane.querySelector('.session-list'); const body = overlay.querySelector('.overlay__body'); const main = document.querySelector('.workspace__main').getBoundingClientRect(); const empty = document.querySelector('.new-session-composer').getBoundingClientRect(); return { innerLeft: content.left + parseFloat(style.paddingLeft), innerRight: content.right - parseFloat(style.paddingRight), searchLeft: search.left, searchRight: search.right, groups: pane.querySelectorAll('.session-list__group').length, selectorAbsent: !pane.querySelector('.workspace-select'), bodyOverflow: body.scrollWidth > body.clientWidth + 1, listOverflow: list.scrollWidth > list.clientWidth + 1, centered: Math.abs((empty.left + empty.right - main.left - main.right)/2) <= 1, pageOverflow: document.documentElement.scrollWidth > innerWidth } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, innerLeft: (decodeNumber)(record["innerLeft"]), innerRight: (decodeNumber)(record["innerRight"]), searchLeft: (decodeNumber)(record["searchLeft"]), searchRight: (decodeNumber)(record["searchRight"]), groups: (decodeNumber)(record["groups"]), selectorAbsent: (decodeBoolean)(record["selectorAbsent"]), bodyOverflow: (decodeBoolean)(record["bodyOverflow"]), listOverflow: (decodeBoolean)(record["listOverflow"]), centered: (decodeBoolean)(record["centered"]), pageOverflow: (decodeBoolean)(record["pageOverflow"]) } })
+        const geometry = await page.evaluate(`(() => { const overlay = document.querySelector('.overlay--sessions-sheet[open]'); const pane = overlay.querySelector('.pane'); const content = pane.getBoundingClientRect(); const style = getComputedStyle(pane); const search = pane.querySelector('input[placeholder="Search sessions"]').getBoundingClientRect(); const list = pane.querySelector('.session-list'); const body = overlay.querySelector('.overlay__body'); const main = document.querySelector('.workspace__scroll').getBoundingClientRect(); const empty = document.querySelector('.new-session-composer').getBoundingClientRect(); return { innerLeft: content.left + parseFloat(style.paddingLeft), innerRight: content.right - parseFloat(style.paddingRight), searchLeft: search.left, searchRight: search.right, groups: pane.querySelectorAll('.session-list__group').length, selectorAbsent: !pane.querySelector('.workspace-select'), bodyOverflow: body.scrollWidth > body.clientWidth + 1, listOverflow: list.scrollWidth > list.clientWidth + 1, centered: Math.abs((empty.left + empty.right - main.left - main.right)/2) <= 1, pageOverflow: document.documentElement.scrollWidth > innerWidth } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, innerLeft: (decodeNumber)(record["innerLeft"]), innerRight: (decodeNumber)(record["innerRight"]), searchLeft: (decodeNumber)(record["searchLeft"]), searchRight: (decodeNumber)(record["searchRight"]), groups: (decodeNumber)(record["groups"]), selectorAbsent: (decodeBoolean)(record["selectorAbsent"]), bodyOverflow: (decodeBoolean)(record["bodyOverflow"]), listOverflow: (decodeBoolean)(record["listOverflow"]), centered: (decodeBoolean)(record["centered"]), pageOverflow: (decodeBoolean)(record["pageOverflow"]) } })
         expect(Math.abs(geometry.searchLeft - geometry.innerLeft)).toBeLessThanOrEqual(1)
         expect(Math.abs(geometry.searchRight - geometry.innerRight)).toBeLessThanOrEqual(1)
         expect(geometry.groups).toBeGreaterThan(0)
@@ -601,8 +610,8 @@ describe("remote shell layout", () => {
           if (coarse) await settings.setCoarsePointer(true)
           expect(await settings.evaluate(`matchMedia('(pointer: coarse)').matches`)).toBe(coarse)
           await settings.setViewport(width, height)
-          await settings.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings&presentation=office`)
-          for (let attempt = 0; attempt < 40 && !await settings.evaluate(`document.querySelector('.settings__section[aria-labelledby="notification-settings"]') !== null`); attempt += 1) await Bun.sleep(50)
+          await settings.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings&presentation=office#settings/office`)
+          for (let attempt = 0; attempt < 40 && !await settings.evaluate(`document.querySelector('.preferences__heading h1')?.textContent?.trim() === 'Office'`); attempt += 1) await Bun.sleep(50)
           expect(await settings.evaluate(`document.querySelector('.settings__section[aria-labelledby="office-settings"]') !== null`)).toBe(visible)
         }
       } finally { await settings.close() }
@@ -1605,18 +1614,18 @@ describe("remote shell layout", () => {
 
   test("keeps one vertical scroll owner and one aligned responsive content column", async () => {
     for (const width of [1440, 768, 390] as const) {
-      const page = await fixture("view=settings", width, "Notifications")
+      const page = await fixture("view=settings#settings/appearance", width, "Appearance", undefined, 700)
       const state = await page.evaluate(`(() => {
         document.querySelector('.fixture__banner')?.remove();
         document.querySelector('.fixture__controls')?.remove();
         const fixture=document.querySelector('.fixture');
         if (fixture instanceof HTMLElement) { fixture.style.minHeight='0'; fixture.style.height='100dvh'; fixture.style.overflow='hidden'; }
-        const elements=[document.scrollingElement,...document.querySelectorAll('.app,.workspace,.workspace__main,.workspace__scroll')].filter(element=>element instanceof HTMLElement);
+        const elements=[document.scrollingElement,...document.querySelectorAll('.app,.workspace,.workspace__main,.workspace__scroll,.preferences__body')].filter(element=>element instanceof HTMLElement);
         const scrollOwners=elements.filter(element=>element.scrollHeight > element.clientHeight + 1 && ['auto','scroll'].includes(getComputedStyle(element).overflowY)).length;
-        const surfaces=[...document.querySelectorAll('.settings__section')].filter(element=>element instanceof HTMLElement&&element.getBoundingClientRect().width>0).slice(0,5).map(element=>{const box=element.getBoundingClientRect();return {left:box.left,right:box.right}});
-        const scroll=document.querySelector('.workspace__scroll');
+        const surfaces=[...document.querySelectorAll('.settings__section, .preferences__group')].filter(element=>element instanceof HTMLElement&&element.getBoundingClientRect().width>0).slice(0,5).map(element=>{const box=element.getBoundingClientRect();return {left:box.left,right:box.right}});
+        const scroll=document.querySelector('.preferences__body');
         if (scroll instanceof HTMLElement) scroll.scrollTop=scroll.scrollHeight;
-        const final=[...document.querySelectorAll('.workspace__scroll button')].at(-1)?.getBoundingClientRect();
+        const final=[...document.querySelectorAll('.preferences__body button')].at(-1)?.getBoundingClientRect();
         const scrollBox=scroll?.getBoundingClientRect();
         return {
           scrollOwners,

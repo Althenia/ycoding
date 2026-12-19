@@ -27,6 +27,7 @@ struct Views {
     blocks: Store,
     records: HashMap<String, Controls>,
     expanded: Option<String>,
+    expanded_compares: HashMap<String, bool>,
     focus: Option<String>,
 }
 
@@ -107,6 +108,194 @@ fn probe(id: String) -> Stateful<Div> {
         .id(id.clone())
         .scene_probe(&id)
         .debug_selector(move || id)
+}
+
+fn sanitize_issue_path(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 80
+        || trimmed.contains('{')
+        || trimmed.contains('}')
+        || !trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$' | '.' | '[' | ']' | '-'))
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn format_issue_detail(message: &str, path: &str) -> String {
+    match sanitize_issue_path(path) {
+        Some(clean) => format!("{message} ({clean})"),
+        None => message.to_owned(),
+    }
+}
+
+impl Studio {
+    fn compare_expanded(&self, key: &str) -> bool {
+        self.0
+            .borrow()
+            .expanded_compares
+            .get(key)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn toggle_compare_expanded(&self, key: &str, cx: &mut App) {
+        let mut state = self.0.borrow_mut();
+        let entry = state.expanded_compares.entry(key.to_owned()).or_default();
+        *entry = !*entry;
+        drop(state);
+        cx.refresh_windows();
+    }
+
+    fn retained_comparison_card(
+        &self,
+        blocks: &Store,
+        key: &str,
+        live_revision: u32,
+        palette: ShellPalette,
+    ) -> Option<AnyElement> {
+        let number = blocks.viewing(key)?;
+        let row = blocks
+            .saved(key)
+            .into_iter()
+            .find(|item| item.number == number)?;
+        let changes = blocks.compare(key, number);
+        let expanded = self.compare_expanded(key);
+        let toggle_key = key.to_owned();
+        let studio = self.clone();
+        let return_store = blocks.clone();
+        let return_key = key.to_owned();
+        let header_text = if row.revision == live_revision {
+            format!("{} vs Live · {} changes", row.label, changes.len())
+        } else {
+            format!(
+                "{} (r{}) vs Live (r{}) · {} changes",
+                row.label,
+                row.revision,
+                live_revision,
+                changes.len()
+            )
+        };
+        let mut card = probe(format!("retained-comparison-{key}"))
+            .role(Role::Table)
+            .aria_label(format!("Comparison of {} with live values", row.label))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p(px(if expanded { 14. } else { 10. }))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(palette.accent_graphic))
+            .bg(rgb(if expanded {
+                palette.current
+            } else {
+                palette.recess
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(mono(&header_text, palette.ink))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(shell::text_action(
+                                action_button_with_context(
+                                    format!("expand-comparison-{key}"),
+                                    if expanded {
+                                        "Collapse comparison"
+                                    } else {
+                                        "Expand comparison"
+                                    }
+                                    .to_owned(),
+                                    "Toggle expanded retained comparison".to_owned(),
+                                    Some(expanded),
+                                    Rc::new(move |cx| {
+                                        studio.toggle_compare_expanded(&toggle_key, cx)
+                                    }),
+                                ),
+                                palette,
+                            ))
+                            .child(shell::text_action(
+                                action_button_with_context(
+                                    format!("return-live-{key}"),
+                                    "Return to live".to_owned(),
+                                    "Return from saved snapshot to live values".to_owned(),
+                                    None,
+                                    Rc::new(move |cx| {
+                                        return_store.view_saved(&return_key, None);
+                                        cx.refresh_windows();
+                                    }),
+                                ),
+                                palette,
+                            )),
+                    ),
+            );
+        if changes.is_empty() {
+            card = card.child(mono("Matches live values.", palette.secondary_ink));
+        } else {
+            card = card.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(mono("Reading", palette.secondary_ink)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(mono(&row.label, palette.secondary_ink)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(mono("Live", palette.secondary_ink)),
+                    ),
+            );
+            for change in changes {
+                card = card.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .border_t_1()
+                        .border_color(rgb(palette.divider))
+                        .pt_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(mono(&change.label, palette.secondary_ink)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(mono(&change.saved, palette.ink)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(mono(&change.live, palette.ink)),
+                        ),
+                );
+            }
+        }
+        Some(card.into_any_element())
+    }
 }
 
 impl Sheet {
@@ -639,13 +828,42 @@ impl Studio {
                     Some(position) => {
                         let block = owned.swap_remove(position);
                         let key = blocks.key_for(reply.message, reply.index as u64, &block.id);
-                        stack.child(probe(probe_id).child(BlockView {
-                            store: blocks.clone(),
-                            key,
-                            block,
-                            palette: reply.palette,
-                            stale: reply.stale,
-                        }))
+                        let live_revision = block.revision;
+                        let issue_detail = block.issue.and_then(|issue_index| {
+                            compiled
+                                .issues
+                                .get(issue_index)
+                                .map(|issue| format_issue_detail(issue.code.message(), &issue.path))
+                        });
+                        let comparison = self.retained_comparison_card(
+                            &blocks,
+                            &key,
+                            live_revision,
+                            reply.palette,
+                        );
+                        stack
+                            .child(probe(probe_id).child(BlockView {
+                                store: blocks.clone(),
+                                key: key.clone(),
+                                block,
+                                palette: reply.palette,
+                                stale: reply.stale,
+                            }))
+                            .when_some(issue_detail, |stack, detail| {
+                                stack.child(
+                                    probe(format!("patch-issue-{key}"))
+                                        .role(Role::Status)
+                                        .px_3()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .bg(rgb(reply.palette.warning_tonal))
+                                        .child(mono(
+                                            &format!("{detail} · last valid view retained"),
+                                            reply.palette.warning_ink,
+                                        )),
+                                )
+                            })
+                            .children(comparison)
                     }
                     None => stack,
                 },
@@ -660,16 +878,46 @@ impl Studio {
                     }),
                     None => stack,
                 },
-                Segment::Issue(position) => stack.child(probe(probe_id).child(mono(
-                    &format!(
-                        "{} · original text retained",
-                        compiled
-                            .issues
-                            .get(position)
-                            .map_or("Malformed UI component", |issue| issue.code.message())
-                    ),
-                    reply.palette.warning_ink,
-                ))),
+                Segment::Issue(position) => {
+                    let detail = compiled.issues.get(position).map_or_else(
+                        || "Malformed UI component".to_owned(),
+                        |issue| format_issue_detail(issue.code.message(), &issue.path),
+                    );
+                    let retry_key = format!("{id}-issue-{position}");
+                    let retry_store = blocks.clone();
+                    stack.child(
+                        probe(probe_id)
+                            .role(Role::Alert)
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(reply.palette.warning_graphic))
+                            .bg(rgb(reply.palette.warning_tonal))
+                            .child(mono(
+                                &format!("{detail} · original text retained"),
+                                reply.palette.warning_ink,
+                            ))
+                            .child(shell::text_action(
+                                action_button_with_context(
+                                    format!("retry-issue-{retry_key}"),
+                                    "Retry".to_owned(),
+                                    "Reload Session answer after failed UI update".to_owned(),
+                                    None,
+                                    Rc::new(move |cx| {
+                                        retry_store.retry_update(&retry_key);
+                                        cx.refresh_windows();
+                                    }),
+                                ),
+                                reply.palette,
+                            )),
+                    )
+                }
                 Segment::Pending => stack.child(
                     probe(probe_id)
                         .min_h(px(120.))
@@ -697,5 +945,26 @@ impl Studio {
                 scoper: Some(reply.scoper.clone()),
             }))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue_detail_keeps_safe_paths_and_drops_raw_json_fragments() {
+        assert_eq!(
+            format_issue_detail("Stale UI block revision", "bike"),
+            "Stale UI block revision (bike)"
+        );
+        assert_eq!(
+            format_issue_detail("Malformed UI component", r#"{"v":2,"op":"patch"}"#),
+            "Malformed UI component"
+        );
+        assert_eq!(
+            format_issue_detail("Malformed UI component", "   "),
+            "Malformed UI component"
+        );
     }
 }

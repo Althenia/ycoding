@@ -13,7 +13,7 @@ struct Usage {
 }
 
 impl Render for Usage {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let actions = self.actions.clone();
         let state = ui::State {
             page: Page::Usage,
@@ -26,7 +26,7 @@ impl Render for Usage {
             .child(gpui_view::workspace_rows(
                 &state,
                 Rc::new(move |intent| actions.borrow_mut().push(intent)),
-                window.viewport_size().width,
+                None,
                 None,
                 None,
                 ycoding_desktop::presentation::shell_palette("light", false),
@@ -74,12 +74,12 @@ fn retained_session_and_project_rows_open_and_close_details_without_a_request(
     }
 
     impl Render for RetainedUsage {
-        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let actions = self.actions.clone();
             div().size_full().child(gpui_view::workspace_rows(
                 &self.state,
                 Rc::new(move |intent| actions.borrow_mut().push(intent)),
-                window.viewport_size().width,
+                None,
                 None,
                 None,
                 ycoding_desktop::presentation::shell_palette("light", false),
@@ -146,7 +146,7 @@ fn overview_ledger_draws_seven_day_bars_and_model_rows_and_keeps_their_geometry_
     struct Overview(ui::State);
 
     impl Render for Overview {
-        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div()
                 .size_full()
                 .flex()
@@ -154,7 +154,7 @@ fn overview_ledger_draws_seven_day_bars_and_model_rows_and_keeps_their_geometry_
                 .child(gpui_view::workspace_rows(
                     &self.0,
                     Rc::new(|_| {}),
-                    window.viewport_size().width,
+                    None,
                     None,
                     None,
                     ycoding_desktop::presentation::shell_palette("dark", false),
@@ -167,23 +167,25 @@ fn overview_ledger_draws_seven_day_bars_and_model_rows_and_keeps_their_geometry_
         date: date.into(),
         weekday,
         spend,
+        input_tokens: None,
+        output_tokens: None,
     };
     let ledger = Ledger {
         steps: Some(6),
         tokens: None,
-        cost: Spend::Incomplete(1.58),
+        cost: Spend::Incomplete(15.8),
         coverage: Some(ycoding_client::wording::PriceCoverage {
             priced: 4,
             total: 6,
         }),
         days: vec![
-            day("2027-01-09", "Sat", Some(Spend::Priced(0.5))),
+            day("2027-01-09", "Sat", Some(Spend::Priced(5.0))),
             day("2027-01-10", "Sun", None),
-            day("2027-01-11", "Mon", Some(Spend::Priced(1.0))),
+            day("2027-01-11", "Mon", Some(Spend::Priced(10.0))),
             day("2027-01-12", "Tue", Some(Spend::Unreported)),
-            day("2027-01-13", "Wed", Some(Spend::Incomplete(0.25))),
+            day("2027-01-13", "Wed", Some(Spend::Incomplete(2.5))),
             day("2027-01-14", "Thu", None),
-            day("2027-01-15", "Fri", Some(Spend::Priced(0.75))),
+            day("2027-01-15", "Fri", Some(Spend::Priced(7.5))),
         ],
         models: vec![
             ModelSpend {
@@ -208,6 +210,7 @@ fn overview_ledger_draws_seven_day_bars_and_model_rows_and_keeps_their_geometry_
             usage,
             ..Default::default()
         };
+        state.usage_query.ledger_metric = ycoding_desktop::usage::LedgerMetric::Cost;
         state.connection.phase = ui::ConnectionPhase::Ready {
             revision: 1,
             version: "synthetic".into(),
@@ -278,7 +281,8 @@ fn overview_ledger_draws_seven_day_bars_and_model_rows_and_keeps_their_geometry_
     let loading = state(ui::Read::Loading);
     let (_, cx) = cx.add_window_view(move |_, _| Overview(loading));
     cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(840.)));
-    let reserved = cx.debug_bounds("usage-daily").unwrap();
-    assert_eq!(reserved.size, chart.size);
+    let reserved = cx.debug_bounds("usage-ledger-loading").unwrap();
+    assert_eq!(reserved.size.height, chart.size.height);
+    assert!(cx.debug_bounds("usage-daily").is_none());
     assert!(cx.debug_bounds("usage-day-fill-0").is_none());
 }

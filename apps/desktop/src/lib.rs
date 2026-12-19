@@ -14,7 +14,9 @@ pub mod companion;
 pub mod connection;
 pub mod dot_thread;
 pub mod editor_context;
+pub mod files;
 pub mod folders;
+pub mod fonts;
 #[cfg(target_os = "macos")]
 pub mod gpui_host;
 #[cfg(target_os = "macos")]
@@ -37,6 +39,7 @@ pub mod pending;
 pub mod preferences;
 pub mod presentation;
 pub mod project_home;
+pub mod quota_interval;
 #[cfg(any(target_os = "macos", test))]
 mod reasoning_markdown;
 #[cfg(any(target_os = "macos", test))]

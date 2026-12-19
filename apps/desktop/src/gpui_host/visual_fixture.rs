@@ -214,6 +214,8 @@ enum Scene {
     AtelierHomeV2,
     AtelierSwitcher,
     AtelierSettings,
+    SettingsDiagnostics,
+    SettingsVoice,
     AtelierUsage,
     AtelierProjects,
     AtelierProjectsReconnect,
@@ -396,6 +398,8 @@ impl Scene {
             "atelier-home-v2" => Ok(Self::AtelierHomeV2),
             "atelier-switcher" => Ok(Self::AtelierSwitcher),
             "atelier-settings" => Ok(Self::AtelierSettings),
+            "settings-diagnostics" => Ok(Self::SettingsDiagnostics),
+            "settings-voice" => Ok(Self::SettingsVoice),
             "atelier-usage" => Ok(Self::AtelierUsage),
             "atelier-projects" => Ok(Self::AtelierProjects),
             "atelier-projects-reconnect" => Ok(Self::AtelierProjectsReconnect),
@@ -608,7 +612,9 @@ impl Scene {
             }
             Self::AtelierOffline => return pages::offline(),
             Self::AtelierHomeV2 => return home_state(),
-            Self::AtelierSettings => return pages::settings(),
+            Self::AtelierSettings | Self::SettingsVoice | Self::SettingsDiagnostics => {
+                return pages::settings();
+            }
             Self::AtelierUsage => return pages::usage(),
             Self::AtelierProjects => return pages::projects(),
             Self::AtelierProjectsReconnect | Self::AtelierProjectsError => {
@@ -1816,6 +1822,11 @@ pub fn capture_frames(
                             if let Some(Some(view)) = scene.atelier() {
                                 desktop.atelier_view = view;
                             }
+                            match scene {
+                                Scene::SettingsDiagnostics => desktop.settings_page = 62,
+                                Scene::SettingsVoice => desktop.settings_page = 56,
+                                _ => {}
+                            }
                             evidence::prepare(scene, &mut desktop);
                             if scene == Scene::ContextBreakdown {
                                 desktop.companion.expanded.push("Estimated input");
@@ -2078,7 +2089,7 @@ pub fn capture_frames(
                 let mark_font = text
                     .get_font_for_id(text.resolve_font(&gpui::Font {
                         weight: gpui::FontWeight::SEMIBOLD,
-                        ..gpui::font("Geist Pixel")
+                        ..gpui::font(crate::fonts::PIXEL_FAMILY)
                     }))
                     .map(|font| font.family.to_string());
                 Some(

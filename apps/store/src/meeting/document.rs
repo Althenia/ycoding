@@ -102,6 +102,7 @@ pub(super) fn document(kind: Kind, value: &JsonValue) -> Result<JsonValue, Error
             ("engineeringSessionID", Rule::Id, true),
         ],
         Kind::Patch => &[
+            ("title", Rule::Text, true),
             ("status", Rule::Enum(STATUSES), true),
             ("participantAttempt", Rule::Id, true),
             ("captureID", Rule::Id, true),

@@ -198,7 +198,7 @@ test("workspace frame and companion render owned landmarks and sections", () => 
   expect(companion).toContain('id="companion-context"')
   expect(companion).toContain("Shell output")
   const frame = renderToString(() => createComponent(SharedWorkspaceFrame, { topBar: "Top bar", companion: "Companion", children: "Chat" }))
-  expect(frame).toBe('<div class="app__head">Top bar</div><div class="workspace"><main id="remote-main" tabindex="-1" class="workspace__main">Chat</main></div>Companion')
+  expect(frame.replaceAll("<!--!$-->", "")).toBe('<div class="app__head">Top bar</div><div class="workspace"><main id="remote-main" tabindex="-1" class="workspace__main">Chat</main></div>Companion')
   expect(frame).not.toContain("rail")
   expect(WORKSPACE_DESTINATIONS.map((entry) => entry.id)).toEqual(["projects", "sessions", "workspaces", "usage", "settings"])
   expect(WORKSPACE_DESTINATIONS.map((entry) => entry.route)).toEqual(["/remote/projects", "/remote/sessions", "/remote/workspaces", "/remote/usage", "/remote/settings"])

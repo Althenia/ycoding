@@ -540,6 +540,34 @@ pub(crate) fn viewport(
                     });
                     true
                 }
+                "e" | "E" => {
+                    inspect(store, key, built, |inspection, _, _| {
+                        let target = if inspection.explode < 0.5 { 1. } else { 0. };
+                        inspection.glide_explode(
+                            target,
+                            super::motion::now_ms(),
+                            super::motion::ASSEMBLE_MS,
+                            crate::gpui_view::frame_motion(),
+                        );
+                    });
+                    true
+                }
+                digit
+                    if digit.len() == 1
+                        && digit.as_bytes()[0].is_ascii_digit()
+                        && digit != "0" =>
+                {
+                    let index = (digit.as_bytes()[0] - b'1') as usize;
+                    if let Some(part) = built.assembly.parts.get(index) {
+                        let id = part.id.clone();
+                        inspect(store, key, built, |inspection, _, _| {
+                            inspection.select(Some(id))
+                        });
+                        true
+                    } else {
+                        false
+                    }
+                }
                 "escape" => {
                     let mut chosen = false;
                     inspect(store, key, built, |inspection, _, _| {

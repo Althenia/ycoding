@@ -128,3 +128,169 @@ fn entry_tooltip_falls_back_to_unavailable_reason_before_voice_issue() {
     let running = view(active(), Some(pill_report(false)));
     assert_eq!(entry_tooltip(&running, true, voice_issue), "Live control");
 }
+
+#[test]
+fn missing_capability_notice_lists_missing_grant_and_settings_url() {
+    let report = Report::parse(&json!({
+        "pill": false,
+        "capabilities": {
+            "accessibility": "granted",
+            "screenRecording": "missing"
+        }
+    }));
+    let missing_view = view(
+        Read::Ready(Status::Stopped {
+            platform: Platform::Macos,
+            generation: generation(),
+            reason: crate::interaction::StopReason::Permission,
+            cleanup: crate::interaction::Cleanup::Complete,
+        }),
+        Some(report),
+    );
+    let (notice, url) = missing_capability_notice(&missing_view).unwrap();
+    assert!(notice.contains("Screen Recording"));
+    assert!(notice.contains("not replayed"));
+    assert_eq!(
+        url,
+        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+    );
+    let mic_report = Report::parse(&json!({
+        "pill": false,
+        "capabilities": {
+            "microphone": "missing"
+        }
+    }));
+    let mic_view = view(Read::Ready(Status::Unavailable), Some(mic_report));
+    let (mic_notice, mic_url) = missing_capability_notice(&mic_view).unwrap();
+    assert!(mic_notice.contains("Microphone"));
+    assert_eq!(
+        mic_url,
+        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
+    );
+}
+
+#[test]
+fn screen_target_maps_all_seven_live_control_screens_and_excludes_others() {
+    assert_eq!(screen_target_for_id(31), Some(ScreenTarget::Pill));
+    assert_eq!(screen_target_for_id(32), Some(ScreenTarget::ActivePill));
+    assert_eq!(screen_target_for_id(33), Some(ScreenTarget::DrawOnScreen));
+    assert_eq!(screen_target_for_id(43), Some(ScreenTarget::DrawingTools));
+    assert_eq!(screen_target_for_id(48), Some(ScreenTarget::MacAccessOff));
+    assert_eq!(screen_target_for_id(115), Some(ScreenTarget::MacSetup));
+    assert_eq!(
+        screen_target_for_id(116),
+        Some(ScreenTarget::ManualTakeover)
+    );
+    for other in [0, 28, 30, 34, 42, 44, 47, 49, 58, 114, 117] {
+        assert_eq!(screen_target_for_id(other), None);
+    }
+}
+
+#[test]
+fn pill_visual_state_never_fakes_active_or_verified_for_unconfirmed_outcomes() {
+    let idle = view(Read::Ready(Status::Unavailable), Some(pill_report(true)));
+    assert_eq!(pill_visual_state(&idle), PillVisual::Idle);
+
+    let pending = view(
+        Read::Ready(Status::Pending {
+            platform: Platform::Macos,
+            generation: generation(),
+        }),
+        Some(pill_report(true)),
+    );
+    assert_eq!(pill_visual_state(&pending), PillVisual::Active);
+
+    let running = view(active(), Some(pill_report(true)));
+    assert_eq!(pill_visual_state(&running), PillVisual::Active);
+    assert!(pill_status_copy(&running).contains("Sent, not verified"));
+    assert!(!pill_status_copy(&running).contains("Verified"));
+
+    let takeover = view(
+        Read::Ready(Status::Paused {
+            platform: Platform::Macos,
+            generation: generation(),
+            label: "VS Code".into(),
+            reason: PauseReason::UserTakeover,
+        }),
+        Some(pill_report(true)),
+    );
+    assert_eq!(pill_visual_state(&takeover), PillVisual::Takeover);
+    assert!(pill_status_copy(&takeover).contains("You have control"));
+
+    let captcha = view(
+        Read::Ready(Status::Paused {
+            platform: Platform::Macos,
+            generation: generation(),
+            label: "Chrome".into(),
+            reason: PauseReason::Captcha,
+        }),
+        Some(pill_report(true)),
+    );
+    assert_eq!(pill_visual_state(&captcha), PillVisual::Paused);
+
+    let revoked = view(
+        Read::Ready(Status::Stopped {
+            platform: Platform::Macos,
+            generation: generation(),
+            reason: crate::interaction::StopReason::Permission,
+            cleanup: crate::interaction::Cleanup::Complete,
+        }),
+        Some(Report::parse(&json!({
+            "pill": false,
+            "capabilities": { "screenRecording": "missing" }
+        }))),
+    );
+    assert_eq!(pill_visual_state(&revoked), PillVisual::Blocked);
+    assert!(pill_status_copy(&revoked).contains("Screen Recording"));
+
+    let uncertain = view(
+        Read::Ready(Status::Stopped {
+            platform: Platform::Macos,
+            generation: generation(),
+            reason: crate::interaction::StopReason::Uncertain,
+            cleanup: crate::interaction::Cleanup::Complete,
+        }),
+        Some(pill_report(true)),
+    );
+    assert_eq!(pill_visual_state(&uncertain), PillVisual::Blocked);
+    assert!(pill_status_copy(&uncertain).contains("not replayed"));
+
+    let failed = view(Read::Failed("disconnected".into()), None);
+    assert_eq!(pill_visual_state(&failed), PillVisual::Blocked);
+
+    let stopped = view(
+        Read::Ready(Status::Stopped {
+            platform: Platform::Macos,
+            generation: generation(),
+            reason: crate::interaction::StopReason::Stopped,
+            cleanup: crate::interaction::Cleanup::Complete,
+        }),
+        Some(pill_report(true)),
+    );
+    assert_eq!(pill_visual_state(&stopped), PillVisual::Done);
+}
+
+#[test]
+fn pill_right_button_shows_send_when_text_present_and_mic_when_empty() {
+    assert!(!pill_has_draft(""));
+    assert!(!pill_has_draft("   \n\t "));
+    assert!(pill_has_draft("Highlight the editor"));
+}
+
+#[test]
+fn panel_clears_ink_and_draw_mode_on_stop_pause_or_revocation() {
+    let mut panel = Panel::default();
+    panel.draw_mode = true;
+    panel.ink.set_scope(Some("gen-1|0,0@1.00|1280x800".into()));
+    panel
+        .ink
+        .begin(crate::live_control::Point { x: 0.2, y: 0.2 });
+    panel
+        .ink
+        .extend(crate::live_control::Point { x: 0.5, y: 0.5 });
+    panel.ink.end();
+    assert_eq!(panel.ink.strokes.len(), 1);
+    panel.clear_annotations();
+    assert!(panel.ink.strokes.is_empty());
+    assert!(!panel.draw_mode);
+}

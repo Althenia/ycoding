@@ -89,6 +89,8 @@ describe("saved scenarios in the remote store", () => {
     try {
       await h.store.selectSession("ses_a")
       expect(await h.store.saveScenario(key, { id: "scn_a", label: "a", revision: 1, content: { values: {}, inputs: [] } })).toBe("saved")
+      const saved = h.relay.requests.find(request => request.operation === "session.scenario.save")
+      expect(JSON.parse(String(saved?.input?.content))).toEqual({ values: {}, inputs: [], selected: null })
       h.relay.pushEvent("ses_a", savedEvent("ses_a", "scn_a", 1))
       await h.relay.delivered()
       await settle()
@@ -151,6 +153,38 @@ describe("saved scenarios in the remote store", () => {
       expect(h.store.state().view).toBeUndefined()
     } finally { await h.stop() }
   })
+
+  for (const recovered of [true, false]) {
+    test(`a scenario list timeout retries only the read once, then ${recovered ? "restores saved work" : "reports the timeout"}`, async () => {
+      const held = Promise.withResolvers<RelayHandlerOutcome>()
+      let reads = 0
+      const h = await setup((request) => {
+        if (request.operation !== "session.scenario.list") return "default"
+        expect(request.sessionID).toBe("ses_a")
+        reads += 1
+        return reads === 2 && recovered ? list(block(key.blockID, 1, ["scn_saved"])) : held.promise
+      })
+      try {
+        await h.store.selectSession("ses_a")
+        await waitFor(() => reads === 2, 7_000)
+        if (recovered) {
+          await waitFor(() => ids(h.store).length === 1)
+          expect(ids(h.store)).toEqual(["scn_saved"])
+        } else {
+          await waitFor(() => h.store.state().notice?.includes("Saved scenarios: The request timed out.") === true, 7_000)
+        }
+        held.resolve(list(block(key.blockID, 1, ["scn_stale"])))
+        await settle()
+        expect(ids(h.store)).toEqual(recovered ? ["scn_saved"] : [])
+        expect(h.store.state().view?.id).toBe("ses_a")
+        expect(reads).toBe(2)
+        expect(h.relay.requests.some((request) => request.operation === "session.scenario.save")).toBe(false)
+      } finally {
+        held.resolve(list())
+        await h.stop()
+      }
+    }, 18_000)
+  }
 
   test("a scenario list refusal never retires a Session that still answers its snapshot", async () => {
     const h = await setup((request) => request.operation === "session.scenario.list"

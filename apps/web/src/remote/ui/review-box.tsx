@@ -4,6 +4,7 @@ import { useRemote } from "../context"
 import type { FormAnswerView, ReviewItemView, ReviewReason, SessionView } from "../projection"
 import { permissionDisplay } from "../projection"
 import type { ReviewDecision } from "../store"
+import { SkillConflict } from "./skill-conflict"
 import { FormRequest } from "./form-request"
 import { DecisionActions } from "./decision-actions"
 import { TeamAnswerForm } from "./subagent-bar"
@@ -51,6 +52,7 @@ export function ReviewBox(props: { readonly review: () => SessionView["review"];
   return (
     <section class="requests review-box" aria-labelledby="review-box-title">
       <h2 id="review-box-title" class="review-box__title">Review<Show when={items().length > 0}> · {items().length} waiting</Show></h2>
+      <SkillConflict />
       <Show when={failed()}><p class="request__note" role="alert">Review items could not be loaded. <button type="button" class="button button--secondary button--small" onClick={() => void remote.store.reloadReview()}>Retry</button></p></Show>
       <Show when={props.review() === undefined}><p role="status">Gathering what needs you…</p></Show>
       <Show when={props.review()?.status === "unsupported"}><p role="status">Review is unavailable on this machine.</p></Show>

@@ -4,12 +4,15 @@ import { answerBlocks, type AnswerBlock } from "./answer"
 import { blockScope, updateBlock, type Saved, type SaveOutcome } from "./block-state"
 import { attachChip, scenarioChip } from "./answer-context"
 import { openWorkingGroup } from "./answer-workspace"
-import { compareRows, type CompareRow } from "./history"
+import { compareRows } from "./history"
+import { SnapshotTable } from "./retained-comparison"
 import { useScenarios } from "./scenario-bridge"
 import { change, memoryFor, partLabel, reading } from "./engine"
 import { answer } from "./interleaved"
 import { IntelligentBlock, recomputed, savedResult } from "./intelligent-block"
 import "./intelligent.css"
+
+export { SnapshotTable }
 
 export function AnswerBoard(props: { readonly unit: string; readonly messageID: string; readonly ordinal: number; readonly text: string }) {
   const blocks = createMemo(() => answerBlocks(props.messageID, props.ordinal, props.text))
@@ -25,13 +28,6 @@ export function AnswerBoard(props: { readonly unit: string; readonly messageID: 
       <Show when={block.spec.inputs.length > 0 || block.spec.scene}><button type="button" class="button button--ghost button--small answer-summary__open" data-action="open-prompt-view" onClick={() => openWorkingGroup(props.unit)}>Open prompt view</button></Show>
     </div>
   }}</For>
-}
-
-export function SnapshotTable(props: { readonly spec: AnswerBlock["spec"]; readonly rows: readonly CompareRow[]; readonly left: string; readonly right: string; readonly ratio: boolean }) {
-  return <table class="snapshot-table" data-snapshot-table>
-    <thead><tr><th scope="col">Reading</th><th scope="col">{props.left}</th><th scope="col">{props.right}</th><Show when={props.ratio}><th scope="col">Ratio</th></Show></tr></thead>
-    <tbody><For each={props.rows}>{row => <tr data-row={row.id}><th scope="row">{row.label}</th><td>{row.left}</td><td>{row.right}</td><Show when={props.ratio}><td data-ratio>{row.ratio ?? "same"}</td></Show></tr>}</For></tbody>
-  </table>
 }
 
 function Trail(props: { readonly block: AnswerBlock; readonly messageID: string; readonly ordinal: number }) {

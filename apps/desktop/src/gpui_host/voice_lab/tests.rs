@@ -1,0 +1,231 @@
+use super::*;
+use crate::voice::State as VoiceState;
+use crate::voice_audio::Prefs;
+
+#[test]
+fn voice_screen_ids_map_to_distinct_tabs_providers_and_titles() {
+    let cases = [
+        (
+            28,
+            VoiceScreen::GeminiLive,
+            Tab::Voice,
+            Some(Cloud::GeminiLive),
+            "Voice & audio",
+            "Gemini Live",
+        ),
+        (
+            29,
+            VoiceScreen::OpenaiRealtime,
+            Tab::Voice,
+            Some(Cloud::OpenaiRealtime),
+            "Voice & audio",
+            "OpenAI Realtime",
+        ),
+        (
+            30,
+            VoiceScreen::PersonaAndSounds,
+            Tab::Persona,
+            None,
+            "Voice & audio",
+            "Persona & sounds",
+        ),
+        (
+            46,
+            VoiceScreen::VoiceBusy,
+            Tab::Voice,
+            None,
+            "Recovery",
+            "Voice busy",
+        ),
+        (
+            112,
+            VoiceScreen::VoiceConversation,
+            Tab::Voice,
+            None,
+            "Audio & access",
+            "Voice conversation",
+        ),
+    ];
+
+    for (id, expected, tab, provider, breadcrumb, title) in cases {
+        let screen = VoiceScreen::from_id(id);
+        assert_eq!(screen, Some(expected), "id {id}");
+        assert_eq!(expected.initial_tab(), tab, "tab for {id}");
+        assert_eq!(expected.provider_focus(), provider, "provider for {id}");
+        assert_eq!(expected.breadcrumb(), breadcrumb, "breadcrumb for {id}");
+        assert_eq!(expected.title(), title, "title for {id}");
+    }
+
+    assert_eq!(VoiceScreen::from_id(27), None);
+    assert_eq!(VoiceScreen::from_id(31), None);
+    assert_eq!(VoiceScreen::from_id(45), None);
+    assert_eq!(VoiceScreen::from_id(47), None);
+    assert_eq!(VoiceScreen::from_id(111), None);
+    assert_eq!(VoiceScreen::from_id(113), None);
+}
+
+#[test]
+fn apply_to_lab_switches_tab_without_mutating_preferences_or_errors() {
+    let saved = Prefs {
+        source: Source::OpenaiRealtime,
+        chat: Cloud::GeminiLive,
+        openai_voice: "verse".into(),
+        persona: Persona::Guide,
+        cue: Cue::Felt,
+        ..Prefs::default()
+    };
+    let mut lab = Lab::new(saved.clone());
+    lab.error = Some("Service busy".into());
+    lab.error_kind = Some(model::ErrorKind::Busy);
+
+    VoiceScreen::PersonaAndSounds.apply_to_lab(&mut lab);
+    assert_eq!(lab.tab, Tab::Persona);
+    assert_eq!(lab.draft, saved);
+    assert_eq!(lab.saved, saved);
+    assert_eq!(lab.error.as_deref(), Some("Service busy"));
+    assert_eq!(lab.error_kind, Some(model::ErrorKind::Busy));
+
+    VoiceScreen::GeminiLive.apply_to_lab(&mut lab);
+    assert_eq!(lab.tab, Tab::Voice);
+    assert_eq!(lab.draft, saved);
+    assert_eq!(lab.error.as_deref(), Some("Service busy"));
+}
+
+#[test]
+fn recovery_snapshot_reports_real_errors_and_gates_retry_actions() {
+    let lab = Lab::new(Prefs::default());
+    let empty = recovery_snapshot(&lab, None, true);
+    assert_eq!(empty.active_kind, None);
+    assert_eq!(empty.message, None);
+    assert_eq!(empty.action, RecoveryAction::None);
+    assert!(!empty.from_conversation);
+
+    let mut lab_without_audition = Lab::new(Prefs::default());
+    lab_without_audition.error = Some("Service is busy (429)".into());
+    let no_retry = recovery_snapshot(&lab_without_audition, None, true);
+    assert_eq!(no_retry.active_kind, Some(model::ErrorKind::Busy));
+    assert_eq!(no_retry.action, RecoveryAction::None);
+    assert!(!no_retry.from_conversation);
+
+    let mut lab_with_audition = Lab::new(Prefs::default());
+    let Effect::Play { generation, .. } = lab_with_audition.toggle_preview() else {
+        panic!("expected Effect::Play");
+    };
+    lab_with_audition.finished(generation, Some("Another call is in use".into()));
+    let retry_audition = recovery_snapshot(&lab_with_audition, None, false);
+    assert_eq!(retry_audition.active_kind, Some(model::ErrorKind::Busy));
+    assert_eq!(retry_audition.action, RecoveryAction::RetryAudition);
+    assert!(!retry_audition.from_conversation);
+
+    let failed = VoiceState::Failed("API key profile unauthorized".into());
+    let restart = recovery_snapshot(&lab, Some(&failed), true);
+    assert_eq!(restart.active_kind, Some(model::ErrorKind::Profile));
+    assert_eq!(restart.action, RecoveryAction::RestartConversation);
+    assert!(restart.from_conversation);
+
+    let no_restart = recovery_snapshot(&lab, Some(&failed), false);
+    assert_eq!(no_restart.active_kind, Some(model::ErrorKind::Profile));
+    assert_eq!(no_restart.action, RecoveryAction::None);
+    assert!(no_restart.from_conversation);
+}
+
+#[test]
+fn conversation_status_distinguishes_live_idle_ended_stopping_and_error_states() {
+    let listening = conversation_status(Some(&VoiceState::Listening), false, true);
+    assert_eq!(listening.status, "Listening…");
+    assert!(listening.moving);
+    assert!(!listening.is_error);
+
+    let speaking = conversation_status(Some(&VoiceState::Speaking), false, true);
+    assert_eq!(speaking.status, "Speaking…");
+    assert!(speaking.moving);
+    assert!(!speaking.is_error);
+
+    let muted = conversation_status(Some(&VoiceState::Muted), false, true);
+    assert_eq!(muted.status, "Muted");
+    assert!(!muted.moving);
+    assert!(!muted.is_error);
+
+    let stopping = conversation_status(Some(&VoiceState::Listening), true, true);
+    assert_eq!(stopping.status, "Ending voice chat…");
+    assert!(!stopping.moving);
+    assert!(!stopping.is_error);
+
+    let failed = conversation_status(Some(&VoiceState::Failed("Route lost".into())), false, true);
+    assert_eq!(failed.status, "Route lost");
+    assert!(!failed.moving);
+    assert!(failed.is_error);
+    assert!(failed.note.contains("draft is preserved"));
+
+    let ended = conversation_status(Some(&VoiceState::Ended), false, false);
+    assert_eq!(ended.status, "Conversation ended");
+    assert!(!ended.moving);
+    assert!(ended.note.contains("Open a session"));
+
+    let off = conversation_status(None, false, false);
+    assert_eq!(off.status, "Voice chat is off");
+    assert!(!off.moving);
+    assert!(off.note.contains("Open a session"));
+}
+
+#[test]
+fn cloud_source_issue_distinguishes_device_unready_mismatch_and_ready_states() {
+    assert_eq!(
+        cloud_source_issue(Source::Device, false, None, "Voice is off."),
+        None
+    );
+    assert_eq!(
+        cloud_source_issue(Source::GeminiLive, false, None, "Voice is off."),
+        Some("Voice is off.".into())
+    );
+    assert_eq!(
+        cloud_source_issue(
+            Source::GeminiLive,
+            false,
+            Some(Cloud::OpenaiRealtime),
+            "voice.openai.profile is not set."
+        ),
+        Some("voice.openai.profile is not set.".into())
+    );
+    let mismatch = cloud_source_issue(
+        Source::GeminiLive,
+        true,
+        Some(Cloud::OpenaiRealtime),
+        "Voice is off.",
+    )
+    .expect("mismatch must return explicit error");
+    assert!(mismatch.contains("OpenAI Realtime"), "{mismatch}");
+    assert!(mismatch.contains("Gemini Live"), "{mismatch}");
+    assert!(!mismatch.contains("Voice is off."), "{mismatch}");
+    assert_eq!(
+        cloud_source_issue(
+            Source::OpenaiRealtime,
+            true,
+            Some(Cloud::OpenaiRealtime),
+            "Voice is off."
+        ),
+        None
+    );
+}
+
+#[test]
+fn refuse_while_busy_clears_pending_disclosure_and_reports_busy_error() {
+    let mut lab = Lab::new(Prefs::default());
+    let Effect::Play {
+        generation,
+        audition,
+    } = lab.preview_voice("Puck")
+    else {
+        panic!("expected preview start");
+    };
+    let mut disclosure = Some(PendingDisclosure {
+        revision: 1,
+        cloud: Cloud::GeminiLive,
+        profile: Some("work".into()),
+        audition,
+    });
+    refuse_while_busy(&mut lab, &mut disclosure, generation);
+    assert!(disclosure.is_none());
+    assert_eq!(lab.error_kind, Some(model::ErrorKind::Busy));
+    assert_eq!(lab.playback, Playback::Idle);
+}

@@ -16,11 +16,26 @@ const FOOTER_ESTIMATE: f32 = 32.;
 const GRIP: f32 = 6.;
 const CORNER: f32 = 12.;
 
+pub(super) fn fallback_workbench_height(
+    viewport_width: f32,
+    viewport_height: f32,
+    show_ops_nav: bool,
+) -> f32 {
+    let top = crate::presentation::shell_header_height(viewport_width)
+        + if show_ops_nav {
+            shell::ops_nav_height(viewport_width)
+        } else {
+            0.
+        };
+    (viewport_height - top - FOOTER_ESTIMATE).max(0.)
+}
+
 pub(super) struct Bench {
     pub(super) state: model::Workbench,
     store: model::Store,
     scope: model::Scope,
     area: Rc<Cell<Bounds<Pixels>>>,
+    splitter_focus: std::cell::OnceCell<FocusHandle>,
     normal_bounds: Option<model::Rect>,
     pub(super) menu: Option<PanelId>,
 }
@@ -167,6 +182,7 @@ impl Bench {
             store,
             scope,
             area: Rc::default(),
+            splitter_focus: std::cell::OnceCell::new(),
             normal_bounds: None,
             menu: None,
         }
@@ -188,17 +204,19 @@ impl Bench {
 
 impl Desktop {
     pub(super) fn workbench_area(&self, window: &Window) -> model::Size {
-        let measured = self.workbench.area.get();
-        if measured.size.width > px(0.) {
-            return model::Size {
-                width: f32::from(measured.size.width),
-                height: f32::from(measured.size.height),
-            };
-        }
         let viewport = window.viewport_size();
+        let measured = self.workbench.area.get().size;
         model::Size {
             width: f32::from(viewport.width),
-            height: (f32::from(viewport.height) - FOOTER_ESTIMATE).max(0.),
+            height: if measured.height > px(0.) {
+                f32::from(measured.height)
+            } else {
+                fallback_workbench_height(
+                    f32::from(viewport.width),
+                    f32::from(viewport.height),
+                    self.shows_ops_nav(),
+                )
+            },
         }
     }
 
@@ -239,11 +257,21 @@ impl Desktop {
         let chat = self.state.page == Page::Chat
             && self.chrome_proposal.is_none()
             && self.system.is_none();
+        let in_meeting = self.meeting.is_some();
+        let room_open = in_meeting && self.state.meeting.room.is_some();
         self.workbench_frames(
             window,
-            chat && self.atelier_workspace() && self.reading.left && !self.atelier_switcher,
-            chat && (self.companion.state.open
-                || self.companion.reading && !self.state.project_panel),
+            chat && !in_meeting
+                && self.atelier_workspace()
+                && self.reading.left
+                && !self.atelier_switcher,
+            chat && if in_meeting {
+                room_open && self.companion.state.open
+            } else {
+                self.quick_panel.is_some()
+                    || self.companion.state.open
+                    || self.companion.reading && !self.state.project_panel
+            },
         )
     }
 
@@ -310,7 +338,16 @@ impl Desktop {
         let area = self.workbench_area(window);
         self.workbench.menu = None;
         self.pull_live_panels();
+        if self.quick_panel.is_some() {
+            self.workbench.state.layout.companion.open = true;
+        }
         let changed = self.workbench.state.apply(command, area);
+        if self.quick_panel.is_some() {
+            if !self.workbench.state.layout.companion.open {
+                self.quick_panel = None;
+            }
+            self.workbench.state.layout.companion.open = self.companion.state.open;
+        }
         if self.workbench.state.keyboard() {
             window.focus(&self.focus, cx);
         }
@@ -341,6 +378,14 @@ impl Desktop {
         if self.workbench.state.finish(area).is_some() {
             self.apply_workbench_panels(window, cx);
             self.save_workbench();
+        }
+    }
+
+    fn nudge_companion_divider(&mut self, columns: i32, window: &Window, cx: &mut Context<Root>) {
+        let area = self.workbench_area(window);
+        if self.workbench.state.nudge_companion_divider(columns, area) {
+            self.save_workbench();
+            cx.notify();
         }
     }
 
@@ -398,7 +443,7 @@ impl Desktop {
                 gpui::canvas(
                     move |bounds, window, _| {
                         if area.replace(bounds) != bounds {
-                            window.refresh();
+                            window.request_animation_frame();
                         }
                     },
                     |_, (), _, _| {},
@@ -531,7 +576,17 @@ impl Desktop {
         palette: ShellPalette,
         cx: &mut Context<Root>,
     ) -> Div {
-        let title = id.label();
+        let quick = id == PanelId::Companion && self.quick_panel.is_some();
+        let dock_title = if id != PanelId::Companion {
+            None
+        } else if let Some(kind) = self.quick_panel {
+            Some(kind.title())
+        } else if self.companion.usage_dock.is_some() {
+            Some("Usage")
+        } else {
+            None
+        };
+        let title = dock_title.unwrap_or_else(|| id.label());
         let menu = self
             .workbench_control(
                 id,
@@ -560,14 +615,22 @@ impl Desktop {
             .h_full()
             .items_center()
             .cursor(CursorStyle::OpenHand)
-            .child(
+            .child(if dock_title.is_some() {
+                div()
+                    .truncate()
+                    .text_size(px(19.))
+                    .line_height(px(23.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.ink))
+                    .child(title)
+            } else {
                 shell::mono()
                     .truncate()
                     .text_size(px(11.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.secondary_ink))
-                    .child(title.to_uppercase()),
-            )
+                    .child(title.to_uppercase())
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |root, event: &MouseDownEvent, window, cx| {
@@ -586,15 +649,51 @@ impl Desktop {
             .flex_none()
             .items_center()
             .gap_1()
-            .h(px(model::HEADER))
+            .h(px(if dock_title.is_some() && !frame.collapsed {
+                64.
+            } else {
+                model::HEADER
+            }))
             .px_2()
+            .when(dock_title.is_some(), |bar| bar.pl(px(21.)).pr(px(17.)))
             .border_b_1()
             .border_color(rgb(palette.divider))
             .child(grip)
             .when(id == PanelId::Sessions, |bar| {
                 bar.child(self.sessions_actions(palette))
             })
+            .when(
+                id == PanelId::Companion
+                    && !frame.collapsed
+                    && !frame.expanded
+                    && matches!(frame.dock, Some(Edge::Left | Edge::Right)),
+                |bar| {
+                    let icon = if frame.dock == Some(Edge::Left) {
+                        "⇥"
+                    } else {
+                        "⇤"
+                    };
+                    bar.child(self.workbench_control(
+                        id,
+                        "flip",
+                        icon,
+                        "Move panel to the other side".into(),
+                        Action::Workbench(Command::Panel(id, Op::Flip)),
+                        palette,
+                    ))
+                },
+            )
             .child(menu)
+            .when(quick, |bar| {
+                bar.child(self.workbench_control(
+                    id,
+                    "close",
+                    "×",
+                    "Close panel".into(),
+                    Action::Companion(companion::Action::Close),
+                    palette,
+                ))
+            })
     }
 
     fn panel_menu_sheet(
@@ -670,8 +769,17 @@ impl Desktop {
         )
     }
 
-    fn resize_handles(&self, id: PanelId, frame: Frame, cx: &mut Context<Root>) -> Vec<AnyElement> {
-        if frame.collapsed || frame.expanded {
+    fn resize_handles(
+        &self,
+        id: PanelId,
+        frame: Frame,
+        palette: ShellPalette,
+        cx: &mut Context<Root>,
+    ) -> Vec<AnyElement> {
+        if frame.collapsed
+            || frame.expanded
+            || (id == PanelId::Companion && frame.overlay && frame.dock.is_some())
+        {
             return Vec::new();
         }
         let handles = if frame.dock.is_some() {
@@ -683,6 +791,11 @@ impl Desktop {
             .into_iter()
             .enumerate()
             .map(|(index, handle)| {
+                let companion_divider = id == PanelId::Companion
+                    && handle == Handle::Divider
+                    && matches!(frame.dock, Some(Edge::Left | Edge::Right));
+                let divider_width = if companion_divider { 9. } else { GRIP };
+                let divider_offset = if companion_divider { -4. } else { 0. };
                 let base = div()
                     .id(("workbench-handle", id as usize * 16 + index))
                     .absolute()
@@ -691,14 +804,14 @@ impl Desktop {
                     (Handle::Divider, Some(Edge::Left)) => base
                         .top_0()
                         .bottom_0()
-                        .right_0()
-                        .w(px(GRIP))
+                        .right(px(divider_offset))
+                        .w(px(divider_width))
                         .cursor(CursorStyle::ResizeColumn),
                     (Handle::Divider, Some(Edge::Right)) => base
                         .top_0()
                         .bottom_0()
-                        .left_0()
-                        .w(px(GRIP))
+                        .left(px(divider_offset))
+                        .w(px(divider_width))
                         .cursor(CursorStyle::ResizeColumn),
                     (Handle::Divider, _) => base
                         .top_0()
@@ -751,6 +864,48 @@ impl Desktop {
                         .size(px(CORNER))
                         .cursor(CursorStyle::ResizeUpRightDownLeft),
                 };
+                let placed = if companion_divider {
+                    let focus = self
+                        .workbench
+                        .splitter_focus
+                        .get_or_init(|| cx.focus_handle().tab_stop(true))
+                        .clone();
+                    let active = matches!(
+                        self.workbench.state.gesture(),
+                        Some(model::Gesture::Resize {
+                            panel: PanelId::Companion,
+                            handle: Handle::Divider,
+                            ..
+                        })
+                    );
+                    let highlight = gpui::rgba((palette.accent_graphic << 8) | 0x55);
+                    placed
+                        .role(Role::Splitter)
+                        .aria_label("Resize panel")
+                        .track_focus(&focus)
+                        .when(active, |el| el.bg(highlight))
+                        .hover(move |style| style.bg(highlight))
+                        .focus_visible(move |style| style.bg(highlight))
+                        .on_key_down(cx.listener(|root, event: &gpui::KeyDownEvent, window, cx| {
+                            if event.keystroke.modifiers.platform
+                                || event.keystroke.modifiers.control
+                                || event.keystroke.modifiers.alt
+                            {
+                                return;
+                            }
+                            let columns = match event.keystroke.key.as_str() {
+                                "left" => -1,
+                                "right" => 1,
+                                _ => return,
+                            };
+                            if let Some(desktop) = &mut root.0 {
+                                desktop.nudge_companion_divider(columns, window, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                } else {
+                    placed
+                };
                 placed
                     .on_mouse_down(
                         MouseButton::Left,
@@ -798,16 +953,23 @@ impl Desktop {
             .occlude()
             .bg(rgb(palette.sheet))
             .border_color(rgb(palette.divider))
-            .when(frame.overlay, |panel| {
+            .when(frame.overlay && frame.dock.is_none(), |panel| {
                 panel
                     .border_1()
                     .rounded(px(8.))
                     .shadow(shell::lifted(palette))
             })
-            .when(!frame.overlay, |panel| match frame.dock {
-                Some(Edge::Left) => panel.border_r_1(),
-                Some(Edge::Right) => panel.border_l_1(),
-                _ => panel.border_t_1(),
+            .when(frame.dock.is_some(), |panel| {
+                let panel = match frame.dock {
+                    Some(Edge::Left) => panel.border_r_1(),
+                    Some(Edge::Right) => panel.border_l_1(),
+                    _ => panel.border_t_1(),
+                };
+                if frame.overlay {
+                    panel.shadow(shell::lifted(palette))
+                } else {
+                    panel
+                }
             })
             .role(Role::Group)
             .aria_label(format!("{} panel", id.label()))
@@ -824,7 +986,7 @@ impl Desktop {
                         .child(body),
                 )
             })
-            .children(self.resize_handles(id, frame, cx))
+            .children(self.resize_handles(id, frame, palette, cx))
             .when(self.workbench.menu == Some(id), |panel| {
                 panel.child(self.panel_menu_sheet(id, frame, palette))
             });
@@ -834,5 +996,20 @@ impl Desktop {
             (shown.x, shown.y),
             from,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fallback_workbench_height;
+
+    #[test]
+    fn fallback_workbench_height_subtracts_global_chrome_and_footer() {
+        assert_eq!(fallback_workbench_height(1363., 936., true), 788.);
+        assert_eq!(fallback_workbench_height(1363., 936., false), 839.);
+        assert_eq!(fallback_workbench_height(950., 816., true), 668.);
+        assert_eq!(fallback_workbench_height(640., 480., true), 314.);
+        assert_eq!(fallback_workbench_height(375., 812., true), 646.);
+        assert_eq!(fallback_workbench_height(375., 100., true), 0.);
     }
 }

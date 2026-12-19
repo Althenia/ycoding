@@ -33,10 +33,10 @@ export function OfficeCanvas(props: {
     const timer = setTimeout(() => setHydratingNamed(true), 140)
     onCleanup(() => clearTimeout(timer))
   })
-  const query = window.matchMedia("(prefers-reduced-motion: reduce)")
-  const [systemReduced, setSystemReduced] = createSignal(query.matches)
+  const query = typeof window === "undefined" ? undefined : window.matchMedia("(prefers-reduced-motion: reduce)")
+  const [systemReduced, setSystemReduced] = createSignal(query?.matches ?? false)
   const change = (event: MediaQueryListEvent) => setSystemReduced(event.matches)
-  query.addEventListener("change", change)
+  query?.addEventListener("change", change)
   const input = () => ({ snapshot: props.snapshot, preferences: props.preferences, systemReduced: systemReduced() })
   createEffect(() => {
     const current = input()
@@ -69,7 +69,7 @@ export function OfficeCanvas(props: {
   })
   onCleanup(() => {
     disposed = true
-    query.removeEventListener("change", change)
+    query?.removeEventListener("change", change)
     handle?.destroy()
     handle = undefined
   })

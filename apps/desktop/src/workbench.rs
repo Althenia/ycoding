@@ -9,6 +9,12 @@ const DOCK_ZONE: f32 = 48.;
 const STEP: f32 = 16.;
 pub const HEADER: f32 = 40.;
 pub const MIN_DOCK: f32 = 200.;
+pub const DEFAULT_COMPANION_DOCK: f32 = 358.;
+pub const MIN_COMPANION_DOCK: f32 = 304.;
+pub const COMPANION_DOCK_CAP_RATIO: f32 = 0.45;
+pub const COMPANION_OVERLAY_MAX_WIDTH: f32 = 394.;
+pub const COMPANION_DOCK_MIN_WIDTH: f32 = 780.;
+pub const COMPANION_RESIZE_STEP: f32 = 25.;
 pub const MIN_CENTER: Size = Size {
     width: 180.,
     height: 200.,
@@ -186,6 +192,53 @@ fn dock_extent(edge: Edge, bounds: Rect) -> (f32, f32) {
     }
 }
 
+pub fn companion_dock_limits(window_width: f32) -> (f32, f32) {
+    let cap = (window_width * COMPANION_DOCK_CAP_RATIO).max(MIN_COMPANION_DOCK);
+    (MIN_COMPANION_DOCK, cap)
+}
+
+fn companion_side_frame(saved: f32, edge: Edge, bounds: Rect, rest: Rect) -> Frame {
+    if bounds.width < COMPANION_DOCK_MIN_WIDTH {
+        let width = bounds.width.min(COMPANION_OVERLAY_MAX_WIDTH);
+        return Frame {
+            rect: docked_rect(edge, width, bounds),
+            dock: Some(edge),
+            overlay: true,
+            collapsed: false,
+            expanded: false,
+        };
+    }
+    let (min, max) = companion_dock_limits(bounds.width);
+    let available = (rest.width - MIN_CENTER.width).max(0.);
+    let size = saved.clamp(min, max);
+    let (width, overlay, target) = if available >= min {
+        (size.min(available), false, rest)
+    } else {
+        (bounds.width.min(COMPANION_OVERLAY_MAX_WIDTH), true, bounds)
+    };
+    Frame {
+        rect: docked_rect(edge, width, target),
+        dock: Some(edge),
+        overlay,
+        collapsed: false,
+        expanded: false,
+    }
+}
+
+fn sync_companion_side_width(panel: &mut Panel, target: Edge) {
+    if !matches!(target, Edge::Left | Edge::Right) {
+        return;
+    }
+    let width = match panel.placement {
+        Placement::Docked {
+            edge: current @ (Edge::Left | Edge::Right),
+        } => panel.dock.get(current),
+        _ => return,
+    };
+    panel.dock.left = width;
+    panel.dock.right = width;
+}
+
 fn docked_rect(edge: Edge, size: f32, bounds: Rect) -> Rect {
     match edge {
         Edge::Left => Rect {
@@ -319,8 +372,8 @@ impl Default for Layout {
                 placement: Placement::Docked { edge: Edge::Right },
                 tab: None,
                 dock: DockSizes {
-                    left: 320.,
-                    right: 320.,
+                    left: DEFAULT_COMPANION_DOCK,
+                    right: DEFAULT_COMPANION_DOCK,
                     bottom: 280.,
                 },
                 floating: Rect {
@@ -383,6 +436,19 @@ impl Layout {
             }
         }
         let companion = match self.companion.placement {
+            Placement::Docked {
+                edge: edge @ (Edge::Left | Edge::Right),
+            } if self.companion.restore.is_none()
+                && self.companion.open
+                && !self.companion.collapsed =>
+            {
+                Some(companion_side_frame(
+                    self.companion.dock.get(edge),
+                    edge,
+                    bounds,
+                    rest,
+                ))
+            }
             Placement::Docked { .. } if self.companion.restore.is_none() => {
                 self.companion.frame_in(rest)
             }
@@ -506,6 +572,7 @@ pub enum Op {
     Restore,
     Float,
     Dock(Edge),
+    Flip,
     Move,
     Resize,
 }
@@ -513,6 +580,7 @@ pub enum Op {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Panel(PanelId, Op),
+    Side(PanelId, Edge),
     Reset,
 }
 
@@ -590,10 +658,60 @@ impl Workbench {
         }
     }
 
+    fn companion_divider_gesture(&self) -> bool {
+        matches!(
+            self.gesture,
+            Some(Gesture::Resize {
+                panel: PanelId::Companion,
+                handle: Handle::Divider,
+                ..
+            })
+        ) && matches!(
+            self.layout.companion.placement,
+            Placement::Docked {
+                edge: Edge::Left | Edge::Right
+            }
+        )
+    }
+
+    pub fn nudge_companion_divider(&mut self, columns: i32, area: Size) -> bool {
+        let Placement::Docked {
+            edge: edge @ (Edge::Left | Edge::Right),
+        } = self.layout.companion.placement
+        else {
+            return false;
+        };
+        let Some(frame) = self.layout.frame(PanelId::Companion, area) else {
+            return false;
+        };
+        if frame.overlay || frame.collapsed || frame.expanded {
+            return false;
+        }
+        let (min, max) = companion_dock_limits(area.width);
+        let delta = columns as f32 * COMPANION_RESIZE_STEP;
+        let next = match edge {
+            Edge::Left => frame.rect.width + delta,
+            Edge::Right => frame.rect.width - delta,
+            Edge::Bottom => return false,
+        }
+        .clamp(min, max);
+        let changed = self.layout.companion.dock.get(edge) != next
+            || self.layout.companion.dock.left != next
+            || self.layout.companion.dock.right != next;
+        self.layout.companion.dock.left = next;
+        self.layout.companion.dock.right = next;
+        changed
+    }
+
     pub fn nudge(&mut self, columns: i32, rows: i32) {
+        let step_x = if self.companion_divider_gesture() {
+            COMPANION_RESIZE_STEP
+        } else {
+            STEP
+        };
         if let Some(gesture) = &mut self.gesture {
             let pointer = gesture.pointer_mut();
-            pointer.x += columns as f32 * STEP;
+            pointer.x += columns as f32 * step_x;
             pointer.y += rows as f32 * STEP;
         }
     }
@@ -683,15 +801,22 @@ impl Workbench {
                 let resized = next.panel_mut(panel);
                 match (handle, resized.placement) {
                     (Handle::Divider, Placement::Docked { edge }) => {
-                        let (extent, room) = dock_extent(edge, bounds);
                         let size = match edge {
                             Edge::Left => start.width + dx,
                             Edge::Right => start.width - dx,
                             Edge::Bottom => start.height - dy,
                         };
-                        resized
-                            .dock
-                            .set(edge, size.clamp(MIN_DOCK, (extent - room).max(MIN_DOCK)));
+                        if panel == PanelId::Companion && matches!(edge, Edge::Left | Edge::Right) {
+                            let (min, max) = companion_dock_limits(bounds.width);
+                            let clamped = size.clamp(min, max);
+                            resized.dock.left = clamped;
+                            resized.dock.right = clamped;
+                        } else {
+                            let (extent, room) = dock_extent(edge, bounds);
+                            resized
+                                .dock
+                                .set(edge, size.clamp(MIN_DOCK, (extent - room).max(MIN_DOCK)));
+                        }
                     }
                     (Handle::Divider, Placement::Floating) => {}
                     (handle, _) => {
@@ -740,6 +865,14 @@ impl Workbench {
                 self.layout = layout;
                 return self.layout != before;
             }
+            Command::Side(id, edge) => {
+                let panel = self.layout.panel_mut(id);
+                if id == PanelId::Companion {
+                    sync_companion_side_width(panel, edge);
+                }
+                panel.placement = Placement::Docked { edge };
+                return self.layout != before;
+            }
             Command::Panel(id, op) => (id, op),
         };
         match op {
@@ -765,6 +898,16 @@ impl Workbench {
             }
             _ => {}
         }
+        if op == Op::Expand {
+            let panel = self.layout.panel_mut(id);
+            panel.open = true;
+            panel.collapsed = false;
+            if panel.restore.is_none() {
+                let original = self.layout.frame(id, area).map(|frame| frame.rect);
+                self.layout.panel_mut(id).restore = original;
+            }
+            return self.layout != before;
+        }
         let panel = self.layout.panel_mut(id);
         match op {
             Op::Open => panel.open = true,
@@ -775,13 +918,7 @@ impl Workbench {
                 panel.restore = None;
                 panel.collapsed = !panel.collapsed;
             }
-            Op::Expand => {
-                panel.open = true;
-                panel.collapsed = false;
-                if panel.restore.is_none() {
-                    panel.restore = panel.frame(area).map(|frame| frame.rect);
-                }
-            }
+            Op::Expand => unreachable!(),
             Op::Restore => {
                 panel.restore = None;
                 panel.collapsed = false;
@@ -792,7 +929,22 @@ impl Workbench {
                 panel.placement = Placement::Floating;
             }
             Op::Dock(edge) => {
+                if id == PanelId::Companion {
+                    sync_companion_side_width(panel, edge);
+                }
                 panel.open = true;
+                panel.restore = None;
+                panel.placement = Placement::Docked { edge };
+            }
+            Op::Flip => {
+                let edge = match panel.placement {
+                    Placement::Docked { edge: Edge::Left } => Edge::Right,
+                    Placement::Docked { edge: Edge::Right } => Edge::Left,
+                    _ => Edge::Left,
+                };
+                if id == PanelId::Companion {
+                    sync_companion_side_width(panel, edge);
+                }
                 panel.restore = None;
                 panel.placement = Placement::Docked { edge };
             }

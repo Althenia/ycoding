@@ -1,0 +1,340 @@
+import { For, Show, createRenderEffect, on, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
+import { browserStorage } from "../../lib/storage"
+import { Icon } from "../../ui/icon"
+import {
+  SCREEN_COUNT,
+  SCREEN_GROUPS,
+  checkedCount,
+  readReviewedScreens,
+  toggleReviewed,
+  writeReviewedScreens,
+  filterScreenGroups,
+  primaryReviewAction,
+  screenByNumber,
+  stepScreen,
+  type OpsNavCount,
+  type OpsNavTarget,
+} from "./screen-index-model"
+import "./screen-index.css"
+
+export function createScreenReview(scope: () => string) {
+  const storage = browserStorage()
+  const key = createMemo(scope)
+  const [checked, setChecked] = createSignal<ReadonlySet<number>>(new Set())
+  const [saveError, setSaveError] = createSignal(false)
+  const load = (current: string) => {
+    setChecked(readReviewedScreens(storage, current))
+    setSaveError(false)
+  }
+  createRenderEffect(on(key, load))
+  const sync = (event: StorageEvent) => {
+    if (event.storageArea === storage && (event.key === key() || event.key === null)) load(key())
+  }
+  window.addEventListener("storage", sync)
+  onCleanup(() => window.removeEventListener("storage", sync))
+  const save = (next: ReadonlySet<number>) => {
+    const saved = writeReviewedScreens(storage, key(), next)
+    setSaveError(!saved)
+    if (saved) setChecked(next)
+    return saved
+  }
+  return {
+    checked,
+    saveError,
+    toggle: (screen: number) => save(toggleReviewed(checked(), screen)),
+    reset: () => save(new Set()),
+  }
+}
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
+function CheckCircle(props: { readonly checked: boolean; readonly size?: number }): JSX.Element {
+  const size = () => props.size ?? 16
+  return (
+    <svg width={size()} height={size()} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="9.2" />
+      <Show when={props.checked}>
+        <path d="M8.5 12.2l2.3 2.3 4.8-4.9" />
+      </Show>
+    </svg>
+  )
+}
+
+export function GridGlyph(): JSX.Element {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <rect x="3" y="3" width="7" height="7" rx="1.5" />
+      <rect x="14" y="3" width="7" height="7" rx="1.5" />
+      <rect x="3" y="14" width="7" height="7" rx="1.5" />
+      <rect x="14" y="14" width="7" height="7" rx="1.5" />
+    </svg>
+  )
+}
+
+function formatNavCount(value: OpsNavCount): string {
+  return `${value.count}${value.partial ? "+" : ""}`
+}
+
+export function WorkspaceOpsNav(props: {
+  readonly active?: OpsNavTarget
+  readonly subagents?: OpsNavCount
+  readonly shells?: OpsNavCount
+  readonly contextPercent?: number
+  readonly screensRef?: (element: HTMLButtonElement) => void
+  readonly onNavigate: (target: OpsNavTarget) => void
+  readonly onOpenScreens: () => void
+}): JSX.Element {
+  const liveClass = (target: OpsNavTarget) => props.active === target ? "nav-item live" : "nav-item"
+  return (
+    <nav id="opsNav" aria-label="Workspace navigation">
+      <button type="button" class={liveClass("projects")} aria-pressed={props.active === "projects"} onClick={() => props.onNavigate("projects")}>
+        <Icon name="folder" size={16} />
+        <span>Projects</span>
+      </button>
+      <button type="button" class={liveClass("team")} aria-pressed={props.active === "team"} onClick={() => props.onNavigate("team")}>
+        <Icon name="team" size={16} />
+        <span>Team</span>
+      </button>
+      <button type="button" class={liveClass("subagents")} aria-pressed={props.active === "subagents"} onClick={() => props.onNavigate("subagents")}>
+        <Icon name="sparkles" size={16} />
+        <span>Subagents</span>
+        <Show when={props.subagents}>{(item) => <small>{formatNavCount(item())}</small>}</Show>
+      </button>
+      <button type="button" class={liveClass("shells")} aria-pressed={props.active === "shells"} onClick={() => props.onNavigate("shells")}>
+        <Icon name="terminal" size={16} />
+        <span>Shells</span>
+        <Show when={props.shells}>{(item) => <small>{formatNavCount(item())}</small>}</Show>
+      </button>
+      <button type="button" class={`${liveClass("context")} nav-sep`} aria-pressed={props.active === "context"} onClick={() => props.onNavigate("context")}>
+        <Icon name="target" size={16} />
+        <span>Context</span>
+        <Show when={props.contextPercent !== undefined}>
+          <small>{`${Math.round(props.contextPercent!)}%`}</small>
+        </Show>
+      </button>
+      <button type="button" class={liveClass("usage")} aria-pressed={props.active === "usage"} onClick={() => props.onNavigate("usage")}>
+        <Icon name="usage" size={16} />
+        <span>Usage</span>
+      </button>
+      <button ref={props.screensRef} type="button" class="nav-item index-launch" aria-haspopup="dialog" aria-label="Review all screens" onClick={props.onOpenScreens}>
+        <GridGlyph />
+        <span>Screens</span>
+      </button>
+    </nav>
+  )
+}
+
+export function ScreenIndexDialog(props: {
+  readonly open: boolean
+  readonly reviewAt?: number
+  readonly reviewed: ReadonlySet<number>
+  readonly onJump: (screen: number) => void
+  readonly saveError?: boolean
+  readonly onToggleCheck: (screen: number) => void
+  readonly onRecheckAll: () => void
+  readonly onClose: () => void
+}): JSX.Element {
+  let dialog: HTMLDialogElement | undefined
+  let grid: HTMLDivElement | undefined
+  const [query, setQuery] = createSignal("")
+  createEffect(() => {
+    if (props.open) setQuery("")
+  })
+  onCleanup(() => {
+    if (dialog?.open && typeof dialog.close === "function") dialog.close()
+  })
+  const filtered = createMemo(() => filterScreenGroups(SCREEN_GROUPS, query()))
+  const visibleNumbers = createMemo(() => new Set(filtered().groups.flatMap((group) => group.items.map((item) => item.number))))
+  const visibleGroupIDs = createMemo(() => new Set(filtered().groups.map((group) => group.id)))
+  const searching = () => query().trim().length > 0
+  const primary = () => primaryReviewAction(props.reviewed)
+  const total = () => checkedCount(props.reviewed)
+  const statusText = () => {
+    if (!searching()) return `${total()} of ${SCREEN_COUNT} checked`
+    const count = filtered().matchCount
+    return `${count} ${count === 1 ? "match" : "matches"}`
+  }
+  const handleDialogKey = (event: KeyboardEvent & { currentTarget: HTMLDialogElement }) => {
+    if (event.key === "Escape") {
+      event.preventDefault()
+      event.stopPropagation()
+      props.onClose()
+      return
+    }
+    if (event.key !== "Tab") return
+    const controls = [...event.currentTarget.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(
+      (control) => !control.closest("[hidden]") && control.getClientRects().length > 0,
+    )
+    const first = controls[0]
+    const last = controls.at(-1)
+    if (!first || !last) return
+    const next = event.shiftKey && document.activeElement === first ? last
+      : !event.shiftKey && document.activeElement === last ? first : undefined
+    if (!next) return
+    event.preventDefault()
+    next.focus()
+  }
+  return (
+    <Show when={props.open}>
+      <dialog
+        ref={(element) => {
+          dialog = element
+          if (element.open) return
+          if (typeof element.showModal === "function") {
+            queueMicrotask(() => {
+              if (!element.isConnected || !props.open) return
+              if (!element.open) element.showModal()
+              if (props.reviewAt !== undefined) {
+                element.querySelector<HTMLElement>(".screen-link.here")?.scrollIntoView({ block: "nearest" })
+              }
+            })
+            return
+          }
+          element.setAttribute("open", "")
+        }}
+        id="directory"
+        aria-label="Review all screens"
+        onKeyDown={handleDialogKey}
+        onCancel={(event) => { event.preventDefault(); props.onClose() }}
+        onClick={(event) => {
+          if (event.target !== event.currentTarget) return
+          const rect = event.currentTarget.getBoundingClientRect()
+          if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) {
+            props.onClose()
+          }
+        }}
+      >
+        <div class="index-head">
+          <div>
+            <h2>Screen index</h2>
+            <span id="checkedTotal">{statusText()}</span>
+          </div>
+          <input
+            id="idxQ"
+            type="search"
+            placeholder="Find a screen or component"
+            aria-label="Find a screen or component"
+            value={query()}
+            onInput={(event) => {
+              setQuery(event.currentTarget.value)
+              if (grid) grid.scrollTop = 0
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== "Enter") return
+              event.preventDefault()
+              const first = filtered().groups[0]?.items[0]
+              if (first) props.onJump(first.number)
+            }}
+          />
+          <button type="button" class="index-close" aria-label="Close screen index" onClick={props.onClose}>
+            <Icon name="close" size={18} />
+          </button>
+        </div>
+        <div class="screen-grid" ref={grid}>
+          <For each={SCREEN_GROUPS}>
+            {(group) => (
+              <section aria-label={group.title} hidden={!visibleGroupIDs().has(group.id)}>
+                <h3>
+                  <Icon name={group.icon} size={16} />
+                  <span>{group.title}</span>
+                </h3>
+                <For each={group.items}>
+                  {(entry) => {
+                    const checked = () => props.reviewed.has(entry.number)
+                    const hidden = () => !visibleNumbers().has(entry.number)
+                    return (
+                      <div class={props.reviewAt === entry.number ? "screen-link here" : "screen-link"} hidden={hidden()}>
+                        <button type="button" class="jump-to" data-screen={entry.number} onClick={() => props.onJump(entry.number)}>
+                          <span class="screen-link__num">{String(entry.number).padStart(2, "0")}</span>
+                          <span>{entry.name}</span>
+                        </button>
+                        <button
+                          type="button"
+                          class={checked() ? "screen-check mint" : "screen-check"}
+                          data-screen={entry.number}
+                          aria-label={`Check ${entry.name}`}
+                          aria-pressed={checked()}
+                          onClick={() => props.onToggleCheck(entry.number)}
+                        >
+                          <CheckCircle checked={checked()} size={16} />
+                        </button>
+                      </div>
+                    )
+                  }}
+                </For>
+              </section>
+            )}
+          </For>
+          <Show when={searching() && filtered().matchCount === 0}>
+            <p class="screen-empty">No matching screens.</p>
+          </Show>
+        </div>
+        <div class="review-foot">
+          <Show when={props.saveError} fallback={<small>Checks stay in this browser</small>}><small role="alert">Checks could not be saved. Free space and retry.</small></Show>
+          <button
+            type="button"
+            class="btn primary"
+            onClick={() => {
+              const action = primary()
+              if (action.kind === "recheck") {
+                props.onRecheckAll()
+                return
+              }
+              props.onJump(action.target)
+            }}
+          >
+            <span>{primary().label}</span>
+            <Icon name="arrow-right" size={15} />
+          </button>
+        </div>
+      </dialog>
+    </Show>
+  )
+}
+
+export function ScreenReviewBar(props: {
+  readonly reviewAt?: number
+  readonly checked: boolean
+  readonly onOpenIndex: () => void
+  readonly saveError?: boolean
+  readonly onToggleCheck: (screen: number) => void
+  readonly onStep: (screen: number) => void
+  readonly onExit: () => void
+}): JSX.Element {
+  const entry = () => props.reviewAt === undefined ? undefined : screenByNumber(props.reviewAt)
+  return (
+    <Show when={entry()}>
+      {(current) => (
+        <div id="checkBar" role="region" aria-label="Screen review bar">
+          <button type="button" class="nav-item" data-action="screens" aria-haspopup="dialog" onClick={props.onOpenIndex}>
+            <GridGlyph />
+            <span>Screens</span>
+            {` ${current().number} / ${SCREEN_COUNT}`}
+          </button>
+          <strong role={props.saveError ? "alert" : undefined}>{props.saveError ? "Check not saved" : current().name}</strong>
+          <button
+            type="button"
+            class={props.checked ? "nav-item mint" : "nav-item"}
+            data-action="check"
+            aria-label="Mark screen checked"
+            aria-pressed={props.checked}
+            onClick={() => props.onToggleCheck(current().number)}
+          >
+            <CheckCircle checked={props.checked} size={17} />
+            <span>{props.checked ? "Checked" : "Mark checked"}</span>
+          </button>
+          <button type="button" class="check-icon" data-action="prev" aria-label="Previous screen" onClick={() => props.onStep(stepScreen(current().number, -1))}>
+            <Icon name="arrow-left" size={16} />
+          </button>
+          <button type="button" class="check-icon" data-action="next" aria-label="Next screen" onClick={() => props.onStep(stepScreen(current().number, 1))}>
+            <Icon name="arrow-right" size={16} />
+          </button>
+          <button type="button" class="check-icon" data-action="exit" aria-label="Exit review" onClick={props.onExit}>
+            <Icon name="close" size={16} />
+          </button>
+        </div>
+      )}
+    </Show>
+  )
+}

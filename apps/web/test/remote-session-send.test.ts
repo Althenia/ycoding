@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test"
-import { create, decodeRemoteResult, RemoteLimits, remotePayloadCodecs, TypedPayloadSchema } from "@ycoding-ai/remote"
+import { create, decodeRemoteResult, RemoteLimits, TypedPayloadSchema } from "@ycoding-ai/remote"
 import { createRemoteHttp } from "../src/remote/http"
 import { createRemoteStore } from "../src/remote/store"
 import { createRemoteTransport } from "../src/remote/transport"
@@ -74,18 +74,18 @@ describe("remote Session nonblocking sends", () => {
     } finally { selected.resolve("default"); await context.stop() }
   })
 
-  test("remote v5 omits local Session fork and refuses to dispatch it", async () => {
-    const context = await harness(() => "default")
+  test("fork sends the selected turn exactly once and rejects an invalid turn before dispatch", async () => {
+    const context = await harness(request => request.operation === "session.fork"
+      ? { ok: true, value: { data: { ...source, id: "ses_branch", title: "Review copy" } } }
+      : "default")
     try {
-      const transport = context.transport
-      if (!transport) throw new Error("Expected an open transport")
-      expect(remotePayloadCodecs.has("session.fork")).toBe(false)
-      expect("forkSession" in context.store).toBe(false)
-      expect(await transport.request("session.fork", { sessionID: "ses_a" })).toMatchObject({
-        status: "failed",
-        error: { code: "unknown_operation" },
-      })
-      expect(context.relay.requests.some((request) => request.operation === "session.fork")).toBe(false)
+      expect(await context.store.forkSession("ses_a", "invalid")).toMatchObject({ status: "failed" })
+      expect(context.relay.requests.some(request => request.operation === "session.fork")).toBe(false)
+      expect(await context.store.forkSession("ses_a", "msg_123")).toEqual({ status: "ok", message: "Forked to Review copy." })
+      expect(context.relay.requests.filter(request => request.operation === "session.fork")).toMatchObject([
+        { sessionID: "ses_a", input: { messageID: "msg_123" } },
+      ])
+      expect(context.store.state().activeSessionID).toBe("ses_a")
       expect(context.relay.rejectedFrames).toEqual([])
     } finally { await context.stop() }
   })

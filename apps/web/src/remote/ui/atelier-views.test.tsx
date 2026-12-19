@@ -216,13 +216,12 @@ test("the view tabs are one tablist with the active tab selected, roving focus a
   expect(html).toMatch(/Board[\s\S]*Focus[\s\S]*Timeline/)
 })
 
-test("each view tab pairs its label with a decorative 16px icon, in the order Board, Focus, Timeline", () => {
+test("each view tab renders its text label only without decorative icons, in the order Board, Focus, Timeline", () => {
   const html = renderToString(() => <AtelierViewTabs value="board" onChange={() => {}} />)
   const tabs = [...html.matchAll(/<button[^>]*role="tab"[^>]*>([\s\S]*?)<\/button>/g)].map((match) => match[1]!)
   expect(tabs).toHaveLength(3)
   expect(tabs.map((tab) => tab.replace(/<[^>]*>/g, ""))).toEqual(["Board", "Focus", "Timeline"])
-  for (const tab of tabs) expect(tab).toMatch(/<svg[^>]*class="atelier-tabs__icon"[^>]*width="16"[^>]*height="16"[^>]*aria-hidden="true"/)
-  expect(new Set(tabs.map((tab) => tab.match(/<svg[\s\S]*?<\/svg>/)![0])).size).toBe(3)
+  for (const tab of tabs) expect(tab).not.toContain("<svg")
 })
 
 test("the shell renders the top bar once, keeps no inert copy of it, and mounts only the active route and view", async () => {

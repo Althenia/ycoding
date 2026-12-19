@@ -5,7 +5,7 @@ import "ycoding/v5/foundation.proto";
 import "ycoding/v5/operations.proto";
 import "ycoding/v5/shared.proto";
 
-option (ycoding.v5.operation_range) = { first: 7000 last: 7008 };
+option (ycoding.v5.operation_range) = { first: 7000 last: 7010 };
 
 message MeetingCapabilitiesRequest {
   required LocationQuery query = 1;
@@ -30,6 +30,8 @@ message MeetingJoinRequest {
   reserved 5, 6;
   required bool speaking_enabled = 7;
   optional LosslessString mode = 8 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
+  optional LosslessString source = 9 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
+  optional bool include_mic = 10;
 }
 
 message MeetingSnapshotRequest {
@@ -72,6 +74,33 @@ message MeetingIntelligenceRequest {
   required LosslessString meeting_id = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
 }
 
+message MeetingListRequest {
+  required LocationQuery query = 1;
+  optional LosslessString search = 2 [(ycoding.v5.constraints) = { utf16_min: 0 utf16_max: 256 }];
+  optional uint32 limit = 3 [(ycoding.v5.constraints) = { integer_max: "100" }];
+}
+
+message MeetingSummary {
+  required LosslessString meeting_id = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional LosslessString session_id = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required LosslessString title = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  required LosslessString status = 4 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
+  required LosslessString updated_at = 5 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 64 }];
+  required LosslessString created_at = 6 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 64 }];
+  optional uint64 elapsed_ms = 7 [(ycoding.v5.constraints) = { integer_max: "9007199254740991" }];
+}
+
+message MeetingList {
+  repeated MeetingSummary meetings = 1 [(ycoding.v5.constraints) = { count_max: 100 }];
+}
+
+message MeetingRenameRequest {
+  required LocationQuery query = 1;
+  required LosslessString meeting_id = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required LosslessString request_id = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required LosslessString title = 4 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+}
+
 message MeetingCapabilities {
   required bool enabled = 1;
   required bool configured = 2;
@@ -108,6 +137,8 @@ message MeetingSnapshot {
   optional LosslessString partial_transcript = 17 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
   required bool speaking = 18;
   reserved 19, 20;
+  optional LosslessString source = 21 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
+  optional bool include_mic = 22;
 }
 
 message MeetingSegment {
@@ -334,6 +365,50 @@ service server_meeting {
       role_scopes: { role: RELAY scopes: WORKSPACE }
       scope: LOCATION
       mutation: READ
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc meeting_list(MeetingListRequest) returns (MeetingList) {
+    option (ycoding.v5.operation) = {
+      operation_id: 7009
+      diagnostic_name: "meeting.list"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.ServiceUnavailableError"
+      error_types: "ycoding.v5.UnknownError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      role_scopes: { role: REMOTE_CLIENT scopes: WORKSPACE }
+      role_scopes: { role: RELAY scopes: WORKSPACE }
+      scope: LOCATION
+      mutation: READ
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc meeting_rename(MeetingRenameRequest) returns (MeetingSummary) {
+    option (ycoding.v5.operation) = {
+      operation_id: 7010
+      diagnostic_name: "meeting.rename"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.ServiceUnavailableError"
+      error_types: "ycoding.v5.UnknownError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      role_scopes: { role: REMOTE_CLIENT scopes: WORKSPACE }
+      role_scopes: { role: RELAY scopes: WORKSPACE }
+      scope: LOCATION
+      mutation: MUTATION
       settlement: COMPLETED
       paging: UNPAGED
       streaming: TYPED_BULK

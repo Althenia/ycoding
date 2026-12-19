@@ -135,7 +135,7 @@ pub(crate) fn working(glow: Glow, palette: ShellPalette) -> AnyElement {
         div()
             .flex()
             .flex_none()
-            .font_family("Menlo")
+            .font_family(crate::fonts::MONO_FAMILY)
             .font_weight(FontWeight::BOLD)
             .text_size(px(12.))
             .children("Working".chars().enumerate().map(move |(index, letter)| {
@@ -149,7 +149,7 @@ pub(crate) fn working(glow: Glow, palette: ShellPalette) -> AnyElement {
         Glow::Static => letters(0.).into_any_element(),
         Glow::Off => div()
             .flex_none()
-            .font_family("Menlo")
+            .font_family(crate::fonts::MONO_FAMILY)
             .font_weight(FontWeight::BOLD)
             .text_size(px(12.))
             .text_color(rgb(palette.current_ink))

@@ -7,6 +7,7 @@ import { approvalModeWord, approvalWord, autonomyLabels, executionModeWord, next
 import { goalAcceptedLabel, goalProgressLabel, reviewItemsInScope } from "../projection"
 import { createRemoteQuery } from "../query"
 import { DotTrail } from "./dot-trail"
+import { claimSessionToolJump, onSessionToolScreen, sessionGoalTerminalLabel, sessionToolPrerequisite } from "./session-tool-nav"
 import "./status-bar.css"
 
 export function goalControlExpanded(state: { readonly popover: boolean; readonly leaving: boolean; readonly sheet: boolean }) {
@@ -41,6 +42,7 @@ export function ComposerStatus(props: { readonly onCycleApproval: () => void }) 
   const [goalSheet, setGoalSheet] = createSignal(false)
   const [leaving, setLeaving] = createSignal(false)
   const [draft, setDraft] = createSignal("")
+  const [navNotice, setNavNotice] = createSignal<string>()
   const [position, setPosition] = createSignal({ left: 8, top: 8, width: 320 })
   let goalTrigger: HTMLButtonElement | undefined
   let popover: HTMLDivElement | undefined
@@ -96,9 +98,9 @@ export function ComposerStatus(props: { readonly onCycleApproval: () => void }) 
     setPosition({ left: Math.min(Math.max(8, rect.left), window.innerWidth - width - 8), top: rect.top - height >= 8 ? rect.top - height - 8 : Math.min(rect.bottom + 8, window.innerHeight - height - 8), width })
   }
   const dismissGoal = (focus = true) => { if (phone()) closeGoalSheet?.(); else close(focus) }
-  const toggle = () => {
+  const openGoal = () => {
+    setNavNotice(undefined)
     if (phone()) { setGoalSheet(true); return }
-    if (open() === "goal" && !leaving()) { close(true); return }
     setLeaving(false)
     setOpen("goal")
     queueMicrotask(() => {
@@ -108,6 +110,21 @@ export function ComposerStatus(props: { readonly onCycleApproval: () => void }) 
       else popover?.querySelector<HTMLButtonElement>("button")?.focus()
     })
   }
+  const toggle = () => {
+    if (!phone() && open() === "goal" && !leaving()) { close(true); return }
+    openGoal()
+  }
+  onMount(() => {
+    const stop = onSessionToolScreen(76, (event) => {
+      if (!claimSessionToolJump(event)) return
+      if (!autonomy()) {
+        setNavNotice(sessionToolPrerequisite(76))
+        return
+      }
+      openGoal()
+    })
+    onCleanup(stop)
+  })
   onMount(() => {
     const media = window.matchMedia("(max-width: 767px)")
     const follow = () => {
@@ -135,11 +152,13 @@ export function ComposerStatus(props: { readonly onCycleApproval: () => void }) 
   const requestLabel = () => goalSetting() ? "Setting goal" : requestStatus() === "failed"
     ? `Goal failed · ${autonomy()?.goalRequest?.failure ?? "unknown"}` : generating() ? `Goal ${requestStatus()}` : undefined
   const acceptedLabel = () => goalAcceptedLabel(goal()?.accepted, goalSetting() || generating())
+  const terminalLabel = () => sessionGoalTerminalLabel(goal())
   const goalPanel = () => <>
     <Show when={requestLabel()}>{(label) =>
       <p role="status">{label()} · {autonomy()?.goalRequest?.text}</p>
     }</Show>
     <Show when={acceptedLabel()}>{(accepted) => <span class="session-status__goal-accepted" role="status">{accepted()}</span>}</Show>
+    <Show when={terminalLabel()}>{(terminal) => <p class="session-status__goal-terminal" role="status">{terminal()}</p>}</Show>
     <Show when={goalActive()} fallback={
       <form onSubmit={(event) => {
         event.preventDefault()
@@ -184,6 +203,6 @@ export function ComposerStatus(props: { readonly onCycleApproval: () => void }) 
     </div></Portal></Show>
     <Show when={goalSheet()}><Portal><Modal class="overlay--confirm" label="Goal" returnFocus={goalTrigger!} onClose={() => setGoalSheet(false)} requestClose={(handoff) => { closeGoalSheet = handoff }}><div class="session-status__goal-sheet">{goalPanel()}</div></Modal></Portal></Show>
     </Show>
-    <span class="visually-hidden session-status__announce" role="status">{goalSetting() ? "Setting goal…" : requestLabel() ?? ""}</span>
+    <span class="visually-hidden session-status__announce" role="status">{goalSetting() ? "Setting goal…" : requestLabel() ?? navNotice() ?? ""}</span>
   </div>
 }

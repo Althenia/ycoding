@@ -298,6 +298,48 @@ pub fn isolated_browser_allows(view: &SystemView, control: IsolatedBrowserContro
         })
 }
 
+pub(crate) fn skill_choices(view: &SystemView, selected: Option<&str>) -> Vec<Control> {
+    let ModelSource::Session(owner) = &view.source else {
+        return Vec::new();
+    };
+    let mut active = std::collections::BTreeMap::new();
+    for row in rows(view.sections.get("Session skills")) {
+        if text(row, "state") != Some("active") {
+            continue;
+        }
+        let Some(id) = text(row, "id").filter(|id| !id.trim().is_empty()) else {
+            return Vec::new();
+        };
+        if active.insert(id, row).is_some() {
+            return Vec::new();
+        }
+    }
+    let mut matches = std::collections::BTreeSet::new();
+    for (id, row) in &active {
+        for conflict in rows(property(row, "conflicts")) {
+            if text(conflict, "type") == Some("skill")
+                && let Some(other) = text(conflict, "id")
+                && other != *id
+                && active.contains_key(other)
+            {
+                matches.insert((*id, other));
+            }
+        }
+    }
+    matches
+        .iter()
+        .filter(|&&(winner, loser)| matches.contains(&(loser, winner)))
+        .map(|&(winner, loser)| Control {
+            label: format!("Keep {winner} over {loser}"),
+            change: SystemChange::ResolveSkillConflict {
+                winner: winner.to_owned(),
+                loser: loser.to_owned(),
+            },
+            enabled: selected == Some(owner.as_str()),
+        })
+        .collect()
+}
+
 fn controls(
     view: &SystemView,
     tab: Tab,
@@ -305,6 +347,9 @@ fn controls(
     busy: bool,
     pending: Option<bool>,
 ) -> Vec<Control> {
+    if tab == Tab::AgentsSkills {
+        return skill_choices(view, session);
+    }
     let owned = matches!(&view.source, ModelSource::Session(id) if session == Some(id.as_str()));
     let session = session.is_some();
     let control = |label: &str, change: SystemChange, enabled: bool| Control {
@@ -786,6 +831,7 @@ pub fn prompt(change: &SystemChange) -> String {
             }
         }
         SystemChange::RemoteSet(false) => "Disable remote access?".into(),
+        SystemChange::ResolveSkillConflict { winner, loser } => format!("Keep {winner} and deactivate {loser} in this Session?"),
         SystemChange::BrowserStart => "Start browser pairing for this Session?".into(),
         SystemChange::BrowserForget => "Forget the paired browser for this Session?".into(),
         SystemChange::IsolatedBrowserStart { .. } => {
@@ -826,6 +872,56 @@ mod tests {
             dots_attachment: None,
             dots_consent_binding: None,
         }
+    }
+
+    #[test]
+    fn skill_choices_compare_only_active_conflicts_in_the_selected_session() {
+        let mut system = view();
+        system.source = ModelSource::Session("ses_a".into());
+        let skill = |id: &str, other: &str, state: &str| {
+            DisplayValue::Fields(BTreeMap::from([
+                ("id".into(), DisplayValue::Text(id.into())),
+                ("name".into(), DisplayValue::Text("Release".into())),
+                ("state".into(), DisplayValue::Text(state.into())),
+                (
+                    "conflicts".into(),
+                    DisplayValue::List(vec![DisplayValue::Fields(BTreeMap::from([
+                        ("type".into(), DisplayValue::Text("skill".into())),
+                        ("id".into(), DisplayValue::Text(other.into())),
+                    ]))]),
+                ),
+            ]))
+        };
+        system.sections.insert(
+            "Session skills".into(),
+            DisplayValue::List(vec![
+                skill("project:release", "global:release", "active"),
+                skill("global:release", "project:release", "active"),
+                skill("stale", "global:release", "inactive"),
+            ]),
+        );
+        let choices = body(&system, Tab::AgentsSkills, Some("ses_a"), false).controls;
+        assert_eq!(choices.len(), 2);
+        assert!(choices.iter().all(|c| c.enabled));
+        assert_ne!(choices[0].label, choices[1].label);
+        assert!(
+            choices
+                .iter()
+                .all(|c| prompt(&c.change).contains("project:release")
+                    && prompt(&c.change).contains("global:release"))
+        );
+        assert!(
+            !body(&system, Tab::AgentsSkills, Some("ses_b"), false)
+                .controls
+                .iter()
+                .any(|c| c.enabled)
+        );
+        assert!(
+            !body(&system, Tab::AgentsSkills, Some("ses_a"), true)
+                .controls
+                .iter()
+                .any(|c| c.enabled)
+        );
     }
 
     #[test]

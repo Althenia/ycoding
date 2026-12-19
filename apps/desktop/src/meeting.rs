@@ -6,8 +6,9 @@ use crate::{
         validate_directory, validate_session,
     },
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::path::Path;
 use std::sync::Arc;
 use ycoding_schema::meeting::meet_code;
 
@@ -133,6 +134,8 @@ pub(crate) fn sanitize_capabilities(mut caps: Capabilities) -> Capabilities {
 pub struct Room {
     pub meeting_id: Option<String>,
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
     pub phase: String,
     pub mode: String,
     pub muted: bool,
@@ -147,6 +150,8 @@ pub struct Room {
     pub partial_transcript: Option<String>,
     pub dropped_audio_ms: u64,
     pub latency_ms: Option<u64>,
+    pub source: Option<String>,
+    pub include_mic: Option<bool>,
 }
 
 impl Room {
@@ -161,12 +166,38 @@ impl Room {
         )
     }
 
+    pub fn paused(&self) -> bool {
+        self.reason
+            .as_deref()
+            .is_some_and(|reason| reason.trim().eq_ignore_ascii_case("paused"))
+    }
+
+    pub fn disconnected(&self) -> bool {
+        if self.phase == "reconnecting" {
+            return true;
+        }
+        let reason = self
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        reason.contains("disconnect")
+            || reason.contains("interrupted")
+            || reason.contains("track lost")
+    }
+
     pub fn can_speak(&self) -> bool {
         self.phase == "listening"
             && self.speaking_enabled
             && !self.muted
+            && !self.paused()
             && matches!(self.mode.as_str(), "when-addressed" | "active")
             && !self.speaking
+    }
+
+    pub fn live_translate_active(&self) -> bool {
+        self.live_provider.as_deref() == Some("google")
+            && self.live_model.as_deref() == Some("gemini-4-live-translate")
     }
 }
 
@@ -176,6 +207,42 @@ pub struct Segment {
     pub text: String,
     pub source: Option<String>,
     pub start_ms: Option<u64>,
+}
+
+impl Segment {
+    pub fn source_label(&self) -> &'static str {
+        match self.source.as_deref() {
+            Some("remote") => "Remote / Meet tab",
+            Some("microphone") => "You / microphone",
+            Some("chat") => "Google Meet chat",
+            Some("system") => "System audio",
+            Some("gap") => "Connection",
+            _ => "Audio source not recorded",
+        }
+    }
+
+    pub fn stamp(&self) -> String {
+        self.start_ms.map_or_else(
+            || "--:--".to_owned(),
+            |time| format!("{:02}:{:02}", time / 60_000, (time / 1_000) % 60),
+        )
+    }
+
+    pub fn matches(&self, query: &str) -> bool {
+        let needle = query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return true;
+        }
+        format!(
+            "{} {} {} {}",
+            self.text,
+            self.source_label(),
+            self.stamp(),
+            self.id
+        )
+        .to_ascii_lowercase()
+        .contains(&needle)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -195,6 +262,171 @@ pub struct Notes {
     pub proposals: Vec<Finding>,
 }
 
+impl Notes {
+    pub fn export_text(&self, title: &str, transcript: bool) -> String {
+        let heading = if title.trim().is_empty() {
+            "Meeting"
+        } else {
+            title.trim()
+        };
+        if transcript {
+            if self.segments.is_empty() {
+                return format!("{heading}\n\nNo speech captured.");
+            }
+            let lines = self
+                .segments
+                .iter()
+                .map(|seg| format!("{}  {}  {}", seg.stamp(), seg.source_label(), seg.text))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            return format!("{heading}\n\n{lines}");
+        }
+        let mut sections = vec![heading.to_owned()];
+        sections.push(
+            self.summary
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("No summary reported.")
+                .to_owned(),
+        );
+        if !self.findings.is_empty() {
+            let items = self
+                .findings
+                .iter()
+                .map(|item| format!("- [{}] {}", item.status, item.text))
+                .collect::<Vec<_>>()
+                .join("\n");
+            sections.push(format!("Decisions & findings\n{items}"));
+        }
+        if !self.proposals.is_empty() {
+            let items = self
+                .proposals
+                .iter()
+                .map(|item| format!("- [{}] {}", item.status, item.text))
+                .collect::<Vec<_>>()
+                .join("\n");
+            sections.push(format!("Next steps\n{items}"));
+        }
+        if let Some(plan) = self.plan.as_deref().filter(|s| !s.trim().is_empty()) {
+            sections.push(format!("Plan\n{plan}"));
+        }
+        sections.join("\n\n")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SourceKind {
+    SystemAudio,
+    MeetTab,
+}
+
+impl Default for SourceKind {
+    fn default() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::SystemAudio
+        } else {
+            Self::MeetTab
+        }
+    }
+}
+
+impl SourceKind {
+    pub const ALL: [Self; 2] = [Self::SystemAudio, Self::MeetTab];
+
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::SystemAudio => "system-audio",
+            Self::MeetTab => "meet-tab",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SystemAudio => "System audio",
+            Self::MeetTab => "Meet tab",
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::SystemAudio => "Native macOS system audio capture.",
+            Self::MeetTab => "Browser tab sharing via Chrome extension.",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Language {
+    #[default]
+    #[serde(rename = "en")]
+    English,
+    #[serde(rename = "th")]
+    Thai,
+}
+
+impl Language {
+    pub const ALL: [Self; 2] = [Self::English, Self::Thai];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::English => "English",
+            Self::Thai => "Thai",
+        }
+    }
+}
+
+pub const PREFERENCES_LOAD_NOTICE: &str =
+    "Could not read saved meeting preferences. Defaults are shown; saved data was not changed.";
+pub const PREFERENCES_SAVE_NOTICE: &str =
+    "Could not save meeting preferences on this device. Changes apply for this session only.";
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Preferences {
+    #[serde(default)]
+    pub source: SourceKind,
+    #[serde(default)]
+    pub include_mic: bool,
+    #[serde(default)]
+    pub language: Language,
+    #[serde(default = "default_follow_live")]
+    pub follow_live: bool,
+}
+
+fn default_follow_live() -> bool {
+    true
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            source: SourceKind::default(),
+            include_mic: false,
+            language: Language::default(),
+            follow_live: true,
+        }
+    }
+}
+
+impl Preferences {
+    pub fn load(path: &Path) -> Result<Self, &'static str> {
+        let Some(bytes) =
+            crate::preferences::read_bounded(path).map_err(|()| PREFERENCES_LOAD_NOTICE)?
+        else {
+            return Ok(Self::default());
+        };
+        serde_json::from_slice(&bytes).map_err(|_| PREFERENCES_LOAD_NOTICE)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), &'static str> {
+        let mut bytes = serde_json::to_vec(self).map_err(|_| PREFERENCES_SAVE_NOTICE)?;
+        bytes.push(b'\n');
+        crate::preferences::write_atomic(path, &bytes, "meeting-preferences")
+            .map_err(|()| PREFERENCES_SAVE_NOTICE)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Setup {
     pub agent: Option<String>,
@@ -208,6 +440,9 @@ pub struct Setup {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Control {
     Mute(bool),
+    Pause,
+    Resume,
+    Retry,
     Interrupt,
     Mode(Mode),
     Speaking(bool),
@@ -218,6 +453,9 @@ impl Control {
         match self {
             Self::Mute(true) => "mute",
             Self::Mute(false) => "unmute",
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Retry => "retry",
             Self::Interrupt => "interrupt",
             Self::Mode(_) => "mode",
             Self::Speaking(true) => "enable-speaking",
@@ -231,6 +469,35 @@ pub struct Join {
     pub url: String,
     pub speaking: bool,
     pub mode: Mode,
+    pub source: Option<SourceKind>,
+    pub include_mic: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct Recent {
+    pub meeting_id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub title: String,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub elapsed_ms: Option<u64>,
+}
+
+impl Recent {
+    pub fn stamp(&self) -> String {
+        self.elapsed_ms.map_or_else(
+            || "--:--".to_owned(),
+            |time| format!("{:02}:{:02}", time / 60_000, (time / 1_000) % 60),
+        )
+    }
+
+    pub fn matches(&self, query: &str) -> bool {
+        let needle = query.trim().to_ascii_lowercase();
+        needle.is_empty() || self.title.to_ascii_lowercase().contains(&needle)
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -238,6 +505,9 @@ pub enum Command {
     Load,
     Reload,
     Refresh,
+    ListRecent(String),
+    OpenRecent(Recent),
+    Rename { id: String, title: String },
     Start(Box<Setup>, Option<Join>),
     SwitchAgent(String),
     Join(Join),
@@ -248,7 +518,10 @@ pub enum Command {
 
 impl Command {
     pub fn writes(&self) -> bool {
-        !matches!(self, Self::Load | Self::Reload | Self::Refresh)
+        !matches!(
+            self,
+            Self::Load | Self::Reload | Self::Refresh | Self::ListRecent(_) | Self::OpenRecent(_)
+        )
     }
 }
 
@@ -278,6 +551,9 @@ pub struct View {
     pub capabilities: Option<Capabilities>,
     pub room: Option<Room>,
     pub notes: Option<Arc<Notes>>,
+    pub recents: Vec<Recent>,
+    pub selected_recent: Option<Recent>,
+    pub recent_notes: Option<Arc<Notes>>,
     pub read_issue: Option<String>,
     pub notice: Option<String>,
     pub pending_agent: Option<String>,
@@ -335,9 +611,14 @@ impl View {
     }
 
     pub(crate) fn begin(&mut self, r: &Request) -> bool {
+        let history_op = matches!(
+            r.command,
+            Command::ListRecent(_) | Command::OpenRecent(_) | Command::Rename { .. }
+        );
         if self.busy
             || r.epoch != self.epoch
-            || (r.directory == self.directory
+            || (!history_op
+                && r.directory == self.directory
                 && if matches!(r.command, Command::Reload) {
                     r.id.is_some()
                 } else {
@@ -349,7 +630,10 @@ impl View {
         }
         if r.directory != self.directory {
             if r.id.is_some()
-                || !matches!(r.command, Command::Load | Command::Reload)
+                || !matches!(
+                    r.command,
+                    Command::Load | Command::Reload | Command::ListRecent(_)
+                )
                 || self.room.as_ref().is_some_and(Room::active)
             {
                 return false;
@@ -364,7 +648,15 @@ impl View {
             return false;
         }
         let valid = match &r.command {
-            Command::Load | Command::Reload | Command::Refresh => !self.reading,
+            Command::Load | Command::Reload | Command::Refresh | Command::ListRecent(_) => {
+                !self.reading
+            }
+            Command::OpenRecent(item) => !self.reading && !item.meeting_id.trim().is_empty(),
+            Command::Rename { id, title } => {
+                !id.trim().is_empty()
+                    && !title.trim().is_empty()
+                    && title.trim().encode_utf16().count() <= 256
+            }
             Command::Start(s, join) => {
                 self.room.is_none()
                     && self.capabilities.as_ref().is_some_and(|caps| {
@@ -418,6 +710,52 @@ impl View {
         self.busy = false;
         if let Some(caps) = reply.capabilities {
             self.capabilities = Some(caps);
+        }
+        if reply.history_only {
+            match reply.result {
+                Ok(_) => {
+                    self.connection = Some(reply.revision);
+                    if let Some(recents) = reply.recents {
+                        self.recents = recents;
+                        self.read_issue = None;
+                    }
+                    if let Some((item, notes)) = reply.reopened {
+                        self.selected_recent = Some(item);
+                        self.recent_notes = Some(Arc::new(notes));
+                        self.read_issue = None;
+                    }
+                    if let Some(renamed) = reply.renamed {
+                        if let Some(entry) = self
+                            .recents
+                            .iter_mut()
+                            .find(|r| r.meeting_id == renamed.meeting_id)
+                        {
+                            *entry = renamed.clone();
+                        }
+                        if self
+                            .selected_recent
+                            .as_ref()
+                            .is_some_and(|r| r.meeting_id == renamed.meeting_id)
+                        {
+                            self.selected_recent = Some(renamed.clone());
+                        }
+                        if let Some(room) = self.room.as_mut()
+                            && room.meeting_id.as_deref() == Some(renamed.meeting_id.as_str())
+                        {
+                            room.title = Some(renamed.title);
+                        }
+                        self.notice = None;
+                    }
+                }
+                Err(error) => {
+                    if reply.write {
+                        self.notice = Some(error.to_string());
+                    } else {
+                        self.read_issue = Some(error.to_string());
+                    }
+                }
+            }
+            return None;
         }
         let room = match reply.result {
             Ok(room) => room,
@@ -635,6 +973,7 @@ pub(crate) struct Reply {
     write: bool,
     started: bool,
     reloaded: bool,
+    history_only: bool,
     join: Option<Join>,
     switched: bool,
     agent_error: Option<String>,
@@ -642,6 +981,9 @@ pub(crate) struct Reply {
     result: Result<Room, WorkspaceError>,
     notes: Option<Notes>,
     notes_issue: Option<String>,
+    recents: Option<Vec<Recent>>,
+    reopened: Option<(Recent, Notes)>,
+    renamed: Option<Recent>,
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, WorkspaceError> {
@@ -663,6 +1005,10 @@ pub(crate) async fn execute(
         write: request.command.writes(),
         started: matches!(request.command, Command::Start(..)),
         reloaded: matches!(request.command, Command::Reload),
+        history_only: matches!(
+            request.command,
+            Command::ListRecent(_) | Command::OpenRecent(_) | Command::Rename { .. }
+        ),
         join: None,
         switched: false,
         agent_error: None,
@@ -670,6 +1016,9 @@ pub(crate) async fn execute(
         result: Err(INVALID_DATA),
         notes: None,
         notes_issue: None,
+        recents: None,
+        reopened: None,
+        renamed: None,
     };
     reply.result = perform(workspace, request, prior, id, &mut reply).await;
     reply
@@ -697,6 +1046,19 @@ pub(crate) async fn load_capabilities(
     Ok(sanitize_capabilities(caps))
 }
 
+fn sanitize_notes(notes: &mut Notes) {
+    for segment in &mut notes.segments {
+        segment.text = safe_text(&segment.text);
+        segment.source = segment.source.as_deref().map(safe_status);
+    }
+    for item in notes.findings.iter_mut().chain(&mut notes.proposals) {
+        item.text = safe_text(&item.text);
+        item.status = safe_text(&item.status);
+    }
+    notes.summary = notes.summary.as_deref().map(safe_text);
+    notes.plan = notes.plan.as_deref().map(safe_text);
+}
+
 async fn perform(
     workspace: &Workspace,
     request: Request,
@@ -707,6 +1069,58 @@ async fn perform(
     let lease = workspace.lease(Some(request.revision), reply.write)?;
     let (scope, query) = location_request(&request.directory, None);
     let mut body = json!({"query":query});
+    if reply.history_only {
+        match request.command {
+            Command::ListRecent(search) => {
+                if !search.trim().is_empty() {
+                    body["search"] = json!(search.trim());
+                }
+                body["limit"] = json!(50);
+                let mut list: Vec<Recent> =
+                    decode(workspace.read(&lease, "meeting.list", scope, body).await?)?;
+                for item in &mut list {
+                    item.title = safe_text(&item.title);
+                    item.status = safe_status(&item.status);
+                }
+                reply.recents = Some(list);
+                return Ok(prior.unwrap_or_default());
+            }
+            Command::OpenRecent(item) => {
+                body["meeting_id"] = json!(item.meeting_id);
+                let mut notes: Notes = decode(
+                    workspace
+                        .read(&lease, "meeting.intelligence", scope, body)
+                        .await?,
+                )?;
+                if notes.meeting_id != item.meeting_id {
+                    return Err(INVALID_DATA);
+                }
+                sanitize_notes(&mut notes);
+                reply.reopened = Some((item, notes));
+                return Ok(prior.unwrap_or_default());
+            }
+            Command::Rename {
+                id: target_id,
+                title,
+            } => {
+                body["meeting_id"] = json!(target_id);
+                body["title"] = json!(title.trim());
+                if let Some(req_id) = id {
+                    body["request_id"] = json!(req_id);
+                }
+                let mut updated: Recent = decode(
+                    workspace
+                        .mutate(&lease, "meeting.rename", scope, body)
+                        .await?,
+                )?;
+                updated.title = safe_text(&updated.title);
+                updated.status = safe_status(&updated.status);
+                reply.renamed = Some(updated);
+                return Ok(prior.unwrap_or_default());
+            }
+            _ => unreachable!(),
+        }
+    }
     if matches!(request.command, Command::Load | Command::Reload) {
         workspace
             .admit_directory(&lease, &request.directory)
@@ -755,6 +1169,12 @@ async fn perform(
             body["meet"] = json!(meet_url(&join.url).ok_or(INVALID_DATA)?);
             body["speaking_enabled"] = json!(join.speaking);
             body["mode"] = json!(join.mode.wire());
+            if let Some(source) = join.source {
+                body["source"] = json!(source.wire());
+            }
+            if let Some(include_mic) = join.include_mic {
+                body["include_mic"] = json!(include_mic);
+            }
             "meeting.join"
         }
         Command::Control(action) => {
@@ -774,6 +1194,9 @@ async fn perform(
             switch = Some(agent);
             "session.switchAgent"
         }
+        Command::ListRecent(_) | Command::OpenRecent(_) | Command::Rename { .. } => {
+            unreachable!("history-only commands return before room dispatch")
+        }
     };
     let mut room: Room = if name == "session.switchAgent" {
         prior.ok_or(INVALID_DATA)?
@@ -788,6 +1211,9 @@ async fn perform(
     room.live_provider = room.live_provider.filter(|s| label(s));
     room.live_model = room.live_model.filter(|s| label(s));
     room.voice = room.voice.filter(|s| label(s));
+    room.source = room
+        .source
+        .filter(|s| matches!(s.as_str(), "meet-tab" | "system-audio"));
     let Some(id) = &room.meeting_id else {
         if reply.write || request.id.is_some() {
             return Err(INVALID_DATA);
@@ -825,16 +1251,7 @@ async fn perform(
             .and_then(decode::<Notes>);
         match data {
             Ok(mut notes) if &notes.meeting_id == id => {
-                for segment in &mut notes.segments {
-                    segment.text = safe_text(&segment.text);
-                    segment.source = segment.source.as_deref().map(safe_status);
-                }
-                for item in notes.findings.iter_mut().chain(&mut notes.proposals) {
-                    item.text = safe_text(&item.text);
-                    item.status = safe_text(&item.status);
-                }
-                notes.summary = notes.summary.as_deref().map(safe_text);
-                notes.plan = notes.plan.as_deref().map(safe_text);
+                sanitize_notes(&mut notes);
                 reply.notes = Some(notes);
             }
             Ok(_) => {
@@ -893,6 +1310,8 @@ mod tests {
             url: format!("{MEET}?authuser=private"),
             speaking: false,
             mode: Mode::default(),
+            source: None,
+            include_mic: None,
         }
     }
 
@@ -1539,5 +1958,159 @@ mod tests {
         assert!(card("meeting", "not json").is_none());
         assert!(card("meeting", &json!({ "action": "start" }).to_string()).is_none());
         assert!(card("meeting", &json!({ "meeting": {} }).to_string()).is_none());
+    }
+
+    #[test]
+    fn preferences_round_trip_and_report_corrupt_or_unwritable_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "ycoding-meeting-prefs-{}-{}",
+            std::process::id(),
+            new_id("prefs").unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("meeting.json");
+        assert_eq!(Preferences::load(&path), Ok(Preferences::default()));
+
+        let custom = Preferences {
+            source: SourceKind::MeetTab,
+            include_mic: true,
+            language: Language::Thai,
+            follow_live: false,
+        };
+        assert_eq!(custom.save(&path), Ok(()));
+        assert_eq!(Preferences::load(&path), Ok(custom));
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let decoded: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            decoded,
+            json!({
+                "source": "meet-tab",
+                "includeMic": true,
+                "language": "th",
+                "followLive": false
+            })
+        );
+
+        std::fs::write(&path, "{broken").unwrap();
+        assert_eq!(Preferences::load(&path), Err(PREFERENCES_LOAD_NOTICE));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
+
+        let blocked = dir.join("not-a-dir");
+        std::fs::write(&blocked, "file").unwrap();
+        assert_eq!(
+            Preferences::default().save(&blocked.join("meeting.json")),
+            Err(PREFERENCES_SAVE_NOTICE)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn recents_open_and_rename_preserve_title_on_failure() {
+        let client = Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(request.scope.target, Some(location_scope(DIR)));
+                let query = json!({"location":{"directory":DIR}});
+                let summary = |title: &str| {
+                    json!({
+                        "meeting_id":"meet_alpha", "session_id":"ses_alpha", "title":title,
+                        "status":"stopped", "created_at":"2026-12-19T10:00:00Z",
+                        "updated_at":"2026-12-19T10:26:00Z", "elapsed_ms":506000
+                    })
+                };
+                let result = match operation(&request).diagnostic_name.as_str() {
+                    "meeting.list" => {
+                        assert_request_data(&request, json!({"query":query,"limit":50}));
+                        json!([summary("Release planning")])
+                    }
+                    "meeting.intelligence" => {
+                        assert_request_data(
+                            &request,
+                            json!({"query":query,"meeting_id":"meet_alpha"}),
+                        );
+                        json!({"meeting_id":"meet_alpha","summary":"Mac build passed testing.","segments":[],"findings":[],"proposals":[]})
+                    }
+                    "meeting.rename" => {
+                        assert_request_data(
+                            &request,
+                            json!({"query":query,"meeting_id":"meet_alpha","request_id":"req-1","title":"Release planning v2"}),
+                        );
+                        summary("Release planning v2")
+                    }
+                    other => panic!("unexpected {other}"),
+                };
+                Ok(success(request, result))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(5, client).unwrap();
+        let mut view = state();
+
+        let list_req = req(&view, Command::ListRecent(String::new()));
+        assert!(view.begin(&list_req));
+        let list_reply = execute(&workspace, list_req, view.room.clone(), None).await;
+        assert!(view.settle(list_reply).is_none());
+        assert_eq!(view.recents.len(), 1);
+        assert_eq!(view.recents[0].title, "Release planning");
+        assert_eq!(view.recents[0].stamp(), "08:26");
+
+        let item = view.recents[0].clone();
+        let open_req = req(&view, Command::OpenRecent(item));
+        assert!(view.begin(&open_req));
+        let open_reply = execute(&workspace, open_req, view.room.clone(), None).await;
+        assert!(view.settle(open_reply).is_none());
+        assert_eq!(
+            view.selected_recent.as_ref().map(|r| r.title.as_str()),
+            Some("Release planning")
+        );
+        assert_eq!(
+            view.recent_notes
+                .as_ref()
+                .and_then(|n| n.summary.as_deref()),
+            Some("Mac build passed testing.")
+        );
+
+        let rename_req = req(
+            &view,
+            Command::Rename {
+                id: "meet_alpha".into(),
+                title: "  Release planning v2  ".into(),
+            },
+        );
+        assert!(view.begin(&rename_req));
+        let rename_reply = execute(
+            &workspace,
+            rename_req,
+            view.room.clone(),
+            Some("req-1".into()),
+        )
+        .await;
+        assert!(view.settle(rename_reply).is_none());
+        assert_eq!(view.recents[0].title, "Release planning v2");
+        assert_eq!(
+            view.selected_recent.as_ref().map(|r| r.title.as_str()),
+            Some("Release planning v2")
+        );
+
+        workspace.disconnect();
+        let bad_rename = req(
+            &view,
+            Command::Rename {
+                id: "meet_alpha".into(),
+                title: "Should not stick".into(),
+            },
+        );
+        assert!(view.begin(&bad_rename));
+        let bad_reply = execute(
+            &workspace,
+            bad_rename,
+            view.room.clone(),
+            Some("req-2".into()),
+        )
+        .await;
+        assert!(view.settle(bad_reply).is_none());
+        assert_eq!(view.recents[0].title, "Release planning v2");
+        assert!(view.notice.is_some());
+        assert_eq!(view.selected_recent.unwrap().title, "Release planning v2");
     }
 }

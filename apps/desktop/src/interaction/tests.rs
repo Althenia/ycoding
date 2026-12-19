@@ -457,7 +457,7 @@ async fn corrections_replace_unsent_ones_and_stop_control_cancels_them_without_w
     flow.command(steer(&generation, "Find the build settings"));
     let first = flow.next().unwrap();
     assert!(
-        matches!(&first, Call::Mutation(Command::Steer { text, .. }) if text == "Find the build settings")
+        matches!(&first, Call::Steer(Correction { text, .. }) if text == "Find the build settings")
     );
     let sending = crate::runtime::spawn(std::future::pending::<()>());
     flow.flight = Some((1, first, sending.abort_handle()));
@@ -493,7 +493,7 @@ fn only_the_latest_unsent_correction_is_sent_after_the_current_one() {
     flow.finish(first, Output::Mutation(Ok(())));
     let next = flow.next().unwrap();
     assert!(
-        matches!(&next, Call::Mutation(Command::Steer { text, .. }) if text == "third"),
+        matches!(&next, Call::Steer(Correction { text, .. }) if text == "third"),
         "{:?}",
         matches!(next, Call::Status)
     );
@@ -596,7 +596,17 @@ async fn live_control_calls_use_the_contract_operations_and_payloads() {
         Command::Pause(generation.clone()),
         Command::StopAction(generation.clone()),
     ] {
-        assert!(matches!(mutate(command).await, Output::Mutation(Ok(()))));
+        let call = if matches!(command, Command::Steer { .. }) {
+            let mut flow = ready(active(generation.clone()));
+            flow.command(command);
+            flow.next().unwrap()
+        } else {
+            Call::Mutation(command)
+        };
+        assert!(matches!(
+            execute(&workspace, &owner, call).await,
+            Output::Mutation(Ok(()))
+        ));
     }
     assert!(matches!(
         mutate(Command::Pause(Generation(OTHER.into()))).await,
@@ -685,7 +695,7 @@ fn speech_onset_inhibits_the_controlled_target_without_holding_back_its_correcti
     flow.finish(inhibit, Output::Mutation(Err("refused")));
     assert!(flow.view.notice.is_none(), "inhibit is advisory");
     assert!(
-        matches!(flow.next(), Some(Call::Mutation(Command::Steer { text, .. })) if text == "Actually, the second one")
+        matches!(flow.next(), Some(Call::Steer(Correction { text, .. })) if text == "Actually, the second one")
     );
 }
 
@@ -767,7 +777,7 @@ fn stalled_correction(
 ) -> crate::runtime::TaskHandle<()> {
     flow.command(steer(generation, text));
     let call = flow.next().unwrap();
-    assert!(matches!(&call, Call::Mutation(Command::Steer { .. })));
+    assert!(matches!(&call, Call::Steer(_)));
     let stall = crate::runtime::spawn(std::future::pending::<()>());
     flow.flight = Some((1, call, stall.abort_handle()));
     stall
@@ -880,13 +890,62 @@ async fn a_correction_retried_after_a_lost_reply_keeps_one_request_id_until_it_s
     );
 }
 
-#[test]
-fn dropping_a_flow_forgets_its_pending_correction_id() {
+#[compio::test]
+async fn simultaneous_flows_and_changed_correction_sources_do_not_share_request_ids() {
+    let client = Arc::new(ClientFixture {
+        endpoint: "http://127.0.0.1:1234".parse().unwrap(),
+        calls: Mutex::new(vec![]),
+    });
+    let workspace = Workspace::default();
+    workspace.connect(7, client.clone()).unwrap();
+    let generation = Generation(GENERATION.into());
+    let mut first = ready(active(generation.clone()));
+    let mut second = ready(active(generation.clone()));
+    let text = "Switch input";
+    first.command(steer(&generation, text));
+    let original = first.next().unwrap();
+    second.command(steer(&generation, text));
+    for call in [original.clone(), second.next().unwrap()] {
+        assert!(matches!(
+            execute(&workspace, &owner(), call).await,
+            Output::Mutation(Ok(()))
+        ));
+    }
+    first.finish(original, Output::Mutation(Err(STEER_UNCONFIRMED)));
+    let status = assert_status(first.next());
+    first.finish(
+        status,
+        Output::Status(Ok((active(generation.clone()), None))),
+    );
+    first.command(Command::Steer {
+        generation,
+        text: text.into(),
+        spoken: true,
+    });
+    assert!(matches!(
+        execute(&workspace, &owner(), first.next().unwrap()).await,
+        Output::Mutation(Ok(()))
+    ));
+    let ids = sent_request_ids(&client).await;
+    assert_ne!(ids[0], ids[1]);
+    assert_ne!(ids[0], ids[2]);
+}
+
+#[compio::test]
+async fn stop_reaches_active_generation_during_post_mutation_refresh() {
     let generation = Generation(GENERATION.into());
     let mut flow = ready(active(generation.clone()));
-    flow.command(steer(&generation, "never confirmed"));
-    let key = flow.steer_key(&generation, "never confirmed");
-    assert!(steer_ids().contains_key(&key));
-    drop(flow);
-    assert!(!steer_ids().contains_key(&key));
+    flow.command(Command::Pause(generation.clone()));
+    let pause = flow.next().unwrap();
+    flow.finish(pause, Output::Mutation(Ok(())));
+    let status_call = assert_status(flow.next());
+    let pending = crate::runtime::spawn(std::future::pending::<()>());
+    flow.flight = Some((1, status_call, pending.abort_handle()));
+    assert!(matches!(flow.view.status, Read::Loading));
+    flow.command(Command::Stop(generation.clone()));
+    assert!(
+        matches!(flow.next(), Some(Call::Mutation(Command::Stop(sent))) if sent == generation),
+        "R01: Stop must reach active generation during refresh right after an action succeeds"
+    );
+    pending.abort();
 }

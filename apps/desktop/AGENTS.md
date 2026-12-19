@@ -23,7 +23,8 @@
 | `src/view.rs`, `src/presentation.rs`, `src/preferences.rs`, `src/settings.rs` | Pure view state, theme and display preferences, persisted choices |
 | `src/gpui_host.rs`, `src/gpui_host/` | The GPUI window, intent dispatch and per-page hosts |
 | `src/timeline.rs` | Pure Timeline model: the continuous chronology of resident units (root thread, subagent lanes that fork and merge, events, gutter offsets), derived only from reported state |
-| `src/gpui_host/atelier/timeline.rs`, `src/gpui_host/atelier/living.rs` | Painted Timeline threads and event cards; the landing's living canvas |
+| `src/gpui_host/atelier/timeline.rs` | Painted Timeline threads and event cards |
+| `src/gpui_host/atelier/empty.rs` | Empty Focus, Board and Timeline workspace views with the scenery banner and recent sessions |
 | `src/gpui_host/atelier/board.rs`, `src/gpui_host/evidence.rs`, `src/gpui_host/evidence/detail.rs` | Semantic zoom, filters, exact recorded attempts, comparisons, local source controls and removable draft references |
 | `src/gpui_view/composition.rs` | Shared versioned composition rendered as native data, source and calculation views. No supplied content runs. |
 | `src/gpui_view/intelligent/` | v2 `ycoding-ui` blocks: software z-buffer 3D with ID-buffer picking, controls bound to the `ycoding_client::atelier` evaluator, charts, saved scenarios, Board lines and Timeline cards, and `scenarios.json` persistence (`persist.rs`). Prove with `tests/gpui_intelligent.rs` and `visual_scene --offscreen --intelligent-journey 1440x1000 <fresh-output-directory>`. The lens journey `--lens-journey 1440x1400 <fresh-output-directory>` follows the Web §5 flow through Focus, Board, Timeline, compare and restore with the lens, workers and new-subject ui-v2 fixtures (`atelier-intelligent-lens`, `-workers`, `-new-subject`); `atelier-intelligent-lens-board` and `-timeline` open the same default lens answer (ƒ/2.8, exploded, rays off, no saved scenarios) in Board and Timeline without a click journey, and the `value-<key>-<input>=<shown>` and `camera-<key>=yaw:..,pitch:..` probes report actual values; `--bicycle-journey` and `--workers-journey` probe the other two |
@@ -42,7 +43,7 @@
 | `src/keyboard.rs`, `src/shortcuts.rs`, `src/slash.rs`, `src/palette.rs`, `src/commands.rs` | Shortcuts, slash commands and the command palette |
 | `src/updates.rs`, `src/updates/` | Release discovery and signed-bundle installation. An installed signed bundle checks at launch and every four hours and applies a newer release by itself while no Session works (`application.rs`, `ui::DesktopUpdates::automatic`); it watches its own `Info.plist` for a replacement by `ycoding update`. `ui::DesktopUpdates::notice` drives the status-footer update item, which opens Settings → Updates ([in-app updates](../../specs/desktop.md#in-app-updates)) |
 | `build.rs` | Generates `ShellPalette` constants from the `DESIGN.md` front matter |
-| `tests/`, `examples/` | Integration suites, `appkit_smoke` and the `visual_scene` capture harness |
+| `tests/`, `examples/` | Integration suites, `appkit_smoke` (real GPUI font resolution and native editor input) and the `visual_scene` capture harness |
 
 ## Rules
 
@@ -86,6 +87,7 @@ cargo test --locked -p ycoding-desktop --test workspace_controller
 cargo test --locked -p ycoding-desktop --test pending_controller
 cargo test --locked -p ycoding-desktop --test slash_commands --test keyboard_shortcuts
 cargo test --locked -p ycoding-desktop --test gpui_shell
+cargo run --locked -p ycoding-desktop --example appkit_smoke
 cargo test --locked -p ycoding-desktop --lib presentation::tests::shell_palette_matches_all_desktop_design_roles
 cargo test --locked -p ycoding-desktop --lib surface_inventory_tests
 cargo test --locked -p ycoding-desktop --lib meeting

@@ -1,6 +1,67 @@
 use crate::ui::Team;
 use crate::workspace::WorkspaceError;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+pub const SHELL_CONTROL_OPERATION_ID: u32 = 5061;
+pub const SHELL_CONTROL_OPERATION_NAME: &str = "session.team.shell.control";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShellAction {
+    Stop,
+    Remove,
+    Restore,
+    Restart,
+}
+
+impl ShellAction {
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Remove => "remove",
+            Self::Restore => "restore",
+            Self::Restart => "restart",
+        }
+    }
+}
+
+pub fn validate_shell_id(shell_id: &str) -> Result<&str, WorkspaceError> {
+    let len = shell_id.encode_utf16().count();
+    if !(4..=128).contains(&len) {
+        return Err(WorkspaceError::NotSent(
+            "Shell identifier must be between 4 and 128 characters.",
+        ));
+    }
+    Ok(shell_id)
+}
+
+pub fn shell_control_payload(shell_id: &str, action: ShellAction) -> Result<Value, WorkspaceError> {
+    let id = validate_shell_id(shell_id)?;
+    Ok(json!({
+        "payload": {
+            "shellID": id,
+            "action": action.wire(),
+        }
+    }))
+}
+
+pub fn shell_action_allowed(
+    status: &str,
+    action: ShellAction,
+    observed_pid: Option<u64>,
+    expected_pid: Option<u64>,
+) -> bool {
+    if expected_pid.is_some() && expected_pid != observed_pid {
+        return false;
+    }
+    let running = matches!(status, "running" | "starting");
+    match action {
+        ShellAction::Stop => running,
+        ShellAction::Restart => !running,
+        ShellAction::Remove => !running,
+        ShellAction::Restore => true,
+    }
+}
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Target {
@@ -358,6 +419,65 @@ mod tests {
         assert!(matches!(
             Outcome::from_result(Err(&WorkspaceError::NotSent("x."))),
             Outcome::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn shell_control_uses_exact_5061_contract_and_guards_pid_and_state() {
+        assert_eq!(SHELL_CONTROL_OPERATION_ID, 5061);
+        assert_eq!(SHELL_CONTROL_OPERATION_NAME, "session.team.shell.control");
+        assert_eq!(
+            shell_control_payload("sh_1234", ShellAction::Stop).unwrap(),
+            json!({"payload": {"shellID": "sh_1234", "action": "stop"}})
+        );
+        assert_eq!(
+            shell_control_payload("sh_1234", ShellAction::Remove).unwrap(),
+            json!({"payload": {"shellID": "sh_1234", "action": "remove"}})
+        );
+        assert_eq!(
+            shell_control_payload("sh_1234", ShellAction::Restore).unwrap(),
+            json!({"payload": {"shellID": "sh_1234", "action": "restore"}})
+        );
+        assert_eq!(
+            shell_control_payload("sh_1234", ShellAction::Restart).unwrap(),
+            json!({"payload": {"shellID": "sh_1234", "action": "restart"}})
+        );
+        assert!(shell_control_payload("ab", ShellAction::Stop).is_err());
+        assert!(shell_action_allowed(
+            "running",
+            ShellAction::Stop,
+            Some(42),
+            Some(42)
+        ));
+        assert!(!shell_action_allowed(
+            "running",
+            ShellAction::Stop,
+            Some(99),
+            Some(42)
+        ));
+        assert!(!shell_action_allowed(
+            "exited",
+            ShellAction::Stop,
+            Some(42),
+            Some(42)
+        ));
+        assert!(shell_action_allowed(
+            "exited",
+            ShellAction::Restart,
+            Some(42),
+            Some(42)
+        ));
+        assert!(!shell_action_allowed(
+            "running",
+            ShellAction::Remove,
+            Some(42),
+            None
+        ));
+        assert!(shell_action_allowed(
+            "exited",
+            ShellAction::Restore,
+            None,
+            None
         ));
     }
 }

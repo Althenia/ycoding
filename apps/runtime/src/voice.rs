@@ -125,10 +125,16 @@ impl Coordinator {
     }
 
     fn validate(context: &VoiceContext, start: &VoiceStart) -> Result<(), VoiceError> {
-        if context.session.id.as_lossless().as_str() != Some(&start.session_id)
-            || start.client_epoch.is_empty()
-            || context.conversation_id.is_empty()
-        {
+        let valid_session = match context.session.as_ref() {
+            Some(session) => session.id.as_lossless().as_str() == Some(&start.session_id),
+            None => {
+                start.options.preview
+                    && !start.options.live()
+                    && !start.options.check
+                    && start.session_id == crate::voice_media::SESSIONLESS_PREVIEW_ID
+            }
+        };
+        if !valid_session || start.client_epoch.is_empty() || context.conversation_id.is_empty() {
             return Err(VoiceError::Invalid);
         }
         start.options.check(start.provider)
@@ -256,18 +262,26 @@ impl VoiceHandler for Coordinator {
                     return Err(VoiceError::Denied);
                 }
             }
-            let services = context
-                .services
-                .production
-                .as_ref()
-                .ok_or(VoiceError::Denied)?;
-            let configuration = services.configuration.clone();
+            let configuration = match context.services.as_ref() {
+                Some(services) => services
+                    .production
+                    .as_ref()
+                    .ok_or(VoiceError::Denied)?
+                    .configuration
+                    .clone(),
+                None => context
+                    .core
+                    .global_configuration
+                    .clone()
+                    .ok_or(VoiceError::Denied)?,
+            };
             let fallback = configuration.clone();
             let snapshot = exec::spawn_blocking(move || configuration.snapshot())
                 .await
                 .ok()
                 .and_then(Result::ok);
-            let voice_settings = snapshot.as_ref().unwrap_or(&fallback).voice();
+            let active_config = snapshot.as_ref().unwrap_or(&fallback);
+            let voice_settings = active_config.voice();
             let coordinator = Coordinator {
                 owners: owners.clone(),
                 #[cfg(test)]
@@ -277,17 +291,28 @@ impl VoiceHandler for Coordinator {
             };
             let (mut config, profile, vendor) =
                 coordinator.build_config(&start, &voice_settings)?;
-            let session = &context.session.id;
+            if context.session.is_none()
+                && options
+                    .profile
+                    .as_deref()
+                    .is_some_and(|expected| expected != profile)
+            {
+                return Err(VoiceError::Denied);
+            }
+            let session = context.session.as_ref().map(|info| &info.id);
             let _lease = if options.preview || options.live() {
                 None
-            } else if owners
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(session.clone())
-            {
-                Some(Lease(owners, session.clone()))
             } else {
-                return Err(VoiceError::Denied);
+                let session = session.ok_or(VoiceError::Invalid)?;
+                if owners
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(session.clone())
+                {
+                    Some(Lease(owners, session.clone()))
+                } else {
+                    return Err(VoiceError::Denied);
+                }
             };
             let source = context.core.interaction.clone().map(LiveStatus::Authority);
             #[cfg(test)]
@@ -309,6 +334,7 @@ impl VoiceHandler for Coordinator {
             let binding = if options.preview || options.live() {
                 None
             } else {
+                let session = session.ok_or(VoiceError::Invalid)?;
                 Some(
                     context
                         .core
@@ -318,7 +344,21 @@ impl VoiceHandler for Coordinator {
                         .map_err(|_| VoiceError::Denied)?,
                 )
             };
-            let catalog = services.models.catalog();
+            let catalog = match context.services.as_ref() {
+                Some(services) => services
+                    .production
+                    .as_ref()
+                    .ok_or(VoiceError::Denied)?
+                    .models
+                    .catalog(),
+                None => Arc::new(
+                    ycoding_core::resources::catalog::Catalog::from_config(
+                        Vec::new(),
+                        active_config,
+                    )
+                    .map_err(|_| VoiceError::Denied)?,
+                ),
+            };
             if !catalog.provider_permitted(&provider::Id(vendor.into()))
                 || catalog.builtin_disabled(vendor)
             {
@@ -450,7 +490,11 @@ impl<'a> Work<'a> {
         Self {
             binding,
             sessions: &context.core.sessions,
-            session: &context.session.id,
+            session: &context
+                .session
+                .as_ref()
+                .expect("conversation requires a session")
+                .id,
             conversation: &context.conversation_id,
             scope: format!(
                 "{}:{}:{}:{}",
@@ -693,21 +737,23 @@ async fn audition(
                 VoiceEvent::Audio { output_id, pcm }
             }
             Next::Output(Some(Event::Usage(usage))) => {
-                voice_usage::record(
-                    &context.core.sessions,
-                    &context.session.id,
-                    voice_usage::Response {
-                        conversation_id: &context.conversation_id,
-                        response_id: "preview",
-                        provider: vendor,
-                        model,
-                        input_tokens: usage.input_tokens,
-                        output_tokens: usage.output_tokens,
-                        cached_input_tokens: usage.cached_input_tokens,
-                    },
-                )
-                .await
-                .map_err(|_| VoiceError::Unavailable)?;
+                if let Some(session) = &context.session {
+                    voice_usage::record(
+                        &context.core.sessions,
+                        &session.id,
+                        voice_usage::Response {
+                            conversation_id: &context.conversation_id,
+                            response_id: "preview",
+                            provider: vendor,
+                            model,
+                            input_tokens: usage.input_tokens,
+                            output_tokens: usage.output_tokens,
+                            cached_input_tokens: usage.cached_input_tokens,
+                        },
+                    )
+                    .await
+                    .map_err(|_| VoiceError::Unavailable)?;
+                }
                 continue;
             }
             Next::Output(Some(Event::SampleDone)) => return Ok(()),

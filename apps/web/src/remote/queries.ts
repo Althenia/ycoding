@@ -250,14 +250,18 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
         if (!refresh && failure !== undefined) throw failure
         if (query !== undefined) exhausted.delete(query)
         const since = link.recoveries()
-        let outcome = await link.request(scope, input.operation, input.request(refresh))
         const usage = input.operation.startsWith("usage.") || input.operation.startsWith("providerUsage.")
+        const withSignal = (request: RemoteTransportRequest) => usage ? { ...request, signal } : request
+        let outcome = await link.request(scope, input.operation, withSignal(input.request(refresh)))
+        if (usage && (signal.aborted || outcome.status === "unavailable" && outcome.reason === "cancelled")) {
+          throw new Error(describeOutcome({ status: "unavailable", reason: "cancelled" }, input.label))
+        }
         const timedOutAfterRecovery = usage && outcome.status === "failed" && outcome.error.code === "timeout" && link.recoveries() !== since
         const retried = isUnknown(outcome) || timedOutAfterRecovery
         if (retried) {
           const recovered = await (usage ? recoverUsage(scope, since, signal) : link.recovered(scope, since))
           if (!recovered || signal.aborted) throw new Error(describeOutcome({ status: "unavailable", reason: "cancelled" }, input.label))
-          outcome = await link.request(scope, input.operation, input.request(false))
+          outcome = await link.request(scope, input.operation, withSignal(input.request(false)))
         }
         if (input.unsupported?.(outcome)) return { status: "unsupported" }
         const raw = outcome.status === "ok" && typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
@@ -705,7 +709,17 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     if (outcome.status === "ok") {
       const opened = readOpenedWorkspace(outcome.value)
       if (!opened) return { reached: false, message: "The device returned an unreadable workspace." }
-      await client.invalidateQueries({ queryKey: remoteKeys.workspaces(scope) }).catch(() => undefined)
+      const queryKey = remoteKeys.workspaces(scope)
+      if (client.getQueryData(queryKey) === undefined) {
+        await client.invalidateQueries({ queryKey, exact: true })
+      } else {
+        await client.cancelQueries({ queryKey, exact: true })
+        client.setQueryData<readonly RemoteWorkspaceInfo[]>(queryKey, current => {
+          if (!current) return undefined
+          if (!current.some(item => item.id === opened.id)) return [...current, opened]
+          return current.map(item => item.id === opened.id ? opened : item)
+        })
+      }
       return { reached: true, workspace: opened }
     }
     if (outcome.status === "unknown") {

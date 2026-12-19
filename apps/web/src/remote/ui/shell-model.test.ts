@@ -1,7 +1,16 @@
 import { describe, expect, test } from "bun:test"
 import type { SessionView } from "../projection"
 import type { SessionInfoView } from "../store"
-import { groupRailSessions, routePanelExitMs, reconcilePresence, remoteActivityDestinations, sessionChips, sessionFilterCounts, sessionRowSignal, settlePresence, transcriptContextMessages } from "./shell-model"
+import { settingsSessionReturn, activeWorkspaceTool, companionEdgeForDisplay, groupRailSessions, isMeetingOpenOnDevice, missingCapabilityKeys, readCapabilityMap, routePanelExitMs, reconcilePresence, remoteActivityDestinations, sessionChips, sessionFilterCounts, sessionRowSignal, settlePresence, shouldAutoOpenCompanion, transcriptContextMessages, visibleCarouselSessions } from "./shell-model"
+
+test("closing restored Settings only reopens the original owner's Session on the same machine", () => {
+  const origin = { owner: "owner-1", session_id: "ses_1", device_id: "dev_2", notice_id: "ntc_3" }
+  expect(settingsSessionReturn(origin, "owner-1", "dev_2")).toEqual({ session_id: "ses_1", device_id: "dev_2" })
+  expect(settingsSessionReturn(origin, "owner-2", "dev_2")).toBeUndefined()
+  expect(settingsSessionReturn(origin, "owner-1", "dev_3")).toBeUndefined()
+  expect(settingsSessionReturn({ ...origin, session_id: "bad!" }, "owner-1", "dev_2")).toBeUndefined()
+  expect(settingsSessionReturn(undefined, "owner-1", "dev_2")).toBeUndefined()
+})
 
 const session = (patch: Partial<SessionInfoView> = {}): SessionInfoView => ({
   id: "ses_a",
@@ -186,5 +195,121 @@ describe("route panel exit delay", () => {
     expect(routePanelExitMs({ motion: "on", animations: "off" })).toBe(0)
     expect(routePanelExitMs({ animations: "on" })).toBe(0)
     expect(routePanelExitMs({})).toBe(0)
+  })
+})
+
+describe("composer workspace tool and meeting calibration", () => {
+  const closed = {
+    teamOpen: false,
+    companionTab: "activity" as const,
+    readerSessionsOpen: false,
+    readerChangesOpen: false,
+    readerTimeline: false,
+  }
+
+  test("maps open route and session panel state to 1-based screen IDs", () => {
+    expect(activeWorkspaceTool({ view: "/remote/settings", ...closed })).toBe(6)
+    expect(activeWorkspaceTool({ view: "/remote/usage", ...closed })).toBe(16)
+    expect(activeWorkspaceTool({ view: "/remote/projects", ...closed })).toBe(7)
+    expect(activeWorkspaceTool({ view: "/remote/sessions", ...closed })).toBe(4)
+    expect(activeWorkspaceTool({ view: "/remote/session", ...closed, teamOpen: true, companionTab: "activity" })).toBe(5)
+    expect(activeWorkspaceTool({ view: "/remote/session", ...closed, teamOpen: true, companionTab: "running" })).toBe(13)
+    expect(activeWorkspaceTool({ view: "/remote/session", ...closed, teamOpen: true, companionTab: "changes" })).toBe(21)
+    expect(activeWorkspaceTool({ view: "/remote/session", ...closed, teamOpen: true, companionTab: "context" })).toBe(14)
+    expect(activeWorkspaceTool({ view: "/remote/session", ...closed, readerChangesOpen: true, readerTimeline: false })).toBe(21)
+    expect(activeWorkspaceTool({ view: "/remote/session", ...closed, readerChangesOpen: true, readerTimeline: true })).toBeUndefined()
+    expect(activeWorkspaceTool({ view: "/remote/session", ...closed, readerSessionsOpen: true })).toBe(4)
+    expect(activeWorkspaceTool({ view: "/remote/session", ...closed })).toBeUndefined()
+    expect(activeWorkspaceTool({ view: "/remote", ...closed })).toBeUndefined()
+    expect(activeWorkspaceTool({ view: "/remote/workspaces", ...closed })).toBeUndefined()
+  })
+
+  test("marks meeting active only for non-terminal meetings on the active device", () => {
+    expect(isMeetingOpenOnDevice({ activeDeviceID: "dev_1", roomDeviceID: "dev_1", phase: "listening" })).toBe(true)
+    expect(isMeetingOpenOnDevice({ activeDeviceID: "dev_1", roomDeviceID: "dev_1", phase: "ready" })).toBe(true)
+    expect(isMeetingOpenOnDevice({ activeDeviceID: "dev_1", roomDeviceID: "dev_1", phase: "joining" })).toBe(true)
+    expect(isMeetingOpenOnDevice({ activeDeviceID: "dev_1", roomDeviceID: "dev_1", phase: "waiting" })).toBe(true)
+    expect(isMeetingOpenOnDevice({ activeDeviceID: "dev_1", roomDeviceID: "dev_1", phase: "reconnecting" })).toBe(true)
+    expect(isMeetingOpenOnDevice({ activeDeviceID: "dev_1", roomDeviceID: "dev_1", phase: "leaving" })).toBe(true)
+    expect(isMeetingOpenOnDevice({ activeDeviceID: "dev_1", roomDeviceID: "dev_2", phase: "listening" })).toBe(false)
+    expect(isMeetingOpenOnDevice({ activeDeviceID: undefined, roomDeviceID: "dev_1", phase: "listening" })).toBe(false)
+    expect(isMeetingOpenOnDevice({ activeDeviceID: "dev_1", roomDeviceID: "dev_1", phase: "left" })).toBe(false)
+    expect(isMeetingOpenOnDevice({ activeDeviceID: "dev_1", roomDeviceID: "dev_1", phase: "denied" })).toBe(false)
+    expect(isMeetingOpenOnDevice({ activeDeviceID: "dev_1", roomDeviceID: "dev_1", phase: "failed" })).toBe(false)
+    expect(isMeetingOpenOnDevice({ activeDeviceID: "dev_1", roomDeviceID: "dev_1", phase: "unknown" })).toBe(false)
+    expect(isMeetingOpenOnDevice({ activeDeviceID: "dev_1", roomDeviceID: undefined, phase: undefined })).toBe(false)
+  })
+})
+
+describe("workspace display companion bindings", () => {
+  const ready = {
+    alreadyApplied: false,
+    startup: true,
+    sessionShown: true,
+    hasTeam: true,
+    officeShown: false,
+    phoneLayout: false,
+    viewportWidth: 780,
+  }
+
+  test("auto-opens companion at launch only when startup is enabled and layout can dock", () => {
+    expect(shouldAutoOpenCompanion(ready)).toBe(true)
+    expect(shouldAutoOpenCompanion({ ...ready, viewportWidth: 1440 })).toBe(true)
+    expect(shouldAutoOpenCompanion({ ...ready, viewportWidth: 779 })).toBe(false)
+    expect(shouldAutoOpenCompanion({ ...ready, phoneLayout: true })).toBe(false)
+    expect(shouldAutoOpenCompanion({ ...ready, startup: false })).toBe(false)
+    expect(shouldAutoOpenCompanion({ ...ready, alreadyApplied: true })).toBe(false)
+    expect(shouldAutoOpenCompanion({ ...ready, officeShown: true })).toBe(false)
+    expect(shouldAutoOpenCompanion({ ...ready, hasTeam: false })).toBe(false)
+    expect(shouldAutoOpenCompanion({ ...ready, sessionShown: false })).toBe(false)
+  })
+
+  test("syncs companion dock side from workspace display without clobbering floating or bottom layouts on load", () => {
+    expect(companionEdgeForDisplay({ side: "left", sideChanged: false, mode: "docked", edge: "right" })).toBe("left")
+    expect(companionEdgeForDisplay({ side: "right", sideChanged: false, mode: "docked", edge: "left" })).toBe("right")
+    expect(companionEdgeForDisplay({ side: "left", sideChanged: false, mode: "docked", edge: "left" })).toBeUndefined()
+    expect(companionEdgeForDisplay({ side: "left", sideChanged: false, mode: "floating", edge: "right" })).toBeUndefined()
+    expect(companionEdgeForDisplay({ side: "left", sideChanged: false, mode: "docked", edge: "bottom" })).toBeUndefined()
+    expect(companionEdgeForDisplay({ side: "left", sideChanged: true, mode: "floating", edge: "right" })).toBe("left")
+    expect(companionEdgeForDisplay({ side: "right", sideChanged: true, mode: "docked", edge: "bottom" })).toBe("right")
+  })
+})
+
+describe("interaction capability report helpers", () => {
+  test("reads only reported capability strings and lists strictly missing keys", () => {
+    const parsed = readCapabilityMap({
+      data: {
+        machine: "Mac Studio",
+        capabilities: {
+          accessibility: "granted",
+          screenRecording: "missing",
+          helperAttended: "unsupported",
+          extensionAttended: 42,
+        },
+      },
+    })
+    expect(parsed.machine).toBe("Mac Studio")
+    expect(parsed.capabilities).toEqual({
+      accessibility: "granted",
+      screenRecording: "missing",
+      helperAttended: "unsupported",
+    })
+    expect(missingCapabilityKeys(parsed.capabilities)).toEqual(["screenRecording"])
+    expect(readCapabilityMap(undefined)).toEqual({ machine: undefined, capabilities: {} })
+    expect(readCapabilityMap({ data: { capabilities: null } })).toEqual({ machine: undefined, capabilities: {} })
+    expect(missingCapabilityKeys({ accessibility: "granted", screenRecording: "unknown" })).toEqual([])
+  })
+})
+
+describe("visibleCarouselSessions", () => {
+  test("drops archived carousel rows directly or when marked archived in sessions", () => {
+    const carousel = [
+      session({ id: "ses_keep", archived: false }),
+      session({ id: "ses_direct", archived: true }),
+      session({ id: "ses_stale", archived: false }),
+    ]
+    const sessions = [session({ id: "ses_stale", archived: true })]
+    expect(visibleCarouselSessions(carousel, sessions).map((row) => row.id)).toEqual(["ses_keep"])
+    expect(visibleCarouselSessions(undefined, sessions)).toEqual([])
   })
 })

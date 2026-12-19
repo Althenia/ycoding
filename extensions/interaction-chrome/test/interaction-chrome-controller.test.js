@@ -1799,7 +1799,14 @@ function verificationPage(rows) {
       this.current = row.value ?? ""
     }
     get value() { return this.current }
-    getAttribute(name) { return name === "aria-label" ? this.row.label : name === "role" ? this.row.role : null }
+    getAttribute(name) {
+      if (name === "aria-label") return this.label ?? this.row.label
+      if (name === "role") return this.row.role
+      if (name === "id") return this.row.id ?? null
+      if (name === "data-testid") return this.row.testId ?? null
+      if (name === "name") return this.row.name ?? null
+      return null
+    }
     closest() { return null }
     matches(selector) {
       if (selector === "textarea,input,[contenteditable]") return Boolean(this.row.editable)
@@ -1886,6 +1893,30 @@ test("a removed node replaced by a new node with the same label stays unverified
   duplicates.operate({ operation: "click", elementID: first.id, verify: { callID: ref, absent: true } })
   expect(duplicates.operate({ operation: "observe" }).postcondition).toEqual({ callID: ref, outcome: "verified" })
   expect(duplicates.dispatched).toEqual(["Remove row"])
+})
+
+test("R02: a relabeled removed node replaced with the original label, or replaced under the same id/data-testid/name, stays unverified", () => {
+  const relabelled = verificationPage([{ role: "button", label: "Remove row", onClick: (node) => {
+    node.label = "Removed"
+    node.isConnected = false
+    relabelled.add({ role: "button", label: "Remove row" })
+  } }])
+  relabelled.operate({ operation: "click", elementID: labelled(relabelled, "Remove row").id, verify: { callID: ref, absent: true } })
+  expect(relabelled.operate({ operation: "observe" }).postcondition).toEqual({ callID: ref, outcome: "unverified" })
+
+  const sameId = verificationPage([{ role: "button", label: "Delete A", id: "delete-a", onClick: (node) => {
+    node.isConnected = false
+    sameId.add({ role: "button", id: "delete-a", label: "Undo delete" })
+  } }])
+  sameId.operate({ operation: "click", elementID: labelled(sameId, "Delete A").id, verify: { callID: ref, absent: true } })
+  expect(sameId.operate({ operation: "observe" }).postcondition).toEqual({ callID: ref, outcome: "unverified" })
+
+  const sameTestId = verificationPage([{ role: "button", label: "Delete B", testId: "row-b-del", onClick: (node) => {
+    node.isConnected = false
+    sameTestId.add({ role: "button", testId: "row-b-del", label: "Restore B" })
+  } }])
+  sameTestId.operate({ operation: "click", elementID: labelled(sameTestId, "Delete B").id, verify: { callID: ref, absent: true } })
+  expect(sameTestId.operate({ operation: "observe" }).postcondition).toEqual({ callID: ref, outcome: "unverified" })
 })
 
 test("a node omitted from a truncated observation is not proof of removal", () => {

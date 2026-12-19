@@ -630,6 +630,11 @@ impl Journey {
         )?;
         self.lab_frame(cx, "08-lab-voice")?;
         self.click(cx, "voice-lab-voice-1")?;
+        self.lab_until(cx, "voice selection without auto-play", |lab| {
+            lab.draft.voice() == Some("Puck") && lab.playing().is_none()
+        })
+        .await?;
+        self.click(cx, "voice-lab-voice-1-preview")?;
         self.until(cx, "cloud disclosure", |_, _| {
             probe("voice-lab-disclosure").is_some()
         })
@@ -768,7 +773,7 @@ impl Journey {
             self.lab(cx, |lab| !lab.draft.live_cloud)? && probe("voice-lab-live-cloud").is_none(),
             || "Switching source kept the cloud Live control opt-in".into(),
         )?;
-        self.click(cx, "voice-lab-voice-0")?;
+        self.click(cx, "voice-lab-voice-0-preview")?;
         self.until(cx, "device preview", |desktop, _| {
             desktop
                 .voice
@@ -792,9 +797,14 @@ impl Journey {
             "Playhead did not follow playback position".into()
         })?;
         self.lab_frame(cx, "10-lab-preview-playing")?;
-        self.click(cx, "voice-lab-voice-0")?;
+        self.click(cx, "voice-lab-voice-0-preview")?;
         self.lab_until(cx, "the playing voice stops when chosen again", |lab| {
             lab.playing().is_none()
+        })
+        .await?;
+        self.click(cx, "voice-lab-voice-0")?;
+        self.lab_until(cx, "device selected without playing", |lab| {
+            lab.draft.voice().is_some() && lab.playing().is_none()
         })
         .await?;
         self.click(cx, "voice-lab-faster")?;
@@ -943,7 +953,7 @@ impl Journey {
             || "Live control did not hold the voice before the busy sample".into(),
         )?;
         for press in 1..=2 {
-            self.click(cx, "voice-lab-voice-2")?;
+            self.click(cx, "voice-lab-voice-2-preview")?;
             self.lab_until(cx, "the busy sample notice", |lab| {
                 lab.error.as_deref() == Some(NOTICE)
             })
@@ -978,7 +988,7 @@ impl Journey {
             state.interaction = previous_interaction;
         }
         self.update(cx, |desktop, window, cx| desktop.refresh(window, cx))?;
-        self.click(cx, "voice-lab-voice-1")?;
+        self.click(cx, "voice-lab-voice-1-preview")?;
         self.until(cx, "the cloud disclosure after the busy sample", |_, _| {
             probe("voice-lab-disclosure").is_some()
         })
@@ -1126,7 +1136,16 @@ impl Journey {
             window.focus(&desktop.voice.entry_focus, cx)
         })?;
         self.press(cx, "enter")?;
-        self.confirm_gate(cx, 10).await?;
+        self.until(
+            cx,
+            "reuse of confirmed destination after Session switch",
+            |_, _| self.fixture.calls.borrow().len() == 10,
+        )
+        .await?;
+        draw_scene(self.window.into(), cx)?;
+        check(probe("voice-gate-confirm").is_none(), || {
+            "The same confirmed cloud destination asked for consent again".into()
+        })?;
         self.status(cx, "Connecting…").await?;
         self.press(cx, "escape")?;
         self.until(cx, "escape and entry focus return", |desktop, window| {

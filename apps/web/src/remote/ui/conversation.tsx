@@ -74,6 +74,8 @@ import { ImagePreview, UserImage } from "./image"
 import { AttachmentDownload } from "./attachment-download"
 import { LoadingPlaceholder } from "./loading"
 import { McpAppResult } from "./mcp-app-result"
+import { groupAssistantParts, summarizeToolGroup } from "./tool-grouping"
+import { workspaceDisplay } from "./workspace-display"
 import "./transcript.css"
 import "./processing-glow.css"
 
@@ -388,17 +390,41 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
  * holds, so a part that is replaced keeps its row — and with it an open tool body, an
  * open reasoning block, and the focus of the control that was used to open it.
  */
+function ToolGroupPart(props: { readonly parts: () => readonly ToolPartView[]; readonly messageID: string; readonly longest: () => number | undefined }): JSX.Element {
+  const [open, setOpen] = createSignal(true)
+  const bodyID = createUniqueId()
+  const summary = createMemo(() => summarizeToolGroup(props.parts()))
+  const duration = () => summary().durationMs === undefined ? undefined : formatPartDuration(summary().durationMs!)
+  const callKeys = createMemo(() => props.parts().map((part) => part.callID))
+  const toolByKey = (callID: string) => props.parts().find((part) => part.callID === callID)!
+  return (
+    <article class={`transcript-tool-group transcript-tool-group--${summary().tone}`}>
+      <button
+        type="button"
+        class="transcript-tool-group__toggle"
+        aria-expanded={open()}
+        aria-controls={bodyID}
+        onClick={(event) => {
+          event.stopPropagation()
+          setOpen((value) => !value)
+        }}
+      >
+        <span class="transcript-tool-group__tag" aria-hidden="true">{summary().tone === "running" ? <DotTrail /> : <Icon name={summary().tone === "success" ? "check" : "alert"} size={16} />}</span>
+        <span class="transcript-tool-group__name">{summary().label}</span>
+        <span class="transcript-tool-group__status">{summary().status}{duration() ? ` · ${duration()}` : ""}</span>
+        <Icon name={open() ? "chevron-down" : "chevron-right"} size={16} />
+      </button>
+      <Collapsible open={open()} id={bodyID} class="transcript-tool-group__body">
+        <div class="transcript-tool-group__items">
+          <For each={callKeys()}>{(callID) => <ToolPart part={() => toolByKey(callID)} messageID={props.messageID} longest={props.longest} />}</For>
+        </div>
+      </Collapsible>
+    </article>
+  )
+}
+
 function AssistantParts(props: { readonly parts: () => readonly AssistantPart[]; readonly messageID: string; readonly streaming: () => boolean }): JSX.Element {
-  const groups = createMemo(() => props.parts().reduce<{ readonly key: string; readonly parts: readonly AssistantPart[] }[]>((result, part) => {
-    if (!transcriptPartVisible(part)) return result
-    const previous = result.at(-1)
-    if (part.kind === "reasoning" && previous?.parts[0]?.kind === "reasoning") {
-      result[result.length - 1] = { ...previous, parts: [...previous.parts, part] }
-      return result
-    }
-    result.push({ key: partKey(part), parts: [part] })
-    return result
-  }, []))
+  const groups = createMemo(() => groupAssistantParts(props.parts(), workspaceDisplay().toolCalls))
   const keys = createMemo(() => groups().map((group) => group.key))
   const group = (key: string) => groups().find((entry) => entry.key === key)!
   const longest = createMemo(() => {
@@ -411,17 +437,18 @@ function AssistantParts(props: { readonly parts: () => readonly AssistantPart[];
   return (
     <div class="transcript-message__parts">
       <For each={keys()}>
-        {(key) => <PartView parts={() => group(key).parts} messageID={props.messageID} longest={longest} streaming={() => props.streaming() && keys().at(-1) === key} />}
+        {(key) => <PartView group={() => group(key)} messageID={props.messageID} longest={longest} streaming={() => props.streaming() && keys().at(-1) === key} />}
       </For>
     </div>
   )
 }
 
-function PartView(props: { readonly parts: () => readonly AssistantPart[]; readonly messageID: string; readonly longest: () => number | undefined; readonly streaming: () => boolean }): JSX.Element {
-  const part = () => props.parts()[0]!
-  const reasoning = () => props.parts().map((item) => partText(item)).join("\n\n")
+function PartView(props: { readonly group: () => ReturnType<typeof groupAssistantParts>[number]; readonly messageID: string; readonly longest: () => number | undefined; readonly streaming: () => boolean }): JSX.Element {
+  const parts = () => props.group().parts
+  const part = () => parts()[0]!
+  const reasoning = () => parts().map((item) => partText(item)).join("\n\n")
   const answer = () => { const value = part(); return value.kind === "text" ? value : undefined }
-  const kind = () => part().kind
+  const kind = () => props.group().kind
   const questions = createMemo(() => {
     const tool = toolOf(part())
     return tool ? questionHistory(tool) : []
@@ -432,7 +459,10 @@ function PartView(props: { readonly parts: () => readonly AssistantPart[]; reado
         <div class="transcript-message__text" data-streaming={props.streaming() ? "" : undefined}><Markdown text={text().text} assistant={{ messageID: props.messageID, ordinal: text().ordinal }} streaming={props.streaming()} /></div>
       }</Show>
       <Show when={kind() === "reasoning"}>
-        <ReasoningPart text={reasoning} parts={props.parts} />
+        <ReasoningPart text={reasoning} parts={parts} />
+      </Show>
+      <Show when={kind() === "tool-group"}>
+        <ToolGroupPart parts={() => parts().filter((item): item is ToolPartView => item.kind === "tool")} messageID={props.messageID} longest={props.longest} />
       </Show>
       <Show when={kind() === "tool"}>
         <For each={questions().map((_, index) => index)}>{(index) => {

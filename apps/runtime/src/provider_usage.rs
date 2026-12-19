@@ -300,6 +300,96 @@ pub async fn list(
     })
 }
 
+fn refresh_interval_info(
+    value: ycoding_core::resources::config::ProviderUsageRefresh,
+) -> v5::ProviderUsageRefreshIntervalInfo {
+    v5::ProviderUsageRefreshIntervalInfo {
+        refresh_interval_seconds: value.refresh_interval_seconds,
+        configured: value.configured,
+    }
+}
+
+fn require_local_refresh_authority(invocation: &Invocation) -> Result<(), Failure> {
+    if invocation.remote {
+        return Err(Failure::Unauthorized(
+            "Quota refresh interval settings require a local client".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_refresh_interval_seconds(seconds: u32) -> Result<u32, Failure> {
+    let range = ycoding_core::resources::config::MIN_REFRESH_INTERVAL_SECONDS
+        ..=ycoding_core::resources::config::MAX_REFRESH_INTERVAL_SECONDS;
+    if !range.contains(&seconds) {
+        return Err(Failure::InvalidField {
+            message: "Refresh interval must be between 1 and 86400 seconds".into(),
+            field: "refresh_interval_seconds",
+        });
+    }
+    Ok(seconds)
+}
+
+pub async fn refresh_interval_get(
+    invocation: Invocation,
+    _: v5::ProviderUsageRefreshIntervalGetRequest,
+) -> Result<v5::ProviderUsageRefreshIntervalGetResult, Failure> {
+    require_local_refresh_authority(&invocation)?;
+    let configuration = invocation
+        .core()?
+        .global_configuration
+        .clone()
+        .ok_or_else(|| Failure::Unavailable("Global configuration is unavailable".into()))?;
+    let value = ycoding_core::exec::spawn_blocking(move || configuration.provider_usage_refresh())
+        .await
+        .map_err(|_| Failure::Unavailable("Global configuration is unavailable".into()))?
+        .map_err(|_| Failure::Unavailable("Global configuration is unavailable".into()))?;
+    Ok(v5::ProviderUsageRefreshIntervalGetResult {
+        data: refresh_interval_info(value),
+    })
+}
+
+pub async fn refresh_interval_set(
+    invocation: Invocation,
+    request: v5::ProviderUsageRefreshIntervalSetRequest,
+) -> Result<v5::ProviderUsageRefreshIntervalSetResult, Failure> {
+    require_local_refresh_authority(&invocation)?;
+    let seconds = validate_refresh_interval_seconds(request.payload.refresh_interval_seconds)?;
+    let core = invocation.core()?;
+    let configuration = core
+        .global_configuration
+        .clone()
+        .ok_or_else(|| Failure::Unavailable("Global configuration is unavailable".into()))?;
+    let reload = core
+        .refresh_quota_schedule
+        .clone()
+        .ok_or_else(|| Failure::Unavailable("Quota scheduler is unavailable".into()))?;
+    let value = ycoding_core::exec::spawn_blocking(move || {
+        let mut current = (*configuration).clone();
+        current
+            .write_provider_usage_refresh_interval(seconds)
+            .map_err(|_| Failure::Unavailable("Could not save the quota interval".into()))?;
+        current
+            .reload()
+            .map_err(|_| Failure::Unavailable("Quota interval written but reload failed".into()))?;
+        let saved = current
+            .provider_usage_refresh()
+            .map_err(|_| Failure::Unavailable("Could not verify the quota interval".into()))?;
+        reload(&current);
+        if !saved.configured || saved.refresh_interval_seconds != seconds {
+            return Err(Failure::Unavailable(
+                "The active configuration overrides this interval".into(),
+            ));
+        }
+        Ok(saved)
+    })
+    .await
+    .map_err(|_| Failure::Unavailable("Configuration writer failed".into()))??;
+    Ok(v5::ProviderUsageRefreshIntervalSetResult {
+        data: refresh_interval_info(value),
+    })
+}
+
 pub async fn forecast(
     invocation: Invocation,
     request: v5::ProviderUsageForecastRequest,
@@ -667,6 +757,13 @@ mod tests {
         let _loaded = locations
             .location(reference.directory.as_lossless(), None)
             .unwrap();
+        let mut remote = cancelled_invocation();
+        remote.remote = true;
+        assert!(matches!(
+            require_local_refresh_authority(&remote),
+            Err(Failure::Unauthorized(_))
+        ));
+        assert!(require_local_refresh_authority(&cancelled_invocation()).is_ok());
         let loaded = resolve(
             &cancelled_invocation(),
             &v5::ProviderUsageQuery {
@@ -686,5 +783,26 @@ mod tests {
 
         quota.shutdown().await.unwrap();
         store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn refresh_interval_rejects_out_of_range_values() {
+        assert!(matches!(
+            validate_refresh_interval_seconds(0),
+            Err(Failure::InvalidField {
+                field: "refresh_interval_seconds",
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_refresh_interval_seconds(86_401),
+            Err(Failure::InvalidField {
+                field: "refresh_interval_seconds",
+                ..
+            })
+        ));
+        assert_eq!(validate_refresh_interval_seconds(1).unwrap(), 1);
+        assert_eq!(validate_refresh_interval_seconds(300).unwrap(), 300);
+        assert_eq!(validate_refresh_interval_seconds(86_400).unwrap(), 86_400);
     }
 }

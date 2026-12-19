@@ -1,0 +1,407 @@
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import {
+  isRemoteSessionActionAuthorized,
+  remoteSessionActionEligibilityReason,
+  validSessionRenameTitle,
+} from "../../../../shared/src/remote/session-actions"
+import { Icon } from "../../ui/icon"
+import { Modal } from "../../ui/modal"
+import { useRemote } from "../context"
+import type { SessionInfoView } from "../store"
+import { claimSessionToolJump, onSessionToolScreen } from "./session-tool-nav"
+import "./session-actions.css"
+
+export type SessionActionBusy = "pin" | "archive" | "rename" | "fork" | "move" | "delete"
+
+export type SessionWorkspaceOption = {
+  readonly id: string
+  readonly label: string
+}
+
+export function SessionManagePanel(props: {
+  readonly sessionTitle: string
+  readonly pinned: boolean
+  readonly archived: boolean
+  readonly busy: SessionActionBusy | undefined
+  readonly pinDisabled: boolean
+  readonly archiveDisabled: boolean
+  readonly renameDisabled: boolean
+  readonly renameReason?: string
+  readonly forkDisabled: boolean
+  readonly forkReason?: string
+  readonly moveDisabled: boolean
+  readonly moveReason?: string
+  readonly deleteDisabled: boolean
+  readonly workspaces: readonly SessionWorkspaceOption[]
+  readonly currentWorkspaceID: string | undefined
+  readonly selectedWorkspaceID: string
+  readonly renameDraft: string
+  readonly error: string
+  readonly notice: string
+  readonly onRenameDraft: (value: string) => void
+  readonly onRenameSubmit: () => void
+  readonly onFork: () => void
+  readonly onSelectWorkspace: (workspaceID: string) => void
+  readonly onMove: () => void
+  readonly onPin?: () => void
+  readonly onArchiveToggle: () => void
+  readonly onDelete?: () => void
+}): JSX.Element {
+  const renameSaveDisabled = () =>
+    props.renameDisabled
+    || !validSessionRenameTitle(props.renameDraft)
+    || props.renameDraft.trim() === props.sessionTitle.trim()
+
+  const targetWorkspaces = () => props.workspaces.filter((entry) => entry.id !== props.currentWorkspaceID)
+  const moveSubmitDisabled = () =>
+    props.moveDisabled
+    || props.selectedWorkspaceID.length === 0
+    || props.selectedWorkspaceID === props.currentWorkspaceID
+    || !targetWorkspaces().some((entry) => entry.id === props.selectedWorkspaceID)
+
+  return (
+    <div class="session-actions__panel">
+      <ul class="session-actions__list">
+        <Show when={props.onPin}>{(onPin) => (
+          <li class="session-actions__row">
+            <div class="session-actions__meta">
+              <span class="session-actions__label">{props.pinned ? "Unpin" : "Pin"}</span>
+              <span class="session-actions__reason">{props.pinned ? "Remove from pinned sessions." : "Keep this session at the top."}</span>
+            </div>
+            <button type="button" class="button button--secondary button--small" disabled={props.pinDisabled} onClick={() => onPin()()}>{props.busy === "pin" ? "Saving…" : props.pinned ? "Unpin" : "Pin"}</button>
+          </li>
+        )}</Show>
+        <li class="session-actions__row">
+          <div class="session-actions__meta">
+            <span class="session-actions__label">{props.archived ? "Restore" : "Archive"}</span>
+            <span class="session-actions__reason">{props.archived ? "Uses session.unarchive to restore this session." : "Uses session.archive to hide this session without deleting history."}</span>
+          </div>
+          <button type="button" class="button button--secondary button--small" disabled={props.archiveDisabled} onClick={() => props.onArchiveToggle()}>{props.busy === "archive" ? "Saving…" : props.archived ? "Restore" : "Archive"}</button>
+        </li>
+        <li class="session-actions__row">
+          <div class="session-actions__meta">
+            <span class="session-actions__label">Rename</span>
+            <span class="session-actions__reason">{props.renameReason ?? "Uses session.rename to update the Session title."}</span>
+          </div>
+          <form class="session-actions__form" onSubmit={(event) => { event.preventDefault(); if (!renameSaveDisabled()) props.onRenameSubmit() }}>
+            <input
+              type="text"
+              class="session-actions__input"
+              aria-label="Session title"
+              maxlength={256}
+              value={props.renameDraft}
+              disabled={props.renameDisabled}
+              onInput={(event) => props.onRenameDraft(event.currentTarget.value)}
+            />
+            <button type="submit" class="button button--secondary button--small" disabled={renameSaveDisabled()}>{props.busy === "rename" ? "Saving…" : "Save name"}</button>
+          </form>
+        </li>
+        <li class="session-actions__row">
+          <div class="session-actions__meta">
+            <span class="session-actions__label">Fork</span>
+            <span class="session-actions__reason">{props.forkReason ?? "Uses session.fork to branch this Session."}</span>
+          </div>
+          <button type="button" class="button button--secondary button--small" disabled={props.forkDisabled} onClick={() => props.onFork()}>{props.busy === "fork" ? "Forking…" : "Fork session"}</button>
+        </li>
+        <li class="session-actions__row">
+          <div class="session-actions__meta">
+            <span class="session-actions__label">Move</span>
+            <span class="session-actions__reason">{props.moveReason ?? "Uses session.relocate with an advertised workspace ID."}</span>
+          </div>
+          <div class="session-actions__form">
+            <select
+              class="session-actions__select"
+              aria-label="Target workspace"
+              value={props.selectedWorkspaceID}
+              disabled={props.moveDisabled || targetWorkspaces().length === 0}
+              onChange={(event) => props.onSelectWorkspace(event.currentTarget.value)}
+            >
+              <Show when={targetWorkspaces().length === 0}>
+                <option value="">No other advertised workspace</option>
+              </Show>
+              <For each={targetWorkspaces()}>{(workspace) => (
+                <option value={workspace.id}>{workspace.label}</option>
+              )}</For>
+            </select>
+            <button type="button" class="button button--secondary button--small" disabled={moveSubmitDisabled()} onClick={() => props.onMove()}>{props.busy === "move" ? "Moving…" : "Move session"}</button>
+          </div>
+        </li>
+        <Show when={props.onDelete}>{(onDelete) => (
+          <li class="session-actions__row">
+            <div class="session-actions__meta">
+              <span class="session-actions__label">Delete</span>
+              <span class="session-actions__reason">Uses session.remove to delete this session and its history.</span>
+            </div>
+            <button type="button" class="button button--danger button--small" disabled={props.deleteDisabled} onClick={() => onDelete()()}>Delete…</button>
+          </li>
+        )}</Show>
+      </ul>
+      <Show when={props.notice}>{(message) => <p class="session-actions__notice" role="status">{message()}</p>}</Show>
+      <Show when={props.error}>{(message) => <p class="session-actions__error" role="alert">{message()}</p>}</Show>
+    </div>
+  )
+}
+
+export function SessionManageActions(props: {
+  readonly session: SessionInfoView
+  readonly disabled?: boolean
+  readonly manageOnly?: boolean
+}): JSX.Element {
+  const remote = useRemote()
+  const [busy, setBusy] = createSignal<SessionActionBusy>()
+  const [menuOpen, setMenuOpen] = createSignal(false)
+  const [menuExpanded, setMenuExpanded] = createSignal(false)
+  const [confirmDelete, setConfirmDelete] = createSignal(false)
+  const [renameDraft, setRenameDraft] = createSignal(props.session.title)
+  const [selectedWorkspaceID, setSelectedWorkspaceID] = createSignal("")
+  const [error, setError] = createSignal("")
+  const [notice, setNotice] = createSignal("")
+  let root: HTMLSpanElement | undefined
+  let manageTrigger: HTMLButtonElement | undefined
+  let deleteTrigger: HTMLButtonElement | undefined
+  let closeMenu: (() => void) | undefined
+  let closeConfirm: (() => void) | undefined
+
+  const pinned = () => props.session.pinnedAt !== undefined
+  const archived = () => props.session.archived
+  const offline = () => remote.state().transport.kind !== "open" || remote.state().connection.kind === "offline"
+  const isChildOrManaged = () => props.session.parentID !== undefined
+    || remote.state().team?.tasks.some((task) => task.sessionID === props.session.id && task.parentID !== undefined) === true
+  const isRunning = () => props.session.running === true || remote.state().sessionStatus?.running.has(props.session.id) === true
+
+  const workspaces = createMemo<readonly SessionWorkspaceOption[]>(() =>
+    remote.state().sessionGroups.map((group) => ({ id: group.id, label: group.name ?? group.id })),
+  )
+  const currentWorkspaceID = createMemo(() => {
+    const match = remote.state().sessionGroups.find((group) =>
+      (props.session.workspaceID !== undefined && group.workspaceID === props.session.workspaceID)
+      || (props.session.projectID !== undefined && group.projectID === props.session.projectID && group.directory === props.session.directory),
+    )
+    return match?.id
+  })
+  const targetWorkspaces = createMemo(() => workspaces().filter((entry) => entry.id !== currentWorkspaceID()))
+
+  createEffect(() => {
+    if (!menuOpen()) return
+    setRenameDraft(props.session.title)
+    const options = targetWorkspaces()
+    if (!options.some((entry) => entry.id === selectedWorkspaceID())) setSelectedWorkspaceID(options[0]?.id ?? "")
+  })
+
+  const eligibilityTarget = () => ({
+    ...(isChildOrManaged() ? { parentID: props.session.parentID ?? remote.state().team?.rootID ?? "root" } : {}),
+    ...(props.session.scope === undefined ? {} : { scope: props.session.scope }),
+    running: isRunning(),
+  })
+
+  const renameBlockedReason = () => remoteSessionActionEligibilityReason("rename", eligibilityTarget())
+  const forkBlockedReason = () => remoteSessionActionEligibilityReason("fork", eligibilityTarget())
+  const moveBlockedReason = () => remoteSessionActionEligibilityReason("move", eligibilityTarget())
+    ?? (targetWorkspaces().length === 0 ? "No other advertised workspace is available." : undefined)
+
+  const pinDisabled = () => props.disabled === true || offline() || busy() !== undefined || !isRemoteSessionActionAuthorized(pinned() ? "unpin" : "pin")
+  const archiveDisabled = () => props.disabled === true || offline() || busy() !== undefined || !isRemoteSessionActionAuthorized(archived() ? "unarchive" : "archive")
+  const renameDisabled = () => props.disabled === true || offline() || busy() !== undefined || renameBlockedReason() !== undefined
+  const forkDisabled = () => props.disabled === true || offline() || busy() !== undefined || forkBlockedReason() !== undefined
+  const moveDisabled = () => props.disabled === true || offline() || busy() !== undefined || moveBlockedReason() !== undefined
+  const deleteDisabled = () => props.disabled === true || offline() || busy() !== undefined || !isRemoteSessionActionAuthorized("remove")
+
+  onMount(() => {
+    const stop = onSessionToolScreen(73, (event) => {
+      if (props.disabled === true) return
+      if (remote.state().activeSessionID !== undefined && remote.state().activeSessionID !== props.session.id) return
+      if (!claimSessionToolJump(event)) return
+      setError("")
+      setNotice("")
+      setMenuExpanded(true)
+      setMenuOpen(true)
+    })
+    onCleanup(stop)
+  })
+
+  const runPin = async () => {
+    if (pinDisabled()) return
+    setBusy("pin")
+    setError("")
+    setNotice("")
+    const result = await remote.store.pinSession(props.session.id, !pinned())
+    setBusy(undefined)
+    if (result.status !== "ok") setError(result.message)
+  }
+
+  const runArchiveToggle = async () => {
+    if (archiveDisabled()) return
+    setBusy("archive")
+    setError("")
+    setNotice("")
+    const result = archived()
+      ? await remote.store.restoreSession(props.session.id)
+      : await remote.store.archiveSession(props.session.id, true)
+    setBusy(undefined)
+    if (result.status !== "ok") setError(result.message)
+  }
+
+  const runRename = async () => {
+    if (renameDisabled()) return
+    setBusy("rename")
+    setError("")
+    setNotice("")
+    const result = await remote.store.renameSession(props.session.id, renameDraft())
+    setBusy(undefined)
+    if (result.status !== "ok") setError(result.message)
+    else setNotice("Session title updated.")
+  }
+
+  const runFork = async () => {
+    if (forkDisabled()) return
+    setBusy("fork")
+    setError("")
+    setNotice("")
+    const result = await remote.store.forkSession(props.session.id)
+    setBusy(undefined)
+    if (result.status !== "ok") setError(result.message)
+    else setNotice(result.message || "Session forked.")
+  }
+
+  const runMove = async () => {
+    if (moveDisabled()) return
+    setBusy("move")
+    setError("")
+    setNotice("")
+    const result = await remote.store.moveSession(props.session.id, selectedWorkspaceID())
+    setBusy(undefined)
+    if (result.status !== "ok") setError(result.message)
+    else setNotice("Session moved.")
+  }
+
+  const runDelete = async () => {
+    if (deleteDisabled()) return
+    setBusy("delete")
+    setError("")
+    setNotice("")
+    const result = await remote.store.deleteSession(props.session.id)
+    setBusy(undefined)
+    if (result.status === "ok") {
+      closeConfirm?.()
+      closeMenu?.()
+      return
+    }
+    setError(result.message)
+  }
+
+  const pinLabel = () => `${pinned() ? "Unpin" : "Pin"} ${props.session.title}`
+  const archiveLabel = () => `${archived() ? "Restore" : "Archive"} ${props.session.title}`
+  const deleteLabel = () => `Delete ${props.session.title}`
+
+  return (
+    <span ref={root} class="session-actions" data-session-id={props.session.id}>
+      <Show when={!props.manageOnly}>
+        <button
+          type="button"
+          class="session-actions__button"
+          aria-label={pinLabel()}
+          aria-pressed={pinned()}
+          aria-busy={busy() === "pin" || undefined}
+          data-tooltip={pinned() ? "Unpin session" : "Pin session"}
+          disabled={pinDisabled()}
+          onClick={() => void runPin()}
+        >
+          <Icon name="pin" size={16} />
+        </button>
+        <button
+          type="button"
+          class="session-actions__button"
+          aria-label={archiveLabel()}
+          aria-busy={busy() === "archive" || undefined}
+          data-tooltip={archived() ? "Restore session" : "Archive session"}
+          disabled={archiveDisabled()}
+          onClick={() => void runArchiveToggle()}
+        >
+          <Icon name={archived() ? "undo" : "archive"} size={16} />
+        </button>
+        <button
+          ref={deleteTrigger}
+          type="button"
+          class="session-actions__button session-actions__button--danger"
+          aria-label={deleteLabel()}
+          aria-busy={busy() === "delete" || undefined}
+          data-tooltip="Delete session"
+          disabled={deleteDisabled()}
+          onClick={() => { setError(""); setNotice(""); setConfirmDelete(true) }}
+        >
+          <Icon name="trash" size={16} />
+        </button>
+      </Show>
+      <button
+        ref={manageTrigger}
+        type="button"
+        class="session-actions__button"
+        aria-label={`Manage ${props.session.title}`}
+        aria-haspopup="dialog"
+        aria-expanded={menuExpanded()}
+        data-tooltip="Manage session"
+        disabled={props.disabled === true}
+        onClick={() => { setError(""); setNotice(""); setMenuExpanded(true); setMenuOpen(true) }}
+      >
+        <Icon name="more" size={16} />
+      </button>
+      <Show when={!props.manageOnly && error()}>{(message) => <span class="session-actions__error" role="alert">{message()}</span>}</Show>
+      <Show when={menuOpen()}>
+        <Modal
+          class="overlay--confirm"
+          label={`Manage ${props.session.title}`}
+          returnFocus={manageTrigger!}
+          onDismiss={() => setMenuExpanded(false)}
+          onClose={() => { setMenuExpanded(false); setMenuOpen(false) }}
+          requestClose={(close) => { closeMenu = close }}
+        >
+          <SessionManagePanel
+            sessionTitle={props.session.title}
+            pinned={pinned()}
+            archived={archived()}
+            busy={busy()}
+            pinDisabled={pinDisabled()}
+            archiveDisabled={archiveDisabled()}
+            renameDisabled={renameDisabled()}
+            renameReason={renameBlockedReason()}
+            forkDisabled={forkDisabled()}
+            forkReason={forkBlockedReason()}
+            moveDisabled={moveDisabled()}
+            moveReason={moveBlockedReason()}
+            deleteDisabled={deleteDisabled()}
+            workspaces={workspaces()}
+            currentWorkspaceID={currentWorkspaceID()}
+            selectedWorkspaceID={selectedWorkspaceID()}
+            renameDraft={renameDraft()}
+            error={error()}
+            notice={notice()}
+            onRenameDraft={setRenameDraft}
+            onRenameSubmit={() => void runRename()}
+            onFork={() => void runFork()}
+            onSelectWorkspace={setSelectedWorkspaceID}
+            onMove={() => void runMove()}
+            onPin={props.manageOnly ? undefined : () => void runPin()}
+            onArchiveToggle={() => void runArchiveToggle()}
+            onDelete={props.manageOnly ? undefined : () => { closeMenu?.(); setConfirmDelete(true) }}
+          />
+        </Modal>
+      </Show>
+      <Show when={confirmDelete()}>
+        <Modal
+          class="overlay--confirm"
+          label="Delete Session"
+          returnFocus={(props.manageOnly ? manageTrigger : deleteTrigger) ?? manageTrigger!}
+          onClose={() => setConfirmDelete(false)}
+          requestClose={(close) => { closeConfirm = close }}
+        >
+          <p>Delete <strong>{props.session.title}</strong> permanently? This stops any running turn and deletes the Session and its history. It cannot be undone.</p>
+          <Show when={error()}>{(message) => <p role="alert" class="session-actions__error">{message()}</p>}</Show>
+          <div class="device-cleanup-actions">
+            <button type="button" class="button button--secondary" onClick={() => closeConfirm?.()}>Cancel</button>
+            <button type="button" class="button button--danger" aria-busy={busy() === "delete" || undefined} disabled={deleteDisabled()} onClick={() => void runDelete()}>{busy() === "delete" ? "Deleting…" : "Delete Session"}</button>
+          </div>
+        </Modal>
+      </Show>
+    </span>
+  )
+}

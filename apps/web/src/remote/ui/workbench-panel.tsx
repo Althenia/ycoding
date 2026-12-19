@@ -7,7 +7,6 @@ export type Workarea = Bounds & { readonly host: DOMRect }
 
 const handles: readonly ResizeHandle[] = ["n", "s", "e", "w", "ne", "nw", "se", "sw"]
 const handleCursor = (handle: ResizeHandle) => handle === "n" || handle === "s" ? "resize-y" : handle === "e" || handle === "w" ? "resize-x" : handle === "ne" || handle === "sw" ? "resize-nesw" : "resize-nwse"
-const step = 16
 
 export function createWorkarea() {
   const [workarea, setWorkarea] = createSignal<Workarea>()
@@ -47,10 +46,10 @@ function defaultFloating(bounds: Bounds): Rect {
   return clampRect({ x: Math.round((bounds.width - width) / 2), y: Math.round(bounds.height * 0.1), width, height }, bounds)
 }
 
-function edgeRect(layout: PanelLayout, side: DockEdge, bounds: Bounds, current: Rect): Rect {
+function edgeRect(layout: PanelLayout, side: DockEdge, bounds: Bounds, current: Rect, panel: WorkbenchPanel): Rect {
   const size = layout.sizes[side] ?? (side === "bottom" ? Math.round(bounds.height * 0.4) : current.width)
   if (side === "bottom") return { x: 0, y: bounds.height - clampDock(size, side, bounds), width: bounds.width, height: clampDock(size, side, bounds) }
-  const width = clampDock(size, side, bounds)
+  const width = clampDock(size, side, bounds, panel)
   return { x: side === "left" ? 0 : bounds.width - width, y: 0, width, height: bounds.height }
 }
 
@@ -58,17 +57,19 @@ export function WorkbenchPanelFrame(props: {
   readonly room: ReadingRoom
   readonly side: WorkbenchPanel
   readonly workarea: () => Workarea | undefined
+  readonly title?: string
   readonly actions?: JSX.Element
   readonly id?: string
   readonly class?: string
   readonly ref?: (element: HTMLElement) => void
   readonly inert?: boolean
   readonly onClose?: () => void
+  readonly onDockSide?: (side: "left" | "right") => void
   readonly children: JSX.Element
 }): JSX.Element {
   const room = props.room
   const close = () => props.onClose ? props.onClose() : room.close(props.side)
-  const label = () => room.label(props.side)
+  const label = () => props.title ?? room.label(props.side)
   const layout = () => room.panel(props.side)
   const [live, setLive] = createSignal<{ readonly rect?: Rect; readonly size?: number }>()
   const [drop, setDrop] = createSignal<{ readonly target: DropTarget; readonly rect: Rect }>()
@@ -77,7 +78,7 @@ export function WorkbenchPanelFrame(props: {
   let element: HTMLElement | undefined
   let menuButton: HTMLButtonElement | undefined
   let gesture: { readonly cancel: () => void } | undefined
-  const bounds = () => props.workarea() ?? measureWorkarea(element!.parentElement!)
+  const bounds = () => measureWorkarea(element!.parentElement!)
   const current = (): Rect => {
     const box = element?.getBoundingClientRect()
     const host = bounds().host
@@ -98,10 +99,17 @@ export function WorkbenchPanelFrame(props: {
       return layout().collapsed ? { left: "0px", width: `${area.width}px`, bottom: `${area.host.height - area.height}px` }
         : { left: "0px", width: `${area.width}px`, top: `${area.height - size}px`, height: `${size}px` }
     }
-    const size = dockSize()
-    return size === undefined ? {} : { "--reader-dock-size": `${clampDock(size, layout().edge, area)}px` }
+    const size = dockSize() ?? (props.side === "companion" ? 358 : undefined)
+    return size === undefined ? {} : { "--reader-dock-size": `${clampDock(size, layout().edge, area, props.side)}px` }
   }
-  const commit = (change: (panel: PanelLayout) => PanelLayout) => room.update(props.side, change)
+  const commit = (change: (panel: PanelLayout) => PanelLayout) => {
+    const before = layout()
+    const after = change(before)
+    room.update(props.side, () => after)
+    if (props.onDockSide && after.mode === "docked" && (after.edge === "left" || after.edge === "right") && (before.mode !== "docked" || before.edge !== after.edge)) {
+      props.onDockSide(after.edge)
+    }
+  }
   const finish = () => {
     gesture = undefined
     setMoving(false)
@@ -150,7 +158,7 @@ export function WorkbenchPanelFrame(props: {
     track(event, (dx, dy, at) => {
       if (Math.abs(dx) + Math.abs(dy) < 4) return
       const next = target(at)
-      setDrop({ target: next, rect: next === "float" ? translated(dx, dy) : edgeRect(layout(), next, bounds(), start) })
+      setDrop({ target: next, rect: next === "float" ? translated(dx, dy) : edgeRect(layout(), next, bounds(), start, props.side) })
     }, (dx, dy, at) => {
       if (Math.abs(dx) + Math.abs(dy) < 4) return
       const next = target(at)
@@ -173,15 +181,16 @@ export function WorkbenchPanelFrame(props: {
     event.stopPropagation()
     const side = layout().edge
     const start = side === "bottom" ? current().height : current().width
-    const size = (dx: number, dy: number) => clampDock(side === "left" ? start + dx : side === "right" ? start - dx : start - dy, side, bounds())
+    const size = (dx: number, dy: number) => clampDock(side === "left" ? start + dx : side === "right" ? start - dx : start - dy, side, bounds(), props.side)
     track(event, (dx, dy) => setLive({ size: size(dx, dy) }), (dx, dy) => commit(panel => ({ ...panel, sizes: { ...panel.sizes, [side]: size(dx, dy) } })))
   }
   const resizeDock = (delta: number) => {
     const side = layout().edge
     const start = side === "bottom" ? current().height : current().width
-    commit(panel => ({ ...panel, sizes: { ...panel.sizes, [side]: clampDock(start + delta, side, bounds()) } }))
+    commit(panel => ({ ...panel, sizes: { ...panel.sizes, [side]: clampDock(start + delta, side, bounds(), props.side) } }))
   }
   const keyMove = (event: KeyboardEvent) => {
+    const step = props.side === "companion" && layout().mode === "docked" && layout().edge !== "bottom" ? 25 : 16
     const dx = event.key === "ArrowRight" ? step : event.key === "ArrowLeft" ? -step : 0
     const dy = event.key === "ArrowDown" ? step : event.key === "ArrowUp" ? -step : 0
     if (!dx && !dy) return

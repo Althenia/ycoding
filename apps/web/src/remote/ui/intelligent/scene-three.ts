@@ -5,6 +5,7 @@ import {
 } from "three"
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js"
 import { MODEL_MS, motionAllowed, settle } from "./settle"
+import { onAnswerPurge } from "../../answer-purge"
 import { framing, member, scaled, shown, type Camera, type Matrix, type Part, type RenderScene, type Primitive, type Solid, type Visibility } from "./geometry"
 
 export type Label = { readonly id: string; readonly x: number; readonly y: number; readonly visible: boolean }
@@ -556,5 +557,6 @@ const defaultPool = createScenePool()
 if (typeof window !== "undefined") {
   window.addEventListener("pagehide", () => defaultPool.dispose())
 }
+onAnswerPurge(() => defaultPool.dispose())
 
 export const acquireSceneRenderer = (events: { readonly lost: () => void; readonly reflections?: boolean; readonly host?: SceneHost }): SceneHandle => defaultPool.acquire(events)

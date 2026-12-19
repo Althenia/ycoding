@@ -26,11 +26,15 @@ pub(super) fn listening() -> State {
             dropped_audio_ms: 0,
             latency_ms: None,
             partial_transcript: None,
+            source: None,
+            include_mic: None,
         },
         seen: HashSet::new(),
         generation: 0,
         pending: None,
         wake: Some(wake),
+        paused: false,
+        retry_requested: false,
     }
 }
 
@@ -402,6 +406,8 @@ async fn duplex(provider: &'static str) {
         meet: "abc-defg-hij".into(),
         speaking_enabled: true,
         mode: Mode::WhenAddressed,
+        source: None,
+        include_mic: None,
     };
     assert_eq!(state.phase, Phase::Ready);
     assert!(!state.speaking_enabled);
@@ -767,6 +773,8 @@ async fn coordinator_reloads_participant_setup_without_restart() {
                     meet: "abc-defg-hij".into(),
                     speaking_enabled: false,
                     mode: Mode::WhenAddressed,
+                    source: None,
+                    include_mic: None,
                 },
             )
             .await,
@@ -813,6 +821,8 @@ async fn coordinator_reloads_participant_setup_without_restart() {
                 meet: "abc-defg-hij".into(),
                 speaking_enabled: false,
                 mode: Mode::WhenAddressed,
+                source: None,
+                include_mic: None,
             },
         )
         .await
@@ -842,5 +852,276 @@ async fn coordinator_reloads_participant_setup_without_restart() {
     runtime.close().await.unwrap();
     credentials.shutdown().await.unwrap();
     db.shutdown().unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn pause_resume_and_retry_controls_stay_idempotent_and_preserve_meeting_state() {
+    let mut state = listening();
+    state.snapshot.partial_transcript = Some("in progress".into());
+    state.control("pause-1", Control::Pause).unwrap();
+    assert!(state.paused);
+    assert!(state.snapshot.muted);
+    assert_eq!(state.snapshot.reason, Some("Paused"));
+    assert!(state.snapshot.partial_transcript.is_none());
+    let paused_gen = state.generation;
+    state.control("pause-1", Control::Pause).unwrap();
+    assert_eq!(state.generation, paused_gen);
+
+    state.control("resume-1", Control::Resume).unwrap();
+    assert!(!state.paused);
+    assert!(!state.snapshot.muted);
+    assert_eq!(state.snapshot.reason, None);
+    let resumed_gen = state.generation;
+    assert!(resumed_gen > paused_gen);
+
+    state.control("retry-1", Control::Retry).unwrap();
+    assert!(state.retry_requested);
+    assert_eq!(state.snapshot.phase, Phase::Reconnecting);
+    assert!(state.snapshot.partial_transcript.is_none());
+    assert!(state.generation > resumed_gen);
+
+    state.control("leave-1", Control::Leave).unwrap();
+    assert!(state.control("pause-after-leave", Control::Pause).is_err());
+    assert!(
+        state
+            .control("resume-after-leave", Control::Resume)
+            .is_err()
+    );
+    assert!(state.control("retry-after-leave", Control::Retry).is_err());
+}
+
+#[compio::test]
+async fn evidence_preserves_segment_source_labels() {
+    use super::super::{
+        config::MeetingConfig,
+        runtime::RuntimeOptions,
+        store::{MeetingDatabase, uuid},
+    };
+    let directory =
+        std::env::temp_dir().join(format!("ycoding-meeting-source-{}", uuid().unwrap()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let db = Store::disposable(
+        Options::core(),
+        ycoding_store::native::catalog(ycoding_store::native::DatabaseKind::Core),
+        Metadata::new([11; 16], 1),
+    )
+    .unwrap();
+    let database = MeetingDatabase::open(&directory.join("meetings.redb")).unwrap();
+    let runtime = MeetingRuntime::new(RuntimeOptions {
+        directory: directory.clone(),
+        database,
+        config: MeetingConfig::defaults().unwrap(),
+        create_session: Arc::new(|_, _| Box::pin(async { Ok("ses_analysis".into()) })),
+        provider_factory: None,
+        heartbeat_timeout: Duration::from_secs(30),
+        generate: None,
+        mcp: None,
+    })
+    .await
+    .unwrap();
+    let credentials = credential::Service::new(db.client());
+    let owner = Coordinator::new(runtime.clone(), directory.clone(), credentials.clone()).await;
+    let meeting_id = "meet_source_check";
+    let row = to_store(&json!({
+        "id": meeting_id, "title": "Source check",
+        "engineeringSessionID": "ses_private"
+    }))
+    .unwrap();
+    runtime
+        .database()
+        .write(move |tx| records::create_meeting(tx, &row, &now()))
+        .await
+        .unwrap();
+    for (seq, source, text) in [
+        (1, "remote", "Remote line"),
+        (2, "microphone", "Local mic line"),
+    ] {
+        let seg = to_store(&json!({
+            "id": format!("seg-{seq}"), "meetingID": meeting_id, "sequence": seq,
+            "source": source, "speakerID": format!("spk-{seq}"),
+            "startMs": seq * 1000, "endMs": seq * 1000 + 500,
+            "rawText": text, "text": text, "state": "final", "model": "test", "createdAt": now()
+        }))
+        .unwrap();
+        runtime
+            .database()
+            .write(move |tx| records::put_segment(tx, &seg))
+            .await
+            .unwrap();
+    }
+    let evidence = owner.evidence(meeting_id).await.unwrap();
+    let sources: Vec<&str> = evidence
+        .segments
+        .iter()
+        .map(|s| s.source.as_str())
+        .collect();
+    assert_eq!(sources, vec!["remote", "microphone"]);
+    owner.shutdown().await.unwrap();
+    runtime.close().await.unwrap();
+    credentials.shutdown().await.unwrap();
+    db.shutdown().unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn capture_source_parses_only_supported_wire_names() {
+    assert_eq!(
+        CaptureSource::parse("meet-tab"),
+        Some(CaptureSource::MeetTab)
+    );
+    assert_eq!(
+        CaptureSource::parse("system-audio"),
+        Some(CaptureSource::SystemAudio)
+    );
+    assert_eq!(CaptureSource::MeetTab.as_str(), "meet-tab");
+    assert_eq!(CaptureSource::SystemAudio.as_str(), "system-audio");
+    assert_eq!(CaptureSource::parse("chat"), None);
+    assert_eq!(CaptureSource::parse(""), None);
+}
+
+#[compio::test]
+async fn recents_reopen_and_rename_enforce_engineering_session_scope() {
+    let directory = std::env::temp_dir().join(format!(
+        "ycoding-meeting-recents-{}",
+        super::super::store::uuid().unwrap()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let database = MeetingDatabase::open(&directory.join("meetings.redb")).unwrap();
+    let eng_row = to_store(&json!({
+        "id": "meet_eng",
+        "title": "Release planning",
+        "engineeringSessionID": "ses_private"
+    }))
+    .unwrap();
+    let tui_row = to_store(&json!({
+        "id": "meet_tui",
+        "title": "Internal TUI note",
+        "sessionID": "ses_analysis_only"
+    }))
+    .unwrap();
+    let silent_row = to_store(&json!({
+        "id": "meet_silent",
+        "title": "Silent check",
+        "engineeringSessionID": "ses_silent"
+    }))
+    .unwrap();
+    database
+        .write(move |tx| {
+            records::create_meeting(tx, &eng_row, &now())?;
+            records::create_meeting(tx, &tui_row, &now())?;
+            records::create_meeting(tx, &silent_row, &now())?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let seg = to_store(&json!({
+        "id": "seg-final-1",
+        "meetingID": "meet_eng",
+        "sequence": 1,
+        "source": "remote",
+        "speakerID": "spk-1",
+        "startMs": 1000,
+        "endMs": 8500,
+        "rawText": "Beta starts Monday",
+        "text": "Beta starts Monday",
+        "state": "final",
+        "model": "test",
+        "createdAt": now()
+    }))
+    .unwrap();
+    database
+        .write(move |tx| records::put_segment(tx, &seg))
+        .await
+        .unwrap();
+
+    for offset in 0..12 {
+        let seq = 2 + offset;
+        let temp = to_store(&json!({
+            "id": format!("seg-temp-{seq}"),
+            "meetingID": "meet_eng",
+            "sequence": seq,
+            "source": "remote",
+            "speakerID": "spk-1",
+            "startMs": 9000 + offset * 100,
+            "endMs": 9100 + offset * 100,
+            "rawText": "partial",
+            "text": "partial",
+            "state": "temporary",
+            "model": "test",
+            "createdAt": now()
+        }))
+        .unwrap();
+        database
+            .write(move |tx| records::put_segment(tx, &temp))
+            .await
+            .unwrap();
+    }
+
+    let listed = list_from_database(&database, "", 10).await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|row| row.meeting_id != "meet_tui"));
+    let eng = listed
+        .iter()
+        .find(|row| row.meeting_id == "meet_eng")
+        .unwrap();
+    assert_eq!(eng.elapsed_ms, Some(8500));
+    let silent = listed
+        .iter()
+        .find(|row| row.meeting_id == "meet_silent")
+        .unwrap();
+    assert_eq!(silent.elapsed_ms, None);
+
+    let filtered = list_from_database(&database, "release", 10).await.unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].meeting_id, "meet_eng");
+    assert_eq!(
+        list_from_database(&database, &"x".repeat(257), 10)
+            .await
+            .err(),
+        Some(Error::Invalid(
+            "Meeting search must be at most 256 characters"
+        ))
+    );
+
+    let evidence = evidence_from_database(&database, "meet_eng").await.unwrap();
+    assert_eq!(evidence.segments.len(), 1);
+    assert_eq!(evidence.segments[0].text, "Beta starts Monday");
+    assert_eq!(
+        evidence_from_database(&database, "   ").await.err(),
+        Some(Error::Invalid("Meeting ID must be 1 to 128 characters"))
+    );
+    assert_eq!(
+        evidence_from_database(&database, "meet_tui").await.err(),
+        Some(STALE)
+    );
+
+    let renamed = rename_in_database(&database, "meet_eng", "  Mac beta launch  ")
+        .await
+        .unwrap();
+    assert_eq!(renamed.title, "Mac beta launch");
+    assert_eq!(renamed.elapsed_ms, Some(8500));
+    assert_eq!(
+        rename_in_database(&database, "   ", "Title").await.err(),
+        Some(Error::Invalid("Meeting ID must be 1 to 128 characters"))
+    );
+    assert_eq!(
+        rename_in_database(&database, "meet_eng", "   ").await.err(),
+        Some(Error::Invalid("Meeting title must be 1 to 256 characters"))
+    );
+    assert_eq!(
+        rename_in_database(&database, "meet_tui", "Blocked")
+            .await
+            .err(),
+        Some(STALE)
+    );
+
+    database.close().await.unwrap();
+    let reopened = MeetingDatabase::open(&directory.join("meetings.redb")).unwrap();
+    let recent = list_from_database(&reopened, "Mac beta", 1).await.unwrap();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].title, "Mac beta launch");
+    assert_eq!(recent[0].meeting_id, "meet_eng");
+    reopened.close().await.unwrap();
     std::fs::remove_dir_all(directory).unwrap();
 }

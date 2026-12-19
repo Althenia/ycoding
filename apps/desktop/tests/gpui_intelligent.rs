@@ -161,6 +161,7 @@ fn click_visible(cx: &mut gpui::VisualTestContext, selector: &'static str) {
             )),
             ..Default::default()
         });
+        cx.run_until_parked();
     }
     panic!("{selector} cannot be scrolled into the {height}px viewport");
 }
@@ -238,8 +239,8 @@ fn an_answer_opens_exploded_assembles_on_request_and_explodes_again_without_chan
     );
     click(cx, "restore-saved-msg_a-cooler-1");
     assert!(
-        shows(cx, "explode-value-msg_a-cooler=100 %"),
-        "restoring a saved scenario keeps the separation the reader chose"
+        shows(cx, "explode-value-msg_a-cooler=0 %"),
+        "restoring a saved scenario restores the saved separation"
     );
     assert!(shows(cx, "readout-msg_a-cooler-temp=60.5 °C"));
 }
@@ -985,19 +986,19 @@ fn the_portrait_preset_sets_f1_8_and_turns_the_rays_off_after_an_f8_save_and_res
 ) {
     let (_, cx) = open(cx, LENS, false);
     for _ in 0..9 {
-        click(cx, "more-msg_a-lens-stop");
+        click_visible(cx, "more-msg_a-lens-stop");
     }
-    click(cx, "toggle-msg_a-lens-rays");
+    click_visible(cx, "toggle-msg_a-lens-rays");
     assert!(shows(cx, "readout-msg_a-lens-aperture=8.0"));
-    click(cx, "save-msg_a-lens");
+    click_visible(cx, "save-msg_a-lens");
     assert!(shows(cx, "saved-msg_a-lens-1"));
-    click(cx, preset(LENS, "Portrait"));
+    click_visible(cx, preset(LENS, "Portrait"));
     assert!(shows(cx, scenario_probe(LENS, "Portrait")));
     assert!(shows(cx, "readout-msg_a-lens-aperture=1.8"));
     assert!(shows(cx, "readout-msg_a-lens-opening=27.8 mm"));
     assert!(shows(cx, "readout-msg_a-lens-light=100.0 %"));
     assert!(shows(cx, "readout-msg_a-lens-depth=17 cm"));
-    click(cx, "restore-saved-msg_a-lens-1");
+    click_visible(cx, "restore-saved-msg_a-lens-1");
     assert!(shows(cx, "readout-msg_a-lens-aperture=8.0"));
     assert!(shows(cx, "readout-msg_a-lens-opening=6.3 mm"));
     assert!(shows(cx, "readout-msg_a-lens-light=5.1 %"));
@@ -1075,10 +1076,10 @@ fn reply_in(
 }
 
 fn ask_with_front_element_and_rays(cx: &mut gpui::VisualTestContext) {
-    click(cx, "toggle-msg_a-lens-rays");
-    click(cx, "part-msg_a-lens-front-element");
-    click(cx, "ask-part-msg_a-lens");
-    click(cx, "ask-msg_a-lens");
+    click_visible(cx, "toggle-msg_a-lens-rays");
+    click_visible(cx, "part-msg_a-lens-front-element");
+    click_visible(cx, "ask-part-msg_a-lens");
+    click_visible(cx, "ask-msg_a-lens");
     assert!(shows(cx, "ask-chip-msg_a-lens/part"));
     assert!(shows(cx, "ask-chip-msg_a-lens/scenario"));
 }
@@ -1262,10 +1263,10 @@ fn lens_selection_and_the_f8_save_return_after_a_relaunch_on_the_same_runtime(
     {
         let first = launch_answer(cx, LENS, &scenarios, ui::Mode::Own);
         for _ in 0..9 {
-            click(first, "more-msg_a-lens-stop");
+            click_visible(first, "more-msg_a-lens-stop");
         }
-        click(first, "save-msg_a-lens");
-        click(first, preset(LENS, "Portrait"));
+        click_visible(first, "save-msg_a-lens");
+        click_visible(first, preset(LENS, "Portrait"));
         assert!(shows(first, "readout-msg_a-lens-aperture=1.8"));
     }
     let relaunched = launch_answer(cx, LENS, &scenarios, ui::Mode::Own);
@@ -1276,7 +1277,7 @@ fn lens_selection_and_the_f8_save_return_after_a_relaunch_on_the_same_runtime(
         !shows(relaunched, "saved-msg_a-lens-2"),
         "no duplicate save"
     );
-    click(relaunched, "view-saved-msg_a-lens-1");
+    click_visible(relaunched, "view-saved-msg_a-lens-1");
     assert!(shows(relaunched, "readout-msg_a-lens-aperture=8.0"));
     let other = launch_answer(cx, LENS, &scenarios, ui::Mode::Shared);
     assert!(shows(other, "readout-msg_a-lens-aperture=2.8"));

@@ -1,7 +1,7 @@
 use crate::interaction::{Command, Generation, Owner};
 use serde_json::Value;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -534,6 +534,29 @@ pub enum Capability {
 }
 
 impl Capability {
+    pub const ALL: [Self; 5] = [
+        Self::Helper,
+        Self::Accessibility,
+        Self::ScreenRecording,
+        Self::ChromeExtension,
+        Self::Microphone,
+    ];
+
+    pub fn required_for(mac_control: bool, voice: bool, chrome: bool) -> Vec<Self> {
+        let mut required = Vec::new();
+        if mac_control {
+            required.push(Self::Accessibility);
+            required.push(Self::ScreenRecording);
+        }
+        if voice {
+            required.push(Self::Microphone);
+        }
+        if chrome {
+            required.push(Self::ChromeExtension);
+        }
+        required
+    }
+
     fn key(self) -> &'static str {
         match self {
             Self::Helper => "helperAttended",
@@ -541,6 +564,31 @@ impl Capability {
             Self::ScreenRecording => "screenRecording",
             Self::ChromeExtension => "extensionAttended",
             Self::Microphone => "microphone",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Helper => "Mac helper",
+            Self::Accessibility => "Accessibility",
+            Self::ScreenRecording => "Screen Recording",
+            Self::ChromeExtension => "Chrome extension",
+            Self::Microphone => "Microphone",
+        }
+    }
+
+    pub fn settings_url(self) -> Option<&'static str> {
+        match self {
+            Self::Accessibility => Some(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            ),
+            Self::ScreenRecording => Some(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+            ),
+            Self::Microphone => {
+                Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
+            }
+            Self::Helper | Self::ChromeExtension => None,
         }
     }
 }
@@ -665,6 +713,333 @@ impl Report {
             Some("unsupported") => Access::Unsupported,
             _ => Access::Unknown,
         }
+    }
+
+    pub fn missing_capabilities(&self) -> Vec<Capability> {
+        Capability::ALL
+            .into_iter()
+            .filter(|capability| self.access(*capability) == Access::Missing)
+            .collect()
+    }
+
+    pub fn rows_for(
+        &self,
+        mac_control: bool,
+        voice: bool,
+        chrome: bool,
+    ) -> Vec<(Capability, Access)> {
+        Capability::required_for(mac_control, voice, chrome)
+            .into_iter()
+            .map(|capability| (capability, self.access(capability)))
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PillAnchor {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl PillAnchor {
+    pub fn from_point(left: f32, top: f32, viewport: (f32, f32)) -> Self {
+        let width = viewport.0.max(1.0);
+        let height = viewport.1.max(1.0);
+        Self {
+            x: (left / width).clamp(0.0, 1.0),
+            y: (top / height).clamp(0.0, 1.0),
+        }
+    }
+}
+
+pub struct PillGeometry;
+
+impl PillGeometry {
+    pub const COMPACT: (f32, f32) = (302.0, 46.0);
+    pub const OPEN: (f32, f32) = (444.0, 110.0);
+    pub const INSET: f32 = 16.0;
+    pub const GUTTER: f32 = 32.0;
+    pub const EDGE: f32 = 12.0;
+    pub const TOP: f32 = 7.0;
+    pub const BOTTOM: f32 = 9.0;
+
+    pub const V3_GUTTER: f32 = 24.0;
+    pub const V3_EDGE: f32 = 12.0;
+    pub const V3_TOP: f32 = 12.0;
+    pub const V3_BOTTOM: f32 = 15.0;
+    pub const V3_REVIEW_BAR: f32 = 46.0;
+    pub const V3_NARROW_BREAKPOINT: f32 = 815.0;
+    pub const V3_DEFAULT_Y_WIDE: f32 = 48.0;
+    pub const V3_DEFAULT_Y_NARROW: f32 = 81.0;
+    pub const DRAG_THRESHOLD: f32 = 4.0;
+
+    pub fn size(open: bool, viewport_width: f32) -> (f32, f32) {
+        let (width, height) = if open { Self::OPEN } else { Self::COMPACT };
+        (width.min((viewport_width - Self::GUTTER).max(0.0)), height)
+    }
+
+    pub fn size_v3(open: bool, viewport_width: f32) -> (f32, f32) {
+        let (width, height) = if open { Self::OPEN } else { Self::COMPACT };
+        (
+            width.min((viewport_width - Self::V3_GUTTER).max(0.0)),
+            height,
+        )
+    }
+
+    pub fn place(anchor: Option<PillAnchor>, viewport: (f32, f32), open: bool) -> (f32, f32) {
+        let (width, height) = Self::size(open, viewport.0);
+        let x = anchor.map_or(viewport.0 / 2.0, |a| a.x * viewport.0);
+        let y = anchor.map_or(Self::INSET.min(viewport.1 * 0.04), |a| a.y * viewport.1);
+        let min_x = width / 2.0 + Self::EDGE;
+        let max_x = (viewport.0 - width / 2.0 - Self::EDGE).max(min_x);
+        let max_y = (viewport.1 - height - Self::BOTTOM).max(Self::TOP);
+        (x.clamp(min_x, max_x), y.clamp(Self::TOP, max_y))
+    }
+
+    pub fn place_v3(
+        anchor: Option<PillAnchor>,
+        viewport: (f32, f32),
+        open: bool,
+        review_bar_open: bool,
+    ) -> (f32, f32) {
+        let (width, height) = Self::size_v3(open, viewport.0);
+        let default_y = if viewport.0 <= Self::V3_NARROW_BREAKPOINT {
+            Self::V3_DEFAULT_Y_NARROW
+        } else {
+            Self::V3_DEFAULT_Y_WIDE
+        };
+        let x = anchor.map_or(viewport.0 / 2.0, |a| a.x * viewport.0);
+        let y = anchor.map_or(default_y, |a| a.y * viewport.1);
+        let min_x = width / 2.0 + Self::V3_EDGE;
+        let max_x = (viewport.0 - width / 2.0 - Self::V3_EDGE).max(min_x);
+        let bottom_reserve = if review_bar_open {
+            Self::V3_BOTTOM + Self::V3_REVIEW_BAR
+        } else {
+            Self::V3_BOTTOM
+        };
+        let max_y = (viewport.1 - height - bottom_reserve).max(Self::V3_TOP);
+        (x.clamp(min_x, max_x), y.clamp(Self::V3_TOP, max_y))
+    }
+
+    pub fn top_left_v3(
+        anchor: Option<PillAnchor>,
+        viewport: (f32, f32),
+        open: bool,
+        review_bar_open: bool,
+    ) -> (f32, f32) {
+        let (width, _) = Self::size_v3(open, viewport.0);
+        let (center_x, top_y) = Self::place_v3(anchor, viewport, open, review_bar_open);
+        ((center_x - width / 2.0).max(0.0), top_y)
+    }
+
+    pub fn drag_exceeds_threshold(start: (f32, f32), current: (f32, f32)) -> bool {
+        (current.0 - start.0).hypot(current.1 - start.1) >= Self::DRAG_THRESHOLD
+    }
+
+    pub fn nudge(
+        anchor: Option<PillAnchor>,
+        dx: f32,
+        dy: f32,
+        viewport: (f32, f32),
+        open: bool,
+    ) -> Option<PillAnchor> {
+        let (left, top) = Self::place(anchor, viewport, open);
+        let (next_left, next_top) = Self::place(
+            Some(PillAnchor::from_point(left + dx, top + dy, viewport)),
+            viewport,
+            open,
+        );
+        Some(PillAnchor::from_point(next_left, next_top, viewport))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AnchorStore {
+    entries: BTreeMap<String, PillAnchor>,
+}
+
+impl AnchorStore {
+    pub fn get(&self, display_key: &str) -> Option<PillAnchor> {
+        self.entries
+            .get(display_key)
+            .copied()
+            .or_else(|| self.entries.values().next().copied())
+    }
+
+    pub fn set(&mut self, display_key: impl Into<String>, anchor: PillAnchor) {
+        self.entries.insert(display_key.into(), anchor);
+    }
+
+    pub fn reset(&mut self, display_key: &str) {
+        self.entries.remove(display_key);
+    }
+}
+
+pub struct PillTiming;
+
+impl PillTiming {
+    pub const ORBIT_MS: u64 = 2700;
+    pub const WIDTH_MS: u64 = 440;
+    pub const HEIGHT_MS: u64 = 400;
+    pub const MOVE_MS: u64 = 330;
+    pub const APPEAR_MS: u64 = 370;
+    pub const DRAW_TOOLS_POP_MS: u64 = 250;
+    pub const DONE_DISMISS_MS: u64 = 1400;
+    pub const DONE_HOLD_MS: u64 = 3000;
+    pub const CURVE: [f32; 4] = [0.2, 0.82, 0.26, 1.0];
+}
+
+pub struct PillPaletteV3;
+
+impl PillPaletteV3 {
+    pub const CONIC_STOPS: [u32; 8] = [
+        0xFC91CF, 0xE1ABFF, 0xAEB5FF, 0x6DDDD3, 0xD0EFFF, 0x9A9AFF, 0xEA91E4, 0xFFB493,
+    ];
+    pub const IDLE_EDGE_FROM: u32 = 0x746777;
+    pub const IDLE_EDGE_TO: u32 = 0x68647C;
+    pub const GLASS_COMPACT_FROM: u32 = 0x483744;
+    pub const GLASS_COMPACT_TO: u32 = 0x2E2939;
+    pub const GLASS_OPEN_FROM: u32 = 0x2C2431;
+    pub const GLASS_OPEN_TO: u32 = 0x201F2B;
+    pub const DONE_FROM: u32 = 0xBEEFF3;
+    pub const DONE_MID: u32 = 0x67C4AE;
+    pub const DONE_TO: u32 = 0x8783B8;
+    pub const BLOCKED: u32 = 0xFF9089;
+    pub const INK_STROKE: u32 = 0x73E3BD;
+    pub const INK_WIDTH: f32 = 3.0;
+    pub const INK_GLOW_WIDTH: f32 = 7.0;
+    pub const RADIUS: f32 = 26.0;
+    pub const BORDER_COMPACT: f32 = 1.0;
+    pub const BORDER_OPEN: f32 = 2.0;
+    pub const DRAW_BAR_BG: u32 = 0x242634;
+    pub const DRAW_BAR_BORDER: u32 = 0x424452;
+    pub const DRAW_BAR_RADIUS: f32 = 25.0;
+    pub const DRAW_BAR_BOTTOM: f32 = 23.0;
+    pub const HANDLE_INK: u32 = 0xBBB2C7;
+    pub const INPUT_INK: u32 = 0xF2F2FA;
+    pub const INPUT_PLACEHOLDER_COMPACT: u32 = 0xE4DCE7;
+    pub const INPUT_PLACEHOLDER_OPEN: u32 = 0xB4B6C7;
+    pub const ICON_INK: u32 = 0xF1E7F2;
+
+    pub fn conic_hue(position: f32) -> u32 {
+        let count = Self::CONIC_STOPS.len();
+        let scaled = position.rem_euclid(1.0) * count as f32;
+        let index = scaled.floor() as usize % count;
+        let from = Self::CONIC_STOPS[index];
+        let to = Self::CONIC_STOPS[(index + 1) % count];
+        let t = scaled.fract();
+        let mix_channel = |shift: u32| {
+            let a = ((from >> shift) & 0xFF) as f32;
+            let b = ((to >> shift) & 0xFF) as f32;
+            ((a + (b - a) * t).round() as u32) << shift
+        };
+        mix_channel(16) | mix_channel(8) | mix_channel(0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Point {
+    pub fn from_canvas(point: (f32, f32), origin: (f32, f32), size: (f32, f32)) -> Self {
+        Self {
+            x: ((point.0 - origin.0) / size.0.max(1.0)).clamp(0.0, 1.0),
+            y: ((point.1 - origin.1) / size.1.max(1.0)).clamp(0.0, 1.0),
+        }
+    }
+
+    pub fn to_canvas(self, origin: (f32, f32), size: (f32, f32)) -> (f32, f32) {
+        (origin.0 + self.x * size.0, origin.1 + self.y * size.1)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ink {
+    pub strokes: Vec<Vec<Point>>,
+    pub drawing: bool,
+    scope: Option<String>,
+}
+
+impl Ink {
+    const MAX_STROKES: usize = 64;
+    const MAX_POINTS: usize = 512;
+    const MIN_GAP: f32 = 0.002;
+
+    pub fn scope_key(
+        generation: Option<&str>,
+        origin: (f32, f32),
+        scale: f32,
+        size: (f32, f32),
+    ) -> String {
+        format!(
+            "{}|{:.0},{:.0}@{:.2}|{:.0}x{:.0}",
+            generation.unwrap_or("none"),
+            origin.0,
+            origin.1,
+            scale,
+            size.0,
+            size.1
+        )
+    }
+
+    pub fn set_scope(&mut self, scope: Option<String>) -> bool {
+        if self.scope == scope {
+            return false;
+        }
+        self.scope = scope;
+        self.strokes.clear();
+        self.drawing = false;
+        true
+    }
+
+    pub fn begin(&mut self, point: Point) {
+        if self.strokes.len() >= Self::MAX_STROKES {
+            self.strokes.remove(0);
+        }
+        self.strokes.push(vec![Point {
+            x: point.x.clamp(0.0, 1.0),
+            y: point.y.clamp(0.0, 1.0),
+        }]);
+        self.drawing = true;
+    }
+
+    pub fn extend(&mut self, point: Point) {
+        if !self.drawing {
+            return;
+        }
+        let Some(stroke) = self.strokes.last_mut() else {
+            return;
+        };
+        if stroke.len() >= Self::MAX_POINTS {
+            return;
+        }
+        let next = Point {
+            x: point.x.clamp(0.0, 1.0),
+            y: point.y.clamp(0.0, 1.0),
+        };
+        if let Some(prev) = stroke.last()
+            && (next.x - prev.x).hypot(next.y - prev.y) < Self::MIN_GAP
+        {
+            return;
+        }
+        stroke.push(next);
+    }
+
+    pub fn end(&mut self) {
+        self.drawing = false;
+    }
+
+    pub fn undo(&mut self) {
+        self.strokes.pop();
+        self.drawing = false;
+    }
+
+    pub fn clear(&mut self) {
+        self.strokes.clear();
+        self.drawing = false;
     }
 }
 

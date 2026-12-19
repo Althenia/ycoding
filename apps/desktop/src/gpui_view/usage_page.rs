@@ -12,8 +12,9 @@ use crate::{
     gpui_input::{Input, InputCommand, InputEvent},
     ui::{Intent, Read, State},
     usage::{
-        ActivityDay, Control, FILTER_LABELS, Freshness, IncidentDetail, Ledger, QuotaSeverity,
-        QuotaWindow, Spend, View, incident_bounds, utc_iso_timestamp,
+        ActivityDay, Control, FILTER_LABELS, Freshness, IncidentDetail, Ledger, LedgerMetric,
+        LedgerRange, QuotaSeverity, QuotaWindow, Spend, View, build_ledger_bars, compact_tokens,
+        incident_bounds, utc_iso_timestamp,
     },
     view::safe_text,
 };
@@ -750,49 +751,115 @@ fn spend_text(spend: &Spend, colors: crate::presentation::ShellPalette) -> Div {
     }
 }
 
+type SelectLedgerBar = Rc<dyn Fn(Option<usize>, &mut App)>;
+
+struct LedgerCard<'a> {
+    ledger: Option<&'a Ledger>,
+    range: LedgerRange,
+    metric: LedgerMetric,
+    selected_bar: Option<usize>,
+    on_select_bar: Option<SelectLedgerBar>,
+    quotas_open: bool,
+    quotas: Option<Div>,
+    submit: &'a Rc<dyn Fn(Intent)>,
+    animate: bool,
+    colors: crate::presentation::ShellPalette,
+}
+
 /// The Overview ledger card. `ledger` is `None` while the dashboard loads or prepares; the
 /// chart and the table keep their geometry so the page does not jump when it arrives.
-fn ledger_card(
-    ledger: Option<&Ledger>,
-    quotas: Option<Div>,
-    colors: crate::presentation::ShellPalette,
-) -> Stateful<Div> {
+fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
+    let LedgerCard {
+        ledger,
+        range,
+        metric,
+        selected_bar,
+        on_select_bar,
+        quotas_open,
+        quotas,
+        submit,
+        animate,
+        colors,
+    } = card;
     let days = ledger.map_or(&[][..], |ledger| ledger.days.as_slice());
-    let peak = days
+    let series = build_ledger_bars(days, range, metric);
+    let window_label = match range {
+        LedgerRange::Days7 => "Last 7 days",
+        LedgerRange::Weeks4 => "Last 4 weeks",
+    };
+    let chart_title = match metric {
+        LedgerMetric::Tokens => match range {
+            LedgerRange::Days7 => "Tokens by day",
+            LedgerRange::Weeks4 => "Tokens by week",
+        },
+        LedgerMetric::Cost => match range {
+            LedgerRange::Days7 => "Recorded cost by day",
+            LedgerRange::Weeks4 => "Recorded cost by week",
+        },
+    };
+    let chart_unit = match metric {
+        LedgerMetric::Tokens => "tokens",
+        LedgerMetric::Cost => "USD",
+    };
+    let has_tokens = series.total_input + series.total_output > 0;
+    let peak = series
+        .bars
         .iter()
-        .filter_map(|day| day.spend.as_ref()?.amount())
+        .map(|bar| bar.value)
         .fold(0_f64, f64::max);
-    let columns = (0..7).map(|index| {
-        let day = days.get(index);
-        let amount = day
-            .and_then(|day| day.spend.as_ref()?.amount())
-            .filter(|amount| *amount > 0. && peak > 0.);
-        let is_peak = amount.is_some_and(|amount| amount >= peak);
-        let label = day.map(|day| match &day.spend {
-            None => div().text_color(rgb(colors.tertiary_ink)).child("—"),
-            Some(Spend::Unreported) => div()
-                .text_color(rgb(colors.tertiary_ink))
-                .child(Spend::Unreported.label()),
-            Some(Spend::Incomplete(0.)) => div()
-                .text_color(rgb(colors.warning_ink))
-                .child(Spend::Incomplete(0.).label()),
-            Some(spend @ (Spend::Priced(_) | Spend::Incomplete(_))) => {
-                let cost = Spend::Priced(spend.amount().unwrap_or_default()).label();
-                div()
+    let axis = series.axis_limit.max(1.0);
+    let active_bar = selected_bar.and_then(|index| series.bars.get(index));
+    let bar_count = series.bars.len();
+    let columns = series.bars.iter().enumerate().map(|(index, bar)| {
+        let bar_tokens = bar.input_tokens + bar.output_tokens;
+        let bar_height = match metric {
+            LedgerMetric::Tokens if bar_tokens > 0 => {
+                Some((DAY_TRACK * (bar_tokens as f64 / axis) as f32).max(2.))
+            }
+            LedgerMetric::Cost => bar
+                .cost
+                .filter(|amount| *amount > 0.0)
+                .map(|amount| (DAY_TRACK * (amount / axis) as f32).max(2.)),
+            _ => None,
+        };
+        let is_peak = peak > 0.0 && bar.value >= peak;
+        let is_selected = selected_bar == Some(index);
+        let faded = selected_bar.is_some() && !is_selected;
+        let label = match metric {
+            LedgerMetric::Tokens if bar.measured_days == 0 || !bar.tokens_reported => {
+                div().text_color(rgb(colors.tertiary_ink)).child("—")
+            }
+            LedgerMetric::Tokens => div()
+                .text_color(rgb(if is_peak || is_selected {
+                    colors.ink
+                } else {
+                    colors.secondary_ink
+                }))
+                .child(compact_tokens(bar_tokens)),
+            LedgerMetric::Cost if bar.measured_days == 0 => {
+                div().text_color(rgb(colors.tertiary_ink)).child("—")
+            }
+            LedgerMetric::Cost => match bar.cost {
+                None => div()
+                    .text_color(rgb(colors.warning_ink))
+                    .child("Not priced"),
+                Some(amount) => div()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .text_color(rgb(if is_peak {
+                    .text_color(rgb(if is_peak || is_selected {
                         colors.ink
                     } else {
                         colors.secondary_ink
                     }))
-                    .child(cost)
-                    .when(matches!(spend, Spend::Incomplete(_)), |label| {
+                    .child(Spend::Priced(amount).label())
+                    .when(bar.partial_cost, |label| {
                         label.child(div().text_color(rgb(colors.warning_ink)).child("recorded"))
-                    })
-            }
-        });
+                    }),
+            },
+        };
+        let out_ratio = (metric == LedgerMetric::Tokens && bar_tokens > 0 && bar.output_tokens > 0)
+            .then_some(bar.output_tokens as f32 / bar_tokens as f32);
         let track = div()
             .id(format!("usage-day-track-{index}"))
             .debug_selector(move || format!("usage-day-track-{index}"))
@@ -801,36 +868,69 @@ fn ledger_card(
             .h(px(DAY_TRACK))
             .rounded(px(2.))
             .bg(rgb(colors.canvas))
-            .when_some(amount, |track, amount| {
-                track.child(
-                    div()
-                        .id(format!("usage-day-fill-{index}"))
-                        .debug_selector(move || format!("usage-day-fill-{index}"))
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .w_full()
-                        .h(px(DAY_TRACK * (amount / peak) as f32))
-                        .rounded(px(2.))
-                        .bg(rgb(colors.accent_graphic)),
-                )
+            .when_some(bar_height, |track, bar_h| {
+                let fill_color = if metric == LedgerMetric::Cost && bar.partial_cost {
+                    colors.warning_graphic
+                } else {
+                    colors.accent_graphic
+                };
+                let fill = div()
+                    .id(format!("usage-day-fill-{index}"))
+                    .debug_selector(move || format!("usage-day-fill-{index}"))
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .w_full()
+                    .rounded(px(2.))
+                    .overflow_hidden()
+                    .when(faded, |bar| bar.opacity(0.4))
+                    .bg(rgb(fill_color))
+                    .when_some(out_ratio, |bar, ratio| {
+                        bar.child(
+                            div()
+                                .id(format!("usage-day-out-{index}"))
+                                .debug_selector(move || format!("usage-day-out-{index}"))
+                                .w_full()
+                                .h(px((bar_h * ratio).max(1.)))
+                                .bg(rgb(colors.note_graphic)),
+                        )
+                    });
+                if animate {
+                    track.child(fill.h(px(bar_h * 0.15)).with_animation(
+                        ElementId::Name(format!("usage-day-fill-motion-{index}").into()),
+                        Animation::new(std::time::Duration::from_millis(480)),
+                        move |bar, delta| {
+                            let scale = 0.15 + 0.85 * desk::reveal(delta);
+                            bar.h(px((bar_h * scale).max(1.)))
+                        },
+                    ))
+                } else {
+                    track.child(fill.h(px(bar_h)))
+                }
             });
-        let aria = day.map_or_else(
-            || "Reading the prepared report".to_owned(),
-            |day| {
-                format!(
-                    "{} {}: {}",
-                    day.weekday,
-                    day.date,
-                    day.spend
-                        .as_ref()
-                        .map_or_else(|| "No requests".into(), Spend::label)
-                )
-            },
-        );
+        let cost_summary = match (bar.measured_days, bar.cost, bar.partial_cost) {
+            (0, _, _) => "No requests".to_owned(),
+            (_, None, _) => "Not priced".to_owned(),
+            (_, Some(amount), true) => format!("{} recorded", Spend::Priced(amount).label()),
+            (_, Some(amount), false) => Spend::Priced(amount).label(),
+        };
+        let aria = if bar.tokens_reported {
+            format!(
+                "{}: {} input, {} output, {cost_summary}",
+                bar.label,
+                compact_tokens(bar.input_tokens),
+                compact_tokens(bar.output_tokens),
+            )
+        } else if bar.measured_days == 0 {
+            format!("{}: No requests", bar.label)
+        } else {
+            format!("{}: No token counts, {cost_summary}", bar.label)
+        };
+        let select = on_select_bar.clone();
+        let key_select = on_select_bar.clone();
         div()
             .id(format!("usage-day-{index}"))
-            .role(Role::Group)
+            .role(Role::Button)
             .aria_label(aria)
             .flex_1()
             .min_w_0()
@@ -841,20 +941,47 @@ fn ledger_card(
             .font_family(MONO)
             .text_size(px(11.))
             .line_height(px(14.))
-            .child(div().h(px(30.)).flex().items_end().children(label))
+            .cursor_pointer()
+            .when_some(select, |slot, select| {
+                slot.on_click(move |_, _, cx| {
+                    select(Some(index), cx);
+                })
+            })
+            .when_some(key_select, |slot, select| {
+                slot.on_key_down(move |event, _, cx| {
+                    if bar_count == 0 {
+                        return;
+                    }
+                    let target = match event.keystroke.key.as_str() {
+                        "escape" => {
+                            select(None, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "left" => (index + bar_count - 1) % bar_count,
+                        "right" => (index + 1) % bar_count,
+                        "home" => 0,
+                        "end" => bar_count - 1,
+                        _ => return,
+                    };
+                    select(Some(target), cx);
+                    cx.stop_propagation();
+                })
+            })
+            .child(div().h(px(30.)).flex().items_end().child(label))
             .child(track)
             .child(
                 div()
                     .h(px(16.))
-                    .text_color(rgb(if is_peak {
+                    .text_color(rgb(if is_peak || is_selected {
                         colors.ink
                     } else {
                         colors.secondary_ink
                     }))
-                    .when(is_peak, |label| {
+                    .when(is_peak || is_selected, |label| {
                         label.font_weight(gpui::FontWeight::SEMIBOLD)
                     })
-                    .children(day.map(|day| day.weekday)),
+                    .child(bar.label.clone()),
             )
     });
     let header = |label: &'static str, right: bool| {
@@ -983,7 +1110,7 @@ fn ledger_card(
         .child(ledger_figure(
             "usage-ledger-window",
             "Window",
-            Some("Last 7 days".into()),
+            Some(window_label.into()),
             "",
             colors,
         ))
@@ -1033,14 +1160,91 @@ fn ledger_card(
             .border_t_1()
             .border_color(rgb(colors.divider))
     };
+    let range_toggle = desk::segmented(
+        "usage-ledger-range",
+        [
+            ("7d", "7 days", LedgerRange::Days7),
+            ("4w", "4 weeks", LedgerRange::Weeks4),
+        ]
+        .into_iter()
+        .map(|(key, label, value)| {
+            let submit = submit.clone();
+            (
+                key,
+                label.to_owned(),
+                range == value,
+                Rc::new(move |_: &mut App| submit(Intent::Usage(Control::SetLedgerRange(value))))
+                    as Rc<dyn Fn(&mut App)>,
+            )
+        })
+        .collect(),
+        32.,
+        colors,
+    );
+    let metric_toggle = desk::segmented(
+        "usage-ledger-metric",
+        [
+            ("tokens", "Tokens", LedgerMetric::Tokens),
+            ("cost", "Cost", LedgerMetric::Cost),
+        ]
+        .into_iter()
+        .map(|(key, label, value)| {
+            let submit = submit.clone();
+            (
+                key,
+                label.to_owned(),
+                metric == value,
+                Rc::new(move |_: &mut App| submit(Intent::Usage(Control::SetLedgerMetric(value))))
+                    as Rc<dyn Fn(&mut App)>,
+            )
+        })
+        .collect(),
+        32.,
+        colors,
+    );
+    let bar_detail_text = active_bar.map(|bar| {
+        let cost_text = match (bar.measured_days, bar.cost, bar.partial_cost) {
+            (0, _, _) => "No requests".to_owned(),
+            (_, None, _) => "Not priced".to_owned(),
+            (_, Some(amount), true) => format!(
+                "{} recorded ({} unpriced day{})",
+                Spend::Priced(amount).label(),
+                bar.unpriced_days,
+                if bar.unpriced_days == 1 { "" } else { "s" }
+            ),
+            (_, Some(amount), false) => Spend::Priced(amount).label(),
+        };
+        if bar.tokens_reported {
+            format!(
+                "{} · {} input · {} output · {cost_text}",
+                bar.label,
+                compact_tokens(bar.input_tokens),
+                compact_tokens(bar.output_tokens)
+            )
+        } else if bar.measured_days == 0 {
+            format!("{} · No requests", bar.label)
+        } else {
+            format!("{} · No token counts · {cost_text}", bar.label)
+        }
+    });
     desk::sheet_card(colors)
         .id("usage-ledger")
         .debug_selector(|| "usage-ledger".into())
         .role(Role::Group)
-        .aria_label("Usage ledger, last 7 days")
+        .aria_label(format!("Usage ledger, {window_label}"))
         .gap_5()
         .px(px(28.))
         .py(px(24.))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(range_toggle)
+                .child(metric_toggle),
+        )
         .child(figures)
         .child(divided(
             div()
@@ -1051,19 +1255,89 @@ fn ledger_card(
                     div()
                         .flex()
                         .justify_between()
-                        .child(section_head("Recorded cost by day", colors))
-                        .child(section_head("USD / day", colors)),
+                        .child(section_head(chart_title, colors))
+                        .child(section_head(chart_unit, colors)),
                 )
-                .child(
-                    div()
-                        .id("usage-daily")
-                        .debug_selector(|| "usage-daily".into())
-                        .role(Role::Group)
-                        .aria_label("Recorded cost by day")
-                        .flex()
-                        .gap_4()
-                        .children(columns),
-                ),
+                .when(ledger.is_none(), |section| {
+                    section.child(
+                        div()
+                            .id("usage-ledger-loading")
+                            .debug_selector(|| "usage-ledger-loading".into())
+                            .role(Role::Status)
+                            .h(px(DAY_TRACK + 62.))
+                            .flex()
+                            .items_center()
+                            .font_family(MONO)
+                            .text_size(px(12.))
+                            .text_color(rgb(colors.secondary_ink))
+                            .child("Reading the prepared usage report…"),
+                    )
+                })
+                .when(ledger.is_some(), |section| {
+                    section.child(
+                        div()
+                            .id("usage-daily")
+                            .debug_selector(|| "usage-daily".into())
+                            .role(Role::Group)
+                            .aria_label(chart_title)
+                            .flex()
+                            .gap_4()
+                            .children(columns),
+                    )
+                })
+                .when_some(bar_detail_text, |section, text| {
+                    section.child(
+                        div()
+                            .id("usage-ledger-detail")
+                            .debug_selector(|| "usage-ledger-detail".into())
+                            .role(Role::Status)
+                            .font_family(MONO)
+                            .text_size(px(12.))
+                            .text_color(rgb(colors.ink))
+                            .child(text),
+                    )
+                })
+                .when(metric == LedgerMetric::Tokens && has_tokens, |section| {
+                    section.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_4()
+                            .font_family(MONO)
+                            .text_size(px(12.))
+                            .text_color(rgb(colors.secondary_ink))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .size(px(8.))
+                                            .rounded(px(2.))
+                                            .bg(rgb(colors.accent_graphic)),
+                                    )
+                                    .child(format!("{} input", compact_tokens(series.total_input))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .size(px(8.))
+                                            .rounded(px(2.))
+                                            .bg(rgb(colors.note_graphic)),
+                                    )
+                                    .child(format!(
+                                        "{} output",
+                                        compact_tokens(series.total_output)
+                                    )),
+                            ),
+                    )
+                }),
         ))
         .child(divided(
             div()
@@ -1073,7 +1347,66 @@ fn ledger_card(
                 .child(section_head("Per-model breakdown", colors))
                 .child(table),
         ))
-        .children(quotas.map(divided))
+        .when_some(quotas, |card, quotas| {
+            let toggle_submit = submit.clone();
+            card.child(divided(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        action_button(
+                            "usage-ledger-quotas-toggle".to_owned(),
+                            if quotas_open {
+                                "Hide provider quotas".to_owned()
+                            } else {
+                                "Show provider quotas".to_owned()
+                            },
+                            "Toggle provider quotas".to_owned(),
+                            Some(quotas_open),
+                            Rc::new(move || {
+                                toggle_submit(Intent::Usage(Control::ToggleLedgerQuotas))
+                            }),
+                        )
+                        .aria_expanded(quotas_open)
+                        .self_start(),
+                    )
+                    .when(quotas_open, |section| section.child(quotas)),
+            ))
+        })
+        .child(divided(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .child(view_button(
+                    "usage-ledger-projects",
+                    "By project",
+                    None,
+                    Control::Select(View::Projects),
+                    submit,
+                    colors,
+                ))
+                .child(view_button(
+                    "usage-ledger-reports",
+                    "All reports",
+                    None,
+                    Control::Select(View::Overview),
+                    submit,
+                    colors,
+                ))
+                .child(action_button(
+                    "usage-ledger-context".to_owned(),
+                    "Context window".to_owned(),
+                    "Context window".to_owned(),
+                    None,
+                    {
+                        let submit = submit.clone();
+                        Rc::new(move || submit(Intent::Show(crate::ui::Page::Chat)))
+                    },
+                )),
+        ))
 }
 
 fn render(
@@ -1143,6 +1476,8 @@ fn render(
                 "up" if rail => (selected + View::ALL.len() - 1) % View::ALL.len(),
                 "right" => (selected + 1) % View::ALL.len(),
                 "down" if rail => (selected + 1) % View::ALL.len(),
+                "home" => 0,
+                "end" => View::ALL.len() - 1,
                 _ => return,
             };
             keyboard(Intent::Usage(Control::Select(View::ALL[target])));
@@ -1540,7 +1875,30 @@ fn render(
         }
         let quotas = quota_cards(&report.rows, width, &submit, colors, animate);
         if query.view == View::Overview {
-            body = body.child(ledger_card(report.ledger.as_ref(), quotas, colors));
+            let selected_bar_state = window.use_keyed_state(
+                SharedString::from("usage-ledger-selected-bar"),
+                cx,
+                |_, _| None::<usize>,
+            );
+            let selected_bar = *selected_bar_state.read(cx);
+            let on_select_bar: SelectLedgerBar = Rc::new(move |next, cx| {
+                selected_bar_state.update(cx, |current, cx| {
+                    *current = if *current == next { None } else { next };
+                    cx.notify();
+                });
+            });
+            body = body.child(ledger_card(LedgerCard {
+                ledger: report.ledger.as_ref(),
+                range: query.ledger_range,
+                metric: query.ledger_metric,
+                selected_bar,
+                on_select_bar: Some(on_select_bar),
+                quotas_open: query.ledger_quotas_open,
+                quotas,
+                submit: &submit,
+                animate,
+                colors,
+            }));
         } else if let Some(cards) = quotas {
             body = body.child(cards);
         }
@@ -1682,7 +2040,18 @@ fn render(
         };
         body = body.child(div().id("usage-status").role(Role::Status).child(label));
         if query.view == View::Overview {
-            body = body.child(ledger_card(None, None, colors));
+            body = body.child(ledger_card(LedgerCard {
+                ledger: None,
+                range: query.ledger_range,
+                metric: query.ledger_metric,
+                selected_bar: None,
+                on_select_bar: None,
+                quotas_open: query.ledger_quotas_open,
+                quotas: None,
+                submit: &submit,
+                animate,
+                colors,
+            }));
         }
     }
 
@@ -1723,7 +2092,18 @@ fn render(
             div()
                 .flex_1()
                 .min_w_0()
-                .child(desk::page_title("Usage", "Usage", colors)),
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(desk::page_title(query.view.label(), "Usage", colors))
+                .child(
+                    div()
+                        .id("usage-view-description")
+                        .font_family(MONO)
+                        .text_size(px(12.))
+                        .text_color(rgb(colors.secondary_ink))
+                        .child(query.view.description()),
+                ),
         )
         .child(
             div()
@@ -1906,5 +2286,76 @@ mod tests {
         let empty = cx.debug_bounds("usage-quota-empty-track-1").unwrap();
         assert_eq!(empty.size, track.size);
         assert!(cx.debug_bounds("usage-quota-fill-1").is_none());
+    }
+
+    #[gpui::test]
+    fn ledger_cost_mode_omits_token_split_and_tokens_mode_renders_stacked_bars(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Card(LedgerMetric);
+        impl Render for Card {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let ledger = Ledger {
+                    steps: Some(2),
+                    tokens: Some("100k input · 20k output".into()),
+                    cost: Spend::Incomplete(0.),
+                    coverage: None,
+                    days: vec![crate::usage::SpendDay {
+                        date: "2026-12-19".into(),
+                        weekday: "Sat",
+                        spend: Some(Spend::Unreported),
+                        input_tokens: Some(100_000),
+                        output_tokens: Some(20_000),
+                    }],
+                    models: vec![],
+                };
+                div().w(px(800.)).child(ledger_card(LedgerCard {
+                    ledger: Some(&ledger),
+                    range: LedgerRange::Days7,
+                    metric: self.0,
+                    selected_bar: Some(0),
+                    on_select_bar: None,
+                    quotas_open: false,
+                    quotas: None,
+                    submit: &(Rc::new(|_| {}) as Rc<dyn Fn(Intent)>),
+                    animate: false,
+                    colors: crate::presentation::shell_palette("dark", false),
+                }))
+            }
+        }
+        let (_, cost_cx) = cx.add_window_view(|_, _| Card(LedgerMetric::Cost));
+        assert!(cost_cx.debug_bounds("usage-day-fill-0").is_none());
+        assert!(cost_cx.debug_bounds("usage-day-out-0").is_none());
+        assert!(cost_cx.debug_bounds("usage-ledger-detail").is_some());
+
+        let (_, token_cx) = cx.add_window_view(|_, _| Card(LedgerMetric::Tokens));
+        assert!(token_cx.debug_bounds("usage-day-fill-0").is_some());
+        assert!(token_cx.debug_bounds("usage-day-out-0").is_some());
+    }
+
+    #[gpui::test]
+    fn ledger_loading_state_shows_status_instead_of_empty_day_tracks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Loading;
+        impl Render for Loading {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                div().w(px(800.)).child(ledger_card(LedgerCard {
+                    ledger: None,
+                    range: LedgerRange::Days7,
+                    metric: LedgerMetric::Tokens,
+                    selected_bar: None,
+                    on_select_bar: None,
+                    quotas_open: false,
+                    quotas: None,
+                    submit: &(Rc::new(|_| {}) as Rc<dyn Fn(Intent)>),
+                    animate: false,
+                    colors: crate::presentation::shell_palette("dark", false),
+                }))
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| Loading);
+        assert!(cx.debug_bounds("usage-ledger-loading").is_some());
+        assert!(cx.debug_bounds("usage-day-track-0").is_none());
     }
 }

@@ -19,6 +19,13 @@ export type TeamShell = {
   readonly status: "running" | "exited" | "timeout" | "memory-limit" | "killed"
   readonly startedAt: number
   readonly completedAt?: number
+  readonly cwd?: string
+  readonly shell?: string
+  readonly pid?: number
+  readonly exit?: number
+  readonly machineID?: string
+  readonly machineName?: string
+  readonly projectID?: string
 }
 
 export const TEAM_SHELL_OUTPUT_TAIL_LIMIT = 256 * 1024

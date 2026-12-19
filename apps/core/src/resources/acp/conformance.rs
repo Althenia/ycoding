@@ -1733,27 +1733,39 @@ async fn v1_prompt_sends_a_full_size_user_message_without_optional_replay_contex
 }
 
 #[compio::test]
-async fn v1_prompt_bounds_an_oversized_single_user_message_within_the_provider_limit() {
+async fn v1_prompt_refuses_an_oversized_single_user_message_before_dispatch() {
     let (client, mut peer) = Peer::connect().await;
     let text = format!(
         "HEAD{}TAIL",
         "é".repeat(super::PROMPT_TEXT_BYTES / 2 + 25_000)
     );
-    let history = [json!({"role":"user","content":[{"type":"text","text":text}]})];
-    let prompt = send_prompt(&client, &"fixture-session".into(), &history, &[0]).unwrap();
-    let agent = async {
-        let request = peer.read().await;
-        let sent = request["params"]["prompt"][0]["text"].as_str().unwrap();
-        assert!(sent.len() <= super::PROMPT_TEXT_BYTES, "{}", sent.len());
-        assert!(sent.starts_with("HEADé"));
-        assert!(sent.ends_with("éTAIL"));
-        assert!(sent.contains("bytes omitted"));
-        peer.respond(&request, json!({"stopReason":"end_turn"}))
-            .await;
-    };
-    let (response, ()) = futures_util::join!(prompt, agent);
-    assert_eq!(response.unwrap().stop_reason, schema::StopReason::EndTurn);
+    let history = [json!({"role":"user","content":[{"type":"text","text":text.clone()}]})];
+    let marker = prompt_rejection(&history, &[0], true)
+        .expect("oversized fresh prompt must be rejected before session dispatch")
+        .to_string();
+    assert_eq!(
+        marker,
+        "method=session/prompt protocol=v1 branch=prompt_too_large last=user selected=1 users=1 order=t images_negotiated=true"
+    );
+    assert!(!marker.contains("HEAD"));
+    assert!(!marker.contains("TAIL"));
+    let error = send_prompt(&client, &"fixture-session".into(), &history, &[0])
+        .err()
+        .expect("oversized fresh prompt must refuse instead of truncating");
+    assert_eq!(error.message, super::PROMPT_LIMIT_ERROR);
+    assert!(
+        super::current_user_prompt(
+            &history,
+            &[0],
+            super::user_prompt_text,
+            super::PROMPT_TEXT_BYTES
+        )
+        .is_none()
+    );
+    assert_eq!(history[0]["content"][0]["text"].as_str().unwrap(), text);
     client.close().await.unwrap();
+    let mut line = String::new();
+    assert_eq!(peer.input.read_line(&mut line).await.unwrap(), 0);
 }
 
 #[test]
@@ -1770,8 +1782,28 @@ fn a_huge_shell_notice_batched_with_a_short_request_keeps_the_request_intact() {
         json!({"role":"user","content":[{"type":"text","text":request}]}),
     ];
 
+    assert!(
+        super::current_user_prompt(
+            &history,
+            &[1, 2],
+            super::user_prompt_text,
+            super::PROMPT_TEXT_BYTES,
+        )
+        .is_none()
+    );
+    assert_eq!(
+        prompt_rejection(&history, &[1, 2], true)
+            .expect("untagged oversized input must be rejected")
+            .branch
+            .error()
+            .message,
+        super::PROMPT_LIMIT_ERROR
+    );
+
+    let mut tagged_history = history.clone();
+    tagged_history[2][super::PROMPT_CONTEXT] = json!(true);
     let prompt = super::current_user_prompt(
-        &history,
+        &tagged_history,
         &[1, 2],
         super::user_prompt_text,
         super::PROMPT_TEXT_BYTES,
@@ -1782,32 +1814,54 @@ fn a_huge_shell_notice_batched_with_a_short_request_keeps_the_request_intact() {
     assert!(prompt.ends_with(&format!("\n\n{request}")));
     assert!(prompt.contains("<shell id=\"shell_1\" state=\"completed\""));
     assert!(prompt.contains("bytes omitted"));
-    assert!(prompt.contains("Build the workspace"));
+    assert!(!prompt.contains("Build the workspace"));
 }
 
-#[test]
-fn a_fresh_bootstrap_with_an_oversized_request_keeps_the_replay_checkpoint() {
+#[compio::test]
+async fn a_fresh_bootstrap_with_an_oversized_request_refuses_without_losing_the_draft() {
+    let (client, mut peer) = Peer::connect().await;
     let mut checkpoint = json!({"role":"user","content":[{"type":"text","text":"Retained user task: check the routing configuration."}]});
     checkpoint[super::REPLAY_ANCHOR] = json!(true);
+    let draft = format!("START{}END", "z".repeat(super::PROMPT_TEXT_BYTES * 2));
     let history = vec![
         checkpoint,
         json!({"role":"assistant","content":[{"type":"text","text":"Checked."}]}),
-        json!({"role":"user","content":[{"type":"text","text":format!("{}END", "z".repeat(super::PROMPT_TEXT_BYTES * 2))}]}),
+        json!({"role":"user","content":[{"type":"text","text":draft.clone()}]}),
     ];
 
-    let prompt = super::current_user_prompt(
-        &history,
+    assert!(
+        super::current_user_prompt(
+            &history,
+            &[1],
+            super::user_prompt_text,
+            super::PROMPT_TEXT_BYTES,
+        )
+        .is_none()
+    );
+    let error = send_prompt(&client, &"fixture-session".into(), &history, &[1])
+        .err()
+        .expect("oversized fresh bootstrap must refuse before any dispatch");
+    assert_eq!(error.message, super::PROMPT_LIMIT_ERROR);
+    assert_eq!(history[2]["content"][0]["text"].as_str().unwrap(), draft);
+
+    let fitting_history = vec![
+        history[0].clone(),
+        history[1].clone(),
+        json!({"role":"user","content":[{"type":"text","text":"Continue checking."}]}),
+    ];
+    let fitted = super::current_user_prompt(
+        &fitting_history,
         &[1],
         super::user_prompt_text,
         super::PROMPT_TEXT_BYTES,
     )
     .unwrap();
+    assert!(fitted.contains("Retained user task: check the routing configuration."));
+    assert!(fitted.ends_with("Current user request:\nContinue checking."));
 
-    assert!(prompt.len() <= super::PROMPT_TEXT_BYTES, "{}", prompt.len());
-    assert!(prompt.contains("Retained user task: check the routing configuration."));
-    assert!(!prompt.contains(super::REPLAY_ANCHOR));
-    assert!(prompt.contains("bytes omitted"));
-    assert!(prompt.ends_with("zEND"));
+    client.close().await.unwrap();
+    let mut line = String::new();
+    assert_eq!(peer.input.read_line(&mut line).await.unwrap(), 0);
 }
 
 #[test]
@@ -1820,6 +1874,153 @@ fn prompt_text_over_the_provider_limit_is_refused_instead_of_truncated() {
             .to_string()
             .contains("exceeds the provider prompt limit"),
         "{error}"
+    );
+}
+
+#[test]
+fn r05_fresh_and_resumed_acp_preserve_full_current_instruction_middle() {
+    let sentinel = "R05_MIDDLE_INTEGRITY_SENTINEL_9f3c";
+    let half = "a".repeat(60_000);
+    let instruction = format!("START-{half}-{sentinel}-{half}-END");
+    assert!(instruction.len() > 120_000);
+    assert!(instruction.len() < super::PROMPT_TEXT_BYTES);
+
+    let synthetic = format!("SYNTHETIC-{}", "s".repeat(90_000));
+    let tools = vec![json!({"name":"read","inputSchema":{"type":"object"}})];
+    let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &["read"]).unwrap();
+    let selection = Selection::default();
+    let empty = PendingBatch::default();
+    let previous_history = vec![json!({"role":"user","content":[{"type":"text","text":"first"}]})];
+    let ctx = ResumeContext {
+        client_closed: false,
+        system: "sys",
+        system_updates: &[],
+        tools: &Value::Array(tools.clone()),
+        selection: &selection.options,
+        history: &previous_history,
+        pending: &empty,
+        name_map: &name_map,
+        deferred_context: false,
+    };
+    let resumed_history = vec![
+        previous_history[0].clone(),
+        json!({"role":"assistant","content":[{"type":"text","text":"first reply"}]}),
+        json!({"role":"user","content":[{"type":"text","text":synthetic}]}),
+        json!({"role":"user","content":[{"type":"text","text":instruction}]}),
+    ];
+    match resume_state(
+        &ctx,
+        "sys",
+        &[],
+        &tools,
+        None,
+        &selection,
+        &resumed_history,
+        &[2],
+    )
+    .unwrap()
+    {
+        Resume::Turn { text, .. } => {
+            assert!(text.len() <= super::PROMPT_TEXT_BYTES, "{}", text.len());
+            assert!(text.ends_with(&format!("\n\n{instruction}")));
+            assert!(text.contains(sentinel));
+            assert!(text.contains("bytes omitted"));
+        }
+        Resume::Fresh(reason) => panic!("expected Resume::Turn, got Resume::Fresh({reason})"),
+        Resume::Tool { .. } => panic!("expected Resume::Turn, got Resume::Tool"),
+    }
+
+    let mut fresh_context = json!({"role":"user","content":[{"type":"text","text":synthetic}]});
+    fresh_context[super::PROMPT_CONTEXT] = json!(true);
+    let fresh_history = vec![
+        json!({"role":"user","content":[{"type":"text","text":"earlier"}]}),
+        json!({"role":"assistant","content":[{"type":"text","text":"ok"}]}),
+        fresh_context,
+        json!({"role":"user","content":[{"type":"text","text":instruction}]}),
+    ];
+    let fresh_prompt = super::current_user_prompt(
+        &fresh_history,
+        &[1, 2],
+        super::user_prompt_text,
+        super::PROMPT_TEXT_BYTES,
+    )
+    .unwrap();
+    assert!(fresh_prompt.len() <= super::PROMPT_TEXT_BYTES);
+    assert!(fresh_prompt.ends_with(&format!("\n\n{instruction}")));
+    assert!(fresh_prompt.contains(sentinel));
+    assert!(fresh_prompt.contains("bytes omitted"));
+    assert!(!fresh_prompt.contains("earlier"));
+}
+
+#[test]
+fn r05_resumed_acp_drops_unselected_context_before_truncating_and_refuses_oversized_instruction() {
+    let tools = vec![json!({"name":"read","inputSchema":{"type":"object"}})];
+    let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &["read"]).unwrap();
+    let selection = Selection::default();
+    let empty = PendingBatch::default();
+    let previous_history = vec![json!({"role":"user","content":[{"type":"text","text":"first"}]})];
+    let ctx = ResumeContext {
+        client_closed: false,
+        system: "sys",
+        system_updates: &[],
+        tools: &Value::Array(tools.clone()),
+        selection: &selection.options,
+        history: &previous_history,
+        pending: &empty,
+        name_map: &name_map,
+        deferred_context: false,
+    };
+
+    let near_limit = "m".repeat(super::PROMPT_TEXT_BYTES - 1);
+    let tight_history = vec![
+        previous_history[0].clone(),
+        json!({"role":"assistant","content":[{"type":"text","text":"first reply"}]}),
+        json!({"role":"user","content":[{"type":"text","text":"optional synthetic context"}]}),
+        json!({"role":"user","content":[{"type":"text","text":near_limit}]}),
+    ];
+    match resume_state(
+        &ctx,
+        "sys",
+        &[],
+        &tools,
+        None,
+        &selection,
+        &tight_history,
+        &[2],
+    )
+    .unwrap()
+    {
+        Resume::Turn { text, .. } => assert_eq!(text, near_limit),
+        Resume::Fresh(reason) => {
+            panic!("expected exact Resume::Turn without synthetic context, got Fresh({reason})")
+        }
+        Resume::Tool { .. } => {
+            panic!("expected exact Resume::Turn without synthetic context, got Tool")
+        }
+    }
+
+    let oversized = "o".repeat(super::PROMPT_TEXT_BYTES + 1);
+    let over_history = vec![
+        previous_history[0].clone(),
+        json!({"role":"assistant","content":[{"type":"text","text":"first reply"}]}),
+        json!({"role":"user","content":[{"type":"text","text":oversized}]}),
+    ];
+    let err = resume_state(
+        &ctx,
+        "sys",
+        &[],
+        &tools,
+        None,
+        &selection,
+        &over_history,
+        &[1],
+    )
+    .err()
+    .expect("oversized resumed prompt must be refused");
+    assert!(
+        err.to_string()
+            .contains("exceeds the provider prompt limit"),
+        "{err}"
     );
 }
 

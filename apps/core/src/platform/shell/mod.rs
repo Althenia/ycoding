@@ -107,6 +107,9 @@ struct Active {
     size: AtomicUsize,
     control: OnceLock<Control>,
     done: Mutex<watch::Sender<Option<Settlement>>>,
+    hidden: AtomicBool,
+    restarting: AtomicBool,
+    limits: (u64, Option<u64>),
     removing: AtomicBool,
     deleted: AtomicBool,
     retrying: AtomicBool,
@@ -114,7 +117,12 @@ struct Active {
     lifetime: Mutex<Vec<Box<dyn Send>>>,
 }
 impl Active {
-    fn new(info: Info, file: PathBuf, output_hold: OutputHold) -> Arc<Self> {
+    fn new(
+        info: Info,
+        file: PathBuf,
+        output_hold: OutputHold,
+        limits: (u64, Option<u64>),
+    ) -> Arc<Self> {
         Arc::new(Self {
             info: Mutex::new(info),
             file,
@@ -122,6 +130,9 @@ impl Active {
             size: AtomicUsize::new(0),
             control: OnceLock::new(),
             done: Mutex::new(watch::channel(None).0),
+            hidden: AtomicBool::new(false),
+            restarting: AtomicBool::new(false),
+            limits,
             removing: AtomicBool::new(false),
             deleted: AtomicBool::new(false),
             retrying: AtomicBool::new(false),
@@ -511,7 +522,12 @@ impl Shell {
         };
         info.pid = Some(NonNegativeInt::new(i64::from(process.pid())).map_err(io::Error::other)?);
         let created = info.clone();
-        let active = Active::new(info.clone(), file, output_hold);
+        let active = Active::new(
+            info.clone(),
+            file,
+            output_hold,
+            (state.input.timeout.get() as u64, state.memory_limit_mb),
+        );
         let _ = active.control.set(process.control());
         self.state
             .lock()
@@ -568,17 +584,71 @@ impl Shell {
         Ok(info)
     }
     pub fn list(&self) -> Vec<Info> {
+        self.inventory(false)
+    }
+
+    pub fn retained(&self) -> Vec<Info> {
+        self.inventory(true)
+    }
+
+    fn inventory(&self, include_terminal: bool) -> Vec<Info> {
         self.state
             .lock()
             .expect("shell state lock poisoned")
             .sessions
             .values()
             .filter_map(|session| {
+                if session.hidden.load(Ordering::Acquire)
+                    || session.removing.load(Ordering::Acquire)
+                {
+                    return None;
+                }
                 let info = session.info.lock().expect("shell info lock poisoned");
-                (info.status == Status::Running && !session.settled()).then(|| info.clone())
+                if info.status == Status::Running {
+                    return (!session.settled()).then(|| info.clone());
+                }
+                include_terminal.then(|| info.clone())
             })
             .collect()
     }
+
+    pub async fn stop(&self, id: &Id) -> io::Result<()> {
+        let session = self.require(id)?;
+        if session.status()? == Status::Running {
+            session.control()?.kill(TERMINATION).await?;
+        }
+        wait(&session).await.map(|_| ())
+    }
+
+    pub fn set_hidden(&self, id: &Id, hidden: bool) -> io::Result<()> {
+        let session = self.require(id)?;
+        if session.status()? == Status::Running || !session.settled() {
+            return Err(io::Error::other("Stop the shell before removing it"));
+        }
+        session.hidden.store(hidden, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn claim_restart(&self, id: &Id) -> io::Result<(u64, Option<u64>)> {
+        let session = self.require(id)?;
+        if session.status()? == Status::Running
+            || !session.settled()
+            || session.hidden.load(Ordering::Acquire)
+            || session.restarting.swap(true, Ordering::AcqRel)
+        {
+            return Err(io::Error::other("Shell unavailable for restart"));
+        }
+        Ok(session.limits)
+    }
+
+    pub fn restart_current(&self, id: &Id) -> bool {
+        self.require(id).is_ok_and(|session| {
+            session.restarting.load(Ordering::Acquire)
+                && !session.hidden.load(Ordering::Acquire)
+                && !session.removing.load(Ordering::Acquire)
+        })
+    }
+
     pub async fn output(&self, id: &Id, cursor: usize, limit: usize) -> io::Result<paging::Page> {
         let session = self.require(id)?;
         let settled = session.settled();

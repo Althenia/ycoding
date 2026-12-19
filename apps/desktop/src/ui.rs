@@ -34,6 +34,15 @@ pub trait Application {
     ) -> Result<ycoding_client::voice_device::Audition, String> {
         Err("Voice is unavailable for this connection.".into())
     }
+
+    #[cfg(target_os = "macos")]
+    fn preview_voice_sessionless(
+        &self,
+        _revision: u64,
+        _selection: &crate::voice::Selection,
+    ) -> Result<ycoding_client::voice_device::Audition, String> {
+        Err("Voice is unavailable for this connection.".into())
+    }
     fn start_live_voice(
         &self,
         _scope: &crate::voice::Scope,
@@ -152,6 +161,7 @@ pub struct State {
     pub archived_dot_threads: Vec<String>,
     pub dot_thread: Option<DotThreadView>,
     pub chat: Chat,
+    pub files: Box<crate::files::State>,
     pub review_answer_result: Option<ChildAnswerResult>,
     pub workspace: Read<AtRevision<Vec<DisplayRow>>>,
     pub usage_query: crate::usage::Query,
@@ -159,6 +169,7 @@ pub struct State {
     pub usage_clear_confirm: Option<crate::usage::GuidanceClear>,
     pub usage_clear_pending: bool,
     pub usage: Read<AtRevision<crate::usage::Report>>,
+    pub usage_dock: bool,
     pub model_changes: std::collections::BTreeMap<String, ModelChange>,
     pub retry_send: Option<String>,
     pub models: Read<AtRevision<ModelCatalog>>,
@@ -173,6 +184,7 @@ pub struct State {
     pub composer_files: Option<FileSearch>,
     pub session_action: SessionAction,
     pub pin_note: Option<Note>,
+    pub pending_archives: std::collections::BTreeSet<String>,
     pub reaction_note: Option<ReactionNote>,
     pub scenarios:
         std::collections::BTreeMap<crate::scenario_sync::Key, crate::scenario_sync::Block>,
@@ -184,6 +196,8 @@ pub struct State {
     pub preferences_error: Option<String>,
     pub team: Read<AtRevision<Team>>,
     pub team_controls: crate::team_control::TeamControls,
+    pub team_shell_records: Read<AtRevision<Vec<crate::team::ShellRecord>>>,
+    pub team_shell_output: Option<(String, Read<crate::team::ShellOutputPage>)>,
     pub project_panel: bool,
     pub projects: Read<AtRevision<Vec<ProjectGroup>>>,
     pub project_board: Option<ProjectBoardRead>,
@@ -795,6 +809,7 @@ mod desktop_update_tests {
 pub struct BackendSettings {
     pub source: ModelSource,
     pub keep_awake: Read<KeepAwake>,
+    pub quota_refresh: Read<crate::quota_interval::Interval>,
     pub telemetry: Read<Option<bool>>,
     pub samples: Read<Vec<LatencySample>>,
     pub monitoring: Read<Vec<String>>,
@@ -827,6 +842,7 @@ pub enum BackendSettingsChange {
     KeepAwake(bool),
     Telemetry(bool),
     RemovePermission(String),
+    QuotaRefreshInterval(u32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -901,6 +917,7 @@ impl IsolatedBrowserControl {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SystemChange {
+    ResolveSkillConflict { winner: String, loser: String },
     BrowserStart,
     BrowserForget,
     IsolatedBrowserStart { url: String },
@@ -2041,6 +2058,13 @@ impl DraftImage {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AnswerTarget {
+    pub key: crate::scenario_sync::Key,
+    pub revision: u32,
+    pub part: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Draft {
     pub revision: u64,
     pub attempt: u64,
@@ -2052,6 +2076,7 @@ pub struct Draft {
     pub pastes: std::sync::Arc<[crate::paste::PastedText]>,
     pub restored: Option<std::sync::Arc<crate::session_tools::UndoDraft>>,
     pub editor: Option<crate::editor_context::Key>,
+    pub answer_targets: Vec<AnswerTarget>,
     pub revert: Option<String>,
 }
 
@@ -2116,6 +2141,7 @@ pub enum Intent {
     Disconnect,
     Show(Page),
     Usage(crate::usage::Control),
+    UsageDock(bool),
     FindSessions(String),
     MoreSessions {
         revision: u64,
@@ -2141,6 +2167,33 @@ pub enum Intent {
         master_id: String,
         target: crate::team_control::Target,
     },
+    TeamShellControl {
+        revision: u64,
+        master_id: String,
+        shell_id: String,
+        action: crate::team_control::ShellAction,
+        expected_pid: Option<u64>,
+    },
+    LoadTeamShellOutput {
+        revision: u64,
+        owner_id: String,
+        shell_id: String,
+        cursor: u64,
+        limit: u64,
+    },
+    SubagentMessage {
+        revision: u64,
+        master_id: String,
+        child_id: String,
+        message_id: String,
+        text: String,
+        delivery: String,
+    },
+    SubagentResume {
+        revision: u64,
+        master_id: String,
+        child_id: String,
+    },
     SelectSession {
         revision: u64,
         session_id: String,
@@ -2157,6 +2210,11 @@ pub enum Intent {
         session_id: String,
         message_id: String,
         action: PendingInputAction,
+    },
+    ArchiveListed {
+        revision: u64,
+        session_id: String,
+        archived: bool,
     },
     Pin {
         revision: u64,
@@ -2204,6 +2262,7 @@ pub enum Intent {
         source: ModelSource,
         query: String,
     },
+    Files(crate::files::Command),
     OpenSibling {
         revision: u64,
         session_id: String,
@@ -2260,6 +2319,15 @@ pub enum Intent {
         revision: u64,
         name: String,
         directory: String,
+    },
+    UpdateProject {
+        revision: u64,
+        project: String,
+        name: Option<String>,
+        master_session_id: Option<String>,
+        members: Option<Vec<String>>,
+        concurrency: Option<crate::application::Concurrency>,
+        delegated_decisions: Option<crate::application::DelegatedDecisions>,
     },
     DeleteProject {
         revision: u64,

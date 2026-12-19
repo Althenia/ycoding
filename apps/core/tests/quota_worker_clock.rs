@@ -293,3 +293,116 @@ async fn a_restarted_service_checks_at_once() {
     assert_eq!(second.at(299, &["/restart"]).await, 1);
     second.close().await;
 }
+
+#[compio::test]
+async fn consecutive_failures_back_off_exponentially_and_reset_on_recovery() {
+    let harness = Harness::new(r#"{"provider_usage":{"refresh_interval_seconds":60}}"#).await;
+    harness.endpoint.reply(TOKEN, Reply::Status(500, ""));
+    assert_eq!(harness.at(0, &["/backoff"]).await, 1);
+    assert_eq!(harness.at(59, &["/backoff"]).await, 1);
+    assert_eq!(harness.at(60, &["/backoff"]).await, 2);
+    assert_eq!(
+        harness.at(120, &["/backoff"]).await,
+        2,
+        "second failure must back off to 120s"
+    );
+    assert_eq!(harness.at(179, &["/backoff"]).await, 2);
+    assert_eq!(harness.at(180, &["/backoff"]).await, 3);
+    assert_eq!(
+        harness.at(300, &["/backoff"]).await,
+        3,
+        "third failure must back off to 240s"
+    );
+    harness.endpoint.reply(TOKEN, Reply::Used(7));
+    assert_eq!(harness.at(420, &["/backoff"]).await, 4);
+    assert_eq!(
+        harness.at(480, &["/backoff"]).await,
+        5,
+        "recovery must restore configured interval"
+    );
+    harness.close().await;
+}
+
+#[compio::test]
+async fn last_good_snapshot_is_retained_while_backing_off_on_consecutive_errors() {
+    let harness = Harness::new(r#"{"provider_usage":{"refresh_interval_seconds":60}}"#).await;
+    harness.endpoint.reply(TOKEN, Reply::Used(12));
+    assert_eq!(harness.at(0, &["/last-good"]).await, 1);
+    let initial = harness
+        .service
+        .read_prepared(&location("/last-good"), 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial.providers[0].status.as_str(), Some("available"));
+    assert_eq!(initial.providers[0].windows[0].used, Some(12.0));
+
+    harness.endpoint.reply(TOKEN, Reply::Status(500, ""));
+    assert_eq!(harness.at(60, &["/last-good"]).await, 2);
+    let first_stale = harness
+        .service
+        .read_prepared(&location("/last-good"), 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_stale.providers[0].status.as_str(), Some("stale"));
+    assert_eq!(first_stale.providers[0].windows[0].used, Some(12.0));
+
+    assert_eq!(harness.at(120, &["/last-good"]).await, 3);
+    assert_eq!(harness.at(180, &["/last-good"]).await, 3);
+    let second_stale = harness
+        .service
+        .read_prepared(&location("/last-good"), 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(second_stale.providers[0].status.as_str(), Some("stale"));
+    assert_eq!(second_stale.providers[0].windows[0].used, Some(12.0));
+    harness.close().await;
+}
+
+#[compio::test]
+async fn reloading_shorter_interval_updates_clones_and_checks_overdue_slot_immediately() {
+    let harness = Harness::new("{}").await;
+    let clone = harness.service.clone();
+    assert_eq!(harness.at(0, &["/reload-short"]).await, 1);
+    assert_eq!(harness.at(100, &["/reload-short"]).await, 1);
+
+    let shorter = configured(r#"{"provider_usage":{"refresh_interval_seconds":60}}"#);
+    assert!(harness.service.reload_configuration(&shorter));
+    assert_eq!(clone.refresh_interval(), Duration::from_secs(60));
+    assert!(!harness.service.reload_configuration(&shorter));
+
+    assert_eq!(harness.at(100, &["/reload-short"]).await, 2);
+    assert_eq!(harness.at(159, &["/reload-short"]).await, 2);
+    assert_eq!(harness.at(160, &["/reload-short"]).await, 3);
+    harness.close().await;
+}
+
+#[compio::test]
+async fn reloading_longer_and_invalid_intervals_preserve_retry_after_and_fall_back_to_default() {
+    let harness = Harness::new(r#"{"provider_usage":{"refresh_interval_seconds":60}}"#).await;
+    assert_eq!(harness.at(0, &["/reload-long"]).await, 1);
+    let longer = configured(r#"{"provider_usage":{"refresh_interval_seconds":240}}"#);
+    assert!(harness.service.reload_configuration(&longer));
+    assert_eq!(harness.at(60, &["/reload-long"]).await, 1);
+    assert_eq!(harness.at(239, &["/reload-long"]).await, 1);
+
+    harness
+        .endpoint
+        .reply(TOKEN, Reply::Status(429, "Retry-After: 900\r\n"));
+    assert_eq!(harness.at(240, &["/reload-long"]).await, 2);
+
+    let shorter = configured(r#"{"provider_usage":{"refresh_interval_seconds":30}}"#);
+    assert!(harness.service.reload_configuration(&shorter));
+    assert_eq!(
+        harness.at(300, &["/reload-long"]).await,
+        2,
+        "shorter reload must preserve active Retry-After"
+    );
+    assert_eq!(harness.at(1_139, &["/reload-long"]).await, 2);
+    harness.endpoint.reply(TOKEN, Reply::Used(9));
+    assert_eq!(harness.at(1_141, &["/reload-long"]).await, 3);
+
+    let invalid = configured(r#"{"provider_usage":{"refresh_interval_seconds":0}}"#);
+    assert!(harness.service.reload_configuration(&invalid));
+    assert_eq!(harness.service.refresh_interval(), Duration::from_secs(300));
+    harness.close().await;
+}

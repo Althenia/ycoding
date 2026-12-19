@@ -1,10 +1,19 @@
 import { createComputed, createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js"
 import { Icon } from "../../ui/icon"
-import { createSteerField, interactionControlVisible, interactionMachineLabel, interactionTaskLabel, interactionViewLabel, resumableGeneration, steerLimit, stoppableGeneration, type InteractionPlatform, type InteractionView } from "../interaction-control"
+import { createSteerField, interactionControlVisible, interactionMachineLabel, interactionTaskLabel, interactionViewLabel, macAccessRecovery, resumableGeneration, steerLimit, stoppableGeneration, type InteractionPlatform, type InteractionView } from "../interaction-control"
+
+export function resolveInteractionScreen(screen: number): "pen" | undefined {
+  return screen === 33 || screen === 43 ? "pen" : undefined
+}
 import { anchorAt, browserPillStorage, nudgePill, pillStorageKey, placePill, readAnchor, writeAnchor, type Anchor } from "./interaction-control-pill"
 import { beginStroke, emptyInk, endStroke, extendStroke, framePoint, penScope, strokePath, undoStroke } from "./interaction-control-pen"
 import { voiceGate, voiceReadiness, type VoiceReadiness } from "../voice-preference"
+import { connectedVoiceAvailable, connectedVoiceBusy, invokeConnectedVoice, type VoiceStatus } from "./voice-control"
 import "./interaction-control.css"
+
+export function isAllowedSettingsUrl(url: string) {
+  return /^x-apple\.systempreferences:com\.apple\.preference\.security(?:\?Privacy_(?:Accessibility|ScreenCapture|Microphone))?$/.test(url)
+}
 
 type Frame = NonNullable<InteractionView["frame"]>
 type DocumentPiP = { requestWindow(options: { disallowReturnToOpener: boolean }): Promise<Window> }
@@ -147,10 +156,20 @@ export function InteractionControl(props: {
   readonly onSteer?: (generation: string, text: string) => Promise<boolean>
   readonly onPause?: (generation: string) => void
   readonly onStopAction?: (generation: string) => void
+  readonly onSpeak?: (generation: string) => void
+  readonly missingCapabilities?: readonly string[]
+  readonly onOpenSettings?: (url: string) => void
   readonly voiceReadiness?: VoiceReadiness
 }) {
   const currentVoice = () => props.voiceReadiness ?? voiceReadiness()
   const voiceIssue = () => voiceGate(currentVoice())
+  const recovery = () => macAccessRecovery(props.view.status, props.missingCapabilities)
+  const takeover = () => {
+    const status = props.view.status
+    if (typeof status === "string" || status.state !== "paused" || status.reason !== "user_takeover") return undefined
+    const lastStep = status.task?.step ?? (status.label || undefined)
+    return { generation: status.generation, target: status.label || "Target", lastStep }
+  }
   const state = () => typeof props.view.status === "string" ? props.view.status : props.view.status.state
   const busy = () => props.view.busy !== undefined
   const stopping = () => props.view.busy === "stop"
@@ -190,12 +209,21 @@ export function InteractionControl(props: {
     setAnchor(current.prior)
     event.stopPropagation()
   }
+  const [screenPen, setScreenPen] = createSignal(false)
+  const onScreen = (event: Event) => {
+    if (!(event instanceof CustomEvent)) return
+    const detail: unknown = event.detail
+    const screen = typeof detail === "number" ? detail : (typeof detail === "object" && detail !== null ? Reflect.get(detail, "screen") : undefined)
+    if (typeof screen === "number" && Number.isInteger(screen) && resolveInteractionScreen(screen) === "pen") setScreenPen(true)
+  }
   onMount(() => {
     window.addEventListener("resize", resize)
     window.addEventListener("keydown", cancelDrag, true)
+    window.addEventListener("ycoding-screen", onScreen)
     onCleanup(() => {
       window.removeEventListener("resize", resize)
       window.removeEventListener("keydown", cancelDrag, true)
+      window.removeEventListener("ycoding-screen", onScreen)
     })
   })
   const pointerDown = (event: PointerEvent & { currentTarget: HTMLElement }) => {
@@ -235,6 +263,13 @@ export function InteractionControl(props: {
   }
   const secondary = () => [floating() ? interactionMachineLabel(props.view.status, props.machine) : undefined, interactionTaskLabel(props.view.status)].filter((part): part is string => part !== undefined).join(" · ")
   const [correction, setCorrection] = createSignal("")
+  const [pillVoiceNotice, setPillVoiceNotice] = createSignal<VoiceStatus | undefined>()
+  createEffect(on(steerable, () => setPillVoiceNotice(undefined), { defer: true }))
+  const voiceActive = () => !props.onSpeak && connectedVoiceBusy()
+  const micAvailable = () => props.onSpeak !== undefined || connectedVoiceAvailable()
+  const micDisabled = () => voiceActive() ? false : (voiceIssue() !== undefined || busy() || !micAvailable())
+  const micLabel = () => voiceActive() ? "End voice chat" : "Try a spoken command"
+  const micTooltip = () => voiceActive() ? "End voice chat" : (voiceIssue() ?? (!micAvailable() ? "Connect to this Session to start voice chat." : undefined))
   const field = createSteerField({
     current: () => {
       const generation = steerable()
@@ -248,11 +283,12 @@ export function InteractionControl(props: {
     if (!busy() || props.view.busy === "steer") void field.submit()
   }
   return <Show when={interactionControlVisible(props.view)}><section class="interaction-control" classList={{ "interaction-control--floating": floating(), "interaction-control--docked": !floating() }} aria-label="Interaction control" aria-describedby={floating() ? "interaction-pill-hint" : undefined}
-    data-open={floating() ? String(open()) : undefined} data-paused={floating() ? String(state() === "paused") : undefined} data-moving={floating() ? String(moving()) : undefined}
+    data-open={floating() ? String(open() || takeover() !== undefined) : undefined} data-paused={floating() ? String(state() === "paused") : undefined} data-moving={floating() ? String(moving()) : undefined} data-blocked={recovery() ? "true" : undefined} data-takeover={takeover() ? "true" : undefined}
     style={floating() ? { "--pill-left": `${String(position().left)}px`, "--pill-top": `${String(position().top)}px` } : undefined}
     onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerEnd} onPointerCancel={pointerEnd} onKeyDown={keyDown}>
     <Show when={floating()}>
       <span class="interaction-pill__radiance" aria-hidden="true" /><span class="interaction-pill__rim" aria-hidden="true" /><span class="interaction-pill__skin" aria-hidden="true" />
+      <span class="interaction-pill__grip" aria-hidden="true" />
       <span id="interaction-pill-hint" class="visually-hidden">Drag the pill to move it. With a control focused, Alt+Shift+Arrow keys move it by 16 pixels and Alt+Shift+Home returns it to the top centre. Escape cancels a drag.</span>
     </Show>
     <div class="interaction-pill__body">
@@ -298,15 +334,56 @@ export function InteractionControl(props: {
     <Show when={props.onSteer && steerable()}>
       <form class="interaction-control__steer" onSubmit={submitCorrection}>
         <input class="interaction-control__field" type="text" aria-label="Correction" placeholder="Type a correction" autocomplete="off" maxLength={steerLimit} value={correction()} onInput={(event) => field.input(event.currentTarget.value)} />
-        <button type="submit" class="interaction-control__button interaction-control__send" aria-label="Send correction" aria-disabled={busy()} aria-busy={props.view.busy === "steer"}>{props.view.busy === "steer" ? "Sending…" : "Send"}</button>
+        <Show when={!floating() || correction().trim().length > 0 || props.view.busy === "steer"} fallback={
+          <button type="button" class="interaction-control__button interaction-control__mic" aria-label={micLabel()} aria-pressed={voiceActive()} aria-disabled={micDisabled()} data-tooltip={micTooltip()} onClick={() => {
+            const current = steerable()
+            if (!current) return
+            if (props.onSpeak) {
+              if (!voiceIssue() && !busy()) props.onSpeak(current)
+              return
+            }
+            if (voiceActive() || (!voiceIssue() && !busy() && connectedVoiceAvailable())) {
+              setPillVoiceNotice(invokeConnectedVoice())
+            }
+          }}><Icon name={voiceActive() ? "stop" : voiceIssue() ? "microphone-off" : "microphone"} size={14} /></button>
+        }>
+          <button type="submit" class="interaction-control__button interaction-control__send" aria-label="Send correction" aria-disabled={busy()} aria-busy={props.view.busy === "steer"}>{props.view.busy === "steer" ? "Sending…" : "Send"}</button>
+        </Show>
       </form>
     </Show>
+    <Show when={takeover()}>{(current) =>
+      <div class="interaction-control__takeover" role="status">
+        <strong>You have control</strong>
+        <Show when={current().lastStep}>{(step) => <span class="interaction-control__takeover-step">Last step · {step()}</span>}</Show>
+        <button type="button" class="interaction-control__button interaction-control__resume" onClick={() => props.onResume?.(current().generation)}>Resume</button>
+        <button type="button" class="interaction-control__button interaction-control__stop" onClick={() => props.onStop(current().generation)}>Stop</button>
+      </div>
+    }</Show>
+    <Show when={recovery()}>{(blocked) =>
+      <div class="interaction-control__recovery" role="alert">
+        <span class="interaction-control__recovery-note">{blocked().label}. Last uncertain action is not replayed.</span>
+        <Show when={props.onOpenSettings && isAllowedSettingsUrl(blocked().settingsUrl)}>
+          <button type="button" class="interaction-control__button" onClick={() => {
+            const url = blocked().settingsUrl
+            if (isAllowedSettingsUrl(url)) props.onOpenSettings?.(url)
+          }}>Open Settings</button>
+        </Show>
+        <button type="button" class="interaction-control__button" onClick={props.onRefresh}>Recheck access</button>
+      </div>
+    }</Show>
     </div>
     <div class="interaction-pill__dock">
       <Show when={props.view.notice}>{(notice) => <p class="interaction-control__notice" role="status">{notice()}</p>}</Show>
+      <Show when={!props.view.notice ? pillVoiceNotice() : undefined}>{(notice) => <p class="interaction-control__notice" role={notice().error ? "alert" : "status"}>{notice().text}</p>}</Show>
       <Show when={floating() && !remembered()}><p class="interaction-control__notice" role="status">Storage is off. This position lasts until you reload.</p></Show>
       <Show when={props.inlinePreview && props.view.revealed && state() === "active"}><InteractionPreview view={props.view} /></Show>
     </div>
+    <Show when={screenPen()}>
+      <div class="interaction-draw-tools" role="toolbar" aria-label="Drawing tools">
+        <button type="button" class="interaction-control__button" aria-pressed="true">Pen</button>
+        <button type="button" class="interaction-control__button" onClick={() => setScreenPen(false)}>Done</button>
+      </div>
+    </Show>
   </section></Show>
 }
 
@@ -354,10 +431,21 @@ export function InteractionPreview(props: { readonly view: InteractionView }) {
           <button type="button" class="interaction-control__button" aria-label="Draw on preview" aria-pressed={pen()} onClick={() => { setInk(endStroke); setPen(!pen()) }}>Pen</button>
           <button type="button" class="interaction-control__button" aria-label="Undo last stroke" aria-disabled={ink().strokes.length === 0} onClick={() => { if (ink().strokes.length > 0) setInk(undoStroke) }}>Undo</button>
           <button type="button" class="interaction-control__button" aria-label="Clear drawing" aria-disabled={ink().strokes.length === 0 && !pen()} onClick={() => { if (ink().strokes.length === 0 && !pen()) return; setInk(emptyInk); setPen(false) }}>Clear</button>
+          <Show when={pen()}>
+            <button type="button" class="interaction-control__button" aria-label="Done drawing" onClick={() => { setInk(endStroke); setPen(false) }}>Done</button>
+          </Show>
         </span>
         <span class="visually-hidden" role="status">{pen() ? "Pen on. Drag on the preview to draw. Press Escape to put the pen away." : ""}</span>
       </Show>
     </figcaption>
+    <Show when={scope() !== undefined && pen()}>
+      <div class="interaction-draw-tools" role="toolbar" aria-label="Drawing tools">
+        <button type="button" class="interaction-control__button" aria-pressed="true" onClick={() => { setInk(endStroke); setPen(false) }}>Pen</button>
+        <button type="button" class="interaction-control__button" aria-disabled={ink().strokes.length === 0} onClick={() => { if (ink().strokes.length > 0) setInk(undoStroke) }}>Undo</button>
+        <button type="button" class="interaction-control__button" aria-disabled={ink().strokes.length === 0} onClick={() => { if (ink().strokes.length > 0) setInk(emptyInk) }}>Clear</button>
+        <button type="button" class="interaction-control__button" onClick={() => { setInk(endStroke); setPen(false) }}>Done</button>
+      </div>
+    </Show>
     <div class="interaction-preview__frame">
       <Show when={props.view.frame} keyed fallback={<p role="status">{props.view.readingFrame ? "Reading preview…" : "Preview withheld"}</p>}>
         {(frame) => {

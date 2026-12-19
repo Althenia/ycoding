@@ -217,7 +217,10 @@ test("aborting a read awaiting reconnect cancels the wait without resending", as
     f.sockets[0]!.drop()
     await Promise.resolve()
     controller.abort()
-    expect(await result).toEqual({ status: "unavailable", reason: "cancelled" })
+    const outcome = await result
+    expect(outcome).toEqual({ status: "unavailable", reason: "cancelled" })
+    if (outcome.status === "ok") throw new Error("Unexpected successful read")
+    expect(describeOutcome(outcome, "Session")).toBe("Session was cancelled.")
     await reopen(f)
     expect(f.sockets[1]!.requests()).toEqual([])
     expect(admitted).toEqual([])

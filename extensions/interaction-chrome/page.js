@@ -94,17 +94,29 @@ export function pageOperation(input) {
     .replace(/[\u0000-\u001f\u007f]/gu, " ").trim().slice(0, 256)
   const roleOf = (element) => (element.getAttribute("role") || (editable(element) ? "textbox" : element.tagName.toLowerCase()))
     .replace(/[\u0000-\u001f\u007f]/gu, " ").slice(0, 256)
-  const twins = (element) => {
+  const identityOf = (element) => ({
+    name: label(element),
+    role: roleOf(element),
+    id: element.getAttribute("id") || "",
+    testId: element.getAttribute("data-testid") || "",
+    attrName: element.getAttribute("name") || "",
+  })
+  const matchesIdentity = (candidate, snap) =>
+    (label(candidate) === snap.name && roleOf(candidate) === snap.role) ||
+    (snap.id !== "" && candidate.getAttribute("id") === snap.id) ||
+    (snap.testId !== "" && candidate.getAttribute("data-testid") === snap.testId) ||
+    (snap.attrName !== "" && candidate.getAttribute("name") === snap.attrName && roleOf(candidate) === snap.role)
+  const twins = (element, snap = identityOf(element)) => {
     const candidates = [...document.querySelectorAll(selector)]
     if (candidates.length > 4096) return undefined
-    return new Set(candidates.filter((candidate) => candidate !== element && label(candidate) === label(element) && roleOf(candidate) === roleOf(element)))
+    return new Set(candidates.filter((candidate) => candidate !== element && matchesIdentity(candidate, snap)))
   }
   const settle = (verification) => {
     const element = verification.element
     const wanted = verification.expect
     if (element.ownerDocument !== document || location.href !== verification.href) return "unverified"
     if (wanted.absent) {
-      const after = twins(element)
+      const after = twins(element, verification.snap)
       if (element.isConnected || !verification.twins || !after) return "unverified"
       return [...after].some((candidate) => !verification.twins.has(candidate)) ? "unverified" : "verified"
     }
@@ -162,8 +174,8 @@ export function pageOperation(input) {
     if (!known || protectedField(known.element)) return false
     if (check.absent === true) {
       if (known.element.isConnected) return false
-      const candidates = document.querySelectorAll(selector)
-      return candidates.length <= 4096 && ![...candidates].some((candidate) => label(candidate) === known.name && roleOf(candidate) === known.role)
+      const after = twins(known.element, known.snap)
+      return !!known.twins && !!after && ![...after].some((candidate) => !known.twins.has(candidate))
     }
     return known.element.isConnected && typeof check.value === "string" &&
       typeof known.element.value === "string" && known.element.value === check.value
@@ -197,7 +209,8 @@ export function pageOperation(input) {
       state.refs.set(id, { element, name, role })
       if (anchor) {
         marks.set(element, anchor)
-        state.anchors.set(anchor, { element, name, role })
+        const snap = identityOf(element)
+        state.anchors.set(anchor, { element, name, role, snap, twins: twins(element, snap) })
       }
       elements.push(row)
     }
@@ -460,7 +473,8 @@ export function pageOperation(input) {
   if (!element || !isVisible(element) || label(element) !== ref.name) return { refusal: "stale" }
   if (protectedField(element)) return { refusal: "sensitive" }
   if (repeatedActivation(element)) return { refusal: "policy" }
-  const arm = input.verify && { callID: input.verify.callID, expect: input.verify, element, href: location.href, twins: twins(element) }
+  const armSnap = input.verify ? identityOf(element) : undefined
+  const arm = input.verify && { callID: input.verify.callID, expect: input.verify, element, href: location.href, snap: armSnap, twins: twins(element, armSnap) }
   if (input.operation === "click") {
     const link = element.closest("a[href]")
     if (!element.matches("button,a[href],summary,input[type=checkbox],input[type=radio],[role=button],[role=checkbox],[role=radio],[role=option]"))

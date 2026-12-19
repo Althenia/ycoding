@@ -25,6 +25,20 @@ fn main() -> Result<(), String> {
     let result = outcome.clone();
     offscreen::run(outcome.clone(), move |cx| {
         cx.set_quit_mode(QuitMode::Explicit);
+        let fonts = cx.text_system();
+        ycoding_desktop::fonts::register(fonts)
+            .expect("distinct bundled families, weights and italics");
+        let missing = gpui::font("DefinitelyMissingYCodingFont");
+        let error = ycoding_desktop::fonts::verify_resolved(
+            fonts,
+            &missing,
+            "DefinitelyMissingYCodingFont",
+        )
+        .expect_err("missing family must fail loudly instead of silently falling back");
+        assert!(error.contains("fell back to"), "unexpected error: {error}");
+        println!(
+            "GPUI resolved Geist 400/450/500/600/700, Geist Pixel and JetBrains Mono, and rejected fallback."
+        );
         let window = match cx.open_window(offscreen::options(), |window, cx| {
             check_protected_input(window, cx)
                 .expect("masked input clears immediately after extraction");

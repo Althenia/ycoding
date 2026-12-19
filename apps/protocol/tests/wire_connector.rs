@@ -324,10 +324,10 @@ fn generated_role_allowlists_are_closed_and_match_descriptors() {
             );
         }
         match v5::PeerRole::try_from(*role).unwrap() {
-            v5::PeerRole::RemoteClient => assert_eq!(ids.len(), 138),
-            v5::PeerRole::Relay => assert_eq!(ids.len(), 134),
+            v5::PeerRole::RemoteClient => assert_eq!(ids.len(), 147),
+            v5::PeerRole::Relay => assert_eq!(ids.len(), 143),
             v5::PeerRole::Agent | v5::PeerRole::Server => assert!(ids.is_empty()),
-            v5::PeerRole::LocalClient => assert_eq!(ids.len(), 274),
+            v5::PeerRole::LocalClient => assert_eq!(ids.len(), 280),
         }
     }
     for operation in OPERATIONS
@@ -339,7 +339,7 @@ fn generated_role_allowlists_are_closed_and_match_descriptors() {
                 .roles
                 .contains(&(v5::PeerRole::LocalClient as i32)),
             [
-                5008, 5013, 5018, 5023, 5054, 5055, 5056, 5057, 5058, 5059, 5060
+                5008, 5013, 5014, 5018, 5023, 5054, 5055, 5056, 5057, 5058, 5059, 5060, 5061
             ]
             .contains(&operation.operation_id)
         );
@@ -363,6 +363,13 @@ fn local_family_reads_preserve_ids_shapes_errors_and_remote_authority() {
             5013,
             "session_team_economics_Request",
             "session_team_economics_Result",
+            1,
+        ),
+        (
+            "session.team.shell.list",
+            5014,
+            "session_team_shell_list_Request",
+            "session_team_shell_list_Result",
             1,
         ),
         (

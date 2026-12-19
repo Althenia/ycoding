@@ -2681,6 +2681,104 @@ async fn subagent_switch_model_waits_for_its_active_step_before_replying() {
 }
 
 #[compio::test]
+async fn remote_relocation_uses_an_advertised_destination_without_interrupting_a_busy_session() {
+    use ycoding_runtime::Settled;
+    let fixture = fixture("http://127.0.0.1:1").await;
+    let id = sid(&fixture.root);
+    let target_id = format!("{}_destination", fixture.root);
+    remote_derived_support::create(
+        &target_id,
+        &fixture.project,
+        &fixture.child_directory,
+        None,
+        "build",
+    )
+    .await;
+    remote_derived_support::settle_views().await;
+    let dispatcher = ycoding_runtime::standard().unwrap();
+    let peer = remote_derived_support::peer_until(remote_derived_support::now() + 60_000);
+    let invoke = |name: &str, request_id: &str, scope: v5::Scope, payload| {
+        dispatcher.invoke_remote(
+            fixture.environment(true),
+            "workspace-transfer".into(),
+            &peer,
+            v5::Request {
+                request_id: request_id.into(),
+                operation_id: support::operation(name).operation_id,
+                scope,
+                payload,
+            },
+        )
+    };
+    let Some(Settled::Result(list)) = invoke(
+        "workspace.list",
+        "list",
+        support::machine(),
+        v5::WorkspaceListRequest::default().encode_to_vec(),
+    )
+    .await
+    else {
+        panic!("Missing workspaces")
+    };
+    let Some(v5::result::Outcome::Success(list)) = list.outcome else {
+        panic!("Workspace inventory rejected")
+    };
+    let list = v5::WorkspaceListResult::decode(list.payload.as_slice()).unwrap();
+    let destination = list
+        .data
+        .items
+        .into_iter()
+        .find(|item| units(&item.directory) == fixture.child_directory)
+        .unwrap();
+    let relocate = |key| {
+        invoke(
+            "session.relocate",
+            key,
+            scope(&fixture.root),
+            v5::SessionRelocateRequest {
+                params: v5::SessionRelocateRequestParams {
+                    session_id: text(&fixture.root),
+                },
+                payload: v5::SessionRelocateRequestPayload {
+                    workspace_id: destination.id.clone(),
+                },
+            }
+            .encode_to_vec(),
+        )
+    };
+    remote_derived_support::activate(&fixture.root).await;
+    let Some(Settled::Result(result)) = relocate("busy").await else {
+        panic!("Missing busy refusal")
+    };
+    let Some(v5::result::Outcome::Error(error)) = result.outcome else {
+        panic!("Busy Session moved")
+    };
+    assert_eq!(
+        v5::ConnectorError::decode(error.payload.as_slice())
+            .unwrap()
+            .code,
+        7
+    );
+    assert!(world().core.execution.is_active(&id));
+    remote_derived_support::stop(&fixture.root).await;
+    let Some(Settled::Result(result)) = relocate("idle").await else {
+        panic!("Missing move result")
+    };
+    assert!(
+        matches!(result.outcome, Some(v5::result::Outcome::Success(_))),
+        "{:?}",
+        result.outcome
+    );
+    let moved = world().core.sessions.get_async(&id).await.unwrap().unwrap();
+    assert_eq!(
+        moved.location.directory.as_lossless().as_str(),
+        Some(fixture.child_directory.as_str())
+    );
+    assert!(!world().core.execution.is_active(&id));
+    fixture.close().await;
+}
+
+#[compio::test]
 async fn session_move_refuses_standalone_sessions_and_destinations_in_the_standalone_root() {
     use ycoding_core::ycoding_store::{KeyPart, session::SessionTable, tuple_key};
     let fixture = fixture("http://127.0.0.1:1").await;

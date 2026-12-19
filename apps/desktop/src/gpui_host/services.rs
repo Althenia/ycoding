@@ -643,7 +643,7 @@ impl Desktop {
                                 )
                                 .child(
                                     div()
-                                        .font_family("Geist Pixel")
+                                        .font_family(crate::fonts::SANS_FAMILY)
                                         .text_size(px(26.))
                                         .line_height(px(34.))
                                         .text_color(rgb(palette.ink))
@@ -834,7 +834,7 @@ impl Desktop {
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
-        presentation::shell_palette(self.appearance.theme, dark)
+        self.appearance.palette(dark)
     }
 
     pub(super) fn mcp_forms(
@@ -964,7 +964,7 @@ impl Desktop {
                     .when_some(text(server, "error"), |row, error| {
                         row.child(
                             div()
-                                .font_family("Menlo")
+                                .font_family(crate::fonts::MONO_FAMILY)
                                 .text_size(px(12.))
                                 .text_color(rgb(palette.danger_ink))
                                 .child(view::safe_text(error)),
@@ -980,7 +980,7 @@ impl Desktop {
             .p(px(28.))
             .child(
                 div()
-                    .font_family("Geist Pixel")
+                    .font_family(crate::fonts::SANS_FAMILY)
                     .text_size(px(24.))
                     .line_height(px(32.))
                     .text_color(rgb(palette.ink))
@@ -1257,7 +1257,7 @@ fn provider_row(
                 )
                 .child(
                     div()
-                        .font_family("Menlo")
+                        .font_family(crate::fonts::MONO_FAMILY)
                         .text_size(px(12.))
                         .text_color(rgb(palette.tertiary_ink))
                         .child(view::safe_text(row.id)),

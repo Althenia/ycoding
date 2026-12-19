@@ -538,31 +538,10 @@ fn native_color(rgb: u32) -> Retained<AnyObject> {
     }
 }
 
-pub(crate) const COMPOSER_HEIGHT: f32 = 44.;
-pub(crate) const PIXEL: &[u8] = include_bytes!("../../../assets/brand/fonts/GeistPixel-Square.ttf");
-
-#[link(name = "CoreText", kind = "framework")]
-unsafe extern "C" {
-    fn CTFontManagerCreateFontDescriptorFromData(data: *mut AnyObject) -> *mut AnyObject;
-    fn CTFontCreateWithFontDescriptor(
-        descriptor: *const AnyObject,
-        size: f64,
-        matrix: *const c_void,
-    ) -> *mut AnyObject;
-}
+pub(crate) const COMPOSER_HEIGHT: f32 = 26.;
 
 fn interface_font() -> Result<Retained<AnyObject>, String> {
-    unsafe {
-        let data: *mut AnyObject = msg_send![class!(NSData), dataWithBytes: PIXEL.as_ptr().cast::<c_void>(), length: PIXEL.len()];
-        let descriptor = Retained::from_raw(CTFontManagerCreateFontDescriptorFromData(data))
-            .ok_or("Cannot read Geist Pixel Square")?;
-        Retained::from_raw(CTFontCreateWithFontDescriptor(
-            &*descriptor,
-            13.,
-            std::ptr::null(),
-        ))
-        .ok_or_else(|| "Cannot load Geist Pixel Square".into())
-    }
+    crate::fonts::load_appkit_font(crate::fonts::appkit_interface_asset(), 13.)
 }
 
 impl Input {
@@ -748,6 +727,19 @@ impl Input {
         }
     }
 
+    pub(crate) fn composer_height(&self) -> f32 {
+        unsafe {
+            let layout: *mut AnyObject = msg_send![&*self.editor, layoutManager];
+            let container: *mut AnyObject = msg_send![&*self.editor, textContainer];
+            let _: () = msg_send![layout, ensureLayoutForTextContainer: container];
+            let used: NativeRect = msg_send![layout, usedRectForTextContainer: container];
+            let extra: NativeRect = msg_send![layout, extraLineFragmentRect];
+            let inset: NativeSize = msg_send![&*self.editor, textContainerInset];
+            let bottom = (used.origin.y + used.size.height).max(extra.origin.y + extra.size.height);
+            ((bottom + 2. * inset.height).ceil() as f32).clamp(COMPOSER_HEIGHT, 104.)
+        }
+    }
+
     pub fn view(&self) -> impl IntoElement {
         self.apply_ink();
         self.native.clone().into_element().tab_stop(true)
@@ -793,16 +785,16 @@ impl Input {
             } else {
                 msg_send![&*self.editor, font]
             };
-            let name: *mut AnyObject = msg_send![font, fontName];
-            if string(name) != "GeistPixel-Square" {
-                return Err(format!("Wrong composer font: {}", string(name)));
-            }
+            crate::fonts::verify_appkit_font(
+                font.as_ref().ok_or("Missing composer font")?,
+                crate::fonts::appkit_interface_asset(),
+            )?;
             println!(
-                "GeistPixel-Square: center={center}pt viewport={height}pt line={}pt",
+                "Geist-450: center={center}pt viewport={height}pt line={}pt",
                 line.size.height
             );
             if line.size.height <= 0.
-                || (height - 44.).abs() > 1.
+                || (height - f64::from(COMPOSER_HEIGHT)).abs() > 1.
                 || (center - height / 2.).abs() > 1.
             {
                 return Err(format!(
@@ -887,8 +879,10 @@ impl SecureInput {
         }
         let field: Retained<AnyObject> = unsafe { msg_send![class!(NSSecureTextField), new] };
         let label_string = native_string(label);
+        let font = interface_font()?;
         unsafe {
             let _: () = msg_send![&*field, setAccessibilityLabel: &*label_string];
+            let _: () = msg_send![&*field, setFont: &*font];
         }
         let native = unsafe { NativeView::new(NonNull::from(&*field).cast(), window, cx) }
             .map_err(|error| error.to_string())?;

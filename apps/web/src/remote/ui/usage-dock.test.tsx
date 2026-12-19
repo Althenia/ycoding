@@ -1,0 +1,238 @@
+import { expect, test } from "bun:test"
+import type { JSX } from "solid-js"
+import { renderToString } from "solid-js/web"
+import { RemoteProvider } from "../context"
+import { createRemoteHttp } from "../http"
+import { createRemoteStore, type RemoteStoreState } from "../store"
+import { buildUsageDockSeries, niceAxisCeiling, usageDockProjectRows } from "./usage-dock-model"
+import { UsageDock } from "./usage-dock"
+import type { UsageReport } from "./usage-model"
+
+const now = Date.UTC(2026, 11, 19, 12, 0, 0)
+
+const makeRow = (key: string, input: number, output: number, cost: number | undefined, priced = 1, unpriced = 0) => ({
+  key,
+  label: key,
+  logical: priced + unpriced,
+  physical: priced + unpriced,
+  helpers: 0,
+  continued: 0,
+  fallback: 0,
+  usageReportedRequests: priced + unpriced,
+  tokens: { input, output, reasoning: 0, cache: { read: 0, write: 0 } },
+  ...(cost === undefined ? {} : { cost }),
+  costCoverage: { pricedRequests: priced, unpricedRequests: unpriced },
+})
+
+const dailyReport: UsageReport = {
+  group: "day",
+  rowCount: 7,
+  total: {
+    logical: 14,
+    physical: 14,
+    helpers: 0,
+    continued: 0,
+    fallback: 0,
+    usageReportedRequests: 14,
+    tokens: { input: 2_700_000, output: 310_000, reasoning: 0, cache: { read: 0, write: 0 } },
+    cost: 145.5,
+    costCoverage: { pricedRequests: 14, unpricedRequests: 0 },
+  },
+  rows: [
+    makeRow("2026-12-13", 255_000, 31_000, 12.9),
+    makeRow("2026-12-14", 341_000, 38_000, 18.2),
+    makeRow("2026-12-15", 290_000, 32_000, 15.5),
+    makeRow("2026-12-16", 468_000, 52_000, 25.7),
+    makeRow("2026-12-17", 320_000, 35_000, 16.8),
+    makeRow("2026-12-18", 553_000, 65_000, 30.24),
+    makeRow("2026-12-19", 473_000, 57_000, 26.16),
+  ],
+}
+
+const projectReport: UsageReport = {
+  group: "project",
+  rowCount: 2,
+  total: dailyReport.total,
+  rows: [
+    makeRow("proj_ycoding", 1_944_000, 223_200, 104.76),
+    makeRow("proj_design", 756_000, 86_800, 40.74),
+  ],
+}
+
+test("7-day and 4-week series aggregate real daily input, output and cost without fabricating missing buckets", () => {
+  const seven = buildUsageDockSeries(dailyReport, "7d", "tokens", now, "UTC")
+  expect(seven.bars).toHaveLength(7)
+  expect(seven.totalInput).toBe(2_700_000)
+  expect(seven.totalOutput).toBe(310_000)
+  expect(seven.totalTokens).toBe(3_010_000)
+  expect(seven.totalCost).toBeCloseTo(145.5, 4)
+  expect(seven.axisLimit).toBe(700_000)
+
+  const fourWeeks = buildUsageDockSeries(dailyReport, "4w", "cost", now, "UTC")
+  expect(fourWeeks.bars.map((bar) => bar.label)).toEqual(["W1", "W2", "W3", "W4"])
+  expect(fourWeeks.bars[3]!.cost).toBeCloseTo(145.5, 4)
+  expect(fourWeeks.bars[0]!.requests).toBe(0)
+  expect(fourWeeks.bars[0]!.cost).toBeUndefined()
+  expect(niceAxisCeiling(0, "tokens")).toBe(100)
+  expect(niceAxisCeiling(145.5, "cost")).toBe(150)
+})
+
+test("project rows come only from real project report rows and never fabricate percentage splits", () => {
+  expect(usageDockProjectRows(undefined, "tokens")).toEqual([])
+  const rows = usageDockProjectRows(projectReport, "cost")
+  expect(rows).toEqual([
+    { key: "proj_ycoding", label: "proj_ycoding", tokens: 2_167_200, tokensMeasured: true, cost: 104.76, valueText: "$104.76" },
+    { key: "proj_design", label: "proj_design", tokens: 842_800, tokensMeasured: true, cost: 40.74, valueText: "$40.74" },
+  ])
+})
+
+test("UsageDock defaults to Tokens and 7 days, and supports Spend & quotas mode", () => {
+  const renderDock = (props: Parameters<typeof UsageDock>[0], state: Partial<RemoteStoreState> = {}) => {
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+    Object.defineProperty(globalThis, "window", { configurable: true, value: { location: { search: "" } } })
+    const store = createRemoteStore({ http: createRemoteHttp(), createTransport: () => { throw new Error("Must not connect") } })
+    try {
+      store.container.setState((current) => ({ ...current, ...state }))
+      return renderToString((): JSX.Element => <RemoteProvider createStore={() => ({ ...store, load: async () => {} })}><UsageDock {...props} /></RemoteProvider>)
+    } finally {
+      store.dispose()
+      if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+      else Reflect.deleteProperty(globalThis, "window")
+    }
+  }
+
+  const tokensHtml = renderDock({ initialRange: "7d", initialMetric: "tokens" })
+  expect(tokensHtml).toContain("All reports")
+  expect(tokensHtml).toContain("7 days")
+  expect(tokensHtml).toContain("4 weeks")
+  expect(tokensHtml).toContain("Total tokens")
+  expect(tokensHtml).toContain("Tokens")
+  expect(tokensHtml).toContain("Cost")
+  expect(tokensHtml).toContain("Provider quotas")
+  expect(tokensHtml).toContain("By project")
+  expect(tokensHtml).toContain("Context window")
+
+  const spendHtml = renderDock({ initialRange: "4w", initialMetric: "cost", initialOpenQuota: true })
+  expect(spendHtml).toContain("Total spend")
+  expect(spendHtml).toContain("W1")
+  expect(spendHtml).toContain("W4")
+})
+
+test("UsageDock distinguishes unknown or unreported totals from measured zero and keeps unknown quotas distinct", () => {
+  const missingTokens: UsageReport = {
+    group: "day",
+    rowCount: 1,
+    total: {
+      logical: 2,
+      physical: 2,
+      helpers: 0,
+      continued: 0,
+      fallback: 0,
+      usageReportedRequests: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      costCoverage: { pricedRequests: 0, unpricedRequests: 2 },
+    },
+    rows: [makeRow("2026-12-19", 0, 0, undefined, 0, 2)],
+  }
+  const missingRow = { ...missingTokens.rows[0]!, usageReportedRequests: 0 }
+  const unreportedReport: UsageReport = { ...missingTokens, rows: [missingRow] }
+
+  const unreportedSeries = buildUsageDockSeries(unreportedReport, "7d", "tokens", now, "UTC")
+  expect(unreportedSeries.hasReport).toBe(true)
+  expect(unreportedSeries.tokensMeasured).toBe(false)
+  expect(unreportedSeries.bars[6]!.tokensMeasured).toBe(false)
+
+  const emptySeries = buildUsageDockSeries(undefined, "7d", "tokens", now, "UTC")
+  expect(emptySeries.hasReport).toBe(false)
+  expect(emptySeries.tokensMeasured).toBe(false)
+
+  const zeroMeasured: UsageReport = {
+    ...missingTokens,
+    rows: [makeRow("2026-12-19", 0, 0, 0, 1, 0)],
+  }
+  const zeroSeries = buildUsageDockSeries(zeroMeasured, "7d", "tokens", now, "UTC")
+  expect(zeroSeries.tokensMeasured).toBe(true)
+  expect(zeroSeries.totalTokens).toBe(0)
+  expect(zeroSeries.totalCost).toBe(0)
+
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { location: { search: "" } } })
+  const store = createRemoteStore({ http: createRemoteHttp(), createTransport: () => { throw new Error("Must not connect") } })
+  try {
+    const unreportedHtml = renderToString((): JSX.Element => (
+      <RemoteProvider createStore={() => ({ ...store, load: async () => {} })}>
+        <UsageDock
+          initialRange="7d"
+          initialMetric="tokens"
+          dailyReport={unreportedReport}
+          providers={[{
+            providerID: "openai",
+            label: "OpenAI",
+            source: "provider_api",
+            stability: "stable",
+            status: "available",
+            updatedAt: now,
+            windows: [{ id: "w1", label: "Daily", unit: "requests" }],
+          }]}
+          now={now}
+          timeZone="UTC"
+          onRefreshQuotas={() => {}}
+        />
+      </RemoteProvider>
+    ))
+    expect(unreportedHtml).toContain("No token counts")
+    expect(unreportedHtml).toContain("usage-dock__quota-fill--unknown")
+    expect(unreportedHtml).toContain("Refresh quotas")
+    expect(unreportedHtml).not.toContain('width:0%">')
+  } finally {
+    store.dispose()
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else Reflect.deleteProperty(globalThis, "window")
+  }
+})
+
+test("UsageDock CSS avoids unconditional zero-bar height and ships v3 scaleY bar animation with reduced-motion guard", async () => {
+  const css = await Bun.file(`${import.meta.dir}/usage-dock.css`).text()
+  const barRule = css.match(/\.usage-dock__bar\s*\{[^}]*\}/)?.[0] ?? ""
+  expect(barRule).not.toContain("min-block-size: 2px")
+  expect(css).toContain("@keyframes usage-dock-bar-grow")
+  expect(css).toContain("transform-origin: bottom")
+  expect(css).toContain("prefers-reduced-motion: reduce")
+  expect(css).toMatch(/animation:\s*none/)
+})
+
+test("partial pricing tracks exact priced and unpriced request counts without ambiguous wording", () => {
+  const partial: UsageReport = {
+    group: "day",
+    rowCount: 2,
+    total: dailyReport.total,
+    rows: [
+      makeRow("2026-12-18", 100_000, 10_000, 5.25, 2, 0),
+      makeRow("2026-12-19", 50_000, 5_000, undefined, 0, 1),
+    ],
+  }
+  const series = buildUsageDockSeries(partial, "7d", "cost", now, "UTC")
+  expect(series.anyPriced).toBe(true)
+  expect(series.allPriced).toBe(false)
+  expect(series.pricedRequests).toBe(2)
+  expect(series.unpricedRequests).toBe(1)
+  expect(series.totalCost).toBeCloseTo(5.25, 4)
+
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { location: { search: "" } } })
+  const store = createRemoteStore({ http: createRemoteHttp(), createTransport: () => { throw new Error("Must not connect") } })
+  try {
+    const html = renderToString((): JSX.Element => (
+      <RemoteProvider createStore={() => ({ ...store, load: async () => {} })}>
+        <UsageDock initialRange="7d" initialMetric="cost" dailyReport={partial} now={now} timeZone="UTC" />
+      </RemoteProvider>
+    ))
+    expect(html).toContain("$5.25")
+    expect(html).toContain("1 unpriced")
+    expect(html.toLowerCase()).not.toContain("incomplete")
+  } finally {
+    store.dispose()
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else Reflect.deleteProperty(globalThis, "window")
+  }
+})

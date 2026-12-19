@@ -54,7 +54,7 @@ describe("transcript activity and queued input", () => {
           activity: activity?.textContent.trim() ?? '',
           composerStatus: document.querySelectorAll('.composer [role="status"]:not(.transcript-message__receipt):not(.session-status__announce)').length,
           queued: queued.length,
-          queuedLabels: queued.reduce((count, row) => count + [...row.querySelectorAll('.transcript-message__receipt')].filter((element) => element.getAttribute('title')?.startsWith('Queued for processing')).length, 0),
+          queuedLabels: queued.reduce((count, row) => count + [...row.querySelectorAll('.transcript-message__receipt')].filter((element) => element.getAttribute('data-tooltip')?.startsWith('Queued for processing')).length, 0),
         }
       })()`)
       expect(state).toEqual({ slots: 0, dockedForm: true, activity: "", composerStatus: 0, queued: 1, queuedLabels: 1 })
@@ -139,7 +139,7 @@ for (const theme of ["light", "dark"] as const) {
           await page.evaluate(`(() => { const scroller = document.querySelector('.workspace__scroll'); scroller.scrollTop = scroller.scrollHeight })()`)
           await Bun.sleep(600)
           const layout = await page.evaluate(`(() => {
-            const card = document.querySelector('.composer .composer__row').getBoundingClientRect()
+            const card = document.querySelector('.composer .composer__body').getBoundingClientRect()
             const scroller = document.querySelector('.workspace__scroll')
             const box = scroller.getBoundingClientRect()
             const content = box.left + scroller.clientLeft
@@ -147,7 +147,7 @@ for (const theme of ["light", "dark"] as const) {
             const button = (label) => [...document.querySelectorAll('#pending-requests button')].find((element) => element.textContent.trim() === label)
             return {
               placeholder: document.querySelector('.composer__input').getAttribute('placeholder'),
-              radius: parseFloat(getComputedStyle(document.querySelector('.composer .composer__row')).borderTopLeftRadius),
+              radius: parseFloat(getComputedStyle(document.querySelector('.composer .composer__body')).borderTopLeftRadius),
               shadow: getComputedStyle(document.querySelector('.composer .composer__row')).boxShadow,
               fieldBorder: getComputedStyle(document.querySelector('.composer .mini-composer__input-wrap')).borderTopWidth,
               insetStart: Math.round(card.left - content),
@@ -157,8 +157,8 @@ for (const theme of ["light", "dark"] as const) {
               cardTop: Math.round(card.top),
             }
           })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, placeholder: (decodeString)(record["placeholder"]), radius: (decodeNumber)(record["radius"]), shadow: (decodeString)(record["shadow"]), fieldBorder: (decodeString)(record["fieldBorder"]), insetStart: (decodeNumber)(record["insetStart"]), insetEnd: (decodeNumber)(record["insetEnd"]), scrollerBelowCard: (decodeBoolean)(record["scrollerBelowCard"]), clear: (decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, name: (decodeString)(record["name"]), bottom: (decodeNumber)(record["bottom"]) } }))(record["clear"]), cardTop: (decodeNumber)(record["cardTop"]) } })
-          expect(layout.placeholder).toBe("Ask YCoding…")
-          expect(layout.radius).toBe(20)
+          expect(layout.placeholder).toBe("Message YCoding…")
+          expect(layout.radius).toBe(22)
           expect(layout.shadow).toBe("none")
           expect(layout.fieldBorder).toBe("0px")
           expect(layout.insetStart).toBeGreaterThan(0)

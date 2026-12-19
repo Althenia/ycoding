@@ -13,8 +13,7 @@ import { useTheme } from "../../theme/theme-store"
 import { normalizeSchemePreference, type ThemePreference } from "../../theme/theme"
 import { SCHEMES, SCHEME_IDS } from "../../theme/schemes"
 import { useRemote } from "../context"
-import { setVoiceSettingsOpen, voicePreferences } from "../voice-preference"
-import { voiceSummary } from "./voice-audio-settings"
+import { VoiceAudioPage } from "./voice-audio-page"
 import { filterSummary, pushFilterWire, readFilter } from "../coordination"
 import { createRemoteQuery } from "../query"
 import { keepAwakeBatteryCaution, keepAwakeView } from "../keep-awake"
@@ -42,13 +41,16 @@ import {
   type NotificationCategory,
   type NotificationChannel,
 } from "../preferences"
+import darkPreview from "../../../../../assets/appearance/dark.svg?url"
+import lightPreview from "../../../../../assets/appearance/light.svg?url"
+import systemPreview from "../../../../../assets/appearance/system.svg?url"
 import "./settings.css"
 import "./device-alias.css"
 
-const themeOptions: readonly { readonly id: ThemePreference; readonly label: string }[] = [
-  { id: "system", label: "System" },
-  { id: "light", label: "Light" },
-  { id: "dark", label: "Dark" },
+const themeOptions: readonly { readonly id: ThemePreference; readonly label: string; readonly preview: string }[] = [
+  { id: "dark", label: "Dark", preview: darkPreview },
+  { id: "light", label: "Light", preview: lightPreview },
+  { id: "system", label: "System", preview: systemPreview },
 ]
 
 const schemeOptions = SCHEME_IDS.map((id) => ({ value: id, label: SCHEMES[id].label }))
@@ -57,12 +59,39 @@ const monitoringTime = (label: string, value: number | undefined) => value === u
 const monitoringCounts = (entries: readonly (readonly [string, number | undefined])[]) => entries.flatMap((entry) =>
   entry[1] === undefined ? [] : [`${entry[0]}: ${entry[1]}`]).join(" · ")
 
+const [machineAliasScope, setMachineAliasScope] = createSignal("")
+const [machineAliasState, setMachineAliasState] = createSignal<{ readonly editing?: string; readonly drafts: Readonly<Record<string, string>> }>({ drafts: {} })
+
 export function MachineSettings(props: { readonly phoneLayout: boolean }): JSX.Element {
   const [safetyOpen, setSafetyOpen] = createSignal(false)
   const remote = useRemote()
   const state = () => remote.state()
-  const [editing, setEditing] = createSignal<string>()
-  const [draft, setDraft] = createSignal("")
+  const scopeKey = () => `${state().owner?.id ?? ""}:${state().generation}`
+  const syncedAliasState = () => machineAliasScope() === scopeKey() ? machineAliasState() : { drafts: {} }
+  const editing = () => syncedAliasState().editing
+  const draft = () => {
+    const id = editing()
+    return id === undefined ? "" : (syncedAliasState().drafts[id] ?? "")
+  }
+  const updateAliasDraft = (id: string, value: string) => {
+    const next = syncedAliasState()
+    setMachineAliasScope(scopeKey())
+    setMachineAliasState({ editing: id, drafts: { ...next.drafts, [id]: value } })
+  }
+  const clearAliasDraft = (id?: string) => {
+    const next = syncedAliasState()
+    const drafts = { ...next.drafts }
+    if (id !== undefined) delete drafts[id]
+    setMachineAliasScope(scopeKey())
+    setMachineAliasState({ editing: undefined, drafts })
+  }
+  createEffect(() => {
+    const currentScope = scopeKey()
+    if (machineAliasScope() !== "" && machineAliasScope() !== currentScope) {
+      setMachineAliasScope(currentScope)
+      setMachineAliasState({ drafts: {} })
+    }
+  })
   const [savingAlias, setSavingAlias] = createSignal(false)
   const [aliasError, setAliasError] = createSignal<string>()
   const machineIDs = createMemo(() => state().devices.filter((device) => device.status === "active" || device.id === state().activeDeviceID).map((device) => device.id))
@@ -91,17 +120,17 @@ export function MachineSettings(props: { readonly phoneLayout: boolean }): JSX.E
   const startEditing = (id: string, current: string, item: Element | null) => {
     if (savingAlias()) return
     setAliasError(undefined)
-    setDraft(current)
-    setEditing(id)
+    const saved = syncedAliasState().drafts[id]
+    updateAliasDraft(id, saved ?? current)
     queueMicrotask(() => {
       const input = item?.querySelector<HTMLInputElement>(".machine-row__input")
       input?.focus()
       input?.select()
     })
   }
-  const stopEditing = (item: Element | null) => {
+  const stopEditing = (item: Element | null, id?: string) => {
     if (savingAlias()) return
-    setEditing(undefined)
+    clearAliasDraft(id ?? editing())
     setAliasError(undefined)
     queueMicrotask(() => item?.querySelector<HTMLButtonElement>(".machine-row__edit")?.focus())
   }
@@ -116,7 +145,7 @@ export function MachineSettings(props: { readonly phoneLayout: boolean }): JSX.E
       setAliasError(`${result.message}. Refresh the account before retrying.`)
       return
     }
-    stopEditing(item)
+    stopEditing(item, id)
   }
   const connection = () => summarizeConnection(state().connection)
   return <Section id="machine-settings" category="Machine" title="Machine">
@@ -144,12 +173,12 @@ export function MachineSettings(props: { readonly phoneLayout: boolean }): JSX.E
                     <div class="machine-row__identity">
                       <Show when={isEditing()} fallback={<span class="machine-row__name" data-tooltip={machine().name} onDblClick={(event) => { if (machine().status === "active") startEditing(id, name(), event.currentTarget.closest("li")) }}>{name()}</span>}>
                         <form class="machine-row__form" aria-busy={savingAlias()} onSubmit={(event) => { event.preventDefault(); void saveAlias(id, machine().name, event.currentTarget.closest("li")) }}
-                          onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); stopEditing(event.currentTarget.closest("li")) } }}>
+                          onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); stopEditing(event.currentTarget.closest("li"), id) } }}>
                           <input class="input machine-row__input" aria-label={`Name for ${machine().name}`} aria-describedby="machine-row-scope" value={draft()} maxLength={deviceAliasLimit} disabled={savingAlias()}
-                            onInput={(event) => setDraft(event.currentTarget.value)} />
+                            onInput={(event) => updateAliasDraft(id, event.currentTarget.value)} />
                           <span class="machine-row__actions">
                             <button type="submit" class="button button--secondary machine-row__save" disabled={savingAlias()}>{savingAlias() ? "Saving…" : "Save"}</button>
-                            <button type="button" class="button button--ghost machine-row__cancel" disabled={savingAlias()} onClick={(event) => stopEditing(event.currentTarget.closest("li"))}>Cancel</button>
+                            <button type="button" class="button button--ghost machine-row__cancel" disabled={savingAlias()} onClick={(event) => stopEditing(event.currentTarget.closest("li"), id)}>Cancel</button>
                           </span>
                           <Show when={aliasError()}><span class="field__hint" role="alert">{aliasError()}</span></Show>
                         </form>
@@ -540,6 +569,7 @@ export function DeviceSettings(): JSX.Element {
   const [removal, setRemoval] = createSignal<{ readonly id?: string; readonly name: string; readonly trigger: HTMLButtonElement }>()
   const [removing, setRemoving] = createSignal(false)
   const [removalError, setRemovalError] = createSignal<string>()
+  let enrollmentTrigger: HTMLButtonElement | undefined
   const state = () => remote.state()
   const devices = () => deviceAvailabilityView(accountReadState({ connection: state().connection, owner: state().owner }), state().devices.length)
   const remove = async (dismiss: () => void) => {
@@ -653,6 +683,7 @@ export function DeviceSettings(): JSX.Element {
           <span class="defs__key">Enrollment</span>
           <span class="defs__value">
             <button
+              ref={enrollmentTrigger}
               type="button"
               class="button button--secondary button--small"
               onClick={() => {
@@ -718,7 +749,7 @@ export function DeviceSettings(): JSX.Element {
               <div class="defs__row">
                 <span class="defs__key">Handoff</span>
                 <span class="defs__value">
-                  <button type="button" class="button button--ghost button--small" onClick={() => setEnrollment(undefined)}>
+                  <button type="button" class="button button--ghost button--small" onClick={() => { setEnrollment(undefined); queueMicrotask(() => enrollmentTrigger?.focus()) }}>
                     Hide
                   </button>
                 </span>
@@ -741,47 +772,55 @@ export function DeviceSettings(): JSX.Element {
  * control; the scheme is a select so more schemes add options, not controls. Both stored
  * choices resolve before the first paint.
  */
-export function AppearanceSettings(): JSX.Element {
+export function AppearanceSettings(props: { readonly accentRow?: JSX.Element; readonly showAnimations?: boolean } = {}): JSX.Element {
   const theme = useTheme()
   return (
     <Section
       id="appearance-settings"
       category="Appearance"
-      title="Appearance"
-      hint="Light, dark, or system, and a color scheme. One Dark Pro paints dark mode only. With System and the default scheme, a system request for more contrast applies High contrast. The choices are stored in this browser and applied before the first paint."
+      title="Color scheme"
+      hint="Dark, light or follow your device. One Dark Pro paints dark mode only. With System and the default scheme, a system request for more contrast applies High contrast."
     >
       <div class="list appearance-segments">
-        <div class="list__row">
-          <span class="list__label" id="theme-label">
-            Theme
-          </span>
-          <span class="list__control filters" role="radiogroup" aria-labelledby="theme-label">
-            <For each={themeOptions}>
-              {(option, index) => (
+        <span class="preferences__sr-only" id="theme-label">Theme</span>
+        <div class="preferences__themes" role="radiogroup" aria-labelledby="theme-label">
+          <For each={themeOptions}>
+            {(option, index) => {
+              const selected = () => theme.preference() === option.id
+              return (
                 <button
                   type="button"
                   role="radio"
-                  aria-checked={theme.preference() === option.id}
-                  tabIndex={theme.preference() === option.id ? 0 : -1}
-                  class={`filters__option${theme.preference() === option.id ? " filters__option--active" : ""}`}
+                  data-theme-card={option.id}
+                  aria-checked={selected()}
+                  tabIndex={selected() ? 0 : -1}
+                  class={`preferences__theme${selected() ? " preferences__theme--active" : ""}`}
                   onClick={() => theme.setPreference(option.id)}
                   onKeyDown={(event) => moveRadio(event, index(), themeOptions.length, (next) => {
-                    const selected = themeOptions[next]
-                    if (selected) theme.setPreference(selected.id)
+                    const target = themeOptions[next]
+                    if (target) theme.setPreference(target.id)
                   })}
                 >
-                  <Icon name={option.id === "system" ? "monitor" : option.id === "light" ? "sun" : "moon"} size={16} />
-                  {option.label}
+                  <span class="preferences__theme-pic">
+                    <img class="preferences__theme-art" src={option.preview} alt="" draggable={false} />
+                  </span>
+                  <span class="preferences__theme-caption">
+                    <span class="preferences__theme-check" aria-hidden="true">
+                      <Show when={selected()}>
+                        <Icon name="check" size={12} />
+                      </Show>
+                    </span>
+                    <span>{option.label}</span>
+                  </span>
                 </button>
-              )}
-            </For>
-          </span>
+              )
+            }}
+          </For>
         </div>
-      </div>
-      <div class="list">
         <div class="list__row">
           <span class="list__label">
-            Color scheme
+            Named theme
+            <small>Applies on top of Dark, Light, or System.</small>
           </span>
           <span class="list__control">
             <CustomSelect
@@ -796,14 +835,17 @@ export function AppearanceSettings(): JSX.Element {
             />
           </span>
         </div>
-        <div class="list__row">
-          <span class="list__label">Animations</span>
-          <span class="list__control">
-            <button type="button" class="button" role="switch" aria-checked={theme.animations() === "on"} aria-label="Animations" onClick={() => theme.setAnimations(theme.animations() === "on" ? "off" : "on")}>
-              {theme.animations() === "on" ? "On" : "Off"}
-            </button>
-          </span>
-        </div>
+        <Show when={props.accentRow}>{props.accentRow}</Show>
+        <Show when={props.showAnimations !== false}>
+          <div class="list__row">
+            <span class="list__label">Animations</span>
+            <span class="list__control">
+              <button type="button" class="button" role="switch" aria-checked={theme.animations() === "on"} aria-label="Animations" onClick={() => theme.setAnimations(theme.animations() === "on" ? "off" : "on")}>
+                {theme.animations() === "on" ? "On" : "Off"}
+              </button>
+            </span>
+          </div>
+        </Show>
       </div>
     </Section>
   )
@@ -876,26 +918,7 @@ export function OfficeSettings(props: { readonly office: OfficeSettingsStore }):
 }
 
 export function VoiceSettings(): JSX.Element {
-  return (
-    <Section
-      id="voice-settings"
-      category="Voice"
-      title="Voice"
-      hint="The composer microphone starts voice chat and ends it on the next click. Right-click the microphone to open Voice & audio. Choices are stored in this browser. Your speech provider may charge separately."
-    >
-      <div class="list">
-        <div class="list__row">
-          <span class="list__label">
-            <span id="voice-audio-label">Voice &amp; audio</span>
-            <span class="list__detail" id="voice-audio-detail">{voiceSummary(voicePreferences())}</span>
-          </span>
-          <span class="list__control">
-            <button type="button" class="button button--secondary button--small" aria-describedby="voice-audio-detail" aria-haspopup="dialog" onClick={() => setVoiceSettingsOpen(true)}>Voice &amp; audio</button>
-          </span>
-        </div>
-      </div>
-    </Section>
-  )
+  return <VoiceAudioPage />
 }
 
 function ChoiceRow<Value extends string | boolean>(props: {

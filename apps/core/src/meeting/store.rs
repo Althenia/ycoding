@@ -178,6 +178,16 @@ impl MeetingDatabase {
         from_store(&updated)
     }
 
+    pub async fn rename_meeting(&self, id: &str, title: &str) -> Result<Value, StoreError> {
+        let patch = to_store(&serde_json::json!({ "title": title }))?;
+        let key = LosslessString::from(id);
+        let now = now();
+        let updated = self
+            .write(move |tx| records::update_meeting(tx, &key, &patch, &now))
+            .await?;
+        from_store(&updated)
+    }
+
     pub async fn put_segment(&self, segment: &Value) -> Result<(), StoreError> {
         self.put(records::put_segment, segment).await
     }

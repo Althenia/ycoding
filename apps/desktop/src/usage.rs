@@ -262,6 +262,69 @@ impl View {
         }
     }
 
+    pub const fn for_screen(id: usize) -> Option<Self> {
+        match id {
+            117 => Some(Self::Overview),
+            118 => Some(Self::Models),
+            119 => Some(Self::Daily),
+            120 => Some(Self::Hourly),
+            121 => Some(Self::Monthly),
+            122 => Some(Self::Sessions),
+            123 => Some(Self::Projects),
+            124 => Some(Self::Stats),
+            125 => Some(Self::Agents),
+            126 => Some(Self::Prompts),
+            127 => Some(Self::Tasks),
+            128 => Some(Self::Incidents),
+            129 => Some(Self::Usage),
+            _ => None,
+        }
+    }
+
+    pub const fn screen_id(self) -> usize {
+        match self {
+            Self::Overview => 117,
+            Self::Models => 118,
+            Self::Daily => 119,
+            Self::Hourly => 120,
+            Self::Monthly => 121,
+            Self::Sessions => 122,
+            Self::Projects => 123,
+            Self::Stats => 124,
+            Self::Agents => 125,
+            Self::Prompts => 126,
+            Self::Tasks => 127,
+            Self::Incidents => 128,
+            Self::Usage => 129,
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Overview => {
+                "Latest complete projections, cached totals and measured vs. estimated values."
+            }
+            Self::Usage => {
+                "Account quota windows, reset times, profiles, last success and refresh."
+            }
+            Self::Models => "Compare provider, model, effort and profile usage for the period.",
+            Self::Daily => "Local calendar days with usage, cache and priced cost.",
+            Self::Hourly => "Hourly volume and peak intervals in the selected time zone.",
+            Self::Monthly => "Compare months and expose provider distribution.",
+            Self::Sessions => "Session-specific usage with navigation to its source.",
+            Self::Projects => "Separate project and workspace scope and open the matching family.",
+            Self::Stats => "Latency, throughput and cache utilization over the chosen window.",
+            Self::Agents => {
+                "Direct consumption and descendant totals without double-counting requests."
+            }
+            Self::Prompts => {
+                "Per-turn input, output and caching without loading transcript bodies."
+            }
+            Self::Tasks => "Task cost, duration and owner linked to the related workload.",
+            Self::Incidents => "Failures grouped by model and agent with eligible retries.",
+        }
+    }
+
     fn group(self) -> Option<&'static str> {
         Some(match self {
             Self::Models => "model",
@@ -278,11 +341,22 @@ impl View {
     }
 }
 
+pub const fn ledger_preset_for_screen(id: usize) -> Option<(LedgerRange, LedgerMetric, bool)> {
+    match id {
+        16 => Some((LedgerRange::Days7, LedgerMetric::Tokens, false)),
+        17 => Some((LedgerRange::Weeks4, LedgerMetric::Cost, true)),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Query {
     pub view: View,
     pub offset: u64,
     pub days: Option<u64>,
+    pub ledger_range: LedgerRange,
+    pub ledger_metric: LedgerMetric,
+    pub ledger_quotas_open: bool,
     pub ascending: Option<bool>,
     pub group_incidents_by_agent: bool,
     pub incident: Option<IncidentTarget>,
@@ -302,6 +376,10 @@ pub enum Control {
     Previous,
     Next,
     SetRange(Option<u64>),
+    SetLedgerRange(LedgerRange),
+    SetLedgerMetric(LedgerMetric),
+    SetLedgerQuotasOpen(bool),
+    ToggleLedgerQuotas,
     ToggleOrder,
     CycleSort,
     CycleGroup,
@@ -732,6 +810,227 @@ pub struct SpendDay {
     pub date: String,
     pub weekday: &'static str,
     pub spend: Option<Spend>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LedgerRange {
+    #[default]
+    Days7,
+    Weeks4,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LedgerMetric {
+    #[default]
+    Tokens,
+    Cost,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DockBar {
+    pub label: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub tokens_reported: bool,
+    pub cost: Option<f64>,
+    pub measured_days: usize,
+    pub unpriced_days: usize,
+    pub partial_cost: bool,
+    pub value: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DockSeries {
+    pub range: LedgerRange,
+    pub metric: LedgerMetric,
+    pub bars: Vec<DockBar>,
+    pub total_input: u64,
+    pub total_output: u64,
+    pub total_cost: Option<f64>,
+    pub measured_days: usize,
+    pub unpriced_days: usize,
+    pub partial_cost: bool,
+    pub any_priced: bool,
+    pub all_priced: bool,
+    pub axis_limit: f64,
+}
+
+pub fn compact_tokens(value: u64) -> String {
+    if value >= 1_000_000 {
+        let formatted = format!("{:.2}", value as f64 / 1_000_000.0);
+        let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+        format!("{trimmed}M")
+    } else if value >= 1_000 {
+        let formatted = format!("{:.1}", value as f64 / 1_000.0);
+        let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+        format!("{trimmed}k")
+    } else {
+        value.to_string()
+    }
+}
+
+pub fn nice_axis_ceiling(peak: f64, metric: LedgerMetric) -> f64 {
+    let step = match metric {
+        LedgerMetric::Cost => 10.0,
+        LedgerMetric::Tokens if peak > 1_000.0 => 100_000.0,
+        LedgerMetric::Tokens => 100.0,
+    };
+    if !peak.is_finite() || peak <= 0.0 {
+        return step;
+    }
+    (peak / step).ceil() * step
+}
+
+pub fn build_ledger_bars(
+    days: &[SpendDay],
+    range: LedgerRange,
+    metric: LedgerMetric,
+) -> DockSeries {
+    struct DayStats {
+        input: u64,
+        output: u64,
+        tokens_reported: bool,
+        cost: Option<f64>,
+        measured_days: usize,
+        unpriced_days: usize,
+        partial_cost: bool,
+    }
+    let day_stats = |slice: &[SpendDay]| -> DayStats {
+        let input = slice
+            .iter()
+            .map(|day| day.input_tokens.unwrap_or(0))
+            .sum::<u64>();
+        let output = slice
+            .iter()
+            .map(|day| day.output_tokens.unwrap_or(0))
+            .sum::<u64>();
+        let mut measured_days = 0usize;
+        let mut unpriced_days = 0usize;
+        let mut priced_sum = 0.0_f64;
+        let mut has_priced = false;
+        let mut tokens_reported = false;
+        for day in slice {
+            let has_tokens = day.input_tokens.is_some() || day.output_tokens.is_some();
+            tokens_reported |= has_tokens;
+            match &day.spend {
+                Some(Spend::Priced(amount)) => {
+                    measured_days += 1;
+                    priced_sum += *amount;
+                    has_priced = true;
+                }
+                Some(Spend::Incomplete(amount)) => {
+                    measured_days += 1;
+                    unpriced_days += 1;
+                    if *amount > 0.0 {
+                        priced_sum += *amount;
+                        has_priced = true;
+                    }
+                }
+                Some(Spend::Unreported) => {
+                    measured_days += 1;
+                    unpriced_days += 1;
+                }
+                None if has_tokens => {
+                    measured_days += 1;
+                    unpriced_days += 1;
+                }
+                None => {}
+            }
+        }
+        let cost = has_priced.then_some(priced_sum);
+        let partial_cost = unpriced_days > 0 && has_priced;
+        DayStats {
+            input,
+            output,
+            tokens_reported,
+            cost,
+            measured_days,
+            unpriced_days,
+            partial_cost,
+        }
+    };
+    let raw_bars: Vec<DockBar> = match range {
+        LedgerRange::Days7 => days
+            .iter()
+            .rev()
+            .take(7)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|day| {
+                let stats = day_stats(std::slice::from_ref(day));
+                let value = match metric {
+                    LedgerMetric::Tokens => (stats.input + stats.output) as f64,
+                    LedgerMetric::Cost => stats.cost.unwrap_or(0.0),
+                };
+                DockBar {
+                    label: day.weekday.to_owned(),
+                    input_tokens: stats.input,
+                    output_tokens: stats.output,
+                    tokens_reported: stats.tokens_reported,
+                    cost: stats.cost,
+                    measured_days: stats.measured_days,
+                    unpriced_days: stats.unpriced_days,
+                    partial_cost: stats.partial_cost,
+                    value,
+                }
+            })
+            .collect(),
+        LedgerRange::Weeks4 => {
+            let mut bars = Vec::with_capacity(4);
+            for week in 0..4 {
+                let end = days.len().saturating_sub((3 - week) * 7);
+                let start = end.saturating_sub(7);
+                let slice = &days[start..end];
+                let stats = day_stats(slice);
+                let value = match metric {
+                    LedgerMetric::Tokens => (stats.input + stats.output) as f64,
+                    LedgerMetric::Cost => stats.cost.unwrap_or(0.0),
+                };
+                bars.push(DockBar {
+                    label: format!("W{}", week + 1),
+                    input_tokens: stats.input,
+                    output_tokens: stats.output,
+                    tokens_reported: stats.tokens_reported,
+                    cost: stats.cost,
+                    measured_days: stats.measured_days,
+                    unpriced_days: stats.unpriced_days,
+                    partial_cost: stats.partial_cost,
+                    value,
+                });
+            }
+            bars
+        }
+    };
+    let total_input = raw_bars.iter().map(|bar| bar.input_tokens).sum::<u64>();
+    let total_output = raw_bars.iter().map(|bar| bar.output_tokens).sum::<u64>();
+    let measured_days = raw_bars.iter().map(|bar| bar.measured_days).sum::<usize>();
+    let unpriced_days = raw_bars.iter().map(|bar| bar.unpriced_days).sum::<usize>();
+    let priced_bars = raw_bars
+        .iter()
+        .filter_map(|bar| bar.cost)
+        .collect::<Vec<_>>();
+    let any_priced = !priced_bars.is_empty();
+    let all_priced = any_priced && unpriced_days == 0;
+    let partial_cost = any_priced && unpriced_days > 0;
+    let total_cost = any_priced.then(|| priced_bars.iter().sum::<f64>());
+    let peak = raw_bars.iter().map(|bar| bar.value).fold(0.0_f64, f64::max);
+    DockSeries {
+        range,
+        metric,
+        bars: raw_bars,
+        total_input,
+        total_output,
+        total_cost,
+        measured_days,
+        unpriced_days,
+        partial_cost,
+        any_priced,
+        all_priced,
+        axis_limit: nice_axis_ceiling(peak, metric),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -814,6 +1113,22 @@ impl Query {
                 self.offset = 0;
                 self.incident = None;
                 self.incident_detail = None;
+                return Ok(());
+            }
+            Control::SetLedgerRange(range) => {
+                self.ledger_range = range;
+                return Ok(());
+            }
+            Control::SetLedgerMetric(metric) => {
+                self.ledger_metric = metric;
+                return Ok(());
+            }
+            Control::SetLedgerQuotasOpen(open) => {
+                self.ledger_quotas_open = open;
+                return Ok(());
+            }
+            Control::ToggleLedgerQuotas => {
+                self.ledger_quotas_open = !self.ledger_quotas_open;
                 return Ok(());
             }
             Control::ToggleOrder if self.sort_controls() => {
@@ -958,9 +1273,16 @@ impl Query {
                 .unwrap_or_default();
         } else if self.view == View::Overview {
             let today = now / DAY;
-            let (from, to) = (today.saturating_sub(6) * DAY, (today + 1) * DAY);
+            let span_days = match self.ledger_range {
+                LedgerRange::Days7 => 7_u64,
+                LedgerRange::Weeks4 => 28_u64,
+            };
+            let (from, to) = (
+                today.saturating_sub(span_days.saturating_sub(1)) * DAY,
+                (today + 1) * DAY,
+            );
             payload["daily"] = json!({
-                "group": "day", "offset": 0, "limit": 7, "sort": "key", "order": "asc",
+                "group": "day", "offset": 0, "limit": span_days, "sort": "key", "order": "asc",
                 "from": from, "to": to,
             });
             payload["breakdown"] = json!({
@@ -2327,21 +2649,34 @@ fn token_amount(metrics: &Value, key: &str) -> Option<String> {
     ))
 }
 
-fn ledger(value: &Value, now: u64) -> Ledger {
+fn ledger(value: &Value, now: u64, range: LedgerRange) -> Ledger {
     const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     let daily = &value["daily"];
     let total = &daily["total"];
     let today = now / DAY;
+    let span_days = match range {
+        LedgerRange::Days7 => 7_u64,
+        LedgerRange::Weeks4 => 28_u64,
+    };
     let by_date = entries(&daily["rows"])
         .filter_map(|row| Some((text(row, "key")?.get(..10)?, row)))
         .collect::<std::collections::HashMap<_, _>>();
     let days = if daily.is_object() {
-        (today.saturating_sub(6)..=today)
+        (today.saturating_sub(span_days.saturating_sub(1))..=today)
             .map(|day| {
                 let date = date_key(day * DAY);
+                let row = by_date.get(date.as_str()).copied();
+                let token_u64 = |key: &str| {
+                    row.filter(|metrics| coverage(metrics) != Some(Coverage::Unreported))
+                        .and_then(|metrics| metrics["tokens"][key].as_f64())
+                        .filter(|value| value.is_finite() && *value >= 0.0)
+                        .map(|value| value.round() as u64)
+                };
                 SpendDay {
                     weekday: WEEKDAYS[((day + 4) % 7) as usize],
-                    spend: by_date.get(date.as_str()).map(|row| spend(row)),
+                    spend: row.map(spend),
+                    input_tokens: token_u64("input"),
+                    output_tokens: token_u64("output"),
                     date,
                 }
             })
@@ -2544,7 +2879,7 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
                     ))
                 }));
             report.rows.extend(quota_rows(&value["quota"], now));
-            report.ledger = Some(ledger(value, now));
+            report.ledger = Some(ledger(value, now, query.ledger_range));
         }
         View::Usage => {
             let quota = &value["quota"];
@@ -4595,5 +4930,239 @@ mod tests {
             coverage(&partial).and_then(Coverage::note).as_deref(),
             Some("Token counts from 1 of 3 responses; totals are lower bounds")
         );
+    }
+
+    #[test]
+    fn ledger_bars_aggregate_real_tokens_and_cost_without_fabricating_missing_days() {
+        let days = (0..7)
+            .map(|index| SpendDay {
+                date: format!("2026-12-{:02}", 13 + index),
+                weekday: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][index],
+                spend: (index > 0).then_some(Spend::Priced(10.0)),
+                input_tokens: (index > 0).then_some(100_000),
+                output_tokens: (index > 0).then_some(20_000),
+            })
+            .collect::<Vec<_>>();
+        let tokens = build_ledger_bars(&days, LedgerRange::Days7, LedgerMetric::Tokens);
+        assert_eq!(tokens.bars.len(), 7);
+        assert_eq!(tokens.total_input, 600_000);
+        assert_eq!(tokens.total_output, 120_000);
+        assert_eq!(tokens.bars[0].cost, None);
+        assert_eq!(tokens.axis_limit, 200_000.0);
+        assert_eq!(compact_tokens(2_700_000), "2.7M");
+        assert_eq!(compact_tokens(104_000), "104k");
+
+        let weeks = build_ledger_bars(&days, LedgerRange::Weeks4, LedgerMetric::Cost);
+        assert_eq!(weeks.bars.len(), 4);
+        assert_eq!(weeks.bars[0].label, "W1");
+        assert_eq!(weeks.bars[0].cost, None);
+        assert_eq!(weeks.bars[3].label, "W4");
+        assert_eq!(weeks.bars[3].cost, Some(60.0));
+        assert_eq!(nice_axis_ceiling(0.0, LedgerMetric::Tokens), 100.0);
+        assert_eq!(nice_axis_ceiling(145.5, LedgerMetric::Cost), 150.0);
+    }
+
+    #[test]
+    fn screen_ids_map_bijectively_to_all_13_usage_views() {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut descriptions = std::collections::BTreeSet::new();
+        for id in 117..=129 {
+            let view = View::for_screen(id).expect("screen ID in 117..=129 maps to a View");
+            assert_eq!(view.screen_id(), id);
+            assert!(seen.insert(view.label()));
+            assert!(descriptions.insert(view.description()));
+        }
+        assert_eq!(seen.len(), View::ALL.len());
+        assert_eq!(descriptions.len(), View::ALL.len());
+        for invalid in [0, 1, 14, 15, 16, 17, 116, 130, usize::MAX] {
+            assert_eq!(View::for_screen(invalid), None);
+        }
+        assert_eq!(
+            ledger_preset_for_screen(16),
+            Some((LedgerRange::Days7, LedgerMetric::Tokens, false))
+        );
+        assert_eq!(
+            ledger_preset_for_screen(17),
+            Some((LedgerRange::Weeks4, LedgerMetric::Cost, true))
+        );
+        assert_eq!(ledger_preset_for_screen(117), None);
+    }
+
+    #[test]
+    fn ledger_quotas_toggle_and_screen_preset_control_quota_disclosure() {
+        let mut query = Query::default();
+        assert!(!query.ledger_quotas_open);
+        query
+            .change(Control::SetLedgerQuotasOpen(true), None)
+            .unwrap();
+        assert!(query.ledger_quotas_open);
+        query.change(Control::ToggleLedgerQuotas, None).unwrap();
+        assert!(!query.ledger_quotas_open);
+        query.change(Control::ToggleLedgerQuotas, None).unwrap();
+        assert!(query.ledger_quotas_open);
+        query
+            .change(Control::SetLedgerRange(LedgerRange::Weeks4), None)
+            .unwrap();
+        assert!(query.ledger_quotas_open);
+    }
+
+    #[test]
+    fn ledger_bars_distinguish_measured_zero_from_unmeasured_days() {
+        let days = vec![
+            SpendDay {
+                date: "2026-12-18".into(),
+                weekday: "Fri",
+                spend: None,
+                input_tokens: None,
+                output_tokens: None,
+            },
+            SpendDay {
+                date: "2026-12-19".into(),
+                weekday: "Sat",
+                spend: Some(Spend::Priced(0.0)),
+                input_tokens: Some(0),
+                output_tokens: Some(0),
+            },
+        ];
+        let series = build_ledger_bars(&days, LedgerRange::Days7, LedgerMetric::Cost);
+        assert_eq!(series.bars[0].measured_days, 0);
+        assert!(!series.bars[0].tokens_reported);
+        assert_eq!(series.bars[0].cost, None);
+        assert_eq!(series.bars[1].measured_days, 1);
+        assert!(series.bars[1].tokens_reported);
+        assert_eq!(series.bars[1].cost, Some(0.0));
+        assert_eq!(series.total_cost, Some(0.0));
+        assert!(series.any_priced);
+        assert!(series.all_priced);
+
+        let priced_without_tokens = vec![SpendDay {
+            date: "2026-12-19".into(),
+            weekday: "Sat",
+            spend: Some(Spend::Priced(1.0)),
+            input_tokens: None,
+            output_tokens: None,
+        }];
+        let token_series = build_ledger_bars(
+            &priced_without_tokens,
+            LedgerRange::Days7,
+            LedgerMetric::Tokens,
+        );
+        assert_eq!(token_series.bars[0].measured_days, 1);
+        assert!(!token_series.bars[0].tokens_reported);
+        assert_eq!(token_series.bars[0].input_tokens, 0);
+        assert_eq!(token_series.bars[0].output_tokens, 0);
+    }
+
+    #[test]
+    fn ledger_bars_preserve_partial_pricing_and_never_fabricate_unmeasured_buckets() {
+        let days = vec![
+            SpendDay {
+                date: "2026-12-13".into(),
+                weekday: "Sun",
+                spend: None,
+                input_tokens: None,
+                output_tokens: None,
+            },
+            SpendDay {
+                date: "2026-12-14".into(),
+                weekday: "Mon",
+                spend: Some(Spend::Unreported),
+                input_tokens: Some(50_000),
+                output_tokens: Some(10_000),
+            },
+            SpendDay {
+                date: "2026-12-15".into(),
+                weekday: "Tue",
+                spend: Some(Spend::Incomplete(4.5)),
+                input_tokens: Some(40_000),
+                output_tokens: Some(5_000),
+            },
+            SpendDay {
+                date: "2026-12-16".into(),
+                weekday: "Wed",
+                spend: Some(Spend::Priced(10.0)),
+                input_tokens: Some(60_000),
+                output_tokens: Some(15_000),
+            },
+        ];
+        let cost = build_ledger_bars(&days, LedgerRange::Days7, LedgerMetric::Cost);
+        assert_eq!(cost.bars[0].measured_days, 0);
+        assert!(!cost.bars[0].tokens_reported);
+        assert_eq!(cost.bars[0].cost, None);
+        assert_eq!(cost.bars[1].measured_days, 1);
+        assert!(cost.bars[1].tokens_reported);
+        assert_eq!(cost.bars[1].unpriced_days, 1);
+        assert_eq!(cost.bars[1].cost, None);
+        assert!(!cost.bars[1].partial_cost);
+        assert_eq!(cost.bars[2].cost, Some(4.5));
+        assert!(cost.bars[2].partial_cost);
+        assert_eq!(cost.bars[3].cost, Some(10.0));
+        assert!(!cost.bars[3].partial_cost);
+        assert_eq!(cost.measured_days, 3);
+        assert_eq!(cost.unpriced_days, 2);
+        assert!(cost.any_priced);
+        assert!(!cost.all_priced);
+        assert!(cost.partial_cost);
+        assert_eq!(cost.total_cost, Some(14.5));
+        assert_eq!(cost.total_input, 150_000);
+        assert_eq!(cost.total_output, 30_000);
+
+        let weeks = build_ledger_bars(&days, LedgerRange::Weeks4, LedgerMetric::Cost);
+        assert_eq!(weeks.bars[0].measured_days, 0);
+        assert_eq!(weeks.bars[0].cost, None);
+        assert_eq!(weeks.bars[3].measured_days, 3);
+        assert_eq!(weeks.bars[3].unpriced_days, 2);
+        assert!(weeks.bars[3].partial_cost);
+        assert_eq!(weeks.bars[3].cost, Some(14.5));
+    }
+
+    #[test]
+    fn overview_ledger_requests_and_builds_28_days_for_weeks4_and_7_days_for_days7() {
+        let now = 1_766_145_600_000_u64;
+        let mut query = Query::default();
+        let (_, seven_payload) = query.operation(false, now);
+        assert_eq!(seven_payload["payload"]["daily"]["limit"], json!(7));
+        let seven = ledger(
+            &json!({ "daily": { "rows": [], "total": {} }, "breakdown": { "rows": [] } }),
+            now,
+            query.ledger_range,
+        );
+        assert_eq!(seven.days.len(), 7);
+
+        query
+            .change(Control::SetLedgerRange(LedgerRange::Weeks4), None)
+            .unwrap();
+        let (_, four_week_payload) = query.operation(false, now);
+        assert_eq!(four_week_payload["payload"]["daily"]["limit"], json!(28));
+        let four_week = ledger(
+            &json!({ "daily": { "rows": [], "total": {} }, "breakdown": { "rows": [] } }),
+            now,
+            query.ledger_range,
+        );
+        assert_eq!(four_week.days.len(), 28);
+    }
+
+    #[test]
+    fn usage_query_retains_filters_and_range_across_report_views() {
+        let mut query = Query::default();
+        query
+            .change(Control::Select(View::for_screen(118).unwrap()), None)
+            .unwrap();
+        query.change(Control::SetRange(Some(30)), None).unwrap();
+        query
+            .change(Control::Filter(0, "openai".into()), None)
+            .unwrap();
+        for screen in [123, 119, 120, 121, 122, 124, 125, 126, 127] {
+            query
+                .change(Control::Select(View::for_screen(screen).unwrap()), None)
+                .unwrap();
+            assert_eq!(query.days, Some(30));
+            assert_eq!(query.filters[0].as_deref(), Some("openai"));
+        }
+        query
+            .change(Control::Select(View::for_screen(128).unwrap()), None)
+            .unwrap();
+        assert_eq!(query.days, None);
+        assert_eq!(query.filters[0], None);
     }
 }

@@ -6,7 +6,7 @@ mod tests;
 use super::{
     attendee,
     runtime::MeetingRuntime,
-    store::{Change, now, to_store},
+    store::{Change, MeetingDatabase, now, to_store},
 };
 use crate::{
     exec::{self, TaskHandle},
@@ -52,14 +52,42 @@ pub struct Start {
     pub live: Overrides,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureSource {
+    MeetTab,
+    SystemAudio,
+}
+
+impl CaptureSource {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "meet-tab" => Some(Self::MeetTab),
+            "system-audio" => Some(Self::SystemAudio),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MeetTab => "meet-tab",
+            Self::SystemAudio => "system-audio",
+        }
+    }
+}
+
 pub struct Join {
     pub meet: String,
     pub speaking_enabled: bool,
     pub mode: Mode,
+    pub source: Option<CaptureSource>,
+    pub include_mic: Option<bool>,
 }
 
 pub enum Control {
     Mute(bool),
+    Pause,
+    Resume,
+    Retry,
     Interrupt,
     Mode(Mode),
     EnableSpeaking(bool),
@@ -84,6 +112,8 @@ pub struct Snapshot {
     pub dropped_audio_ms: u64,
     pub latency_ms: Option<u64>,
     pub partial_transcript: Option<String>,
+    pub source: Option<CaptureSource>,
+    pub include_mic: Option<bool>,
 }
 
 impl Snapshot {
@@ -105,6 +135,17 @@ pub struct Prompt {
     pub text: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Summary {
+    pub meeting_id: String,
+    pub session_id: Option<String>,
+    pub title: String,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub elapsed_ms: Option<u64>,
+}
+
 pub struct Evidence {
     pub segments: Vec<Segment>,
     pub summary: Option<String>,
@@ -116,6 +157,7 @@ pub struct Evidence {
 pub struct Segment {
     pub id: String,
     pub text: String,
+    pub source: String,
     pub start_ms: u64,
     pub end_ms: u64,
 }
@@ -133,6 +175,8 @@ struct State {
     generation: u64,
     pending: Option<String>,
     wake: Option<Sender<()>>,
+    paused: bool,
+    retry_requested: bool,
 }
 
 impl State {
@@ -170,6 +214,25 @@ impl State {
         }
         match action {
             Control::Mute(value) => self.snapshot.muted = value,
+            Control::Pause => {
+                self.paused = true;
+                self.snapshot.muted = true;
+                self.snapshot.reason = Some("Paused");
+                self.snapshot.partial_transcript = None;
+            }
+            Control::Resume => {
+                self.paused = false;
+                self.snapshot.muted = false;
+                if self.snapshot.reason == Some("Paused") {
+                    self.snapshot.reason = None;
+                }
+            }
+            Control::Retry => {
+                self.retry_requested = true;
+                self.snapshot.phase = Phase::Reconnecting;
+                self.snapshot.reason = None;
+                self.snapshot.partial_transcript = None;
+            }
             Control::Interrupt => (),
             Control::Mode(mode) => self.snapshot.mode = mode,
             Control::EnableSpeaking(value) => self.snapshot.speaking_enabled = value,
@@ -414,6 +477,8 @@ impl Coordinator {
             dropped_audio_ms: 0,
             latency_ms: None,
             partial_transcript: None,
+            source: None,
+            include_mic: None,
         };
         let state = State {
             snapshot: snapshot.clone(),
@@ -421,6 +486,8 @@ impl Coordinator {
             generation: 0,
             pending: None,
             wake: None,
+            paused: false,
+            retry_requested: false,
         };
         *lock(&self.current) = Some(Current {
             state: Arc::new(Mutex::new(state)),
@@ -467,6 +534,13 @@ impl Coordinator {
         let meet = attendee::meet_url(&input.meet).ok_or(Error::Invalid(
             "Expected a Google Meet code or canonical HTTPS URL",
         ))?;
+        if input.source == Some(CaptureSource::SystemAudio)
+            && !super::capture::native_capture_supported()
+        {
+            return Err(Error::Unavailable(
+                "Native system audio capture requires macOS 14.2 or newer; use meet-tab for browser tab capture",
+            ));
+        }
         let config = self
             .reload_setup()
             .await
@@ -491,6 +565,7 @@ impl Coordinator {
             meet,
             id: id.to_owned(),
             woken,
+            include_mic: input.include_mic,
         };
         let task = exec::try_spawn_on_pool(job.run())
             .map_err(|_| Error::Unavailable("Meeting workers are busy"))?;
@@ -500,6 +575,8 @@ impl Coordinator {
         guard.snapshot.revision += 1;
         guard.snapshot.mode = input.mode;
         guard.snapshot.speaking_enabled = input.speaking_enabled;
+        guard.snapshot.source = input.source;
+        guard.snapshot.include_mic = input.include_mic;
         let snapshot = guard.snapshot.clone();
         drop(guard);
         lock(&self.current).as_mut().ok_or(STALE)?.task = Some(task);
@@ -563,65 +640,27 @@ impl Coordinator {
         })
     }
 
+    pub fn database(&self) -> MeetingDatabase {
+        self.runtime.database().clone()
+    }
+
+    pub async fn rename(&self, id: &str, title: &str) -> Result<Summary, Error> {
+        let database = self.runtime.database().clone();
+        let summary = rename_in_database(&database, id, title).await?;
+        let current = lock(&self.current);
+        if let Some(active) = current.as_ref() {
+            let mut state = lock(&active.state);
+            if state.snapshot.meeting_id == summary.meeting_id {
+                state.snapshot.title = summary.title.clone();
+                state.snapshot.revision += 1;
+            }
+        }
+        Ok(summary)
+    }
+
     pub async fn evidence(&self, id: &str) -> Result<Evidence, Error> {
         let database = self.runtime.database().clone();
-        let id = id.to_owned();
-        exec::spawn_blocking(move || {
-            if !database
-                .get_meeting(&id)
-                .map_err(|_| STORE)?
-                .is_some_and(|row| row["engineeringSessionID"].is_string())
-            {
-                return Err(STALE);
-            }
-            let after = database.next_sequence(&id).map_err(|_| STORE)? - 102;
-            let segments = database
-                .segments(&id, after.max(-1), 101)
-                .map_err(|_| STORE)?
-                .into_iter()
-                .filter(|s| s["state"] == "final")
-                .map(|s| Segment {
-                    id: field(&s, "id"),
-                    text: field(&s, "text"),
-                    start_ms: s["startMs"].as_u64().unwrap_or_default(),
-                    end_ms: s["endMs"].as_u64().unwrap_or_default(),
-                })
-                .collect();
-            let items = |values: Vec<serde_json::Value>, key: &str| {
-                values
-                    .into_iter()
-                    .take(100)
-                    .map(|item| Item {
-                        id: field(&item, "id"),
-                        text: field(&item, key),
-                        status: field(&item, "status"),
-                        segment_ids: item["sourceSegmentIds"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .take(101)
-                            .filter_map(|v| v.as_str().map(str::to_owned))
-                            .collect(),
-                    })
-                    .collect()
-            };
-            Ok(Evidence {
-                segments,
-                summary: database
-                    .checkpoints(&id)
-                    .map_err(|_| STORE)?
-                    .pop()
-                    .map(|v| field(&v, "summary")),
-                plan: database
-                    .plan(&id)
-                    .map_err(|_| STORE)?
-                    .map(|v| field(&v, "content")),
-                findings: items(database.findings(&id).map_err(|_| STORE)?, "summary"),
-                proposals: items(database.proposals(&id).map_err(|_| STORE)?, "explanation"),
-            })
-        })
-        .await
-        .map_err(|_| STORE)?
+        evidence_from_database(&database, id).await
     }
 
     pub async fn shutdown(&self) -> Result<(), Error> {
@@ -644,4 +683,173 @@ impl Coordinator {
 
 fn field(value: &serde_json::Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_owned()
+}
+
+fn last_elapsed_ms(database: &MeetingDatabase, id: &str) -> Option<u64> {
+    let next = database.next_sequence(id).ok()?;
+    if next <= 0 {
+        return None;
+    }
+    let after = (next - 100).max(-1);
+    database
+        .segments(id, after, 100)
+        .ok()?
+        .into_iter()
+        .rev()
+        .find(|s| s["state"] == "final")
+        .and_then(|s| s["endMs"].as_u64().or_else(|| s["startMs"].as_u64()))
+}
+
+fn summary_from_row(database: &MeetingDatabase, row: &serde_json::Value) -> Summary {
+    let meeting_id = field(row, "id");
+    let elapsed_ms = last_elapsed_ms(database, &meeting_id);
+    Summary {
+        meeting_id,
+        session_id: row["engineeringSessionID"].as_str().map(str::to_owned),
+        title: field(row, "title"),
+        status: field(row, "status"),
+        created_at: field(row, "createdAt"),
+        updated_at: field(row, "updatedAt"),
+        elapsed_ms,
+    }
+}
+
+pub async fn list_from_database(
+    database: &MeetingDatabase,
+    search: &str,
+    limit: usize,
+) -> Result<Vec<Summary>, Error> {
+    let search = search.trim().to_owned();
+    if search.encode_utf16().count() > 256 {
+        return Err(Error::Invalid(
+            "Meeting search must be at most 256 characters",
+        ));
+    }
+    let database = database.clone();
+    let limit = limit.clamp(1, 100);
+    exec::spawn_blocking(move || {
+        let rows = database.list_meetings(&search, 100).map_err(|_| STORE)?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| row["engineeringSessionID"].is_string())
+            .take(limit)
+            .map(|row| summary_from_row(&database, &row))
+            .collect())
+    })
+    .await
+    .map_err(|_| STORE)?
+}
+
+pub async fn rename_in_database(
+    database: &MeetingDatabase,
+    id: &str,
+    title: &str,
+) -> Result<Summary, Error> {
+    let id = id.trim();
+    if id.is_empty() || id.encode_utf16().count() > 128 {
+        return Err(Error::Invalid("Meeting ID must be 1 to 128 characters"));
+    }
+    let trimmed = title.trim();
+    if trimmed.is_empty() || trimmed.encode_utf16().count() > 256 {
+        return Err(Error::Invalid("Meeting title must be 1 to 256 characters"));
+    }
+    let check_db = database.clone();
+    let check_id = id.to_owned();
+    let exists = exec::spawn_blocking(move || {
+        Ok::<bool, Error>(
+            check_db
+                .get_meeting(&check_id)
+                .map_err(|_| STORE)?
+                .is_some_and(|row| row["engineeringSessionID"].is_string()),
+        )
+    })
+    .await
+    .map_err(|_| STORE)??;
+    if !exists {
+        return Err(STALE);
+    }
+    let updated = database
+        .rename_meeting(id, trimmed)
+        .await
+        .map_err(|_| STORE)?;
+    let elapsed_db = database.clone();
+    exec::spawn_blocking(move || summary_from_row(&elapsed_db, &updated))
+        .await
+        .map_err(|_| STORE)
+}
+
+pub async fn evidence_from_database(
+    database: &MeetingDatabase,
+    id: &str,
+) -> Result<Evidence, Error> {
+    let id = id.trim();
+    if id.is_empty() || id.encode_utf16().count() > 128 {
+        return Err(Error::Invalid("Meeting ID must be 1 to 128 characters"));
+    }
+    let database = database.clone();
+    let id = id.to_owned();
+    exec::spawn_blocking(move || {
+        if !database
+            .get_meeting(&id)
+            .map_err(|_| STORE)?
+            .is_some_and(|row| row["engineeringSessionID"].is_string())
+        {
+            return Err(STALE);
+        }
+        let after = database.next_sequence(&id).map_err(|_| STORE)? - 102;
+        let segments = database
+            .segments(&id, after.max(-1), 101)
+            .map_err(|_| STORE)?
+            .into_iter()
+            .filter(|s| s["state"] == "final")
+            .map(|s| Segment {
+                id: field(&s, "id"),
+                text: field(&s, "text"),
+                source: {
+                    let source = field(&s, "source");
+                    if source.is_empty() {
+                        "remote".to_owned()
+                    } else {
+                        source
+                    }
+                },
+                start_ms: s["startMs"].as_u64().unwrap_or_default(),
+                end_ms: s["endMs"].as_u64().unwrap_or_default(),
+            })
+            .collect();
+        let items = |values: Vec<serde_json::Value>, key: &str| {
+            values
+                .into_iter()
+                .take(100)
+                .map(|item| Item {
+                    id: field(&item, "id"),
+                    text: field(&item, key),
+                    status: field(&item, "status"),
+                    segment_ids: item["sourceSegmentIds"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .take(101)
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect(),
+                })
+                .collect()
+        };
+        Ok(Evidence {
+            segments,
+            summary: database
+                .checkpoints(&id)
+                .map_err(|_| STORE)?
+                .pop()
+                .map(|v| field(&v, "summary")),
+            plan: database
+                .plan(&id)
+                .map_err(|_| STORE)?
+                .map(|v| field(&v, "content")),
+            findings: items(database.findings(&id).map_err(|_| STORE)?, "summary"),
+            proposals: items(database.proposals(&id).map_err(|_| STORE)?, "explanation"),
+        })
+    })
+    .await
+    .map_err(|_| STORE)?
 }

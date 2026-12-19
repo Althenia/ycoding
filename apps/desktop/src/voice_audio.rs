@@ -523,10 +523,47 @@ impl Prefs {
         lookup: Lookup,
         confirmed: Option<&Destination>,
     ) -> Gate {
+        self.chat_gate_with_profile(machine, lookup, confirmed, self.profile())
+    }
+
+    pub fn server_prefs(&self, server_cloud: Cloud) -> Self {
+        let mut effective = self.clone();
+        effective.source = match server_cloud {
+            Cloud::GeminiLive => Source::GeminiLive,
+            Cloud::OpenaiRealtime => Source::OpenaiRealtime,
+        };
+        effective.chat = server_cloud;
+        if !server_cloud.offers(effective.chat_voice()) {
+            effective.set_voice(server_cloud.default_voice());
+        }
+        effective
+    }
+
+    pub fn chat_gate_for_server(
+        &self,
+        machine: &'static str,
+        lookup: Lookup,
+        confirmed: Option<&Destination>,
+        server_cloud: Cloud,
+        profile: Option<&str>,
+    ) -> Gate {
+        if self.source.cloud().is_none() {
+            return Gate::Local;
+        }
+        self.server_prefs(server_cloud)
+            .chat_gate_with_profile(machine, lookup, confirmed, profile)
+    }
+
+    pub fn chat_gate_with_profile(
+        &self,
+        machine: &'static str,
+        lookup: Lookup,
+        confirmed: Option<&Destination>,
+        profile: Option<&str>,
+    ) -> Gate {
         let Some(cloud) = self.source.cloud() else {
             return Gate::Local;
         };
-        let profile = self.profile();
         if let Some(name) = profile {
             let blocked = |reason: String| {
                 Gate::Blocked(format!(
@@ -557,7 +594,7 @@ impl Prefs {
                 }
             }
         }
-        let destination = self.destination(machine);
+        let destination = self.destination_with_profile(machine, profile);
         if confirmed == Some(&destination) {
             Gate::Start(destination)
         } else {
@@ -566,10 +603,18 @@ impl Prefs {
     }
 
     pub fn destination(&self, machine: &'static str) -> Destination {
+        self.destination_with_profile(machine, self.profile_for(self.chat))
+    }
+
+    pub fn destination_with_profile(
+        &self,
+        machine: &'static str,
+        profile: Option<&str>,
+    ) -> Destination {
         Destination {
             cloud: self.chat,
             voice: self.chat_voice().to_owned(),
-            profile: self.profile_for(self.chat).map(str::to_owned),
+            profile: profile.map(str::to_owned),
             machine,
         }
     }
@@ -666,6 +711,16 @@ pub enum Audition {
 }
 
 impl Audition {
+    pub fn is_cloud(&self) -> bool {
+        matches!(
+            self,
+            Self::Voice {
+                source: Source::GeminiLive | Source::OpenaiRealtime,
+                ..
+            }
+        )
+    }
+
     pub fn selection(&self) -> Option<Selection> {
         let Self::Voice {
             source,
@@ -714,12 +769,67 @@ pub enum Playback {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    Busy,
+    Profile,
+    Output,
+    Other,
+}
+
+impl ErrorKind {
+    pub fn classify(message: &str) -> Self {
+        let lower = message.to_ascii_lowercase();
+        if lower.contains("busy")
+            || lower.contains("in use")
+            || lower.contains("concurrency")
+            || lower.contains("rate limit")
+            || lower.contains("429")
+            || lower.contains("another call")
+        {
+            return Self::Busy;
+        }
+        if lower.contains("profile")
+            || lower.contains("api key")
+            || lower.contains("api-key")
+            || lower.contains("credential")
+            || lower.contains("not configured")
+            || lower.contains("voice.google")
+            || lower.contains("voice.openai")
+            || lower.contains("unauthorized")
+        {
+            return Self::Profile;
+        }
+        if lower.contains("could not play")
+            || lower.contains("audio output")
+            || lower.contains("output device")
+            || lower.contains("autoplay")
+            || lower.contains("blocked")
+        {
+            return Self::Output;
+        }
+        Self::Other
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Busy => "Service busy",
+            Self::Profile => "Profile error",
+            Self::Output => "Audio output blocked",
+            Self::Other => "Preview unavailable",
+        }
+    }
+}
+
 pub struct Lab {
     pub saved: Prefs,
     pub draft: Prefs,
     pub tab: Tab,
     pub playback: Playback,
     pub error: Option<String>,
+    pub error_kind: Option<ErrorKind>,
+    last_audition: Option<Audition>,
+    previewed: Option<String>,
     generation: u64,
 }
 
@@ -731,6 +841,9 @@ impl Lab {
             tab: Tab::Voice,
             playback: Playback::Idle,
             error: None,
+            error_kind: None,
+            last_audition: None,
+            previewed: None,
             generation: 0,
         }
     }
@@ -788,6 +901,8 @@ impl Lab {
     fn play(&mut self, audition: Audition) -> Effect {
         self.stop();
         self.error = None;
+        self.error_kind = None;
+        self.last_audition = Some(audition.clone());
         self.playback = Playback::Preparing {
             generation: self.generation,
             audition: audition.clone(),
@@ -796,6 +911,52 @@ impl Lab {
             generation: self.generation,
             audition,
         }
+    }
+
+    pub fn preview_voice(&mut self, voice: &str) -> Effect {
+        self.previewed = Some(voice.to_owned());
+        let audition = Audition::Voice {
+            source: self.draft.source,
+            voice: Some(voice.to_owned()),
+            locale: self.draft.locale,
+            persona: self.draft.persona,
+            speed: if self.draft.speed_supported() {
+                self.draft.speed
+            } else {
+                Speed::DEFAULT
+            },
+            profile: self.draft.profile().map(str::to_owned),
+            text: self.draft.sample(),
+        };
+        self.toggle(Some(audition))
+    }
+
+    pub fn previewed_voice(&self) -> Option<&str> {
+        self.previewed.as_deref()
+    }
+
+    pub fn select_voice(&mut self, voice: &str) -> Effect {
+        self.draft.set_voice(voice);
+        Effect::None
+    }
+
+    pub fn has_retryable_audition(&self) -> bool {
+        self.last_audition.is_some()
+    }
+
+    pub fn last_audition_is_cloud(&self) -> bool {
+        self.last_audition.as_ref().is_some_and(Audition::is_cloud)
+    }
+
+    pub fn replay_audition(&mut self, audition: Audition) -> Effect {
+        self.play(audition)
+    }
+
+    pub fn retry(&mut self) -> Effect {
+        let Some(audition) = self.last_audition.clone() else {
+            return Effect::None;
+        };
+        self.play(audition)
     }
 
     fn toggle(&mut self, audition: Option<Audition>) -> Effect {
@@ -813,6 +974,7 @@ impl Lab {
     pub fn choose_tab(&mut self, tab: Tab) -> Effect {
         self.tab = tab;
         self.error = None;
+        self.error_kind = None;
         self.stop()
     }
 
@@ -878,12 +1040,16 @@ impl Lab {
             ..Prefs::default()
         };
         self.error = None;
+        self.error_kind = None;
+        self.previewed = None;
         self.stop()
     }
 
     pub fn cancel(&mut self) -> Effect {
         self.draft = self.saved.clone();
         self.error = None;
+        self.error_kind = None;
+        self.previewed = None;
         self.stop()
     }
 
@@ -976,6 +1142,7 @@ impl Lab {
             return false;
         }
         self.playback = Playback::Idle;
+        self.error_kind = failure.as_deref().map(ErrorKind::classify);
         self.error = failure;
         true
     }

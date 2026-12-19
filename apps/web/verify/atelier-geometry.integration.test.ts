@@ -134,17 +134,17 @@ afterAll(async () => {
   rmSync(scaledProfileDir, { recursive: true, force: true })
 }, 15_000)
 
-test("1440x900 light keeps 66px single-row header, 1000px card, 37px 13px-radius send, green accent and Geist Pixel", async () => {
+test("1440x900 light keeps 65px single-row header, 850px 22px-radius card, 37px 13px-radius send, green accent and Geist Pixel", async () => {
   const page = await openLensSession(browser, 1440, 900, "light", "connected-evidence-1440")
   try {
     const g = await readGeometry(page)
     expect(g.overflow).toEqual([])
-    expect(g.header?.h).toBe(66)
+    expect(g.header?.h).toBe(65)
     expect(g.headerRows).toBe(1)
     expect(g.tabsVisible).toBe(3)
     expect(g.tabsRowYs.length).toBe(1)
-    expect(g.card?.w).toBe(1000)
-    expect(g.cardRadius).toBe("20px")
+    expect(g.card?.w).toBe(850)
+    expect(g.cardRadius).toBe("22px")
     expect(g.send?.w).toBe(37)
     expect(g.send?.h).toBe(37)
     expect(g.sendRadius).toBe("13px")
@@ -156,12 +156,12 @@ test("1440x900 light keeps 66px single-row header, 1000px card, 37px 13px-radius
   }
 })
 
-test("1100x760 light renders 58px single-row header with all 3 tabs visible and 13px send radius", async () => {
+test("1100x760 light renders 65px single-row header with all 3 tabs visible and 13px send radius", async () => {
   const page = await openLensSession(browser, 1100, 760, "light", "connected-evidence-1440")
   try {
     const g = await readGeometry(page)
     expect(g.overflow).toEqual([])
-    expect(g.header?.h).toBe(58)
+    expect(g.header?.h).toBe(65)
     expect(g.headerRows).toBe(1)
     expect(g.tabsVisible).toBe(3)
     expect(g.tabsRowYs.length).toBe(1)
@@ -173,23 +173,45 @@ test("1100x760 light renders 58px single-row header with all 3 tabs visible and 
   }
 })
 
-test("1000x600 dark renders 58px single-row header, 57px compact painted card, 37px 13px-radius send and green accent", async () => {
+test("1000x600 dark renders 65px single-row header, 57px 22px-radius compact painted card, 37px 13px-radius send and green accent", async () => {
   const page = await openLensSession(browser, 1000, 600, "dark", "connected-evidence-1440")
   try {
     const g = await readGeometry(page)
     expect(g.overflow).toEqual([])
-    expect(g.header?.h).toBe(58)
+    expect(g.header?.h).toBe(65)
     expect(g.headerRows).toBe(1)
     expect(g.tabsVisible).toBe(3)
     expect(g.tabsRowYs.length).toBe(1)
     expect(g.card?.h).toBe(57)
-    expect(g.cardRadius).toBe("20px")
+    expect(g.cardRadius).toBe("22px")
     expect(g.send?.w).toBe(37)
     expect(g.send?.h).toBe(37)
     expect(g.sendRadius).toBe("13px")
     expect(g.accentSolid).toBe("#73e3bd")
   } finally {
     await page.close()
+  }
+})
+
+test("header stays 65px at 701x600 and switches to 54px at 700x900 regardless of height", async () => {
+  const wideShort = await openLensSession(browser, 701, 600, "dark", "connected-evidence-1440")
+  try {
+    const g = await readGeometry(wideShort)
+    expect(g.overflow).toEqual([])
+    expect(g.header?.h).toBe(65)
+    expect(g.tabsVisible).toBe(3)
+  } finally {
+    await wideShort.close()
+  }
+
+  const narrowTall = await openLensSession(browser, 700, 900, "dark", "connected-evidence-390")
+  try {
+    const g = await readGeometry(narrowTall)
+    expect(g.overflow).toEqual([])
+    expect(g.header?.h).toBe(54)
+    expect(g.tabsVisible).toBe(3)
+  } finally {
+    await narrowTall.close()
   }
 })
 

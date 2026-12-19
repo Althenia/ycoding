@@ -21,27 +21,35 @@ use crate::{
 };
 
 use crate::gpui_view::SceneProbe as _;
+use composer::composer_frame;
 
 mod atelier;
 mod atelier_image;
 mod command_sheet;
 mod companion;
 mod companion_window;
+mod composer;
 mod evidence;
+mod files;
 mod footer;
 mod glow;
 pub(crate) mod icons;
 mod interaction;
 mod live_control;
+mod management_console;
 mod meeting;
 pub(crate) mod motion;
+mod office;
 #[cfg(feature = "visual-fixture")]
 mod offscreen;
 mod panels;
+mod quota_interval;
 mod reading;
 mod requests;
+mod screen_index;
 mod services;
 mod session_tools;
+mod settings_pages;
 pub(crate) mod shell;
 #[cfg(feature = "visual-fixture")]
 pub mod visual_fixture;
@@ -172,9 +180,18 @@ enum Action {
     ToggleMonitoring,
     Voice(voice::Action),
     Live(live_control::Action),
+    Management(management_console::Action),
+    OpsNav(shell::OpsNavTarget),
     AtelierZoom(u8),
     AtelierCycle(bool),
     AtelierTab(usize),
+    ComposerMenu(usize),
+    ComposerDestination(usize),
+    ScreenIndex(screen_index::Action),
+    Files(files::Action),
+    SettingsPage(usize),
+    Office(office::OfficeAction),
+    OpenOffice,
     Mention,
     RemoveImage(String),
     Prefill(&'static str),
@@ -340,6 +357,7 @@ struct Desktop {
     suppressed_pairing: Option<(u64, ui::ModelSource, ui::Pairing)>,
     pairing_copy: Option<((u64, ui::ModelSource, ui::Pairing), management::PairingCopy)>,
     services: services::Editor,
+    management_console: management_console::State,
     system_opener: Option<FocusHandle>,
     system_close_focus: FocusHandle,
     settings_service_focus: [FocusHandle; 2],
@@ -364,6 +382,10 @@ struct Desktop {
     atelier_tabs: [FocusHandle; 3],
     atelier_switcher: bool,
     picker_open: bool,
+    composer_menu: Option<usize>,
+    screen_index: screen_index::ReviewStore,
+    files_panel: files::Panel,
+    team_ops_route: Option<screen_index::TeamOpsRoute>,
     tab_slide: (usize, usize, usize),
     tab_glide: motion::Glide,
     send_glide: motion::Glide,
@@ -395,12 +417,18 @@ struct Desktop {
     presentation_notice: Option<&'static str>,
     settings_appearance_focus: FocusHandle,
     settings_scroll: ScrollHandle,
+    settings_body_focus: FocusHandle,
+    settings_motion_focus: FocusHandle,
+    office_store: office::OfficeStore,
+    settings_page: usize,
+    settings_list_open: bool,
     latency_log_open: bool,
     monitoring_open: bool,
     updates_anchor: gpui::ScrollAnchor,
     updates_focus: FocusHandle,
     focus_updates_on_settings_entry: bool,
     companion: companion::Panel,
+    quick_panel: Option<shell::quick_panel::Kind>,
     companion_window: Option<gpui::WindowHandle<companion_window::CompanionWindow>>,
     workbench: workbench::Bench,
     voice: voice::Voice,
@@ -488,9 +516,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Root>,
     ) -> Result<Self, String> {
-        cx.text_system()
-            .add_fonts(vec![std::borrow::Cow::Borrowed(gpui_input::PIXEL)])
-            .map_err(|error| error.to_string())?;
+        crate::fonts::register(cx.text_system())?;
         let (wake, changes) = async_channel::bounded(1);
         let watching = application.watch(wake.clone());
         let state = application.snapshot();
@@ -528,7 +554,7 @@ impl Desktop {
                 dispatch.try_send(Action::Input(event)).is_ok()
             }),
         )?
-        .with_placeholder("Ask YCoding…");
+        .with_placeholder("Message YCoding…");
         let keyboard = Rc::new(RefCell::new(KeyboardState::default()));
         let key_state = keyboard.clone();
         let keys = sender.clone();
@@ -582,8 +608,15 @@ impl Desktop {
         window.focus(&initial_focus, cx);
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
-        cx.observe_window_activation(window, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe_window_activation(window, |root, window, cx| {
+            if window.is_window_active()
+                && let Some(desktop) = &mut root.0
+            {
+                desktop.on_window_focus_recheck();
+            }
+            cx.notify();
+        })
+        .detach();
         cx.observe_window_visibility(window, |_, _, _, cx| cx.notify())
             .detach();
         let closing = cx.weak_entity();
@@ -693,6 +726,11 @@ impl Desktop {
             };
         let settings_path = layout_path.with_file_name("settings.json");
         let (appearance, presentation_notice) = settings::load_presentation(&settings_path);
+        if meeting.is_none() {
+            for image in settings_pages::scheme_art() {
+                image.clone().get_render_image(window, cx);
+            }
+        }
         let mut companion = companion::Panel::new(&appearance, window, cx);
         let workbench = workbench::Bench::load(
             &layout_path,
@@ -704,6 +742,7 @@ impl Desktop {
         if let Some(tab) = workbench.companion_tab() {
             companion.state.tab = tab;
         }
+        let review_scope = screen_index::review_scope(&state.settings);
         let drafts = DraftSlots {
             owner: state.chat.selected_session.clone(),
             ..Default::default()
@@ -763,6 +802,7 @@ impl Desktop {
             suppressed_pairing: None,
             pairing_copy: None,
             services: Default::default(),
+            management_console: management_console::State::default(),
             system_opener: None,
             system_close_focus: cx.focus_handle(),
             settings_service_focus: [cx.focus_handle(), cx.focus_handle()],
@@ -777,11 +817,7 @@ impl Desktop {
             suspended_answer: None,
             suspended_answer_field: None,
             find: false,
-            atelier_view: if f32::from(window.viewport_size().width) >= crate::atelier::WIDE_MIN {
-                crate::atelier::View::Canvas
-            } else {
-                crate::atelier::View::Focus
-            },
+            atelier_view: crate::atelier::View::Focus,
             focus_jump: None,
             board: Default::default(),
             evidence: Default::default(),
@@ -795,6 +831,13 @@ impl Desktop {
             ],
             atelier_switcher: false,
             picker_open: false,
+            composer_menu: None,
+            screen_index: screen_index::ReviewStore::load(
+                layout_path.with_file_name("screen-review-v3.json"),
+                review_scope,
+            ),
+            files_panel: files::Panel::default(),
+            team_ops_route: None,
             tab_slide: (0, 0, 0),
             tab_glide: motion::Glide::new(0.),
             send_glide: motion::Glide::new(0.),
@@ -827,11 +870,17 @@ impl Desktop {
             settings_appearance_focus: cx.focus_handle().tab_stop(true),
             updates_anchor: gpui::ScrollAnchor::for_handle(settings_scroll.clone()),
             settings_scroll,
+            settings_body_focus: cx.focus_handle().tab_stop(true),
+            settings_motion_focus: cx.focus_handle().tab_stop(true),
+            office_store: office::OfficeStore::load(settings_path.with_file_name("office.json")),
+            settings_page: 49,
+            settings_list_open: false,
             latency_log_open: false,
             monitoring_open: false,
             updates_focus: cx.focus_handle().tab_stop(true),
             focus_updates_on_settings_entry: false,
             companion,
+            quick_panel: None,
             companion_window: None,
             workbench,
             voice: voice::Voice::new(voice_prefs, cx),
@@ -891,7 +940,30 @@ impl Desktop {
         }
     }
 
+    fn open_office(&mut self) {
+        self.dispatch(Intent::Show(Page::Team));
+        self.office_store.set_visible(true);
+    }
+
+    fn office_handler(&self) -> Rc<dyn Fn(office::OfficeAction)> {
+        let tx = self.sender.clone();
+        Rc::new(move |action| {
+            let _ = tx.try_send(Action::Office(action));
+        })
+    }
+
     fn dispatch(&mut self, intent: Intent) {
+        if matches!(
+            &intent,
+            Intent::Show(_) | Intent::NewChat | Intent::SelectSession { .. }
+        ) {
+            if matches!(&intent, Intent::NewChat | Intent::SelectSession { .. }) {
+                self.inputs.remove("workspace-file-search");
+            }
+            self.quick_panel = None;
+            self.office_store.set_visible(false);
+            self.screen_index.cancel_workspace();
+        }
         if let Intent::OpenProjectConversation(target) = &intent
             && !target.matches(&self.state)
         {
@@ -1051,9 +1123,15 @@ impl Desktop {
                 self.close_request();
             }
         }
+        if self.state.settings != snapshot.settings {
+            self.screen_index
+                .set_scope(screen_index::review_scope(&snapshot.settings));
+        }
         let revision_changed = self.state.connection.revision() != revision;
         let session_changed = session_scope_changed(&self.state, &snapshot);
         if revision_changed || session_changed {
+            self.screen_index.cancel_workspace();
+            self.composer_menu = None;
             self.suppressed_pairing = None;
             self.reset_service_form();
             self.prompted_child_answer = None;
@@ -1065,6 +1143,12 @@ impl Desktop {
         if revision_changed || snapshot.page != Page::Settings {
             self.latency_log_open = false;
             self.monitoring_open = false;
+        }
+        if prior_page != snapshot.page {
+            self.composer_menu = None;
+            if snapshot.page != Page::Team {
+                self.team_ops_route = None;
+            }
         }
         if revision_changed {
             self.find_page = None;
@@ -1263,6 +1347,8 @@ impl Desktop {
             if self.state.page == Page::Settings && self.focus_updates_on_settings_entry {
                 self.focus_updates_on_settings_entry = false;
                 self.focus_updates(window, cx);
+            } else if self.state.page == Page::Settings && !self.settings_list_open {
+                window.focus(&self.settings_body_focus, cx);
             } else if view::focus_connection_mode(Some(prior_page), self.state.page) {
                 window.focus(&self.mode_focus, cx);
             } else if self.state.page == Page::Chat && !self.palette.is_open() {
@@ -1279,6 +1365,11 @@ impl Desktop {
         self.sync_backend_settings(false);
         self.sync_decision_dock(window, cx);
         self.refresh_tools(window, cx);
+        if self.state.page == Page::Chat
+            && let Some(id) = self.screen_index.take_workspace(&self.state)
+        {
+            self.open_session_screen(id, window, cx);
+        }
         if update_installed {
             self.finish_desktop_update(cx);
         }
@@ -1328,7 +1419,17 @@ impl Desktop {
             && !self.state.backend_settings_busy
             && !self.state.backend_settings_review
             && view::visible(&self.state.backend_settings, Some(revision)).is_some_and(|current| {
-                &current.source == source && settings::allows_backend_change(current, change)
+                &current.source == source
+                    && match change {
+                        ui::BackendSettingsChange::QuotaRefreshInterval(seconds) => {
+                            crate::quota_interval::allows_local_change(
+                                self.state.connection.mode,
+                                &current.quota_refresh,
+                                *seconds,
+                            )
+                        }
+                        _ => settings::allows_backend_change(current, change),
+                    }
             })
     }
 
@@ -1378,6 +1479,12 @@ impl Desktop {
                     "Remove the saved permission for {} on {}?",
                     view::safe_text(&item.action),
                     view::safe_text(&item.resource)
+                )
+            }
+            BackendSettingsChange::QuotaRefreshInterval(seconds) => {
+                format!(
+                    "Change quota refresh interval to {}?",
+                    crate::quota_interval::format_interval(*seconds)
                 )
             }
         };
@@ -1501,6 +1608,8 @@ impl Desktop {
             has_items: shown && !items.is_empty(),
             dismissible: self.request.is_some()
                 || self.find
+                || self.composer_menu.is_some()
+                || self.screen_index.index_open
                 || self.voice.open()
                 || self.voice.gate.is_some()
                 || self.live_holds_voice()
@@ -1524,6 +1633,8 @@ impl Desktop {
                 && !self.palette.is_open()
                 && !self.atelier_switcher
                 && !self.picker_open
+                && self.composer_menu.is_none()
+                && !self.screen_index.index_open
                 && !self.find
                 && !self.voice.open()
                 && self.voice.gate.is_none()
@@ -1795,6 +1906,10 @@ impl Desktop {
                             let _ = sender.try_send(Action::PaletteKey(InputCommand::Enter));
                         } else if field == "model-search" {
                             let _ = sender.try_send(Action::ModelKey(InputCommand::Enter));
+                        } else if field == "screen-index-search" {
+                            let _ = sender.try_send(Action::ScreenIndex(
+                                screen_index::Action::JumpFirstMatch,
+                            ));
                         }
                         if let Some(action) = enter.as_ref() {
                             let _ = sender.try_send(action.clone());
@@ -1810,7 +1925,19 @@ impl Desktop {
                     InputEvent::Command {
                         command: InputCommand::Escape,
                         ..
+                    } if field == "settings-search" => sender
+                        .try_send(Action::SettingsPage(settings_pages::CLEAR))
+                        .is_ok(),
+                    InputEvent::Command {
+                        command: InputCommand::Escape,
+                        ..
                     } if field == "find" => sender.try_send(Action::CloseFind).is_ok(),
+                    InputEvent::Command {
+                        command: InputCommand::Escape,
+                        ..
+                    } if field == "screen-index-search" => sender
+                        .try_send(Action::ScreenIndex(screen_index::Action::Close))
+                        .is_ok(),
                     InputEvent::Command {
                         command: InputCommand::Escape,
                         ..
@@ -1863,10 +1990,13 @@ impl Desktop {
                     input.set_text(initial);
                     let hint = match id.as_str() {
                         "sessions-search" => "Search Sessions…",
+                        "workspace-file-search" => "Search workspace files…",
                         "dot-threads-search" => "Search Dot threads…",
                         "model-search" => "Search models…",
                         "service-provider-search" => "Search providers…",
                         "palette" => "Search commands…",
+                        "settings-search" => "Search settings",
+                        "screen-index-search" => "Search screens by number or name…",
                         "find" => "Find in conversation…",
                         "meeting-url" => "https://meet.google.com/abc-defg-hij",
                         "meeting-speech" => "Type only what everyone should hear…",
@@ -1901,7 +2031,7 @@ impl Desktop {
                         window.appearance(),
                         WindowAppearance::Dark | WindowAppearance::VibrantDark
                     );
-                    let palette = presentation::shell_palette(self.appearance.theme, dark);
+                    let palette = self.appearance.palette(dark);
                     let text = self.inputs[id].text();
                     let hint = self.inputs[id].placeholder_text();
                     return field.child(
@@ -1933,9 +2063,15 @@ impl Desktop {
                     self.connection.endpoint.clone(),
                     Some(Action::Connect),
                 ),
+                "settings-search" => (
+                    "Search settings",
+                    String::new(),
+                    Some(Action::SettingsPage(usize::MAX)),
+                ),
                 "sessions-search" => ("Search sessions", String::new(), Some(Action::Search)),
                 "find" => ("Find in conversation", String::new(), None),
                 "palette" => ("Search commands", String::new(), None),
+                "screen-index-search" => ("Search screens by number or name", String::new(), None),
                 "model-search" => ("Search models", String::new(), None),
                 "meeting-url" => ("Google Meet link or code", String::new(), None),
                 "service-provider-search" => ("Search providers", String::new(), None),
@@ -1976,12 +2112,58 @@ impl Desktop {
         ) {
             self.notice = None;
         }
+        if matches!(
+            &action,
+            Action::ComposerDestination(_)
+                | Action::Live(live_control::Action::Toggle)
+                | Action::Intent(_)
+                | Action::Pane(_)
+                | Action::Mention
+                | Action::RetryComposer
+                | Action::ToggleSwitcher
+                | Action::Palette
+                | Action::OpenRequest(_)
+                | Action::OpenAppearance
+                | Action::System(_)
+                | Action::Management(_)
+                | Action::OpsNav(_)
+                | Action::AtelierView(_)
+                | Action::AtelierTab(_)
+                | Action::ScreenIndex(_)
+                | Action::Files(_)
+                | Action::SettingsPage(_)
+                | Action::Compose
+                | Action::Picker
+                | Action::Reading(_)
+                | Action::Companion(_)
+                | Action::Model(_)
+                | Action::CloseModels
+                | Action::Workbench(_)
+                | Action::WorkbenchMenu(_)
+        ) {
+            self.composer_menu = None;
+        }
         match action {
+            Action::ComposerMenu(id) => self.open_composer_screen(id, window, cx),
+            Action::ComposerDestination(id) => self.open_screen_destination(id, window, cx),
+            Action::ScreenIndex(action) => self.screen_index_action(action, window, cx),
+            Action::Files(action) => self.files_action(action),
+            Action::SettingsPage(id) => {
+                self.management_console.open = None;
+                self.open_settings_page(id, window, cx);
+            }
+            Action::Office(action) => office::apply_action(&mut self.office_store, action),
+            Action::OpenOffice => {
+                self.management_console.open = None;
+                self.open_office();
+            }
             Action::Board(action) => self.board_action(action),
             Action::Evidence(action) => self.evidence_action(action, window, cx),
             Action::Meeting(action) => self.meeting_action(action, window, cx),
             Action::Voice(action) => self.voice_action(action, window, cx),
             Action::Live(action) => self.live_action(action, window, cx),
+            Action::Management(action) => self.management_action(action, window, cx),
+            Action::OpsNav(target) => self.handle_ops_nav(target, window, cx),
             Action::AtelierView(view) => {
                 self.set_atelier_view(view);
                 self.sync_evidence_tab();
@@ -2120,7 +2302,10 @@ impl Desktop {
                     self.atelier_scroll.set_offset(offset);
                 }
             }
-            Action::Companion(action) => self.handle_companion(action, window, cx),
+            Action::Companion(action) => {
+                self.quick_panel = None;
+                self.handle_companion(action, window, cx);
+            }
             Action::CompanionFollowUp { session, text } => {
                 let outcome = self.follow_up(&session, &text, window, cx);
                 if let Some(handle) = self.companion_window {
@@ -2195,6 +2380,17 @@ impl Desktop {
                         | Intent::OpenTeamChild { .. }
                         | Intent::OpenProjectConversation(_)
                         | Intent::SelectProject(_)
+                        | Intent::Show(_)
+                ) {
+                    self.management_console.open = None;
+                }
+                if matches!(
+                    intent,
+                    Intent::NewChat
+                        | Intent::SelectSession { .. }
+                        | Intent::OpenTeamChild { .. }
+                        | Intent::OpenProjectConversation(_)
+                        | Intent::SelectProject(_)
                         | Intent::Show(Page::Team)
                 ) || matches!(intent, Intent::Show(page) if page != Page::Chat)
                 {
@@ -2202,6 +2398,9 @@ impl Desktop {
                 }
                 if intent == Intent::Show(Page::Team) && self.companion.state.open {
                     self.handle_companion(companion::Action::Close, window, cx);
+                }
+                if matches!(intent, Intent::Show(page) if page != Page::Team) {
+                    self.team_ops_route = None;
                 }
                 if self.atelier_switcher
                     && matches!(
@@ -2222,6 +2421,12 @@ impl Desktop {
                 }
                 if new_chat {
                     self.evidence = evidence::Workbench::default();
+                }
+                if matches!(intent, Intent::SelectSession { .. })
+                    && self.state.page == Page::Chat
+                    && self.state.chat.session.is_none()
+                {
+                    window.focus(&self.focus, cx);
                 }
                 self.dispatch(intent);
                 if new_chat {
@@ -2454,13 +2659,23 @@ impl Desktop {
                                 self.send(window, cx)
                             }
                             InputCommand::Tab => window.focus_next(cx),
+                            InputCommand::Escape if self.screen_index.index_open => {
+                                self.screen_index.index_open = false;
+                            }
+                            InputCommand::Escape if self.composer_menu.is_some() => {
+                                self.composer_menu = None;
+                            }
                             InputCommand::Escape if self.voice.gate.is_some() => {
                                 self.voice_action(voice::Action::Dismiss, window, cx);
                             }
                             InputCommand::Escape if self.voice.open() => {
                                 self.voice_action(voice::Action::Close, window, cx);
                             }
-                            InputCommand::Escape if self.live_holds_voice() => {
+                            InputCommand::Escape
+                                if self.live_holds_voice()
+                                    || self.live.open_surface.is_some()
+                                    || self.live.draw_mode =>
+                            {
                                 self.live_action(live_control::Action::Escape, window, cx);
                             }
                             InputCommand::Escape if self.request.is_some() => {
@@ -2522,11 +2737,15 @@ impl Desktop {
                         self.palette.set_query(self.field_text(&field));
                         self.palette_scroll.scroll_to_top_of_item(0);
                     }
+                    "screen-index-search" => {
+                        self.screen_index.set_query(self.field_text(&field));
+                    }
                     "model-search" => {
                         self.model_cursor = None;
                         self.model_scroll.scroll_to_top_of_item(0);
                     }
                     "interaction-url" => self.clear_chrome_error(),
+                    live_control::PILL_INPUT_FIELD => self.sync_pill_draft(&field),
                     _ => (),
                 }
             }
@@ -2711,6 +2930,7 @@ impl Desktop {
                 }
             }
             Action::OpenAppearance => {
+                self.management_console.open = None;
                 self.open_appearance(Some(self.settings_appearance_focus.clone()), window, cx);
             }
             Action::CloseAppearance => self.close_appearance(window, cx),
@@ -2764,6 +2984,7 @@ impl Desktop {
                 }
             }
             Action::CloseSystem => {
+                self.management_console.open = None;
                 self.system = None;
                 self.clear_pairing_disclosure();
                 self.inputs.remove("browser-url");
@@ -3192,6 +3413,10 @@ impl Desktop {
                     message_id: appkit::uuid("msg_"),
                 }
             });
+        if intent.is_none() && had_asks {
+            self.notice = Some(view::STALE_ANSWER.into());
+            return;
+        }
         if let Some(intent) = intent {
             let follow = match &intent {
                 Intent::Send(draft) if !self.draft.evidence.is_empty() => {
@@ -3712,6 +3937,9 @@ impl Desktop {
                 self.live_action(live_control::Action::Toggle, window, cx)
             }
             palette::Effect::CompanionWindow => self.open_companion_window(window, cx),
+            palette::Effect::OpenScreenIndex => {
+                self.screen_index_action(screen_index::Action::OpenIndex, window, cx)
+            }
             palette::Effect::Workbench(command) => self.workbench_command(command, window, cx),
             palette::Effect::Goal(objective) => self.goal_command(objective, window, cx),
             palette::Effect::ManageSession(change) => {
@@ -3980,6 +4208,17 @@ impl Desktop {
             move |root, _, _| {
                 let current = view::visible(&root.state.system, Some(revision));
                 let exact = match &change {
+                    ui::SystemChange::ResolveSkillConflict { .. } => {
+                        root.system == Some(management::Tab::AgentsSkills)
+                            && current.is_some_and(|system| {
+                                management::skill_choices(
+                                    system,
+                                    root.state.chat.selected_session.as_deref(),
+                                )
+                                .iter()
+                                .any(|item| item.enabled && item.change == change)
+                            })
+                    }
                     ui::SystemChange::BrowserStart => {
                         matches!(&source, ui::ModelSource::Session(id)
                         if root.state.chat.selected_session.as_ref() == Some(id))
@@ -4042,6 +4281,42 @@ fn title(text: &str) -> Div {
         .child(text.to_owned())
 }
 
+fn reading_region(
+    region: gpui::Stateful<Div>,
+    scroll: &ScrollHandle,
+    label: &'static str,
+    p: presentation::ShellPalette,
+) -> gpui::Stateful<Div> {
+    let handle = scroll.clone();
+    region
+        .track_scroll(scroll)
+        .tab_stop(true)
+        .focusable()
+        .role(Role::Group)
+        .aria_label(label)
+        .focus_visible(move |style| style.shadow(shell::glow(p)))
+        .on_key_down(move |event, window, cx| {
+            if event.keystroke.modifiers.modified() {
+                return;
+            }
+            let mut offset = handle.offset();
+            let page = (handle.bounds().size.height - px(20.)).max(px(20.));
+            match event.keystroke.key.as_str() {
+                "up" => offset.y += px(20.),
+                "down" => offset.y -= px(20.),
+                "pageup" => offset.y += page,
+                "pagedown" => offset.y -= page,
+                "home" => offset.y = px(0.),
+                "end" => offset.y = -handle.max_offset().y,
+                _ => return,
+            }
+            offset.y = offset.y.clamp(-handle.max_offset().y, px(0.));
+            handle.set_offset(offset);
+            window.refresh();
+            cx.stop_propagation();
+        })
+}
+
 fn scroll_panel(id: &'static str, body: impl IntoElement) -> gpui::Stateful<Div> {
     div()
         .id(id)
@@ -4062,7 +4337,7 @@ impl Desktop {
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
-        let palette = presentation::shell_palette(self.appearance.theme, dark);
+        let palette = self.appearance.palette(dark);
         let animate = motion_enabled(self.appearance.animations, window, cx);
         gpui_view::begin_frame(palette, animate);
         let presentation::ShellPalette {
@@ -4075,7 +4350,8 @@ impl Desktop {
             .set((width, f32::from(window.viewport_size().height)));
         if self.tools.is_some() {
             return div()
-                .font_family("Geist Pixel")
+                .font_family(crate::fonts::SANS_FAMILY)
+                .font_weight(crate::fonts::body_weight())
                 .flex()
                 .flex_col()
                 .size_full()
@@ -4114,18 +4390,15 @@ impl Desktop {
         let top_bar = if self.meeting.is_some() {
             self.meeting_header(palette, animate).into_any_element()
         } else {
-            self.top_bar(
-                &state,
-                palette,
-                bar_width,
-                presentation::shell_header_height(width, f32::from(window.viewport_size().height)),
-                animate,
-            )
-            .into_any_element()
+            self.top_bar(&state, palette, width, animate)
+                .into_any_element()
         };
         let anchor = CompletionAnchor::default();
         let body = if self.chrome_proposal.is_some() {
             self.chrome_panel(window, cx)
+        } else if let Some(page) = self.management_console.open {
+            self.management_panel(page, window, cx, palette)
+                .into_any_element()
         } else if let Some(tab) = self.system {
             div()
                 .flex()
@@ -4147,6 +4420,23 @@ impl Desktop {
                 }
                 Page::Chat => self.chat(window, cx, submit.clone(), palette, &anchor),
                 Page::Settings => self.settings_panel(window, cx, palette).into_any_element(),
+                Page::Team if self.office_store.is_rendering() => {
+                    let snapshot = office::project_office_scoped(
+                        &state,
+                        &screen_index::review_scope(&state.settings),
+                        &self.office_store.preferences,
+                        self.office_store.selected_project_id.as_deref(),
+                    );
+                    office::render(
+                        &snapshot,
+                        &self.office_store,
+                        palette,
+                        self.office_handler(),
+                        submit.clone(),
+                        window,
+                        cx,
+                    )
+                }
                 Page::Sessions => scroll_panel(
                     "sessions-overview",
                     self.sessions_panel(&state, window, cx, palette),
@@ -4174,7 +4464,7 @@ impl Desktop {
                                     &self.transcript_ui,
                                 ))
                                 .children(self.inline_child_answer(window, cx))
-                                .child(self.composer(palette, focused, &anchor))
+                                .child(self.composer(palette, focused, &anchor, false))
                                 .into_any_element()
                         });
                     let tx = self.sender.clone();
@@ -4184,7 +4474,7 @@ impl Desktop {
                     gpui_view::workspace_rows(
                         &state,
                         submit.clone(),
-                        px((width - 2. * margin).max(1.)),
+                        self.screen_index.take_workspace(&state),
                         composer,
                         Some(open_request),
                         palette,
@@ -4201,7 +4491,9 @@ impl Desktop {
             .min_w_0()
             .min_h_0()
             .flex_1()
-            .when(!atelier, |page| page.px(px(margin)).pt_3())
+            .when(!atelier && state.page != Page::Settings, |page| {
+                page.px(px(margin)).pt_3()
+            })
             .children(strip)
             .when_some(self.notice(), |view, notice| {
                 view.child(
@@ -4225,6 +4517,8 @@ impl Desktop {
             .children(self.completion_overlay(anchor, palette));
         let page = if self.chrome_proposal.is_some() {
             motion::enter(page, "interaction-in")
+        } else if let Some(screen) = self.management_console.open {
+            motion::enter(page, format!("management-in-{}", screen.screen_id()))
         } else if let Some(tab) = self.system {
             motion::enter(page, format!("system-in-{}", tab.page()))
         } else if state.page != Page::Chat {
@@ -4232,6 +4526,8 @@ impl Desktop {
         } else {
             page.into_any_element()
         };
+        let show_ops_nav = self.shows_ops_nav();
+        let ops_nav = show_ops_nav.then(|| self.ops_nav(&state, palette, width));
         let content = div()
             .relative()
             .flex()
@@ -4239,7 +4535,6 @@ impl Desktop {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .child(top_bar)
             .when(
                 state.page != Page::Projects
                     || state.connection.phase != ui::ConnectionPhase::Reconnecting,
@@ -4262,6 +4557,10 @@ impl Desktop {
             )
         });
         let companion = frames[1].map(|frame| {
+            if let Some(kind) = self.quick_panel {
+                let panel = self.quick_panel_view(kind, &state, palette);
+                return (frame, panel.size_full().into_any_element());
+            }
             let panel = self
                 .companion_panel(palette, frame.rect.width, window, cx)
                 .size_full();
@@ -4302,8 +4601,14 @@ impl Desktop {
             .is_some_and(|panel| panel.review.is_some())
         {
             Some(Action::Meeting(meeting::Action::Cancel))
+        } else if self.meeting.is_some() && self.state.meeting.room.is_none() {
+            Some(Action::Meeting(meeting::Action::Close))
         } else if self.reading.menu {
             Some(Action::Reading(reading::Action::Menu))
+        } else if self.screen_index.index_open {
+            Some(Action::ScreenIndex(screen_index::Action::Close))
+        } else if self.composer_menu.is_some() {
+            Some(Action::ComposerMenu(0))
         } else if self.atelier_switcher {
             Some(Action::CloseSwitcher)
         } else if self.voice.gate.is_some() {
@@ -4314,9 +4619,15 @@ impl Desktop {
             Some(Action::CloseRequest)
         } else if self.find {
             Some(Action::CloseFind)
+        } else if self.management_console.open.is_some() {
+            Some(Action::Management(management_console::Action::Close))
         } else if self.system.is_some() {
             Some(Action::CloseSystem)
-        } else if show_companion && (self.companion.focus.contains_focused(window, cx) || !docked) {
+        } else if show_companion
+            && (self.quick_panel.is_some()
+                || self.companion.focus.contains_focused(window, cx)
+                || !docked)
+        {
             Some(Action::Companion(companion::Action::Close))
         } else if state.page == Page::Chat && self.pane == Pane::Models {
             Some(Action::CloseModels)
@@ -4360,12 +4671,36 @@ impl Desktop {
         let models = (state.page == Page::Chat && self.pane == Pane::Models)
             .then(|| self.models_overlay(palette, animate, window, cx));
         let voice_lab = self.voice_lab_sheet(palette, animate, window);
+        let composer_backdrop = self.composer_menu.is_some().then(|| {
+            div()
+                .id("composer-menu-backdrop")
+                .debug_selector(|| "composer-menu-backdrop".into())
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|root, _, _, cx| {
+                        if let Some(desktop) = &mut root.0 {
+                            desktop.composer_menu = None;
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }),
+                )
+        });
+        let screen_review_bar = self.screen_review_bar(palette);
+        let screen_index = self
+            .screen_index
+            .index_open
+            .then(|| self.screen_index_overlay(palette, animate, window, cx));
+        let live_overlay = self.live_overlay(palette, window, cx);
         div()
             .size_full()
             .relative()
             .bg(rgb(background))
             .child(atelier::dotted_desk(palette))
-            .font_family("Geist Pixel")
+            .font_family(crate::fonts::SANS_FAMILY)
+            .font_weight(crate::fonts::body_weight())
             .text_color(rgb(foreground))
             .text_size(px(13.))
             .line_height(px(20.))
@@ -4439,13 +4774,27 @@ impl Desktop {
                     .flex()
                     .flex_col()
                     .size_full()
-                    .child(div().flex().flex_col().flex_1().min_h_0().child(content))
-                    .child(self.status_footer(palette, width)),
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .child(top_bar)
+                            .children(ops_nav)
+                            .child(div().flex().flex_col().flex_1().min_h_0().child(content))
+                            .child(self.status_footer(palette, width))
+                            .children(composer_backdrop)
+                            .children(switcher)
+                            .children(models)
+                            .children(commands)
+                            .children(voice_lab)
+                            .children(live_overlay),
+                    )
+                    .children(screen_review_bar),
             )
-            .children(switcher)
-            .children(models)
-            .children(commands)
-            .children(voice_lab)
+            .children(screen_index)
             .when_some(self.appearance_dialog.as_ref(), |root, dialog| {
                 root.child(div().absolute().inset_0().child(panels::appearance_panel(
                     dialog,
@@ -4469,6 +4818,7 @@ impl Desktop {
         let state = self.state.clone();
         self.transcript_ui.observe(&state);
         gpui_view::intelligent::observe_runtime(&self.transcript_ui, &state);
+        gpui_view::intelligent::sync_retry(&self.transcript_ui, &state, &submit);
         if let Some(text) = self.transcript_ui.take_confirmed_edit() {
             self.restore_withdrawn(text, window, cx);
         }
@@ -4598,7 +4948,13 @@ impl Desktop {
         let open = Rc::new(move |key| {
             let _ = tx.try_send(Action::OpenRequest(key));
         });
-        let composer = self.composer(palette, focused, anchor);
+        let available = crate::workbench::center_width(
+            f32::from(window.viewport_size().width) - self.meeting_width(window),
+            &self.shown_frames(window),
+        );
+        let inline =
+            self.viewport.get().1 <= 725. && available >= 720. && state.chat.session.is_some();
+        let composer = self.composer(palette, focused, anchor, inline);
         if self
             .request
             .as_ref()
@@ -4787,7 +5143,7 @@ impl Desktop {
                             )
                             .child(
                                 div()
-                                    .font_family("Menlo")
+                                    .font_family(crate::fonts::MONO_FAMILY)
                                     .text_size(px(12.))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(rgb(palette.danger_ink))
@@ -4999,47 +5355,6 @@ impl Desktop {
             .into_any_element()
     }
 
-    fn composer(
-        &self,
-        palette: presentation::ShellPalette,
-        focused: bool,
-        anchor: &CompletionAnchor,
-    ) -> AnyElement {
-        let tx = self.sender.clone();
-        let card = self
-            .composer_in(palette, focused)
-            .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
-                style
-                    .border_color(rgb(palette.focus))
-                    .bg(rgb(palette.hover))
-            })
-            .on_drop(move |paths: &gpui::ExternalPaths, _, _| {
-                let _ = tx.try_send(Action::Input(InputEvent::FilesDropped(
-                    paths.paths().to_vec(),
-                )));
-            });
-        let mut dock = column().relative().flex_none().w_full().gap_2();
-        if !self.draft.evidence.is_empty() {
-            dock = dock.child(self.evidence_tray(palette));
-        }
-        if !self.thumbnails.is_empty() {
-            dock = dock.child(self.image_tray(palette));
-        }
-        dock = dock.child(glow::around(card, self.glow, palette));
-        let anchor = anchor.clone();
-        dock.child(
-            gpui::canvas(
-                move |bounds, window, _| {
-                    anchor.set(Some((bounds, window.content_mask().bounds)));
-                },
-                |_, (), _, _| {},
-            )
-            .absolute()
-            .inset_0(),
-        )
-        .into_any_element()
-    }
-
     fn completion_overlay(
         &self,
         anchor: CompletionAnchor,
@@ -5133,269 +5448,6 @@ impl Desktop {
         )
     }
 
-    fn composer_in(&self, palette: presentation::ShellPalette, focused: bool) -> Div {
-        let state = &self.state;
-        let revision = state.connection.revision();
-        let radius = presentation::tokens::RADIUS_COMPOSER;
-        let edge = self.glow == glow::Glow::Off;
-        let (width, height) = self.viewport.get();
-        let compact = height <= 725. || width <= 590.;
-        let mut composer = column()
-            .scene_probe("composer-dock")
-            .relative()
-            .flex_none()
-            .w_full()
-            .pl(px(18.))
-            .pr(px(10.))
-            .py(px(6.))
-            .gap_2()
-            .rounded(px(radius))
-            .bg(rgb(palette.sheet))
-            .occlude()
-            .border_1()
-            .border_color(rgb(if focused {
-                palette.focus
-            } else {
-                palette.divider
-            }))
-            .shadow(if focused {
-                shell::glow(palette)
-            } else {
-                shell::paper_shadow(palette)
-            })
-            .when(edge, |card| {
-                card.child(
-                    div()
-                        .absolute()
-                        .left(px(8.))
-                        .top(px(radius))
-                        .bottom(px(radius))
-                        .w(px(3.))
-                        .rounded_full()
-                        .bg(rgb(palette.accent_graphic)),
-                )
-            })
-            .when(!compact, |card| card.pr(px(12.)).py(px(5.)).gap_1());
-        if let Some(report) = &state.editor_context
-            && crate::editor_context::Owner::current(state, self.draft.directory.as_deref())
-                .as_ref()
-                == Some(&report.owner)
-        {
-            if let Some(path) = report.file() {
-                let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-                let disposition = if report.excluded() {
-                    "excluded"
-                } else if report.sent() {
-                    "sent"
-                } else {
-                    "included"
-                };
-                let mut chip = div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(format!("IDE · {} · {disposition}", view::safe_text(name)));
-                if !self.draft.locked() && !self.composer.is_composing() {
-                    chip = chip.child(
-                        self.button(
-                            "composer-editor-context",
-                            if report.excluded() {
-                                "Include IDE selection"
-                            } else {
-                                "Exclude IDE selection"
-                            },
-                            None,
-                            Action::ToggleEditor(report.owner.clone()),
-                        )
-                        .track_focus(&self.editor_context_focus),
-                    );
-                }
-                composer = composer.child(chip);
-            }
-            if report.status == "IDE context could not be read. The draft remains available." {
-                composer = composer.child(report.status);
-            }
-        }
-        let input = if self.mirror_inputs() {
-            div()
-                .truncate()
-                .px_2()
-                .line_height(px(gpui_input::COMPOSER_HEIGHT))
-                .text_color(rgb(if self.draft.text().is_empty() {
-                    palette.tertiary_ink
-                } else {
-                    palette.ink
-                }))
-                .child(if self.draft.text().is_empty() {
-                    "Ask YCoding…".into()
-                } else {
-                    view::safe_text(self.draft.text())
-                })
-                .into_any_element()
-        } else {
-            self.composer.view().into_any_element()
-        };
-        let directory_invalid = self.draft.directory.as_ref().is_some_and(|path| {
-            state.chat.session.is_none()
-                && view::visible(&state.chat.directories, revision)
-                    .is_some_and(|dirs| !dirs.iter().any(|dir| &dir.path == path))
-        });
-        let send = if self.has_tool_command() {
-            let enabled = self.opening_session.is_none() && !self.inline_child_answer_open();
-            if enabled {
-                self.button("compose", "enter open", None, Action::Compose)
-                    .aria_label("Open Session tool")
-                    .text_color(rgb(palette.on_accent))
-                    .bg(rgb(palette.accent_solid))
-                    .hover(move |style| style.shadow(shell::glow(palette)))
-            } else {
-                gpui_view::disabled_button(
-                    "compose".into(),
-                    "enter open",
-                    "Open Session tool".into(),
-                )
-                .text_color(rgb(palette.tertiary_ink))
-            }
-            .flex_none()
-            .h(px(28.))
-            .px_2()
-            .py_0()
-            .flex()
-            .items_center()
-            .rounded(px(6.))
-            .font_family("Menlo")
-            .text_size(px(12.))
-            .focus_visible(move |style| style.shadow(shell::glow(palette)))
-        } else {
-            let (action, enabled) = match self.draft.action(state) {
-                ComposerAction::Send => (
-                    gpui_view::ComposerButton::Send,
-                    !self.draft.text().trim().is_empty() && !directory_invalid,
-                ),
-                ComposerAction::Stop => (gpui_view::ComposerButton::Stop, true),
-            };
-            let sender = self.sender.clone();
-            gpui_view::composer_button(
-                "compose",
-                action,
-                enabled && !self.inline_child_answer_open(),
-                palette,
-                Rc::new(move || {
-                    let _ = sender.try_send(Action::Compose);
-                }),
-            )
-        };
-        let stop = self.draft.action(state) == ComposerAction::Stop && !self.has_tool_command();
-        let crossfade = self.send_glide.toward(if stop { 1. } else { 0. });
-        let outgoing = crossfade.moving().then(|| {
-            let (glyph, ink, fill) = if stop {
-                (
-                    icons::Icon::ArrowUp,
-                    palette.on_accent,
-                    palette.accent_solid,
-                )
-            } else {
-                (icons::Icon::Stop, palette.danger_ink, palette.sheet)
-            };
-            crossfade.apply(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(presentation::tokens::RADIUS_CONTROL))
-                    .bg(rgb(fill))
-                    .child(icons::icon(glyph, presentation::tokens::ICON_ROW, ink)),
-                "compose-outgoing",
-                motion::QUICK,
-                move |ghost, weight| ghost.opacity(if stop { 1. - weight } else { weight }),
-            )
-        });
-        let send = div()
-            .relative()
-            .flex_none()
-            .children(outgoing)
-            .child(crossfade.apply(
-                send,
-                "compose-incoming",
-                motion::QUICK,
-                move |button, weight| button.opacity(if stop { weight } else { 1. - weight }),
-            ))
-            .into_any_element();
-        let stacked = self.state.chat.session.is_none();
-        let editor = div()
-            .scene_probe("composer-input")
-            .min_w_0()
-            .h(px(gpui_input::COMPOSER_HEIGHT))
-            .child(input);
-        let attach = self.icon_chip(
-            "composer-attach",
-            "Attach a file or agent mention",
-            icons::Icon::Clip,
-            palette,
-            Action::Mention,
-        );
-        let tools = div()
-            .scene_probe("composer-tools")
-            .flex()
-            .items_center()
-            .gap_2();
-        let attach = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .child(attach)
-            .children(self.voice_entry(palette))
-            .children(self.live_entry(palette))
-            .children(self.meeting_entry(palette));
-        let composer = composer.relative().children(self.voice_strip(palette));
-        if compact && !stacked {
-            return composer.child(tools.child(attach).child(editor.flex_1()).child(send));
-        }
-        composer.child(editor.w_full()).child(
-            tools
-                .w_full()
-                .h(px(presentation::tokens::SEND_SLOT))
-                .child(attach)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .pl_2()
-                        .children(self.mode_chip(palette)),
-                )
-                .child(send),
-        )
-    }
-
-    fn mode_chip(&self, palette: presentation::ShellPalette) -> Option<gpui::Stateful<Div>> {
-        if self.tools.is_some() {
-            return None;
-        }
-        let facts = self.footer_facts();
-        let (label, action) = match (facts.agent, facts.model) {
-            (Some(agent), _) => (agent, Action::System(management::Tab::AgentsSkills)),
-            (None, Some(model)) => (model, Action::Pane(Pane::Models)),
-            (None, None) => return None,
-        };
-        Some(
-            self.button("composer-mode", label, None, action)
-                .h(px(28.))
-                .px_2()
-                .flex()
-                .items_center()
-                .rounded(px(presentation::tokens::RADIUS_CONTROL))
-                .text_size(px(13.))
-                .text_color(rgb(palette.secondary_ink))
-                .truncate()
-                .hover(move |style| shell::raise(style, palette))
-                .focus_visible(move |style| style.shadow(shell::glow(palette))),
-        )
-    }
-
     fn completion_menu(
         trigger: &slash::Trigger,
         suggestions: &[slash::Suggestion],
@@ -5413,7 +5465,7 @@ impl Desktop {
         };
         let caps = |text: String| {
             div()
-                .font_family("Menlo")
+                .font_family(crate::fonts::MONO_FAMILY)
                 .text_size(px(10.))
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(rgb(palette.tertiary_ink))
@@ -5452,7 +5504,7 @@ impl Desktop {
                 .px_3()
                 .py_0()
                 .rounded(px(6.))
-                .font_family("Menlo")
+                .font_family(crate::fonts::MONO_FAMILY)
                 .text_size(px(13.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(rgb(if selected {
@@ -5481,8 +5533,8 @@ impl Desktop {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .font_family("Geist Pixel")
-                            .font_weight(gpui::FontWeight::NORMAL)
+                            .font_family(crate::fonts::SANS_FAMILY)
+                            .font_weight(crate::fonts::body_weight())
                             .text_color(rgb(palette.secondary_ink))
                             .child(view::safe_text(description)),
                     )
@@ -5612,13 +5664,17 @@ fn prepare_send_draft(
     transcript_ui: &gpui_view::TranscriptUi,
     ids: impl FnOnce() -> ui::DraftIds,
 ) -> (Option<Intent>, bool) {
-    let context = gpui_view::intelligent::store(transcript_ui).answer_context();
-    let had_asks = !context.is_empty();
+    let store = gpui_view::intelligent::store(transcript_ui);
+    let Some(targets) = store.answer_targets(state) else {
+        return (None, true);
+    };
+    let had_asks = !targets.is_empty();
     let Some(mut intent) = draft.send(state, revert, ids) else {
         return (None, false);
     };
     if had_asks && let Intent::Send(sent) = &mut intent {
-        sent.text = format!("{}\n\n{context}", sent.text);
+        sent.answer_targets = targets;
+        sent.text = format!("{}\n\n{}", sent.text, store.answer_context());
     }
     (Some(intent), had_asks)
 }
@@ -5654,17 +5710,6 @@ fn latest_has_interactive(state: &State) -> bool {
 
 fn composer_on_page(state: &State) -> bool {
     state.page == Page::Chat || state.page == Page::Team && state.chat.session.is_some()
-}
-
-fn composer_frame(input: impl IntoElement, edge: u32) -> Div {
-    div()
-        .scene_probe("composer-input")
-        .debug_selector(|| "composer input".into())
-        .h(px(gpui_input::COMPOSER_HEIGHT))
-        .flex_none()
-        .border_1()
-        .border_color(rgb(edge))
-        .child(input)
 }
 
 fn disabled(label: &str) -> impl IntoElement {
@@ -5826,8 +5871,24 @@ mod tests {
             .unwrap()
             .clone();
         let store = gpui_view::intelligent::store(&transcript_ui);
-        store.prepare("k", &block.spec, block.revision);
-        store.ask_part("k", &block, "sprocket-7");
+        store.enter("ses_bike");
+        let key = store.key_for("msg_assembly", 0, "bike");
+        store.prepare(&key, &block.spec, block.revision);
+        store.ask_part(&key, &block, "sprocket-7");
+        state.chat.transcript = Read::Ready(ui::AtRevision {
+            revision: 3,
+            value: vec![ui::Message {
+                id: "msg_assembly".into(),
+                created: 1,
+                streaming: false,
+                author: "assistant".into(),
+                text: markdown.into(),
+                from_user: false,
+                delivery: ui::DeliveryStatus::Sent,
+                parts: vec![ui::MessagePart::Text(markdown.into())],
+                rating: None,
+            }],
+        });
         let expected_context = store.answer_context();
         assert!(!expected_context.is_empty());
 
@@ -5835,6 +5896,21 @@ mod tests {
         let (intent, had_asks) = prepare_send_draft(&mut empty, &state, None, &transcript_ui, ids);
         assert!(intent.is_none());
         assert!(!had_asks);
+        assert_eq!(store.asks().len(), 1);
+
+        let mut missing = state.clone();
+        missing.chat.transcript = Read::Ready(ui::AtRevision {
+            revision: 3,
+            value: Vec::new(),
+        });
+        let mut retained = view::DraftEditor::default();
+        retained.edit("Why this sprocket?".into());
+        let (queued, _) = prepare_send_draft(&mut retained, &missing, None, &transcript_ui, ids);
+        assert!(
+            queued.is_none(),
+            "a vanished interactive answer must not enter the outbox"
+        );
+        assert_eq!(retained.text(), "Why this sprocket?");
         assert_eq!(store.asks().len(), 1);
 
         let mut with_ask = view::DraftEditor::default();
@@ -5916,7 +5992,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn composer_field_stays_at_44_points_across_desktop_widths(cx: &mut gpui::TestAppContext) {
+    fn composer_field_stays_at_26_points_across_desktop_widths(cx: &mut gpui::TestAppContext) {
         struct Conversation;
 
         impl Render for Conversation {
@@ -5931,7 +6007,7 @@ mod tests {
         for viewport in [size(px(1000.), px(600.)), size(px(1440.), px(900.))] {
             cx.simulate_resize(viewport);
             let field = cx.debug_bounds("composer input").unwrap();
-            assert_eq!(field.size.height, px(44.));
+            assert_eq!(field.size.height, px(26.));
             assert_eq!(field.size.width, viewport.width);
         }
     }

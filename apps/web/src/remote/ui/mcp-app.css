@@ -14,3 +14,25 @@
 .mcp-app-frame[hidden] {
   display: none;
 }
+
+.mcp-app-result {
+  display: grid;
+  gap: var(--yc-space-2);
+}
+
+.mcp-app-result__meta {
+  margin: 0;
+  color: var(--yc-ink-secondary);
+  font: var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono);
+}
+
+.mcp-app-result__tabs {
+  display: flex;
+  gap: var(--yc-space-1);
+}
+
+.mcp-app-result__tabs [aria-selected="true"] {
+  background: var(--yc-accent-tonal);
+  color: var(--yc-accent-ink);
+  border-color: var(--yc-accent-line);
+}

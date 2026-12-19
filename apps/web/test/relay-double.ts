@@ -822,7 +822,7 @@ export function fixtureResult(operation: string, value: unknown, sessionID?: str
       },
     }
   if (operation === "telemetry.list") return { data: record }
-  if (operation === "session.get" || operation === "session.create" || operation === "session.side-chat.create")
+  if (operation === "session.get" || operation === "session.create" || operation === "session.side-chat.create" || operation === "session.fork")
     return { data: info(record?.data) }
   if (operation === "session.messages")
     return { data: { data: Array.isArray(record?.data) ? record.data.map(message) : record?.data } }

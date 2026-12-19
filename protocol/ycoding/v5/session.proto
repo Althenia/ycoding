@@ -10494,6 +10494,8 @@ service server_session {
       error_types: "ycoding.v5.UnauthorizedError"
       error_types: "ycoding.v5.InvalidRequestError"
       roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
       scope: SESSION
       mutation: MUTATION
       settlement: COMPLETED
@@ -10728,6 +10730,8 @@ service server_session {
       error_types: "ycoding.v5.UnauthorizedError"
       error_types: "ycoding.v5.InvalidRequestError"
       roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
       scope: SESSION
       mutation: MUTATION
       settlement: COMPLETED
@@ -11107,6 +11111,8 @@ service server_session {
       error_types: "ycoding.v5.UnauthorizedError"
       error_types: "ycoding.v5.InvalidRequestError"
       roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
       scope: SESSION
       mutation: MUTATION
       settlement: COMPLETED
@@ -11124,6 +11130,8 @@ service server_session {
       error_types: "ycoding.v5.UnauthorizedError"
       error_types: "ycoding.v5.InvalidRequestError"
       roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
       scope: SESSION
       mutation: MUTATION
       settlement: COMPLETED
@@ -11231,6 +11239,8 @@ service server_session {
       error_types: "ycoding.v5.UnauthorizedError"
       error_types: "ycoding.v5.InvalidRequestError"
       roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
       scope: SESSION
       mutation: READ
       settlement: COMPLETED
@@ -11346,6 +11356,8 @@ service server_session {
       error_types: "ycoding.v5.UnauthorizedError"
       error_types: "ycoding.v5.InvalidRequestError"
       roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
       scope: SESSION
       mutation: MUTATION
       settlement: COMPLETED
@@ -11364,6 +11376,8 @@ service server_session {
       error_types: "ycoding.v5.UnauthorizedError"
       error_types: "ycoding.v5.InvalidRequestError"
       roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
       scope: SESSION
       mutation: MUTATION
       settlement: COMPLETED
@@ -11469,6 +11483,8 @@ service server_session {
       error_types: "ycoding.v5.UnauthorizedError"
       error_types: "ycoding.v5.InvalidRequestError"
       roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
       scope: SESSION
       mutation: MUTATION
       settlement: COMPLETED

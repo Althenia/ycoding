@@ -82,6 +82,7 @@ describe("saved scenario projection", () => {
     const desktop = "{\"values\":{\"stop\":13,\"rays\":true},\"selected\":null}"
     expect(decodeScenarioContent(desktop)).toEqual({
       values: { stop: 13, rays: true },
+      selected: null,
       inputs: [{ id: "stop", label: "stop", text: "13" }, { id: "rays", label: "rays", text: "true" }],
     })
     expect(decodeScenarioContent("{\"values\":{},\"inputs\":null,\"result\":null}")).toEqual({ values: {}, inputs: [] })
@@ -114,6 +115,52 @@ describe("saved scenario projection", () => {
     expect(decodeScenarioContent(encodeScenarioContent(saved))).toEqual(saved)
     expect(decodeScenarioContent("not json")).toBeUndefined()
     expect(readScenarioEntry({ id: "x" })).toBeUndefined()
+  })
+
+  test("scene fields round-trip hidden, isolated, explode and camera including explicit null camera", () => {
+    const scene = {
+      values: { gear: 4 },
+      selected: "chain",
+      inputs: [{ id: "gear", label: "Gear", text: "4" }],
+      hidden: ["cover", "guard"],
+      isolated: true,
+      explode: 0.35,
+      camera: { target: [1.5, -0.5, 2] as const, yaw: -0.6, pitch: 0.42, distance: 8.25 },
+    }
+    expect(decodeScenarioContent(encodeScenarioContent(scene))).toEqual(scene)
+    const cleared = { values: {}, selected: null, inputs: [], hidden: [], isolated: false, explode: 0, camera: null }
+    expect(decodeScenarioContent(encodeScenarioContent(cleared))).toEqual(cleared)
+    const boundary = { values: {}, inputs: [], explode: 1 }
+    expect(decodeScenarioContent(encodeScenarioContent(boundary))).toEqual(boundary)
+  })
+
+  test("malformed scene fields are rejected without partial decoding", () => {
+    const base = { values: { gear: 4 }, inputs: [] }
+    for (const bad of [
+      { hidden: null },
+      { hidden: "cover" },
+      { hidden: ["cover", 2] },
+      { isolated: null },
+      { isolated: "true" },
+      { isolated: 1 },
+      { explode: null },
+      { explode: -0.01 },
+      { explode: 1.01 },
+      { explode: "0.5" },
+      { camera: {} },
+      { camera: { target: [0, 0], yaw: 0, pitch: 0, distance: 4 } },
+      { camera: { target: [0, 0, 0, 0], yaw: 0, pitch: 0, distance: 4 } },
+      { camera: { target: [0, "x", 0], yaw: 0, pitch: 0, distance: 4 } },
+      { camera: { target: [0, 0, 0], yaw: "0", pitch: 0, distance: 4 } },
+      { camera: { target: [0, 0, 0], yaw: 0, pitch: null, distance: 4 } },
+      { camera: { target: [0, 0, 0], yaw: 0, pitch: 0, distance: 0 } },
+      { camera: { target: [0, 0, 0], yaw: 0, pitch: 0, distance: -3 } },
+      { camera: { target: [0, 0, 0], yaw: 0, pitch: 0, distance: "4" } },
+    ]) {
+      expect(decodeScenarioContent(JSON.stringify({ ...base, ...bad }))).toBeUndefined()
+    }
+    expect(decodeScenarioContent('{"values":{},"inputs":[],"explode":NaN}')).toBeUndefined()
+    expect(decodeScenarioContent('{"values":{},"inputs":[],"camera":{"target":[0,0,0],"yaw":0,"pitch":0,"distance":1e999}}')).toBeUndefined()
   })
 
   test("outcomes classify limits, conflicts and offline", () => {

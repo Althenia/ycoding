@@ -118,6 +118,7 @@ pub enum Run {
     ToggleSwitcher,
     ToggleCompanion,
     CompanionWindow,
+    OpenScreenIndex,
     Workbench(crate::workbench::Command),
     CheckForUpdates,
 }
@@ -668,6 +669,16 @@ pub fn actions(context: &Context<'_>) -> Vec<Action> {
     ));
     list.push(detailed(
         action(
+            "open-screen-index",
+            Group::Navigation,
+            "Screen index",
+            "screens index review all 135 directory",
+            Run::OpenScreenIndex,
+        ),
+        "Review all 135 screens",
+    ));
+    list.push(detailed(
+        action(
             "check-for-updates",
             Group::System,
             "Check for updates",
@@ -884,6 +895,7 @@ pub enum Effect {
     ToggleCompanion,
     ToggleLiveControl,
     CompanionWindow,
+    OpenScreenIndex,
     Workbench(crate::workbench::Command),
     ToggleThinking,
     SteerDraft,
@@ -958,6 +970,7 @@ pub fn effect(run: &Run, scope: &crate::commands::Scope<'_>) -> Option<Effect> {
         Run::ToggleSwitcher => Some(Effect::ToggleSwitcher),
         Run::ToggleCompanion => Some(Effect::ToggleCompanion),
         Run::CompanionWindow => Some(Effect::CompanionWindow),
+        Run::OpenScreenIndex => Some(Effect::OpenScreenIndex),
         Run::Workbench(command) => Some(Effect::Workbench(*command)),
         Run::CheckForUpdates => Some(Effect::Intent(Box::new(Intent::CheckForUpdates))),
         Run::Gate { key, answer } if scope.revision == Some(key.revision) => Some(Effect::Gate {

@@ -445,7 +445,7 @@ impl Detail<'_> {
             .role(Role::Region)
             .aria_label("Recorded lines. Up and Down select a row, Shift extends, Space clears, Command C copies. Page Up and Page Down change pages.")
             .focusable().tab_stop(true).focus_visible(move |style| style.shadow(shell::glow(palette)))
-            .flex().w_full().min_w_0().flex_none().py_1().font_family("Menlo").text_size(gpui::rems(0.75)).line_height(gpui::rems(1.125))
+            .flex().w_full().min_w_0().flex_none().py_1().font_family(crate::fonts::MONO_FAMILY).text_size(gpui::rems(0.75)).line_height(gpui::rems(1.125))
             .bg(rgb(palette.recess)).text_color(rgb(palette.ink))
             .when(unwrapped, |view| view.overflow_x_scroll().track_scroll(&options.scroll))
             .child(body)

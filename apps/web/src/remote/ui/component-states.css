@@ -1,0 +1,237 @@
+.component-state {
+  flex: none;
+  max-block-size: min(44vh, 360px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: var(--yc-space-3);
+  padding: var(--yc-space-3) var(--yc-space-4);
+  background: var(--yc-plane-sheet);
+  border-block-end: 1px solid var(--yc-line-field);
+  color: var(--yc-ink);
+  font-family: var(--yc-font-sans);
+  font-size: var(--yc-size-sm);
+  line-height: var(--yc-leading-sm);
+}
+
+.component-state__nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--yc-space-2);
+}
+
+.component-state__chip {
+  min-block-size: var(--yc-hit-min);
+  padding: 0 var(--yc-space-3);
+  border: 1px solid var(--yc-line-field);
+  border-radius: var(--yc-radius-control);
+  background: var(--yc-plane-recess);
+  color: var(--yc-ink-secondary);
+  font-family: var(--yc-font-mono);
+  font-size: var(--yc-size-xs);
+  line-height: var(--yc-leading-xs);
+}
+
+.component-state__chip[aria-current="true"] {
+  background: var(--yc-accent-tonal);
+  border-color: var(--yc-accent-line);
+  color: var(--yc-accent-ink);
+}
+
+.component-state__close {
+  margin-inline-start: auto;
+}
+
+.component-state__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--yc-space-2);
+}
+
+.component-state__title {
+  margin: 0;
+  font-size: var(--yc-size-lg);
+  line-height: var(--yc-leading-lg);
+  font-weight: 600;
+}
+
+.component-state__summary {
+  margin: 0;
+  color: var(--yc-ink-secondary);
+  font-size: var(--yc-size-xs);
+  line-height: var(--yc-leading-xs);
+}
+
+.component-state__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--yc-space-2);
+}
+
+.component-state__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 192px), 1fr));
+  gap: var(--yc-space-3);
+}
+
+.component-state__field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--yc-space-1);
+  color: var(--yc-ink-secondary);
+  font-size: var(--yc-size-xs);
+  line-height: var(--yc-leading-xs);
+}
+
+.component-state__field input:invalid {
+  border-color: var(--yc-danger-line);
+}
+
+.component-state__slots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--yc-space-2);
+}
+
+.component-state__slot {
+  padding: var(--yc-space-1) var(--yc-space-2);
+  border: 1px solid var(--yc-line-subtle);
+  border-radius: var(--yc-radius-control);
+  background: var(--yc-plane-recess);
+  color: var(--yc-ink-secondary);
+  font-family: var(--yc-font-mono);
+  font-size: var(--yc-size-2xs);
+  line-height: var(--yc-leading-2xs);
+}
+
+.component-state__slot[aria-current="true"] {
+  background: var(--yc-accent-tonal);
+  border-color: var(--yc-accent-line);
+  color: var(--yc-accent-ink);
+}
+
+.component-state__slot[data-slot="error"][aria-current="true"] {
+  background: var(--yc-danger-tonal);
+  border-color: var(--yc-danger-line);
+  color: var(--yc-danger-ink);
+}
+
+.component-state__slot[data-slot="stale"][aria-current="true"],
+.component-state__slot[data-slot="offline"][aria-current="true"] {
+  background: var(--yc-warning-tonal);
+  border-color: var(--yc-warning-line);
+  color: var(--yc-warning-ink);
+}
+
+.component-state__swatches {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 108px), 1fr));
+  gap: var(--yc-space-2);
+}
+
+.component-state__swatch {
+  display: flex;
+  flex-direction: column;
+  gap: var(--yc-space-1);
+  padding: var(--yc-space-2);
+  border: 1px solid var(--yc-line-subtle);
+  border-radius: var(--yc-radius-control);
+  background: var(--yc-plane-recess);
+  font-family: var(--yc-font-mono);
+  font-size: var(--yc-size-2xs);
+  line-height: var(--yc-leading-2xs);
+}
+
+.component-state__swatch-bar {
+  block-size: var(--yc-space-3);
+  border-radius: var(--yc-radius-control);
+}
+
+.component-state__specimen-mono {
+  font-family: var(--yc-font-mono);
+  font-size: var(--yc-size-xs);
+  line-height: var(--yc-leading-xs);
+  color: var(--yc-ink-secondary);
+}
+
+.component-state__specimen-sans {
+  font-family: var(--yc-font-sans);
+  font-size: var(--yc-size-xl);
+  line-height: var(--yc-leading-xl);
+  font-weight: 600;
+}
+
+.component-state__meter {
+  display: flex;
+  align-items: center;
+  gap: var(--yc-space-2);
+}
+
+.component-state__progress {
+  inline-size: min(100%, 240px);
+  block-size: var(--yc-space-2);
+  border-radius: var(--yc-radius-pill);
+  background: var(--yc-plane-recess);
+  overflow: hidden;
+}
+
+.component-state__progress-fill {
+  display: block;
+  block-size: 100%;
+  background: var(--yc-accent-graphic);
+  border-radius: var(--yc-radius-pill);
+  transition: inline-size var(--yc-dur-base) var(--yc-ease-standard);
+}
+
+.component-state__wave {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--yc-space-1);
+  block-size: var(--yc-space-4);
+}
+
+.component-state__wave i {
+  display: block;
+  inline-size: 3px;
+  block-size: 100%;
+  border-radius: var(--yc-radius-pill);
+  background: var(--yc-accent-graphic);
+  transform-origin: center;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion="off"]):not([data-animations="off"]) .component-state__wave[data-motion="on"] i {
+    animation: component-state-wave var(--yc-dur-breathe) var(--yc-ease-standard) infinite alternate;
+  }
+  :root:not([data-motion="off"]):not([data-animations="off"]) .component-state__wave[data-motion="on"] i:nth-child(2) {
+    animation-delay: var(--yc-dur-stagger);
+  }
+  :root:not([data-motion="off"]):not([data-animations="off"]) .component-state__wave[data-motion="on"] i:nth-child(3) {
+    animation-delay: var(--yc-dur-quick);
+  }
+}
+
+@keyframes component-state-wave {
+  from { transform: scaleY(0.35); }
+  to { transform: scaleY(1); }
+}
+
+.component-state__status {
+  margin: 0;
+  color: var(--yc-ink-secondary);
+  font-size: var(--yc-size-xs);
+  line-height: var(--yc-leading-xs);
+}
+
+.component-state__modal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--yc-space-2);
+  margin-block-start: var(--yc-space-4);
+}

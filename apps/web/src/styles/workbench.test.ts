@@ -33,20 +33,19 @@ describe("Web workbench palette", () => {
 })
 
 describe("Web workbench geometry and motion", () => {
-  test("the app header is 66 px, 58 px up to 830 px of height and 54 px up to 590 px of width, which wins", () => {
-    expect(at(base)["--yc-header-h"]).toBe("66px")
-    expect(at(base, "@media (max-height: 830px)")["--yc-header-h"]).toBe("58px")
-    expect(at(base, "@media (max-width: 590px)")["--yc-header-h"]).toBe("54px")
+  test("the app header is 65 px above 700 px and 54 px up to 700 px of width regardless of height", () => {
+    expect(at(base)["--yc-header-h"]).toBe("65px")
+    expect(at(base, "@media (max-height: 830px)")["--yc-header-h"]).toBeUndefined()
+    expect(at(base, "@media (max-width: 700px)")["--yc-header-h"]).toBe("54px")
   })
 
-  test("the narrow header ends at 590 px, so 591 px keeps the height rule, and the width rule follows the height rule at 590 px", () => {
+  test("the header height depends only on the 700 px width breakpoint with no height override", () => {
     const headers = workbench.rules.filter((rule) => rule.header === base && "--yc-header-h" in rule.declarations)
     expect(headers.map((rule) => [rule.conditions.join(" "), rule.declarations["--yc-header-h"]])).toEqual([
-      ["", "66px"],
-      ["@media (max-height: 830px)", "58px"],
-      ["@media (max-width: 590px)", "54px"],
+      ["", "65px"],
+      ["@media (max-width: 700px)", "54px"],
     ])
-    expect(workbench.rules.some((rule) => rule.conditions.some((condition) => /\(min-width:\s*591px\)|\(max-width:\s*591px\)/.test(condition)))).toBe(false)
+    expect(headers.some((rule) => rule.conditions.some((condition) => /max-height|\(min-width:\s*701px\)|\(max-width:\s*701px\)|\(max-width:\s*590px\)/.test(condition)))).toBe(false)
   })
 
   test("the status strip is 32 px only for a fine pointer from 768 px, so touch and phone hit targets keep their 44 px minimum", () => {
@@ -59,7 +58,7 @@ describe("Web workbench geometry and motion", () => {
   test("the reading column is 1000 px and 1080 px from 1600 px, and the composer is 20 px with a 37 px send slot", () => {
     expect(at(base)["--yc-reading-max"]).toBe("1000px")
     expect(at(base, "@media (min-width: 1600px)")["--yc-reading-max"]).toBe("1080px")
-    expect(at(base)["--yc-radius-composer"]).toBe("20px")
+    expect(at(base)["--yc-radius-composer"]).toBe("22px")
     expect(at(base)["--yc-send-size"]).toBe("37px")
   })
 

@@ -12,7 +12,7 @@ struct Workspace {
     actions: Rc<RefCell<Vec<Intent>>>,
 }
 impl Render for Workspace {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let actions = self.actions.clone();
         let master_draft = (self.state.page == ui::Page::Team).then(|| {
             div()
@@ -29,7 +29,7 @@ impl Render for Workspace {
             .child(gpui_view::workspace_rows(
                 &self.state,
                 Rc::new(move |intent| actions.borrow_mut().push(intent)),
-                window.viewport_size().width,
+                None,
                 master_draft,
                 None,
                 ycoding_desktop::presentation::shell_palette("light", false),
@@ -208,7 +208,10 @@ fn project_home_reads_in_outcome_order_at_the_native_width_floor(cx: &mut TestAp
         assert!(bounds.left() >= home.left() && bounds.right() <= home.right());
         bottom = bounds.bottom();
     }
-    assert!(cx.debug_bounds("project-section-Tasks").is_none());
+    assert!(
+        cx.debug_bounds("swarm-lane-toggle-cgrp_example-working")
+            .is_none()
+    );
     assert!(actions.borrow().is_empty(), "rendering is not an action");
 }
 
@@ -360,13 +363,15 @@ fn project_board_sections_collapse_independently(cx: &mut TestAppContext) {
         state,
         actions: Default::default(),
     });
-    let toggle = cx.debug_bounds("project-section-Tasks").unwrap();
-    assert!(cx.debug_bounds("project-Tasks-0").is_some());
+    let toggle = cx
+        .debug_bounds("swarm-lane-toggle-cgrp_example-working")
+        .unwrap();
+    assert!(cx.debug_bounds("swarm-task-working-0").is_some());
     cx.simulate_click(toggle.center(), Default::default());
-    assert!(cx.debug_bounds("project-Tasks-0").is_none());
-    assert!(cx.debug_bounds("project-Participants-0").is_some());
+    assert!(cx.debug_bounds("swarm-task-working-0").is_none());
+    assert!(cx.debug_bounds("project-Owners-0").is_some());
     cx.simulate_click(toggle.center(), Default::default());
-    assert!(cx.debug_bounds("project-Tasks-0").is_some());
+    assert!(cx.debug_bounds("swarm-task-working-0").is_some());
 }
 
 #[gpui::test]
@@ -465,6 +470,10 @@ fn team_inspects_without_opening_and_only_opens_the_selected_child(cx: &mut Test
         state,
         actions: output,
     });
+    let tab = cx
+        .debug_bounds("team-ops-views-subagents")
+        .expect("Subagents tab");
+    cx.simulate_click(tab.center(), Default::default());
     cx.simulate_resize(gpui::size(gpui::px(620.), gpui::px(600.)));
     assert!(
         cx.debug_bounds("team-roster")
@@ -562,6 +571,7 @@ fn team_and_usage_retain_content_read_only_across_reconnect_gap(cx: &mut TestApp
             ..Default::default()
         },
     });
+    state.usage_query.ledger_quotas_open = true;
     state.usage = ui::Read::Ready(ui::AtRevision {
         revision: 5,
         value: ycoding_desktop::usage::Report {
@@ -586,6 +596,10 @@ fn team_and_usage_retain_content_read_only_across_reconnect_gap(cx: &mut TestApp
         state,
         actions: output,
     });
+    let tab = cx
+        .debug_bounds("team-ops-views-subagents")
+        .expect("Subagents tab");
+    cx.simulate_click(tab.center(), Default::default());
 
     for phase in [
         ui::ConnectionPhase::Reconnecting,
@@ -883,6 +897,10 @@ fn team_shows_the_master_above_indented_children_in_aligned_single_line_columns(
         state,
         actions: Rc::new(RefCell::new(Vec::new())),
     });
+    let tab = cx
+        .debug_bounds("team-ops-views-subagents")
+        .expect("Subagents tab");
+    cx.simulate_click(tab.center(), Default::default());
     cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(900.)));
     macro_rules! bounds {
         ($name:expr) => {{
@@ -1001,6 +1019,10 @@ fn team_kill_shell_distinguishes_requested_accepted_failed_and_exited(cx: &mut T
         state,
         actions: output,
     });
+    let tab = cx
+        .debug_bounds("team-ops-views-subagents")
+        .expect("Subagents tab");
+    cx.simulate_click(tab.center(), Default::default());
     cx.simulate_resize(gpui::size(gpui::px(620.), gpui::px(600.)));
     let shell = Target::Shell("sh_one".into());
     let kill = "team-kill-shell-sh_one";

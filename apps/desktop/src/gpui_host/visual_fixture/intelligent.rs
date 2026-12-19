@@ -84,7 +84,15 @@ fn visible(desktop: &Desktop, name: &str) -> Result<Option<[f32; 4]>, String> {
         _ => &desktop.scroll,
     };
     let area = scroll.bounds();
-    let (top, bottom) = (f32::from(area.top()) + 8., f32::from(area.bottom()) - 8.);
+    let floating = if desktop.atelier_view == View::Canvas {
+        desktop.atelier_floating.get()
+    } else {
+        0.
+    };
+    let (top, bottom) = (
+        f32::from(area.top()) + 8.,
+        f32::from(area.bottom()) - floating - 8.,
+    );
     if rect[1] >= top && rect[1] + rect[3] <= bottom {
         return Ok(Some(rect));
     }

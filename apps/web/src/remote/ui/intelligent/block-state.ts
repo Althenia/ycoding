@@ -2,7 +2,7 @@ import { createSignal } from "solid-js"
 import { createStore, reconcile } from "solid-js/store"
 import { browserStorage, readStored, writeStored } from "../../../lib/storage"
 import { onAnswerPurge } from "../../answer-purge"
-import type { ScenarioOutcome } from "../../scenario-sync"
+import { isScenarioCamera, isScenarioExplode, isScenarioHidden, isScenarioValues, type ScenarioOutcome } from "../../scenario-sync"
 import type { Camera } from "./geometry"
 
 export type Value = number | string | boolean
@@ -10,7 +10,21 @@ export type Values = Readonly<Record<string, Value>>
 export type Schema = Readonly<Record<string, string>>
 export type Reading = { readonly id: string; readonly label: string; readonly value: string; readonly amount?: number }
 export type InputText = { readonly id: string; readonly label: string; readonly text: string }
-export type Saved = { readonly id: string; readonly label: string; readonly values: Values; readonly revision: number; readonly selected?: string; readonly inputs: readonly InputText[]; readonly result?: Reading; readonly from?: string; readonly action?: "save" | "fork" | "restore" }
+export type Saved = {
+  readonly id: string
+  readonly label: string
+  readonly values: Values
+  readonly revision: number
+  readonly selected?: string | null
+  readonly hidden?: readonly string[]
+  readonly isolated?: boolean
+  readonly explode?: number
+  readonly camera?: Camera | null
+  readonly inputs: readonly InputText[]
+  readonly result?: Reading
+  readonly from?: string
+  readonly action?: "save" | "fork" | "restore"
+}
 export type SaveOutcome = ScenarioOutcome
 
 export type BlockState = {
@@ -27,7 +41,7 @@ export type BlockState = {
   readonly viewing?: string
 }
 
-type Persisted = Pick<BlockState, "selected" | "values" | "baseline" | "schema">
+type Persisted = Pick<BlockState, "selected" | "values" | "baseline" | "schema"> & Partial<Pick<BlockState, "hidden" | "isolated" | "explode" | "camera">>
 type Owner = { readonly accountID: string; readonly deviceID: string; readonly sessionID: string }
 
 export const BLOCK_STATE_KEY = "ycoding.remote.answer-state.v1"
@@ -35,14 +49,29 @@ export const LEGACY_SAVED_KEY = "ycoding.remote.answer-state.legacy-saved.v1"
 const LIMIT = 48
 const blank = (): BlockState => ({ hidden: [], isolated: false, explode: 1, values: {}, history: [] })
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value)
-const isValues = (value: unknown): value is Values => record(value) && Object.values(value).every(entry => ["number", "string", "boolean"].includes(typeof entry))
 const isSchema = (value: unknown): value is Schema => record(value) && Object.values(value).every(entry => typeof entry === "string")
 
 const decode = (raw: string): Record<string, Persisted> | undefined => {
   const parsed: unknown = JSON.parse(raw)
   if (!record(parsed)) return undefined
-  return Object.fromEntries(Object.entries(parsed).flatMap(([scope, entry]) => record(entry) && isValues(entry.values)
-    ? [[scope, { selected: typeof entry.selected === "string" ? entry.selected : undefined, values: entry.values, baseline: isValues(entry.baseline) ? entry.baseline : undefined, schema: isSchema(entry.schema) ? entry.schema : undefined }]] : []))
+  return Object.fromEntries(Object.entries(parsed).flatMap(([scope, entry]) => {
+    if (!record(entry) || !isScenarioValues(entry.values)) return []
+    if (entry.selected !== undefined && entry.selected !== null && typeof entry.selected !== "string") return []
+    if (entry.hidden !== undefined && !isScenarioHidden(entry.hidden)) return []
+    if (entry.isolated !== undefined && typeof entry.isolated !== "boolean") return []
+    if (entry.explode !== undefined && !isScenarioExplode(entry.explode)) return []
+    if (entry.camera !== undefined && entry.camera !== null && !isScenarioCamera(entry.camera)) return []
+    return [[scope, {
+      selected: typeof entry.selected === "string" ? entry.selected : undefined,
+      values: entry.values,
+      baseline: isScenarioValues(entry.baseline) ? entry.baseline : undefined,
+      schema: isSchema(entry.schema) ? entry.schema : undefined,
+      ...(entry.hidden !== undefined ? { hidden: [...entry.hidden] } : {}),
+      ...(entry.isolated !== undefined ? { isolated: entry.isolated } : {}),
+      ...(entry.explode !== undefined ? { explode: entry.explode } : {}),
+      ...(isScenarioCamera(entry.camera) ? { camera: { ...entry.camera, target: [...entry.camera.target] as [number, number, number] } } : {}),
+    }]]
+  }))
 }
 
 const decodeLegacy = (raw: string): Record<string, readonly unknown[]> | undefined => {
@@ -67,7 +96,16 @@ const live = () => Object.entries(states).flatMap(([scope, entry]) => entry ? [[
 const flush = (keep: (scope: string) => boolean = () => true) => {
   clearTimeout(pending)
   pending = undefined
-  const current = live().filter(entry => keep(entry[0])).map(([scope, entry]) => [scope, { selected: entry.selected, values: entry.values, baseline: entry.baseline, schema: entry.schema }] as const)
+  const current = live().filter(entry => keep(entry[0])).map(([scope, entry]) => [scope, {
+    selected: entry.selected,
+    values: entry.values,
+    baseline: entry.baseline,
+    schema: entry.schema,
+    ...(entry.hidden.length > 0 ? { hidden: [...entry.hidden] } : {}),
+    ...(entry.isolated ? { isolated: true } : {}),
+    ...(entry.explode !== 1 ? { explode: entry.explode } : {}),
+    ...(entry.camera !== undefined ? { camera: { ...entry.camera, target: [...entry.camera.target] as [number, number, number] } } : {}),
+  }] as const)
   legacyDurable ||= writeLegacy()
   const entries = Object.entries({ ...persisted, ...Object.fromEntries(current) }).filter(entry => keep(entry[0]))
   const kept = (scope: string) => !legacyDurable && legacy[scope] !== undefined
@@ -95,6 +133,7 @@ onAnswerPurge((deviceID, sessionID) => {
   legacyDurable = writeLegacy()
   flush(scope => !owned(scope))
   for (const [scope] of live()) if (owned(scope)) setStates(scope, undefined)
+  for (const scope of [...seededSelections]) if (owned(scope)) seededSelections.delete(scope)
 })
 
 export const answerOwner = owner
@@ -117,7 +156,10 @@ export function updateBlock(scope: string, patch: Partial<BlockState>, durable =
   const extra = live().length - LIMIT
   if (extra > 0) {
     flush()
-    for (const [old] of live().filter(entry => entry[0] !== scope).slice(0, extra)) setStates(old, undefined)
+    for (const [old] of live().filter(entry => entry[0] !== scope).slice(0, extra)) {
+      setStates(old, undefined)
+      seededSelections.delete(old)
+    }
   }
   if (!durable) return
   clearTimeout(pending)
@@ -132,8 +174,20 @@ export function seedSelection(scope: string, part: string) {
   if (blockState(scope).selected === undefined) updateBlock(scope, { selected: part })
 }
 
+function cloneState(entry: BlockState): BlockState {
+  return {
+    ...entry,
+    hidden: [...entry.hidden],
+    values: { ...entry.values },
+    ...(entry.baseline ? { baseline: { ...entry.baseline } } : {}),
+    ...(entry.schema ? { schema: { ...entry.schema } } : {}),
+    ...(entry.camera ? { camera: { ...entry.camera, target: [...entry.camera.target] as [number, number, number] } } : {}),
+    history: entry.history.map(item => ({ ...item })),
+  }
+}
+
 export function commitBlock(scope: string, patch: Partial<BlockState>): boolean {
-  const before = blockState(scope)
+  const before = cloneState(blockState(scope))
   updateBlock(scope, patch)
   if (flush()) return true
   setStates(scope, reconcile(before))

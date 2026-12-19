@@ -99,7 +99,8 @@ export function clampRect(rect: Rect, bounds: Bounds): Rect {
   return { x: clamp(rect.x, 0, bounds.width - width), y: clamp(rect.y, 0, bounds.height - height), width, height }
 }
 
-export function clampDock(size: number, side: DockEdge, bounds: Bounds) {
+export function clampDock(size: number, side: DockEdge, bounds: Bounds, panel?: WorkbenchPanel) {
+  if (panel === "companion" && side !== "bottom") return bounds.width < 780 ? Math.min(394, bounds.width) : clamp(size, 304, Math.floor(bounds.width * 0.45))
   return side === "bottom"
     ? clamp(size, Math.min(minimumPanel.height, bounds.height), bounds.height - composerReserve)
     : clamp(size, Math.min(minimumPanel.width, bounds.width), bounds.width - minimumPanel.width)

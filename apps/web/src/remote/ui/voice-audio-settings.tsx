@@ -1,11 +1,33 @@
 import { createEffect, createSignal, For, on, onCleanup, onMount, Show, type JSX } from "solid-js"
-import { browserAuditionEngine, createAudition, cueLevels, localVoices, renderCue, type AuditionRequest, type AuditionState, type CueMoment } from "../voice-audition"
+import { browserAuditionEngine, classifyAuditionError, createAudition, cueLevels, localVoices, renderCue, type AuditionEngine, type AuditionRequest, type AuditionState, type CueMoment } from "../voice-audition"
 import { cloudPreviewEngine, openPcmOutput } from "../voice-preview"
-import { clampVoicePreferences, voiceBusy, chooseVoicePreferences, voicePreviewRoute, cues, defaultVoicePreferences, locales, personas, sampleLine, setVoiceSettingsOpen, voiceConnection, voiceGate, voicePreferences, voiceReadiness, voiceRoute, voiceSummaries, voiceSettingsOpen, voiceSources, type VoicePreferences, type VoiceReadiness } from "../voice-preference"
+import { useRemote } from "../context"
+import { clampVoicePreferences, cloudPreviewDisclosureKey, SESSIONLESS_PREVIEW_ID, voiceBusy, chooseVoicePreferences, voicePreviewRoute, voiceSessionlessPreviewRoute, setVoiceSessionlessPreviewRoute, cues, defaultVoicePreferences, locales, personas, sampleLine, setVoiceSettingsOpen, voiceConnection, voiceGate, voicePreferences, voiceReadiness, voiceRoute, voiceSummaries, voiceSettingsOpen, voiceSources, type VoiceConnection, type VoicePreferences, type VoicePreviewRoute, type VoiceReadiness } from "../voice-preference"
 import "./voice-audio-settings.css"
 
 type Tab = "voice" | "persona" | "sounds"
 type Row = { readonly id: string; readonly label: string; readonly detail: string }
+
+export function parseScreenEvent(detail: unknown): number | undefined {
+  const value = typeof detail === "number"
+    ? detail
+    : (typeof detail === "object" && detail !== null ? Reflect.get(detail, "screen") : undefined)
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 135) return undefined
+  return value
+}
+
+export function resolveVoiceScreen(screen: number): { readonly tab: Tab; readonly provider?: "geminiLive" | "openaiRealtime" } | undefined {
+  if (screen === 28) return { tab: "voice", provider: "geminiLive" }
+  if (screen === 29) return { tab: "voice", provider: "openaiRealtime" }
+  if (screen === 30) return { tab: "persona" }
+  if (screen === 46) return { tab: "voice" }
+  return undefined
+}
+
+const formatTime = (seconds: number) => {
+  const safe = Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0
+  return `${Math.floor(safe / 60)}:${String(safe % 60).padStart(2, "0")}`
+}
 
 const bars = 96
 const moments: readonly { readonly id: CueMoment; readonly label: string; readonly caption: string }[] = [
@@ -30,25 +52,118 @@ function Glyph(props: { readonly name: "wave" | "play" | "stop" | "mute" | "chec
 }
 
 const providerNames = { geminiLive: "Gemini Live", openaiRealtime: "OpenAI Realtime" } as const
+const providerCompanies = { geminiLive: "Google", openaiRealtime: "OpenAI" } as const
 
-const previewEngine = () => browserAuditionEngine((request, events) => {
-  const route = voicePreviewRoute()
-  if (!route) throw new Error(`${providerNames[request.route]} previews play from the machine behind an open Session. Open a Session on a connected machine, or choose On this device.`)
-  const issue = voiceGate(voiceReadiness())
+export function cloudPreviewDisclosure(provider: "geminiLive" | "openaiRealtime", profile?: string) {
+  const account = profile ? ` (API key profile “${profile}”)` : ""
+  return `Hearing a ${providerNames[provider]} voice sends only this sample line to ${providerCompanies[provider]} on your account${account} and may be billed. No Session content, screen or microphone is sent.`
+}
+
+export function cloudPreviewIssue(requestRoute: "geminiLive" | "openaiRealtime", readiness: VoiceReadiness | undefined): string | undefined {
+  const issue = voiceGate(readiness)
+  if (issue) return issue
+  if (readiness?.choice && readiness.choice !== requestRoute) {
+    return `This machine is configured for ${providerNames[readiness.choice]}. Switch voice.provider in ycoding.json to preview ${providerNames[requestRoute]}.`
+  }
+  return undefined
+}
+
+export const createVoicePreviewEngine = (getReadiness: () => VoiceReadiness | undefined = voiceReadiness) => browserAuditionEngine((request, events) => {
+  const route = voicePreviewRoute() ?? voiceSessionlessPreviewRoute()
+  if (!route) throw new Error(`${providerNames[request.route]} previews need a connected machine with voice enabled. Connect to a machine, or choose On this device.`)
+  const issue = cloudPreviewIssue(request.route, getReadiness())
   if (issue) throw new Error(issue)
   return cloudPreviewEngine(route, openPcmOutput)(request, events)
 })
 
-export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; readonly readiness?: VoiceReadiness; readonly onClose: () => void; readonly onSaved: (saved: VoicePreferences, persisted: boolean) => void }): JSX.Element {
-  const serverReadiness = () => props.readiness ?? voiceReadiness()
-  const [draft, setDraft] = createSignal<VoicePreferences>(clampVoicePreferences(props.initial ?? voicePreferences(), serverReadiness()))
-  const [tab, setTab] = createSignal<Tab>("voice")
-  const [moment, setMoment] = createSignal<CueMoment>("listen")
+const previewEngine = createVoicePreviewEngine
+
+export type PendingCloudDisclosure = {
+  readonly key: string
+  readonly request: AuditionRequest
+  readonly disclosureKey: string
+  readonly provider: "geminiLive" | "openaiRealtime"
+  readonly profile?: string
+}
+
+const currentVoiceID = (preferences: VoicePreferences) =>
+  preferences.source === "device" ? preferences.voices.device : preferences.voices[preferences.source]
+
+export function buildSpeechRequest(
+  preferences: VoicePreferences,
+  key: string,
+  readiness: VoiceReadiness | undefined,
+  overrides?: {
+    readonly voice?: string
+    readonly persona?: VoicePreferences["persona"]
+  },
+): AuditionRequest {
+  const activeRoute = voiceRoute(preferences.source)
+  const persona = overrides?.persona ?? preferences.persona
+  const voice = overrides?.voice ?? currentVoiceID(preferences)
+  const locale = locales.find((item) => item.id === preferences.locale)!.tag
+  const profile = preferences.source !== "device" && !cloudPreviewIssue(preferences.source, readiness)
+    ? readiness?.profile
+    : undefined
+  return {
+    key,
+    route: preferences.source,
+    text: sampleLine(persona, preferences.locale),
+    voice,
+    persona,
+    locale,
+    speed: activeRoute.speed ? preferences.speed : 100,
+    ...(profile ? { profile } : {}),
+  }
+}
+
+export function buildCueRequest(
+  preferences: VoicePreferences,
+  key: string,
+  overrides?: {
+    readonly cue?: VoicePreferences["cue"]
+    readonly moment?: CueMoment
+  },
+): AuditionRequest | undefined {
+  const cue = overrides?.cue ?? preferences.cue
+  if (cue === "off") return undefined
+  return { key, route: "cue", cue, moment: overrides?.moment ?? "listen" }
+}
+
+export function canAutoPlaySavedVoice(
+  saved: VoicePreferences,
+  readiness: VoiceReadiness | undefined,
+  connection: VoiceConnection | undefined,
+  allowedDisclosures: readonly string[],
+  activeRoute: VoicePreviewRoute | undefined,
+): boolean {
+  if (voiceBusy()) return false
+  if (saved.source === "device") return true
+  if (cloudPreviewIssue(saved.source, readiness)) return false
+  if (!connection || !activeRoute) return false
+  const key = cloudPreviewDisclosureKey(connection.key, saved.source, readiness?.profile)
+  return key !== undefined && allowedDisclosures.includes(key)
+}
+
+export function createVoicePreviewController(options: {
+  readonly draft: () => VoicePreferences
+  readonly readiness: () => VoiceReadiness | undefined
+  readonly moment: () => CueMoment
+  readonly isCueMode: () => boolean
+  readonly onCueMode?: (cue: boolean) => void
+  readonly engine?: AuditionEngine
+  readonly now?: () => number
+}) {
+  const now = options.now ?? Date.now
   const [audition, setAudition] = createSignal<AuditionState>({ kind: "idle" })
+  const [lastRequest, setLastRequest] = createSignal<AuditionRequest | undefined>()
   const [levels, setLevels] = createSignal<readonly number[] | undefined>()
-  const [deviceVoices, setDeviceVoices] = createSignal<readonly SpeechSynthesisVoice[]>([])
   const [measuredKey, setMeasuredKey] = createSignal("")
-  const player = createAudition(previewEngine(), setAudition, (pcm) => {
+  const [allowedDisclosures, setAllowedDisclosures] = createSignal<readonly string[]>([])
+  const [pendingDisclosure, setPendingDisclosure] = createSignal<PendingCloudDisclosure | undefined>()
+  let cueRenderGeneration = 0
+
+  const player = createAudition(options.engine ?? previewEngine(options.readiness), setAudition, (pcm) => {
     const peaks: number[] = []
     for (let offset = 0; offset < pcm.length; offset += 240) {
       const peak = pcm.subarray(offset, offset + 240).reduce((value, sample) => Math.max(value, Math.abs(sample)), 0)
@@ -56,21 +171,221 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
     }
     setLevels((previous) => [...(previous ?? []), ...peaks].slice(-bars))
   })
-  createEffect(on([voicePreviewRoute, voiceBusy], () => player.stop(), { defer: true }))
+
+  const cloudProfile = (source: VoicePreferences["source"]) => {
+    if (source === "device") return undefined
+    const readiness = options.readiness()
+    if (readiness?.choice && readiness.choice !== source) return undefined
+    return readiness?.profile
+  }
+  const disclosureKey = () => {
+    const source = options.draft().source
+    return source === "device" ? undefined : cloudPreviewDisclosureKey(voiceConnection()?.key, source, cloudProfile(source))
+  }
+  const playingKey = () => {
+    const state = audition()
+    return state.kind === "playing" || state.kind === "loading" ? state.key : undefined
+  }
+  const canRetry = () => {
+    const failed = lastRequest()
+    if (!failed) return false
+    if (failed.route === "cue" || failed.route === "device") return true
+    return cloudPreviewIssue(failed.route, options.readiness()) === undefined
+  }
+  const cancel = () => {
+    cueRenderGeneration++
+    player.stop()
+    setPendingDisclosure(undefined)
+  }
+  const resetVisuals = () => {
+    cueRenderGeneration++
+    setLevels(undefined)
+    setMeasuredKey("")
+    setPendingDisclosure(undefined)
+  }
+  const listen = (key: string, override?: AuditionRequest) => {
+    const request = override ?? (options.isCueMode()
+      ? buildCueRequest(options.draft(), key, { moment: options.moment() })
+      : buildSpeechRequest(options.draft(), key, options.readiness()))
+    if (!request) return
+    if (request.route !== "cue") options.onCueMode?.(false)
+    if (request.route !== "cue" && request.route !== "device") {
+      const issue = cloudPreviewIssue(request.route, options.readiness())
+      if (issue) {
+        setPendingDisclosure(undefined)
+        setAudition({ kind: "error", key, message: issue })
+        return
+      }
+    }
+    if (voiceBusy()) {
+      setPendingDisclosure(undefined)
+      setAudition({ kind: "error", key, message: "End voice chat to play samples. Saved choices apply to the next call." })
+      return
+    }
+    if (request.route !== "cue" && request.route !== "device") {
+      const activeRoute = voicePreviewRoute() ?? voiceSessionlessPreviewRoute()
+      if (!activeRoute) {
+        setPendingDisclosure(undefined)
+        setAudition({ kind: "error", key, message: `${providerNames[request.route]} previews need a connected machine with voice enabled. Connect to a machine, or choose On this device.` })
+        return
+      }
+      const currentKey = cloudPreviewDisclosureKey(voiceConnection()?.key, request.route, request.profile)
+      if (!currentKey) {
+        setPendingDisclosure(undefined)
+        setAudition({ kind: "error", key, message: `${providerNames[request.route]} previews need a connected machine with voice enabled. Connect to a machine, or choose On this device.` })
+        return
+      }
+      if (!allowedDisclosures().includes(currentKey)) {
+        cueRenderGeneration++
+        player.stop()
+        setAudition({ kind: "idle" })
+        setPendingDisclosure({ key, request, disclosureKey: currentKey, provider: request.route, ...(request.profile ? { profile: request.profile } : {}) })
+        return
+      }
+    }
+    setPendingDisclosure(undefined)
+    setLastRequest(request)
+    setMeasuredKey(key)
+    options.onCueMode?.(request.route === "cue")
+    if (request.route !== "cue") setLevels(undefined)
+    player.play(request)
+  }
+  const allowCloudPreview = () => {
+    const pending = pendingDisclosure()
+    if (!pending || voiceBusy() || cloudPreviewIssue(pending.provider, options.readiness()) !== undefined) {
+      setPendingDisclosure(undefined)
+      return
+    }
+    const currentKey = cloudPreviewDisclosureKey(voiceConnection()?.key, pending.provider, cloudProfile(pending.provider))
+    if (!currentKey || pending.disclosureKey !== currentKey) {
+      setPendingDisclosure(undefined)
+      return
+    }
+    setAllowedDisclosures((current) => current.includes(pending.disclosureKey) ? current : [...current, pending.disclosureKey])
+    setPendingDisclosure(undefined)
+    listen(pending.key, pending.request)
+  }
+  const retry = () => {
+    const failed = lastRequest()
+    if (!failed) return
+    cancel()
+    listen(failed.key, failed)
+  }
+  const previewRow = (key: string, request?: AuditionRequest) => {
+    const again = playingKey() === key
+    cancel()
+    if (!again) listen(key, request)
+  }
+  const previewVoiceRow = (rowID: string) => {
+    const current = options.draft()
+    const key = `voice:${current.source}:${rowID}`
+    previewRow(key, buildSpeechRequest(current, key, options.readiness(), { voice: rowID }))
+  }
+  const previewPersonaRow = (personaID: VoicePreferences["persona"]) => {
+    const current = options.draft()
+    const key = `persona:${personaID}:${current.source}:${currentVoiceID(current)}`
+    previewRow(key, buildSpeechRequest(current, key, options.readiness(), { persona: personaID }))
+  }
+  const previewCueRow = (cueID: VoicePreferences["cue"], momentOverride?: CueMoment) => {
+    const current = options.draft()
+    const selectedMoment = momentOverride ?? options.moment()
+    const key = `cue:${cueID}:${selectedMoment}`
+    const request = buildCueRequest(current, key, { cue: cueID, moment: selectedMoment })
+    if (!request) {
+      cancel()
+      return
+    }
+    previewRow(key, request)
+  }
+  const loadCueLevels = (cue: VoicePreferences["cue"], selectedMoment: CueMoment, isStillActive: () => boolean) => {
+    cueRenderGeneration++
+    const generation = cueRenderGeneration
+    setLevels(undefined)
+    if (cue === "off" || typeof OfflineAudioContext === "undefined") return
+    void renderCue(cue, selectedMoment).then((buffer) => {
+      if (generation === cueRenderGeneration && isStillActive()) {
+        setLevels(cueLevels(buffer, bars))
+      }
+    }, () => undefined)
+  }
+  const save = (persist: (saved: VoicePreferences) => boolean, autoPlay: boolean, keyPrefix = "save") => {
+    cancel()
+    const saved = clampVoicePreferences(options.draft(), options.readiness())
+    const persisted = persist(saved)
+    const allowedCloud = canAutoPlaySavedVoice(
+      saved,
+      options.readiness(),
+      voiceConnection(),
+      allowedDisclosures(),
+      voicePreviewRoute() ?? voiceSessionlessPreviewRoute(),
+    )
+    if (!autoPlay || voiceBusy() || (saved.source !== "device" && !allowedCloud)) {
+      return { saved, persisted, allowedCloud, played: false, key: undefined as string | undefined }
+    }
+    const saveKey = `${keyPrefix}:${now()}`
+    listen(saveKey, buildSpeechRequest(saved, saveKey, options.readiness()))
+    return { saved, persisted, allowedCloud, played: true, key: saveKey }
+  }
+
+  createEffect(on([voicePreviewRoute, voiceSessionlessPreviewRoute, voiceBusy], () => cancel(), { defer: true }))
+  createEffect(on(disclosureKey, () => setPendingDisclosure(undefined), { defer: true }))
+  onCleanup(cancel)
+
+  return {
+    audition,
+    lastRequest,
+    levels,
+    measuredKey,
+    allowedDisclosures,
+    pendingDisclosure,
+    playingKey,
+    disclosureKey,
+    canRetry,
+    cancel,
+    resetVisuals,
+    listen,
+    allowCloudPreview,
+    retry,
+    previewRow,
+    previewVoiceRow,
+    previewPersonaRow,
+    previewCueRow,
+    loadCueLevels,
+    save,
+  }
+}
+
+export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; readonly initialTab?: Tab; readonly readiness?: VoiceReadiness; readonly onClose: () => void; readonly onSaved: (saved: VoicePreferences, persisted: boolean, cloudPreviewAllowed?: boolean) => void }): JSX.Element {
+  const serverReadiness = () => props.readiness ?? voiceReadiness()
+  const [draft, setDraft] = createSignal<VoicePreferences>(clampVoicePreferences(props.initial ?? voicePreferences(), serverReadiness()))
+  const [tab, setTab] = createSignal<Tab>(props.initialTab ?? "voice")
+  const [moment, setMoment] = createSignal<CueMoment>("listen")
+  const [deviceVoices, setDeviceVoices] = createSignal<readonly SpeechSynthesisVoice[]>([])
+  const preview = createVoicePreviewController({
+    draft,
+    readiness: serverReadiness,
+    moment,
+    isCueMode: () => tab() === "sounds",
+  })
+  const audition = preview.audition
+  const levels = preview.levels
+  const measuredKey = preview.measuredKey
+  const pendingDisclosure = preview.pendingDisclosure
+  const playingKey = preview.playingKey
   createEffect(() => {
     const current = serverReadiness()
     if (!current?.choice) return
     setDraft((previous) => {
       const clamped = clampVoicePreferences(previous, current)
       if (clamped !== previous) {
-        player.stop()
-        setLevels(undefined)
+        preview.cancel()
+        preview.resetVisuals()
       }
       return clamped
     })
   })
   const update = (change: Partial<VoicePreferences>) => {
-    setLevels(undefined)
+    preview.resetVisuals()
     setDraft((current) => ({ ...current, ...change }))
   }
   const route = () => voiceRoute(draft().source)
@@ -79,65 +394,47 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
     const allowed = serverReadiness()?.choice
     return allowed ? voiceSources.filter((source) => source.id === "device" || source.id === allowed) : voiceSources
   }
-  const setupIssue = () => voiceGate(serverReadiness())
-  const cloudBlocked = () => cloud() && setupIssue() !== undefined
-  const voiceID = () => draft().source === "device" ? draft().voices.device : draft().voices[draft().source as "geminiLive" | "openaiRealtime"]
+  const setupIssue = () => {
+    const source = cloudSource()
+    return source ? cloudPreviewIssue(source, serverReadiness()) : undefined
+  }
+  const cloudBlocked = () => tab() !== "sounds" && cloud() && setupIssue() !== undefined
+  const voiceID = () => currentVoiceID(draft())
   const localeTag = () => locales.find((locale) => locale.id === draft().locale)!.tag
   const deviceVoice = () => deviceVoices().find((voice) => voice.voiceURI === draft().voices.device)
   const voiceName = () => draft().source === "device" ? deviceVoice()?.name ?? "Choose a voice" : voiceID()
   const personaLabel = () => personas.find((persona) => persona.id === draft().persona)!.label
   const cueLabel = () => cues.find((cue) => cue.id === draft().cue)!.label
   const speaks = () => draft().source !== "device" || deviceVoice() !== undefined
-  const playingKey = () => { const state = audition(); return state.kind === "playing" || state.kind === "loading" ? state.key : undefined }
   const refreshDevices = () => {
     const available = localVoices(localeTag())
     setDeviceVoices(available)
     if (draft().source === "device" && !available.some((voice) => voice.voiceURI === draft().voices.device) && available[0]) update({ voices: { ...draft().voices, device: available[0].voiceURI } })
   }
   const cloudSource = () => { const source = draft().source; return source === "device" ? undefined : source }
-  const profile = () => { const source = cloudSource(); if (!source) return undefined; return serverReadiness()?.profile }
-  const speechRequest = (key: string): AuditionRequest => ({ key, route: draft().source, text: sampleLine(draft().persona, draft().locale), voice: voiceID(), persona: draft().persona, locale: localeTag(), speed: route().speed ? draft().speed : 100, ...(profile() ? { profile: profile() } : {}) })
-  const cueRequest = (key: string): AuditionRequest | undefined => draft().cue === "off" ? undefined : { key, route: "cue", cue: draft().cue as "glass" | "felt", moment: moment() }
-  const listen = (key: string) => {
-    if (cloudBlocked()) {
-      setAudition({ kind: "error", key, message: setupIssue()! })
-      return
-    }
-    if (voiceBusy()) {
-      setAudition({ kind: "error", key, message: "End voice chat to play samples. Saved choices apply to the next call." })
-      return
-    }
-    const request = tab() === "sounds" ? cueRequest(key) : speechRequest(key)
-    if (!request) return
-    setMeasuredKey(key)
-    if (request.route !== "cue") setLevels(undefined)
-    player.play(request)
+  const profile = () => {
+    const source = cloudSource()
+    if (!source) return undefined
+    const readiness = serverReadiness()
+    if (readiness?.choice && readiness.choice !== source) return undefined
+    return readiness?.profile
   }
-  const choose = (key: string, change: Partial<VoicePreferences>) => {
-    const again = playingKey() === key
-    player.stop()
+  const selectRow = (change: Partial<VoicePreferences>) => {
+    preview.cancel()
     update(change)
-    if (!again) listen(key)
   }
-  const switchTab = (next: Tab) => { player.stop(); setLevels(undefined); setTab(next); setMoment("listen") }
-  const close = () => { player.stop(); props.onClose() }
+  const switchTab = (next: Tab) => { preview.cancel(); preview.resetVisuals(); setTab(next); setMoment("listen") }
+  const close = () => { preview.cancel(); props.onClose() }
   const save = () => {
     if (!speaks()) return
-    player.stop()
-    const saved = clampVoicePreferences(draft(), serverReadiness())
-    props.onSaved(saved, chooseVoicePreferences(saved))
+    const result = preview.save(chooseVoicePreferences, false)
+    props.onSaved(result.saved, result.persisted, result.allowedCloud)
   }
   createEffect(() => {
     if (tab() !== "sounds") return
     const cue = draft().cue
     const selected = moment()
-    setLevels(undefined)
-    if (cue === "off" || typeof OfflineAudioContext === "undefined") return
-    let current = true
-    onCleanup(() => { current = false })
-    void renderCue(cue, selected).then((buffer) => {
-      if (current) setLevels(cueLevels(buffer, bars))
-    }, () => undefined)
+    preview.loadCueLevels(cue, selected, () => tab() === "sounds" && draft().cue === cue && moment() === selected)
   })
   createEffect(() => {
     if (tab() !== "voice") return
@@ -158,9 +455,19 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
     globalThis.speechSynthesis?.addEventListener("voiceschanged", refreshDevices)
     onCleanup(() => globalThis.speechSynthesis?.removeEventListener("voiceschanged", refreshDevices))
   })
-  onCleanup(() => player.stop())
+  onCleanup(() => preview.cancel())
   const stateKey = () => { const state = audition(); return state.kind === "idle" ? status() : state.kind }
   const progress = () => { const state = audition(); return state.kind === "playing" ? state.progress : 0 }
+  const totalSeconds = () => { const state = audition(); return state.kind === "playing" && state.duration > 0 ? state.duration : 3 }
+  const elapsedSeconds = () => { const state = audition(); return state.kind === "playing" ? state.progress * totalSeconds() : 0 }
+  const errorKind = () => { const message = error(); return message ? classifyAuditionError(message) : undefined }
+  const errorBadge = () => {
+    const kind = errorKind()
+    if (kind === "busy") return "Service busy"
+    if (kind === "profile") return "Profile error"
+    if (kind === "output") return "Audio output blocked"
+    return "Preview unavailable"
+  }
   const status = () => {
     const state = audition()
     if (state.kind === "loading") return "Starting…"
@@ -183,15 +490,18 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
     const machine = voiceConnection()?.machine ?? "the connected machine"
     return `Voices play from ${machine} through your ${provider} account${profile() ? ` (API key profile “${profile()}”)` : ""}, which may charge for audio.`
   }
-  const choiceRow = (row: Row, selected: boolean, key: string, change: Partial<VoicePreferences>, muted = false) => (
-    <button type="button" class="voice-lab__choice" aria-pressed={selected} onClick={() => choose(key, change)}>
-      <span class="voice-lab__disc"><Glyph name={muted ? "mute" : playingKey() === key ? "stop" : "play"} /></span>
-      <span class="voice-lab__labels"><strong>{row.label}</strong><small>{row.detail}</small></span>
-      <Show when={tab() === "voice"}>
-        <span class="voice-lab__mini" aria-hidden="true"><For each={Array.from({ length: 20 }, (_, i) => i)}>{(i) => <i style={{ height: `${2 + 17 * (key === measuredKey() ? levels()?.[Math.floor(i * (levels()?.length ?? 0) / 20)] ?? 0 : 0)}px` }} />}</For></span>
-      </Show>
-      <Glyph name="check" class="voice-lab__selected" />
-    </button>
+  const choiceRow = (row: Row, selected: boolean, key: string, change: Partial<VoicePreferences>, onPreview: () => void, muted = false) => (
+    <div class="voice-lab__choice" data-selected={String(selected)}>
+      <button type="button" class="voice-lab__disc" aria-label={playingKey() === key ? `Stop preview of ${row.label}` : `Preview ${row.label}`} disabled={muted} onClick={onPreview}><Glyph name={muted ? "mute" : playingKey() === key ? "stop" : "play"} /></button>
+      <button type="button" class="voice-lab__select" aria-label={`Use ${row.label}`} aria-pressed={selected} onClick={() => selectRow(change)}>
+        <span class="voice-lab__labels"><strong>{row.label}</strong><small>{row.detail}</small></span>
+        <Show when={tab() === "voice"}>
+          <span class="voice-lab__mini" aria-hidden="true"><For each={Array.from({ length: 20 }, (_, i) => i)}>{(i) => <i style={{ height: `${2 + 17 * (key === measuredKey() ? levels()?.[Math.floor(i * (levels()?.length ?? 0) / 20)] ?? 0 : 0)}px` }} />}</For></span>
+        </Show>
+        <span class="voice-lab__radio" aria-hidden="true" />
+        <Glyph name="check" class="voice-lab__selected" />
+      </button>
+    </div>
   )
   return (
     <div class="voice-lab__frame" data-tab={tab()} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); close() } }}>
@@ -202,18 +512,36 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
       </header>
       <div class="voice-lab__preview">
         <section class="voice-lab__hero" aria-label="Voice preview">
-          <button type="button" class="voice-lab__listen" autofocus aria-label={playingKey() ? "Stop preview" : "Play sample"} title={playingKey() ? "Stop preview" : cloudBlocked() ? setupIssue() : "Play sample"} data-tooltip={cloudBlocked() ? setupIssue() : undefined} aria-disabled={tab() !== "sounds" && cloudBlocked() ? "true" : undefined} disabled={tab() === "sounds" ? draft().cue === "off" : !speaks()} onClick={() => playingKey() ? player.stop() : listen(heroKey())}><Glyph name={playingKey() ? "stop" : "play"} /></button>
+          <button type="button" class="voice-lab__listen" autofocus aria-label={playingKey() ? "Stop preview" : "Play sample"} title={playingKey() ? "Stop preview" : cloudBlocked() ? setupIssue() : "Play sample"} data-tooltip={cloudBlocked() ? setupIssue() : undefined} aria-disabled={tab() !== "sounds" && cloudBlocked() ? "true" : undefined} disabled={tab() === "sounds" ? draft().cue === "off" : !speaks()} onClick={() => playingKey() ? preview.cancel() : preview.listen(heroKey())}><Glyph name={playingKey() ? "stop" : "play"} /></button>
           <div class="voice-lab__copy">
             <div class="voice-lab__rowhead"><strong class="voice-lab__name">{heading()}</strong><For each={[stateKey()]}>{() => <span class="voice-lab__state" role="status">{status()}</span>}</For></div>
-            <div class="voice-lab__bars" aria-hidden="true" data-measured={levels() ? "true" : "false"} data-loading={audition().kind === "loading" ? "true" : "false"}>
-              <For each={Array.from({ length: bars }, (_, index) => index)}>{(index) => <b classList={{ past: index / bars < progress() }} style={{ "--i": index % 7, height: `${8 + (levels()?.[index] ?? 0) * 88}%`, background: `hsl(${329 - index * 1.44} 89% 80%)` }} />}</For>
+            <div class="voice-lab__wave">
+              <div class="voice-lab__bars" aria-hidden="true" data-measured={levels() ? "true" : "false"} data-loading={audition().kind === "loading" ? "true" : "false"}>
+                <For each={Array.from({ length: bars }, (_, index) => index)}>{(index) => <b classList={{ past: index / bars < progress() }} style={{ "--i": index % 7, height: `${8 + (levels()?.[index] ?? 0) * 88}%`, background: `hsl(${329 - index * 1.44} 89% 80%)` }} />}</For>
+              </div>
+              <span class="voice-lab__playhead" style={{ left: `${progress() * 100}%` }} aria-hidden="true" />
             </div>
+            <div class="voice-lab__times" aria-hidden="true"><span>{formatTime(elapsedSeconds())}</span><span>{formatTime(totalSeconds())}</span></div>
             <p class="voice-lab__caption" lang={draft().locale === "th" && tab() !== "sounds" ? "th" : undefined}>{caption()}</p>
           </div>
         </section>
       </div>
       <div class="voice-lab__body">
-        <Show when={error()}><p class="voice-lab__error" role="alert">{error()}</p></Show>
+        <Show when={error()}>
+          <div class="voice-lab__error-row" data-kind={errorKind()} role="alert">
+            <span class="voice-lab__error-badge">{errorBadge()}</span>
+            <p class="voice-lab__error">{error()}</p>
+            <Show when={preview.canRetry()}>
+              <button type="button" class="voice-lab__retry" onClick={preview.retry}>Retry</button>
+            </Show>
+          </div>
+        </Show>
+        <Show when={pendingDisclosure()}>{(pending) => (
+          <div class="voice-lab__disclosure-row" role="alertdialog" aria-label="Cloud preview disclosure">
+            <p class="voice-lab__disclosure-text">{cloudPreviewDisclosure(pending().provider, pending().profile)}</p>
+            <button type="button" class="voice-lab__allow-cloud" onClick={preview.allowCloudPreview}>Allow cloud preview</button>
+          </div>
+        )}</Show>
         <nav class="voice-lab__tabs" aria-label="Audio settings">
           <button type="button" aria-pressed={tab() === "voice"} onClick={() => switchTab("voice")}><Glyph name="wave" />Voice</button>
           <button type="button" aria-pressed={tab() === "persona"} onClick={() => switchTab("persona")}><Glyph name="persona" />Persona</button>
@@ -223,12 +551,12 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
           <section>
             <div class="voice-lab__sources">
               <div class="voice-lab__source"><label for="voice-lab-source">Source</label>
-                <select id="voice-lab-source" value={draft().source} onChange={(event) => { const next = event.currentTarget.value as VoicePreferences["source"]; player.stop(); update({ source: next, chat: next }); refreshDevices() }}>
+                <select id="voice-lab-source" value={draft().source} onChange={(event) => { const next = event.currentTarget.value as VoicePreferences["source"]; preview.cancel(); update({ source: next, chat: next }); refreshDevices() }}>
                   <For each={availableSources()}>{(source) => <option value={source.id}>{source.label}</option>}</For>
                 </select>
               </div>
               <div class="voice-lab__source"><label for="voice-lab-locale">Language</label>
-                <select id="voice-lab-locale" value={draft().locale} onChange={(event) => { player.stop(); update({ locale: event.currentTarget.value as VoicePreferences["locale"] }); refreshDevices() }}>
+                <select id="voice-lab-locale" value={draft().locale} onChange={(event) => { preview.cancel(); update({ locale: event.currentTarget.value as VoicePreferences["locale"] }); refreshDevices() }}>
                   <For each={locales}>{(locale) => <option value={locale.id}>{locale.label}</option>}</For>
                 </select>
               </div>
@@ -239,7 +567,7 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
               </Show>
             </div>
             <div class="voice-lab__choices voice-lab__voices">
-              <For each={voiceRows()}>{(row) => choiceRow(row, row.id === voiceID(), `voice:${draft().source}:${row.id}`, { voices: { ...draft().voices, [draft().source]: row.id } })}</For>
+              <For each={voiceRows()}>{(row) => choiceRow(row, row.id === voiceID(), `voice:${draft().source}:${row.id}`, { voices: { ...draft().voices, [draft().source]: row.id } }, () => preview.previewVoiceRow(row.id))}</For>
             </div>
             <Show when={cloudSource() !== undefined}><p class="voice-lab__note voice-lab__hint">{route().speed ? "" : "This route speaks at its natural speed. "}Changes apply the next time you start voice chat.</p></Show>
           </section>
@@ -248,7 +576,7 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
           <section>
             <p class="voice-lab__intro">Choose how YCoding replies. Hear the same task in three styles.</p>
             <div class="voice-lab__choices voice-lab__personas">
-              <For each={personas}>{(persona) => choiceRow(persona, persona.id === draft().persona, `persona:${persona.id}:${draft().source}:${voiceID()}`, { persona: persona.id })}</For>
+              <For each={personas}>{(persona) => choiceRow(persona, persona.id === draft().persona, `persona:${persona.id}:${draft().source}:${voiceID()}`, { persona: persona.id }, () => preview.previewPersonaRow(persona.id))}</For>
             </div>
             <p class="voice-lab__note">Persona changes the wording and pace of a reply. Your coding model and permissions stay the same.</p>
           </section>
@@ -257,17 +585,17 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
           <section>
             <p class="voice-lab__intro">Pick a sound for Live Control, then try each cue below.</p>
             <div class="voice-lab__choices">
-              <For each={cues}>{(cue) => choiceRow(cue, cue.id === draft().cue, `cue:${cue.id}:${moment()}`, { cue: cue.id }, cue.id === "off")}</For>
+              <For each={cues}>{(cue) => choiceRow(cue, cue.id === draft().cue, `cue:${cue.id}:${moment()}`, { cue: cue.id }, () => preview.previewCueRow(cue.id), cue.id === "off")}</For>
             </div>
             <div class="voice-lab__cues">
-              <For each={moments}>{(item) => <button type="button" disabled={draft().cue === "off"} aria-pressed={moment() === item.id} onClick={() => { const key = `cue:${draft().cue}:${item.id}`; const again = playingKey() === key; player.stop(); setMoment(item.id); if (!again) listen(key) }}><Glyph name={playingKey() === `cue:${draft().cue}:${item.id}` ? "stop" : "play"} />{item.label}</button>}</For>
+              <For each={moments}>{(item) => <button type="button" disabled={draft().cue === "off"} aria-pressed={moment() === item.id} onClick={() => { setMoment(item.id); preview.previewCueRow(draft().cue, item.id) }}><Glyph name={playingKey() === `cue:${draft().cue}:${item.id}` ? "stop" : "play"} />{item.label}</button>}</For>
             </div>
             <p class="voice-lab__note">Turning off cues keeps spoken replies on.</p>
           </section>
         </Show>
         <Show when={tab() !== "sounds" && route().speed}>
           <div class="voice-lab__speed"><label for="voice-lab-speed">Speaking speed</label>
-            <input id="voice-lab-speed" type="range" min="75" max="130" step="5" value={draft().speed} onInput={(event) => { player.stop(); update({ speed: Number(event.currentTarget.value) }) }} />
+            <input id="voice-lab-speed" type="range" min="75" max="130" step="5" value={draft().speed} onInput={(event) => { preview.cancel(); update({ speed: Number(event.currentTarget.value) }) }} />
             <output for="voice-lab-speed">{(draft().speed / 100).toFixed(2)}×</output>
           </div>
         </Show>
@@ -275,7 +603,7 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
       </div>
       <footer class="voice-lab__foot">
         <p class="voice-lab__note voice-lab__disclosure">{note()}</p>
-        <button type="button" class="voice-lab__restore" onClick={() => { player.stop(); setLevels(undefined); setDraft(clampVoicePreferences(defaultVoicePreferences, serverReadiness())); setTab("voice"); refreshDevices() }}>Reset defaults</button>
+        <button type="button" class="voice-lab__restore" onClick={() => { preview.cancel(); preview.resetVisuals(); setDraft(clampVoicePreferences(defaultVoicePreferences, serverReadiness())); setTab("voice"); refreshDevices() }}>Reset defaults</button>
         <div class="voice-lab__lineup">
           <button type="button" onClick={close}>Cancel</button>
           <button type="button" class="voice-lab__save" disabled={!speaks()} onClick={save}>Save &amp; try</button>
@@ -291,10 +619,18 @@ export function voiceSummary(preferences: VoicePreferences) {
 }
 
 export function VoiceAudioDialog(): JSX.Element {
+  const remote = useRemote()
   const [notice, setNotice] = createSignal("")
   const tryout = createAudition(previewEngine(), (state) => { if (state.kind === "error") setNotice((current) => `${current}. ${state.message}`) })
   onCleanup(() => tryout.stop())
-  createEffect(on([voicePreviewRoute, voiceBusy], () => tryout.stop(), { defer: true }))
+  createEffect(() => {
+    const current = remote.state()
+    if (current.connection.kind !== "connected" || current.transport.kind !== "open") return
+    const route = { sessionID: SESSIONLESS_PREVIEW_ID, start: remote.store.startVoice }
+    setVoiceSessionlessPreviewRoute(route)
+    onCleanup(() => setVoiceSessionlessPreviewRoute((existing) => existing === route ? undefined : existing))
+  })
+  createEffect(on([voicePreviewRoute, voiceSessionlessPreviewRoute, voiceBusy], () => tryout.stop(), { defer: true }))
   createEffect(on(voiceSettingsOpen, (open) => { if (open) tryout.stop() }))
   let returnFocus: Element | null = null
   return <>
@@ -302,7 +638,7 @@ export function VoiceAudioDialog(): JSX.Element {
       <dialog class="voice-lab" aria-labelledby="voice-lab-title" ref={(element) => { returnFocus = document.activeElement; queueMicrotask(() => { if (!element.open) element.showModal() }) }} onCancel={(event) => event.preventDefault()}>
         <VoiceAudioPanel
           onClose={() => { setVoiceSettingsOpen(false); (returnFocus as HTMLElement | null)?.focus?.() }}
-          onSaved={(saved, persisted) => {
+          onSaved={(saved, persisted, cloudPreviewAllowed) => {
             setVoiceSettingsOpen(false)
             setNotice(`${persisted ? "Saved in this browser" : "Saved for this tab only"} · ${voiceSummary(saved)}`)
             if (returnFocus instanceof HTMLElement) returnFocus.focus()
@@ -310,11 +646,10 @@ export function VoiceAudioDialog(): JSX.Element {
               setNotice("Saved for the next voice chat. End the current call to try the new voice.")
               return
             }
-            if (saved.source !== "device" && voiceGate(voiceReadiness())) return
-            const locale = locales.find((item) => item.id === saved.locale)!.tag
-            const voice = saved.source === "device" ? saved.voices.device : saved.voices[saved.source]
-            const profile = saved.source !== "device" ? voiceReadiness()?.profile : undefined
-            tryout.play({ key: `try:${Date.now()}`, route: saved.source, text: sampleLine(saved.persona, saved.locale), voice, persona: saved.persona, locale, speed: voiceRoute(saved.source).speed ? saved.speed : 100, ...(profile ? { profile } : {}) })
+            const activeRoute = voicePreviewRoute() ?? voiceSessionlessPreviewRoute()
+            if (saved.source !== "device" && (cloudPreviewIssue(saved.source, voiceReadiness()) || !cloudPreviewAllowed || !voiceConnection() || !activeRoute)) return
+            const saveKey = `try:${Date.now()}`
+            tryout.play(buildSpeechRequest(saved, saveKey, voiceReadiness()))
           }}
         />
       </dialog>

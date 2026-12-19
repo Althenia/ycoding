@@ -1,3 +1,4 @@
+import { readSessionSearch, sessionSearch } from "../alert"
 import { contextWindowDisplay, dotSteerDisplay, modelLabel, type ModelRefView, type RemoteMessageView, type SessionView } from "../projection"
 import { approvalModeWord, executionModeWord } from "../autonomy"
 import type { SessionInfoView } from "../store"
@@ -22,6 +23,12 @@ import {
 export const views = ["/remote", "/remote/sessions", "/remote/session", "/remote/projects", "/remote/workspaces", "/remote/usage", "/remote/settings"] as const
 
 export type RemoteView = (typeof views)[number]
+
+export function settingsSessionReturn(value: unknown, owner?: string, device?: string) {
+  if (!owner || !device || !value || typeof value !== "object" || !("owner" in value) || value.owner !== owner) return
+  const origin = readSessionSearch(value)
+  if (origin?.deviceID === device) return sessionSearch(origin.sessionID, device)
+}
 
 export type RemoteActivityDestination = {
   readonly id: "chat" | "sessions" | "projects" | "workspaces" | "usage" | "settings"
@@ -275,3 +282,97 @@ function sessionStatus(
 }
 
 export const routePanelExitMs = (root: { readonly motion?: string; readonly animations?: string }) => root.motion === "on" && root.animations !== "off" ? 140 : 0
+
+export type CompanionTab = "activity" | "running" | "changes" | "context"
+
+export function activeWorkspaceTool(input: {
+  readonly view: RemoteView
+  readonly teamOpen: boolean
+  readonly companionTab: CompanionTab
+  readonly readerSessionsOpen: boolean
+  readonly readerChangesOpen: boolean
+  readonly readerTimeline: boolean
+}): number | undefined {
+  if (input.view === "/remote/settings") return 6
+  if (input.view === "/remote/usage") return 16
+  if (input.view === "/remote/projects") return 7
+  if (input.view === "/remote/sessions") return 4
+  if (input.view === "/remote/session") {
+    if (input.teamOpen) {
+      if (input.companionTab === "running") return 13
+      if (input.companionTab === "changes") return 21
+      if (input.companionTab === "context") return 14
+      return 5
+    }
+    if (input.readerChangesOpen && !input.readerTimeline) return 21
+    if (input.readerSessionsOpen) return 4
+  }
+  return undefined
+}
+
+const OPEN_MEETING_PHASES = new Set(["ready", "joining", "waiting", "listening", "reconnecting", "leaving"])
+
+export function isMeetingOpenOnDevice(input: {
+  readonly activeDeviceID?: string
+  readonly roomDeviceID?: string
+  readonly phase?: string
+}): boolean {
+  if (!input.activeDeviceID || !input.roomDeviceID || input.activeDeviceID !== input.roomDeviceID) return false
+  return input.phase !== undefined && OPEN_MEETING_PHASES.has(input.phase)
+}
+
+export function shouldAutoOpenCompanion(input: {
+  readonly alreadyApplied: boolean
+  readonly startup: boolean
+  readonly sessionShown: boolean
+  readonly hasTeam: boolean
+  readonly officeShown: boolean
+  readonly phoneLayout: boolean
+  readonly viewportWidth: number
+}): boolean {
+  return !input.alreadyApplied && input.startup && input.sessionShown && input.hasTeam && !input.officeShown && !input.phoneLayout && input.viewportWidth >= 780
+}
+
+export function companionEdgeForDisplay(input: {
+  readonly side: "left" | "right"
+  readonly sideChanged: boolean
+  readonly mode: "docked" | "floating"
+  readonly edge: "left" | "right" | "bottom"
+}): "left" | "right" | undefined {
+  if (!input.sideChanged && (input.mode !== "docked" || input.edge === "bottom")) return undefined
+  if (input.mode === "docked" && input.edge === input.side) return undefined
+  return input.side
+}
+
+export function readCapabilityMap(value: unknown): {
+  readonly machine: string | undefined
+  readonly capabilities: Readonly<Record<string, string>>
+} {
+  if (typeof value !== "object" || value === null) return { machine: undefined, capabilities: {} }
+  const data = Reflect.get(value, "data")
+  if (typeof data !== "object" || data === null) return { machine: undefined, capabilities: {} }
+  const rawMachine = Reflect.get(data, "machine")
+  const machine = typeof rawMachine === "string" && rawMachine.length > 0 ? rawMachine : undefined
+  const rawCaps = Reflect.get(data, "capabilities")
+  if (typeof rawCaps !== "object" || rawCaps === null) return { machine, capabilities: {} }
+  const capabilities: Record<string, string> = {}
+  for (const [key, entry] of Object.entries(rawCaps)) {
+    if (typeof entry === "string") capabilities[key] = entry
+  }
+  return { machine, capabilities }
+}
+
+export function missingCapabilityKeys(capabilities: Readonly<Record<string, unknown>>): readonly string[] {
+  return Object.entries(capabilities)
+    .filter((entry): entry is [string, string] => entry[1] === "missing")
+    .map(([key]) => key)
+}
+
+export function visibleCarouselSessions<T extends { readonly id: string; readonly archived: boolean }>(
+  carousel: readonly T[] | undefined,
+  sessions: readonly { readonly id: string; readonly archived: boolean }[],
+): readonly T[] {
+  if (!carousel || carousel.length === 0) return []
+  const archivedIDs = new Set(sessions.filter((row) => row.archived).map((row) => row.id))
+  return carousel.filter((row) => !row.archived && !archivedIDs.has(row.id))
+}

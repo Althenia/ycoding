@@ -1376,6 +1376,154 @@ async fn audition_previews(
     std::fs::remove_file(file).unwrap();
 }
 
+async fn sessionless_audition_previews(client: &Client, speech: &TcpListener, global: &Path) {
+    use crate::voice_media::SESSIONLESS_PREVIEW_ID;
+    use ycoding_core::ycoding_schema::voice::VoiceOptions;
+    let file = global.join("ycoding.json");
+    assert!(!file.exists());
+    let write_global = |content: &str| {
+        std::fs::write(&file, content).unwrap();
+    };
+    let start = |provider, epoch: &str, options| VoiceStart {
+        session_id: SESSIONLESS_PREVIEW_ID.into(),
+        provider,
+        client_epoch: epoch.into(),
+        options,
+    };
+    write_global(
+        r#"{"voice":{"enable":true,"provider":"openai","openai":{"profile":"voice-key","model":"gpt-realtime-2.1"}}}"#,
+    );
+    let (stream, mut peer) = futures_util::join!(
+        async {
+            client
+                .start_voice(start(
+                    VoiceProvider::OpenAIRealtime,
+                    "sessionless_ok",
+                    VoiceOptions {
+                        preview: true,
+                        profile: Some("voice-key".into()),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .unwrap()
+        },
+        async {
+            let (tcp, _) = speech.accept().await.unwrap();
+            let mut peer = accept_hdr_async(tcp, Headers { openai: true })
+                .await
+                .unwrap();
+            send(
+                &mut peer,
+                r#"{"type":"session.created","session":{"id":"preview_nosession","type":"realtime"}}"#,
+            )
+            .await;
+            let setup = wire(&mut peer).await;
+            assert!(!setup.contains("tools") && !setup.contains(INSTRUCTIONS));
+            send(
+                &mut peer,
+                r#"{"type":"session.updated","session":{"id":"preview_nosession","type":"realtime"}}"#,
+            )
+            .await;
+            peer
+        }
+    );
+    assert!(wire(&mut peer).await.contains("conversation.item.create"));
+    assert!(wire(&mut peer).await.contains("response.create"));
+    send(
+        &mut peer,
+        r#"{"type":"response.created","response":{"id":"nosession","status":"in_progress","output":[]}}"#,
+    )
+    .await;
+    send(
+        &mut peer,
+        r#"{"type":"response.output_audio.delta","response_id":"nosession","item_id":"nosession_audio","output_index":0,"content_index":0,"delta":"NBLM7Q=="}"#,
+    )
+    .await;
+    send(
+        &mut peer,
+        r#"{"type":"response.output_audio.done","response_id":"nosession","item_id":"nosession_audio","output_index":0,"content_index":0}"#,
+    )
+    .await;
+    send(
+        &mut peer,
+        r#"{"type":"response.done","response":{"id":"nosession","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":7}}}"#,
+    )
+    .await;
+    assert!(matches!(
+        stream.recv().await,
+        Some(VoiceEvent::Status(VoiceStatus::Speaking))
+    ));
+    assert!(matches!(
+        stream.recv().await,
+        Some(VoiceEvent::Audio { output_id, pcm }) if output_id == "nosession_audio" && pcm == [0x34, 0x12, 0xcc, 0xed]
+    ));
+    assert!(matches!(stream.recv().await, Some(VoiceEvent::End)));
+
+    for (tag, content, options, expected) in [
+        (
+            "non_preview",
+            r#"{"voice":{"enable":true,"provider":"openai","openai":{"profile":"voice-key","model":"gpt-realtime-2.1"}}}"#,
+            VoiceOptions::default(),
+            VoiceError::Invalid,
+        ),
+        (
+            "profile_mismatch",
+            r#"{"voice":{"enable":true,"provider":"openai","openai":{"profile":"voice-key","model":"gpt-realtime-2.1"}}}"#,
+            VoiceOptions {
+                preview: true,
+                profile: Some("other-key".into()),
+                ..Default::default()
+            },
+            VoiceError::Denied,
+        ),
+        (
+            "local_only",
+            r#"{"live_control":{"local_only":true},"voice":{"enable":true,"provider":"openai","openai":{"profile":"voice-key","model":"gpt-realtime-2.1"}}}"#,
+            VoiceOptions {
+                preview: true,
+                profile: Some("voice-key".into()),
+                ..Default::default()
+            },
+            VoiceError::Denied,
+        ),
+        (
+            "policy_denied",
+            r#"{"experimental":{"policies":[{"action":"provider.use","resource":"openai","effect":"deny"}]},"voice":{"enable":true,"provider":"openai","openai":{"profile":"voice-key","model":"gpt-realtime-2.1"}}}"#,
+            VoiceOptions {
+                preview: true,
+                profile: Some("voice-key".into()),
+                ..Default::default()
+            },
+            VoiceError::Denied,
+        ),
+    ] {
+        write_global(content);
+        let outcome = client
+            .start_voice(start(
+                VoiceProvider::OpenAIRealtime,
+                &format!("sessionless_{tag}"),
+                options,
+            ))
+            .await;
+        match outcome {
+            Ok(stream) => assert!(
+                matches!(stream.recv().await, Some(VoiceEvent::Error(error)) if error == expected),
+                "sessionless case {tag} returned unexpected event"
+            ),
+            Err(_) if expected == VoiceError::Invalid => {}
+            Err(error) => panic!("sessionless case {tag} failed with {error}"),
+        }
+        assert!(
+            exec::timeout(Duration::from_millis(200), speech.accept())
+                .await
+                .is_err(),
+            "sessionless case {tag} reached the provider"
+        );
+    }
+    std::fs::remove_file(file).unwrap();
+}
+
 async fn profiles_and_live_summary(
     core: &Core,
     client: &Client,
@@ -1435,33 +1583,32 @@ async fn profiles_and_live_summary(
         ..Default::default()
     };
     write_voice(true, "openai", Some("voice-key"));
-    let (stream, mut peer) = futures_util::join!(
-        async {
-            client
-                .start_voice(start("profile_selected", preview(Some("voice-oauth"))))
-                .await
-                .unwrap()
+    let stream = client
+        .start_voice(start("profile_selected", preview(Some("voice-oauth"))))
+        .await
+        .unwrap();
+    let (tcp, _) = futures_util::select_biased! {
+        event = futures_util::FutureExt::fuse(stream.recv()) => match event {
+            Some(VoiceEvent::Error(error)) => panic!("profile preview refused: {error:?}"),
+            _ => panic!("profile preview ended before opening the speech connection"),
         },
-        async {
-            let (tcp, _) = speech.accept().await.unwrap();
-            let mut peer = accept_hdr_async(tcp, Headers { openai: true })
-                .await
-                .unwrap();
-            send(
-                &mut peer,
-                r#"{"type":"session.created","session":{"id":"profile","type":"realtime"}}"#,
-            )
-            .await;
-            let setup = wire(&mut peer).await;
-            assert!(!setup.contains("tools") && !setup.contains("voice-key"));
-            send(
-                &mut peer,
-                r#"{"type":"session.updated","session":{"id":"profile","type":"realtime"}}"#,
-            )
-            .await;
-            peer
-        }
-    );
+        accepted = futures_util::FutureExt::fuse(speech.accept()) => accepted.unwrap(),
+    };
+    let mut peer = accept_hdr_async(tcp, Headers { openai: true })
+        .await
+        .unwrap();
+    send(
+        &mut peer,
+        r#"{"type":"session.created","session":{"id":"profile","type":"realtime"}}"#,
+    )
+    .await;
+    let setup = wire(&mut peer).await;
+    assert!(!setup.contains("tools") && !setup.contains("voice-key"));
+    send(
+        &mut peer,
+        r#"{"type":"session.updated","session":{"id":"profile","type":"realtime"}}"#,
+    )
+    .await;
     assert!(wire(&mut peer).await.contains("conversation.item.create"));
     assert!(wire(&mut peer).await.contains("response.create"));
     send(&mut peer, r#"{"type":"response.created","response":{"id":"profile_sample","status":"in_progress","output":[]}}"#).await;
@@ -2309,6 +2456,12 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
         .unwrap();
     master_conversation(&core, store, &client, &speech, &requests).await;
     audition_previews(&client, &speech, &roots.config, &directory, &endpoint).await;
+    sessionless_audition_previews(&client, &speech, &roots.config).await;
+    let locations = core.locations.clone();
+    exec::spawn_blocking(move || locations.reload_current())
+        .await
+        .unwrap()
+        .unwrap();
     profiles_and_live_summary(
         &core,
         &client,

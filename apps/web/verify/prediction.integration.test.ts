@@ -76,7 +76,7 @@ test.each(["typing", "Escape"])("%s before prediction arrival survives another S
       await page.evaluate(`(() => { const field=document.querySelector('.mini-composer__mount .composer__input'); field.value='Other draft'; field.dispatchEvent(new Event('input',{bubbles:true})); })()`)
       await page.evaluate(`window.composerPredictionSession('ses_fixture'); window.composerPredictionReply('msg_late')`)
       await page.evaluate(`window.composerPredictionEvent('Run the late tests', 'msg_late')`)
-      expect(await page.evaluate(`document.querySelector('.mini-composer__mount .composer__input').placeholder`)).toBe("Ask YCoding…")
+      expect(await page.evaluate(`document.querySelector('.mini-composer__mount .composer__input').placeholder`)).toBe("Message YCoding…")
       expect(await page.evaluate(`document.querySelector('.composer__use-prediction') === null`)).toBe(true)
       await page.evaluate(`window.composerPredictionEvent('Run the repeated tests', 'msg_late')`)
       expect(await page.evaluate(`document.querySelector('.composer__use-prediction') === null`)).toBe(true)
@@ -175,6 +175,7 @@ test("a 35-word prediction stays on one line and Tab accepts its complete text w
       await wait(page, `document.querySelector('.mini-composer__mount .composer__input') !== null`)
       await page.evaluate(`(async () => { document.documentElement.dataset.theme = ${JSON.stringify(theme)}; await document.fonts.ready; window.composerPredictionReply('msg_long'); window.composerPredictionEvent(${JSON.stringify(text)}, 'msg_long'); })()`)
       await wait(page, `document.querySelector('.composer__use-prediction') !== null`)
+      await page.evaluate(`document.querySelector('.mini-composer__mount .composer__input').focus()`)
       const geometry = `(() => {
         const root=document.querySelector('.mini-composer__mount'), field=root.querySelector('.composer__input'), row=root.querySelector('.composer__row').getBoundingClientRect(), rect=field.getBoundingClientRect(), actions=root.querySelector('.composer-toolbar').getBoundingClientRect();
         return { placeholder:field.placeholder, value:field.value, height:rect.height, fits:field.scrollHeight<=field.clientHeight+1, contained:rect.left>=row.left && rect.right<=row.right && rect.top>=row.top && rect.bottom<=actions.top, overflow:document.documentElement.scrollWidth>innerWidth,
@@ -183,7 +184,6 @@ test("a 35-word prediction stays on one line and Tab accepts its complete text w
       })()`
       const ghost = await page.evaluate(geometry, (value: unknown) => { const record = decodeRecord(value); return { ...record, placeholder: (decodeString)(record["placeholder"]), value: (decodeString)(record["value"]), height: (decodeNumber)(record["height"]), fits: (decodeBoolean)(record["fits"]), contained: (decodeBoolean)(record["contained"]), overflow: (decodeBoolean)(record["overflow"]), actionsExposed: (decodeBoolean)(record["actionsExposed"]) } })
       expect(ghost).toMatchObject({ placeholder: text, value: "", fits: true, contained: true, overflow: false, actionsExposed: true })
-      await page.evaluate(`document.querySelector('.mini-composer__mount .composer__input').focus()`)
       await page.pressKey("Tab", "Tab", 9)
       await wait(page, `document.querySelector('.mini-composer__mount .composer__input').value === ${JSON.stringify(text)}`)
       const accepted = await page.evaluate(geometry, (value: unknown) => { const record = decodeRecord(value); return { ...record, value: (decodeString)(record["value"]), height: (decodeNumber)(record["height"]), fits: (decodeBoolean)(record["fits"]), contained: (decodeBoolean)(record["contained"]), overflow: (decodeBoolean)(record["overflow"]), actionsExposed: (decodeBoolean)(record["actionsExposed"]), focused: (decodeBoolean)(record["focused"]), start: (decodeNumber)(record["start"]), end: (decodeNumber)(record["end"]) } })

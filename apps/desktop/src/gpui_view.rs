@@ -242,7 +242,7 @@ pub fn connection_banner(
         return panel.into_any_element();
     };
     let shake = format!("connection-shake-{}-{}", banner.title, banner.message);
-    let mono = || div().font_family("Menlo");
+    let mono = || div().font_family(crate::fonts::MONO_FAMILY);
     let detail = |id: &'static str, text: String| {
         mono()
             .id(id)
@@ -508,7 +508,7 @@ fn user_bubble_shell(id: &str, palette: crate::presentation::ShellPalette) -> Di
 pub fn workspace_rows(
     state: &ui::State,
     submit: Rc<dyn Fn(Intent)>,
-    _width: gpui::Pixels,
+    jump: Option<usize>,
     composer: Option<AnyElement>,
     open_request: Option<Rc<dyn Fn(RequestKey)>>,
     palette: crate::presentation::ShellPalette,
@@ -538,6 +538,7 @@ pub fn workspace_rows(
             .min_h_0()
             .flex_1()
             .child(team_page::Page {
+                jump,
                 state: state.clone(),
                 submit,
                 palette,
@@ -556,6 +557,7 @@ pub fn workspace_rows(
     }
     if state.page == ui::Page::Projects {
         return project_page::Page {
+            jump: jump.and_then(project_page::project_screen_for_id),
             state: state.clone(),
             submit,
             palette,

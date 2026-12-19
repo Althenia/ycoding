@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "9701f63914bfdb29b911a36fe57ab608c1ed839481e7513a35ef9921d5900a5b"
+export const CONTRACT_DIGEST = "7e454cf060771018b5cea22d9895ca6f71319abd1177cb840d48231abb086f1e"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -52414,6 +52414,194 @@ export const messages = {
           domainObligations: ["packages/cli/src/remote-operations.ts#run"],
         },
       },
+      {
+        tag: 8,
+        name: "cwd",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Max: 32768,
+        },
+      },
+      {
+        tag: 9,
+        name: "shell",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Max: 32768,
+        },
+      },
+      {
+        tag: 10,
+        name: "pid",
+        type: 4,
+        required: false,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMax: "4294967295",
+        },
+      },
+      {
+        tag: 11,
+        name: "exit",
+        type: 1,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+      {
+        tag: 12,
+        name: "ownerAgent",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 13,
+        name: "ownerTitle",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 14,
+        name: "projectID",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+    ],
+  },
+  "ycoding.v5.session_relocate_Request_params": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "sessionID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 128,
+        },
+      },
+    ],
+  },
+  "ycoding.v5.session_relocate_Request_payload": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "workspaceID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 128,
+        },
+      },
+    ],
+  },
+  "ycoding.v5.session_relocate_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "params",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.session_relocate_Request_params",
+      },
+      {
+        tag: 2,
+        name: "payload",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.session_relocate_Request_payload",
+      },
+    ],
+  },
+  "ycoding.v5.session_relocate_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.Empty",
+      },
+    ],
+  },
+  "ycoding.v5.session_team_shell_control_Request_payload": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "shellID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 4,
+          utf16Max: 128,
+        },
+      },
+      {
+        tag: 2,
+        name: "action",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 4,
+          utf16Max: 7,
+        },
+      },
+    ],
+  },
+  "ycoding.v5.session_team_shell_control_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "payload",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.session_team_shell_control_Request_payload",
+      },
+    ],
+  },
+  "ycoding.v5.session_team_shell_control_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "shellID",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
     ],
   },
   "ycoding.v5.session_team_shell_kill_Request_payload": {
@@ -68341,6 +68529,26 @@ export const messages = {
           utf16Max: 32,
         },
       },
+      {
+        tag: 9,
+        name: "source",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 32,
+        },
+      },
+      {
+        tag: 10,
+        name: "include_mic",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
+      },
     ],
   },
   "ycoding.v5.MeetingSnapshotRequest": {
@@ -68601,6 +68809,195 @@ export const messages = {
         constraints: {
           utf16Min: 1,
           utf16Max: 128,
+        },
+      },
+    ],
+  },
+  "ycoding.v5.MeetingListRequest": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "query",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LocationQuery",
+      },
+      {
+        tag: 2,
+        name: "search",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 0,
+          utf16Max: 256,
+        },
+      },
+      {
+        tag: 3,
+        name: "limit",
+        type: 13,
+        required: false,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMax: "100",
+        },
+      },
+    ],
+  },
+  "ycoding.v5.MeetingSummary": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "meeting_id",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 128,
+        },
+      },
+      {
+        tag: 2,
+        name: "session_id",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 128,
+        },
+      },
+      {
+        tag: 3,
+        name: "title",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 256,
+        },
+      },
+      {
+        tag: 4,
+        name: "status",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 32,
+        },
+      },
+      {
+        tag: 5,
+        name: "updated_at",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 64,
+        },
+      },
+      {
+        tag: 6,
+        name: "created_at",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 64,
+        },
+      },
+      {
+        tag: 7,
+        name: "elapsed_ms",
+        type: 4,
+        required: false,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMax: "9007199254740991",
+        },
+      },
+    ],
+  },
+  "ycoding.v5.MeetingList": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "meetings",
+        type: 11,
+        required: false,
+        repeated: true,
+        target: "ycoding.v5.MeetingSummary",
+        constraints: {
+          countMax: 100,
+        },
+      },
+    ],
+  },
+  "ycoding.v5.MeetingRenameRequest": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "query",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LocationQuery",
+      },
+      {
+        tag: 2,
+        name: "meeting_id",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 128,
+        },
+      },
+      {
+        tag: 3,
+        name: "request_id",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 128,
+        },
+      },
+      {
+        tag: 4,
+        name: "title",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 256,
         },
       },
     ],
@@ -68948,6 +69345,26 @@ export const messages = {
         name: "speaking",
         type: 8,
         required: true,
+        repeated: false,
+        target: "",
+      },
+      {
+        tag: 21,
+        name: "source",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 32,
+        },
+      },
+      {
+        tag: 22,
+        name: "include_mic",
+        type: 8,
+        required: false,
         repeated: false,
         target: "",
       },
@@ -89806,6 +90223,91 @@ export const messages = {
         required: false,
         repeated: true,
         target: "ycoding.v5.ProviderUsage_Snapshot",
+      },
+    ],
+  },
+  "ycoding.v5.ProviderUsageRefreshIntervalInfo": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "refresh_interval_seconds",
+        type: 13,
+        required: true,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "1",
+          integerMax: "86400",
+        },
+      },
+      {
+        tag: 2,
+        name: "configured",
+        type: 8,
+        required: true,
+        repeated: false,
+        target: "",
+      },
+    ],
+  },
+  "ycoding.v5.providerUsage_refreshInterval_get_Request": {
+    oneofs: 0,
+    fields: [],
+  },
+  "ycoding.v5.providerUsage_refreshInterval_get_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.ProviderUsageRefreshIntervalInfo",
+      },
+    ],
+  },
+  "ycoding.v5.providerUsage_refreshInterval_set_Request_payload": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "refresh_interval_seconds",
+        type: 13,
+        required: true,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "1",
+          integerMax: "86400",
+        },
+      },
+    ],
+  },
+  "ycoding.v5.providerUsage_refreshInterval_set_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "payload",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.providerUsage_refreshInterval_set_Request_payload",
+      },
+    ],
+  },
+  "ycoding.v5.providerUsage_refreshInterval_set_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.ProviderUsageRefreshIntervalInfo",
       },
     ],
   },

@@ -609,6 +609,19 @@ impl Workspace {
     ) -> Result<Value, WorkspaceError> {
         self.call_payload(lease, name, scope, to_domain(input), mutation, None)
             .await
+            .map(from_domain)
+    }
+
+    pub(crate) async fn call_domain(
+        &self,
+        lease: &Lease,
+        name: &'static str,
+        scope: v5::scope::Target,
+        input: Domain,
+        mutation: bool,
+    ) -> Result<Domain, WorkspaceError> {
+        self.call_payload(lease, name, scope, input, mutation, None)
+            .await
     }
 
     async fn call_payload(
@@ -619,7 +632,7 @@ impl Workspace {
         input: Domain,
         mutation: bool,
         snapshot: Option<ycoding_client::transcript::Read>,
-    ) -> Result<Value, WorkspaceError> {
+    ) -> Result<Domain, WorkspaceError> {
         let before = if mutation {
             WorkspaceError::NotSent
         } else {
@@ -755,7 +768,7 @@ impl Workspace {
                     && name == "dots.thread.respond"
                     && error.type_name == "ycoding.v5.ConflictError" =>
             {
-                return Ok(json!({"data":{"outcome":"stale"}}));
+                return Ok(to_domain(json!({"data":{"outcome":"stale"}})));
             }
             Some(v5::result::Outcome::Error(error))
                 if matching
@@ -804,7 +817,6 @@ impl Workspace {
                 .map_err(|_| after("The backend returned an invalid conditional transcript."))?,
             None => data,
         };
-        let data = from_domain(data);
         if self.revision() != Some(lease.revision) {
             return Err(after(CHANGED));
         }
@@ -1205,7 +1217,7 @@ impl Workspace {
                 )
                 .await?
             }
-            outcome => outcome?,
+            outcome => from_domain(outcome?),
         };
         Ok(value.get_mut("data").ok_or(INVALID_DATA)?.take())
     }
@@ -1964,6 +1976,7 @@ impl Workspace {
             )
             .await
             .map_err(|_| WorkspaceError::NotSent("Upload timed out."))?
+            .map(from_domain)
             .map_err(|_| {
                 WorkspaceError::NotSent("Upload failed. Retry send to upload it again.")
             })?;
@@ -2884,6 +2897,163 @@ impl Workspace {
             }
         }
         Ok(activity)
+    }
+
+    pub(crate) async fn team_shell_list(
+        &self,
+        revision: Revision,
+        master_id: &str,
+    ) -> Result<Vec<crate::team::ShellRecord>, WorkspaceError> {
+        validate_session(master_id)?;
+        let lease = self.lease(Some(revision), false)?;
+        let response = self
+            .read(
+                &lease,
+                "session.team.shell.list",
+                session_scope(master_id),
+                json!({}),
+            )
+            .await?;
+        let items = array(field(&response, "data")?)?;
+        items.iter().map(crate::team::parse_shell_record).collect()
+    }
+
+    pub(crate) async fn team_shell_control(
+        &self,
+        revision: Revision,
+        master_id: &str,
+        shell_id: &str,
+        action: crate::team_control::ShellAction,
+        expected_pid: Option<u64>,
+    ) -> Result<Option<String>, WorkspaceError> {
+        validate_session(master_id)?;
+        let payload = crate::team_control::shell_control_payload(shell_id, action)?;
+        if expected_pid.is_some() && action != crate::team_control::ShellAction::Restore {
+            let rows = self.team_shell_list(revision, master_id).await?;
+            let current =
+                rows.iter()
+                    .find(|row| row.id == shell_id)
+                    .ok_or(WorkspaceError::NotSent(
+                        "This shell is no longer reported for the current family.",
+                    ))?;
+            if !crate::team_control::shell_action_allowed(
+                &current.status,
+                action,
+                current.pid,
+                expected_pid,
+            ) {
+                return Err(WorkspaceError::NotSent(
+                    "Shell process identity or status changed. Refresh before retrying.",
+                ));
+            }
+        }
+        let lease = self.lease(Some(revision), true)?;
+        let response = self
+            .mutate(
+                &lease,
+                crate::team_control::SHELL_CONTROL_OPERATION_NAME,
+                session_scope(master_id),
+                payload,
+            )
+            .await?;
+        let new_shell_id = response
+            .get("shellID")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if action == crate::team_control::ShellAction::Restart
+            && new_shell_id.as_deref().is_none_or(|id| id == shell_id)
+        {
+            return Err(WorkspaceError::NotConfirmed(
+                "No new execution ID was confirmed. Check Shells.",
+            ));
+        }
+        Ok(new_shell_id)
+    }
+
+    pub(crate) async fn team_shell_output(
+        &self,
+        revision: Revision,
+        owner_id: &str,
+        shell_id: &str,
+        cursor: u64,
+        limit: u64,
+    ) -> Result<crate::team::ShellOutputPage, WorkspaceError> {
+        validate_session(owner_id)?;
+        crate::team_control::validate_shell_id(shell_id)?;
+        let lease = self.lease(Some(revision), false)?;
+        let response = self
+            .read(
+                &lease,
+                "shell.output",
+                session_scope(owner_id),
+                json!({
+                    "params": {"id": shell_id},
+                    "query": {"cursor": cursor, "limit": limit}
+                }),
+            )
+            .await?;
+        crate::team::parse_shell_output(field(&response, "data")?)
+    }
+
+    pub(crate) async fn subagent_message(
+        &self,
+        revision: Revision,
+        master_id: &str,
+        child_id: &str,
+        message_id: &str,
+        text: &str,
+        delivery: &str,
+    ) -> Result<(), WorkspaceError> {
+        validate_session(master_id)?;
+        validate_session(child_id)?;
+        if text.trim().is_empty() {
+            return Err(WorkspaceError::NotSent(
+                "Enter a message to steer the subagent.",
+            ));
+        }
+        let lease = self.lease(Some(revision), true)?;
+        self.mutate(
+            &lease,
+            "session.subagent.message",
+            session_scope(master_id),
+            json!({
+                "params": {
+                    "parentID": master_id,
+                    "childID": child_id,
+                },
+                "payload": {
+                    "messageID": message_id,
+                    "text": text,
+                    "delivery": delivery,
+                }
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn subagent_resume(
+        &self,
+        revision: Revision,
+        master_id: &str,
+        child_id: &str,
+    ) -> Result<(), WorkspaceError> {
+        validate_session(master_id)?;
+        validate_session(child_id)?;
+        let lease = self.lease(Some(revision), true)?;
+        self.mutate(
+            &lease,
+            "session.subagent.resume",
+            session_scope(master_id),
+            json!({
+                "params": {
+                    "parentID": master_id,
+                    "childID": child_id,
+                }
+            }),
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn models(&self, source: Source) -> Result<AtRevision<Models>, WorkspaceError> {

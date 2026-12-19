@@ -114,7 +114,8 @@ pub(super) fn card(
     let open = Rc::new(open);
     div()
         .id("companion-window-card")
-        .font_family("Geist Pixel")
+        .font_family(crate::fonts::SANS_FAMILY)
+        .font_weight(crate::fonts::body_weight())
         .scene_probe("companion-window-card")
         .debug_selector(|| "companion-window-card".into())
         .role(Role::Group)
@@ -147,7 +148,7 @@ pub(super) fn card(
                         .child(
                             div()
                                 .debug_selector(|| "companion-window-title".into())
-                                .font_family("Geist Pixel")
+                                .font_family(crate::fonts::SANS_FAMILY)
                                 .text_size(px(28.))
                                 .line_height(px(34.))
                                 .truncate()

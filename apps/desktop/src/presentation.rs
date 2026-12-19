@@ -1,7 +1,8 @@
 use crate::palette::THEMES;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-pub const COMPANION_DOCK_MIN_WIDTH: f64 = 1181.0;
+pub const COMPANION_DOCK_MIN_WIDTH: f64 = 780.0;
 pub const THEME_UNLISTED: &str = "Choose a listed theme from Appearance.";
 
 #[cfg(any(target_os = "macos", test))]
@@ -55,11 +56,9 @@ pub(crate) fn spring(time: f32) -> f32 {
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn shell_header_height(width: f32, height: f32) -> f32 {
-    if width <= 590. {
+pub(crate) fn shell_header_height(width: f32) -> f32 {
+    if width <= 700. {
         tokens::SHELL_HEADER_NARROW
-    } else if height <= 830. {
-        tokens::SHELL_HEADER_SHORT
     } else {
         tokens::SHELL_HEADER
     }
@@ -140,8 +139,54 @@ impl Default for DiffPreferences {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Accent {
+    #[default]
+    Mint,
+    Sky,
+    Iris,
+    Rose,
+    Amber,
+}
+
+impl Accent {
+    pub const ALL: [Self; 5] = [Self::Mint, Self::Sky, Self::Iris, Self::Rose, Self::Amber];
+
+    pub fn color(self, dark: bool) -> u32 {
+        let (night, day) = match self {
+            Self::Mint => (0x73e3bd, 0x00664f),
+            Self::Sky => (0x7bdaf2, 0x006078),
+            Self::Iris => (0xbca7ff, 0x594096),
+            Self::Rose => (0xff93b1, 0x912647),
+            Self::Amber => (0xffbd74, 0x804400),
+        };
+        if dark { night } else { day }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum TextSize {
+    Small,
+    #[default]
+    Default,
+    Large,
+}
+
+impl TextSize {
+    pub fn points(self) -> f32 {
+        match self {
+            Self::Small => 14.,
+            Self::Default => 16.,
+            Self::Large => 18.,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Presentation {
+    pub accent: Accent,
+    pub compact: bool,
+    pub text_size: TextSize,
     pub theme: &'static str,
     pub animations: bool,
     pub thinking: bool,
@@ -154,12 +199,15 @@ pub struct Presentation {
 impl Default for Presentation {
     fn default() -> Self {
         Self {
+            accent: Accent::Mint,
+            compact: false,
+            text_size: TextSize::Default,
             theme: "system",
             animations: true,
             thinking: false,
             compact_paste: true,
             grouping: Grouping::Auto,
-            companion: CompanionLaunch::Hide,
+            companion: CompanionLaunch::Auto,
             diff: DiffPreferences::default(),
         }
     }
@@ -186,6 +234,15 @@ impl Presentation {
             _ => fallback.diff,
         };
         Self {
+            accent: object
+                .get("accent")
+                .and_then(|value| Accent::deserialize(value).ok())
+                .unwrap_or_default(),
+            compact: word("density") == Some("Compact"),
+            text_size: object
+                .get("textSize")
+                .and_then(|value| TextSize::deserialize(value).ok())
+                .unwrap_or_default(),
             theme: word("theme").and_then(theme_id).unwrap_or(fallback.theme),
             animations: object
                 .get("animations")
@@ -198,10 +255,10 @@ impl Presentation {
             } else {
                 Grouping::Auto
             },
-            companion: if word("companion") == Some("auto") {
-                CompanionLaunch::Auto
-            } else {
+            companion: if word("companion") == Some("hide") {
                 CompanionLaunch::Hide
+            } else {
+                CompanionLaunch::Auto
             },
             diff,
         }
@@ -209,6 +266,9 @@ impl Presentation {
 
     pub fn to_json(self) -> Value {
         json!({
+            "accent": self.accent,
+            "density": if self.compact { "Compact" } else { "Comfortable" },
+            "textSize": self.text_size,
             "theme": self.theme,
             "animations": self.animations,
             "paste": if self.compact_paste { "compact" } else { "full" },
@@ -224,6 +284,21 @@ impl Presentation {
         })
     }
 
+    pub fn palette(self, system_dark: bool) -> ShellPalette {
+        let mut palette = shell_palette(self.theme, system_dark);
+        let (mode, scheme) = resolve_theme(self.theme, system_dark);
+        if self.accent != Accent::Mint && scheme != Some("high-contrast") {
+            let accent = self.accent.color(mode == Appearance::Dark);
+            palette.current_ink = accent;
+            palette.accent_graphic = accent;
+            palette.accent_solid = accent;
+            palette.accent_solid_hover = accent;
+            palette.accent_line = accent;
+            palette.focus = accent;
+        }
+        palette
+    }
+
     pub fn startup_companion_open(&self, window_width: f64) -> bool {
         self.companion == CompanionLaunch::Auto && window_width >= COMPANION_DOCK_MIN_WIDTH
     }
@@ -231,6 +306,10 @@ impl Presentation {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PresentationChange {
+    Accent(Accent),
+    Compact(bool),
+    TextSize(TextSize),
+    ResetAppearance,
     Theme(&'static str),
     Animations(bool),
     Thinking(bool),
@@ -244,6 +323,19 @@ pub enum PresentationChange {
 impl PresentationChange {
     pub fn apply(self, current: Presentation) -> Presentation {
         match self {
+            Self::Accent(accent) => Presentation { accent, ..current },
+            Self::Compact(compact) => Presentation { compact, ..current },
+            Self::TextSize(text_size) => Presentation {
+                text_size,
+                ..current
+            },
+            Self::ResetAppearance => Presentation {
+                thinking: current.thinking,
+                compact_paste: current.compact_paste,
+                grouping: current.grouping,
+                diff: current.diff,
+                ..Presentation::default()
+            },
             Self::Theme(theme) => Presentation { theme, ..current },
             Self::Animations(animations) => Presentation {
                 animations,
@@ -388,8 +480,7 @@ pub mod tokens {
     pub const RADIUS_BUBBLE: f32 = 12.;
     pub const SEND_RADIUS: f32 = 13.;
     pub const SEND_SLOT: f32 = 37.;
-    pub const SHELL_HEADER: f32 = 66.;
-    pub const SHELL_HEADER_SHORT: f32 = 58.;
+    pub const SHELL_HEADER: f32 = 65.;
     pub const SHELL_HEADER_NARROW: f32 = 54.;
     pub const STATUS_STRIP: f32 = 32.;
     pub const READING_MAX: f32 = 1000.;
@@ -741,6 +832,7 @@ mod tests {
                     tree: false,
                     single: true
                 },
+                ..Presentation::default()
             }
         );
         assert_eq!(Presentation::parse(Some(&parsed.to_json())), parsed);
@@ -756,14 +848,30 @@ mod tests {
     }
 
     #[test]
-    fn companion_opens_at_launch_only_when_docked_and_saved_open() {
-        let saved = PresentationChange::Companion(true).apply(Presentation::default());
-        assert_eq!(saved.companion, CompanionLaunch::Auto);
-        assert!(saved.startup_companion_open(1181.0));
-        assert!(!saved.startup_companion_open(1180.0));
-        assert!(!Presentation::default().startup_companion_open(1440.0));
-        let closed = PresentationChange::Companion(false).apply(saved);
-        assert_eq!(closed.companion, CompanionLaunch::Hide);
+    fn first_launch_opens_context_when_dockable_and_respects_explicit_close() {
+        for value in [
+            None,
+            Some(json!({"theme":"dark"})),
+            Some(json!({"companion":"auto"})),
+        ] {
+            let prefs = Presentation::parse(value.as_ref());
+            assert!(prefs.startup_companion_open(780.0));
+            assert!(!prefs.startup_companion_open(779.99));
+        }
+        let closed = PresentationChange::Companion(false).apply(Presentation::default());
+        assert!(!Presentation::parse(Some(&closed.to_json())).startup_companion_open(1440.0));
+    }
+
+    #[test]
+    fn changing_theme_preserves_conversation_scale_density_and_accent() {
+        let prefs = Presentation::parse(Some(
+            &json!({"accent":"Iris", "density":"Compact", "textSize":"Large"}),
+        ));
+        let updated = PresentationChange::Theme("light").apply(prefs).to_json();
+        assert_eq!(updated["accent"], "Iris");
+        assert_eq!(updated["density"], "Compact");
+        assert_eq!(updated["textSize"], "Large");
+        assert_eq!(updated["theme"], "light");
     }
 
     #[test]
@@ -898,15 +1006,12 @@ mod tests {
     }
 
     #[test]
-    fn the_shell_header_shrinks_with_short_and_narrow_windows() {
-        assert_eq!(shell_header_height(1440., 900.), 66.);
-        assert_eq!(shell_header_height(1000., 831.), 66.);
-        assert_eq!(shell_header_height(1000., 830.), 58.);
-        assert_eq!(shell_header_height(591., 900.), 66.);
-        assert_eq!(shell_header_height(591., 830.), 58.);
-        assert_eq!(shell_header_height(590., 900.), 54.);
-        assert_eq!(shell_header_height(590., 700.), 54.);
-        assert_eq!(shell_header_height(480., 900.), 54.);
+    fn the_shell_header_shrinks_only_at_the_narrow_breakpoint() {
+        assert_eq!(shell_header_height(1363.), 65.);
+        assert_eq!(shell_header_height(950.), 65.);
+        assert_eq!(shell_header_height(701.), 65.);
+        assert_eq!(shell_header_height(700.), 54.);
+        assert_eq!(shell_header_height(480.), 54.);
     }
 
     #[test]
@@ -921,7 +1026,6 @@ mod tests {
         let layout = front_matter_group(design, "layout");
         for (key, value) in [
             ("shell-header", tokens::SHELL_HEADER),
-            ("shell-header-short", tokens::SHELL_HEADER_SHORT),
             ("shell-header-narrow", tokens::SHELL_HEADER_NARROW),
             ("status-strip", tokens::STATUS_STRIP),
             ("reading-max", tokens::READING_MAX),

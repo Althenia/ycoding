@@ -7,18 +7,18 @@ use super::{
     icons::{Icon, icon},
     *,
 };
+pub(in crate::gpui_host) mod quick_panel;
 use crate::{
     presentation::{ShellPalette, tokens},
     view::PageLabel,
 };
 
-const NAV_GAP: f32 = 2.;
+const NAV_GAP: f32 = 0.;
 const NAV_PAD: f32 = 4.;
 const NAV_BORDER: f32 = 1.;
 const TAB_WIDTH_MS: u64 = 280;
 const SWITCHER_WIDTH: f32 = 380.;
-const RECENT: usize = 3;
-const STARTERS: [(&str, &str, &str); 4] = [
+pub(super) const STARTERS: [(&str, &str, &str); 4] = [
     ("Explain this repository", "Explain", "architecture"),
     ("Fix the failing test", "Fix a test", "diagnostics"),
     ("Review my diff", "Review", "working tree"),
@@ -35,7 +35,7 @@ pub(crate) fn fix_clock(hour: u32, now_ms: u64) {
     FIXED_CLOCK.set(Some((hour, now_ms)));
 }
 
-fn local_hour() -> u32 {
+pub(super) fn local_hour() -> u32 {
     #[cfg(feature = "visual-fixture")]
     if let Some((hour, _)) = FIXED_CLOCK.get() {
         return hour;
@@ -256,7 +256,7 @@ pub(crate) fn edge(color: u32) -> Vec<BoxShadow> {
 }
 
 pub(crate) fn mono() -> Div {
-    div().font_family("Menlo")
+    div().font_family(crate::fonts::MONO_FAMILY)
 }
 
 pub(crate) fn paper_shadow(palette: ShellPalette) -> Vec<BoxShadow> {
@@ -351,50 +351,43 @@ pub(super) fn status_dot(tone: Tone, palette: ShellPalette, animate: bool, id: &
     }
 }
 
-/// The canonical branch Y of `assets/brand/ycoding-wordmark.svg` in its 256 viewBox: the left
-/// arm, the right arm, the stem and the junction.
-const BRAND_ARMS: [[(f32, f32); 4]; 3] = [
-    [(40., 40.), (80., 40.), (128., 104.), (104., 136.)],
-    [(176., 40.), (216., 40.), (152., 136.), (128., 104.)],
-    [(104., 112.), (152., 112.), (152., 216.), (104., 216.)],
+/// The canonical pixel Y of `assets/brand/ycoding-mark.svg` in its 256 viewBox.
+const BRAND_PIXELS: [(f32, f32, f32, f32); 7] = [
+    (40., 40., 32., 64.),
+    (184., 40., 32., 64.),
+    (40., 112., 32., 32.),
+    (72., 112., 32., 64.),
+    (152., 112., 32., 64.),
+    (184., 112., 32., 32.),
+    (112., 184., 32., 32.),
 ];
 const WORDMARK: &str = "YCoding";
 
-/// The brand mark at `size` points: the three limbs in the theme's green `accent-graphic` and
-/// the junction in `accent-solid-hover`, so the mark keeps its contrast in both themes.
+const BRAND_VIEWBOX: f32 = 256.;
+
+pub(super) fn brand_pixel_rect(
+    size: f32,
+    (x, y, w, h): (f32, f32, f32, f32),
+) -> (f32, f32, f32, f32) {
+    let scale = size / BRAND_VIEWBOX;
+    (x * scale, y * scale, w * scale, h * scale)
+}
+
+/// The brand mark at `size` points: the pixel Y from `assets/brand/ycoding-mark.svg` in
+/// `accent-graphic`, keeping its canonical 256 viewBox padding and light/dark contrast.
 pub(crate) fn brand_mark(size: f32, palette: ShellPalette) -> impl IntoElement {
     gpui::canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
-            let scale = f32::from(bounds.size.width.min(bounds.size.height)) / 176.;
-            let at = |(x, y): (f32, f32)| {
-                bounds.origin + point(px((x - 40.) * scale), px((y - 40.) * scale))
-            };
-            let fill = |points: &[(f32, f32)], color: u32, window: &mut Window| {
-                let mut path = gpui::PathBuilder::fill();
-                path.move_to(at(points[0]));
-                for &corner in &points[1..] {
-                    path.line_to(at(corner));
-                }
-                path.close();
-                if let Ok(path) = path.build() {
-                    window.paint_path(path, rgb(color));
-                }
-            };
-            for arm in &BRAND_ARMS {
-                fill(arm, palette.accent_graphic, window);
+            let side = f32::from(bounds.size.width.min(bounds.size.height));
+            for &pixel in &BRAND_PIXELS {
+                let (x, y, w, h) = brand_pixel_rect(side, pixel);
+                let origin = bounds.origin + point(px(x), px(y));
+                window.paint_quad(gpui::fill(
+                    Bounds::new(origin, gpui::size(px(w), px(h))),
+                    rgb(palette.accent_graphic),
+                ));
             }
-            let reach = 12. * std::f32::consts::SQRT_2;
-            fill(
-                &[
-                    (128., 116. - reach),
-                    (128. + reach, 116.),
-                    (128., 116. + reach),
-                    (128. - reach, 116.),
-                ],
-                palette.accent_solid_hover,
-                window,
-            );
         },
     )
     .flex_none()
@@ -403,23 +396,37 @@ pub(crate) fn brand_mark(size: f32, palette: ShellPalette) -> impl IntoElement {
 
 /// The brand mark and the `YCoding` wordmark.
 pub(super) fn wordmark(palette: ShellPalette) -> Stateful<Div> {
-    brand_lockup(palette).child(WORDMARK)
+    brand_lockup(palette, 28.)
+        .text_size(px(18.))
+        .line_height(px(22.))
+        .child(div().flex_none().whitespace_nowrap().child(WORDMARK))
 }
 
-fn brand_lockup(palette: ShellPalette) -> Stateful<Div> {
+fn wordmark_for(palette: ShellPalette, width: f32) -> Stateful<Div> {
+    if width >= 1100. {
+        brand_lockup(palette, 35.)
+            .text_size(px(20.))
+            .line_height(px(24.))
+            .child(div().flex_none().whitespace_nowrap().child(WORDMARK))
+    } else {
+        wordmark(palette)
+    }
+}
+
+fn brand_lockup(palette: ShellPalette, mark_size: f32) -> Stateful<Div> {
     div()
         .id("wordmark")
         .scene_probe("wordmark")
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(8.))
-        .text_size(px(16.))
-        .font_family("Geist Pixel")
+        .gap(px(6.))
+        .text_size(px(18.))
+        .font_family(crate::fonts::PIXEL_FAMILY)
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(palette.accent_graphic))
+        .text_color(rgb(palette.ink))
         .aria_label(WORDMARK)
-        .child(brand_mark(20., palette))
+        .child(brand_mark(mark_size, palette))
 }
 
 pub(super) fn status_dot_colored(color: u32, breathe: bool) -> AnyElement {
@@ -435,31 +442,27 @@ pub(super) fn status_dot_colored(color: u32, breathe: bool) -> AnyElement {
 struct NavMetrics {
     widths: [f32; 3],
     text: f32,
-    icons: bool,
     tab: f32,
 }
 
 fn nav_metrics(width: f32) -> NavMetrics {
-    if width >= 1100. {
+    if width >= 900. {
         NavMetrics {
-            widths: [107.; 3],
-            text: 14.,
-            icons: true,
+            widths: [110., 109., 110.],
+            text: 15.,
             tab: 32.,
         }
     } else if width > 590. {
         NavMetrics {
             widths: [87.; 3],
             text: 13.,
-            icons: true,
             tab: 32.,
         }
     } else {
         NavMetrics {
             widths: [64., 64., 84.],
             text: 13.,
-            icons: false,
-            tab: 30.,
+            tab: 26.,
         }
     }
 }
@@ -490,56 +493,6 @@ impl NavMetrics {
     }
 }
 
-fn view_glyph(index: usize, color: u32) -> impl IntoElement {
-    gpui::canvas(
-        |_, _, _| (),
-        move |bounds, (), window, _| {
-            let origin = bounds.origin;
-            let p = |x: f32, y: f32| origin + point(px(x), px(y));
-            let mut path = gpui::PathBuilder::stroke(px(1.4));
-            match index {
-                0 => {
-                    path.move_to(p(2., 3.));
-                    path.line_to(p(14., 3.));
-                    path.line_to(p(14., 13.));
-                    path.line_to(p(2., 13.));
-                    path.close();
-                    path.move_to(p(6., 3.));
-                    path.line_to(p(6., 13.));
-                    path.move_to(p(10., 3.));
-                    path.line_to(p(10., 13.));
-                }
-                1 => {
-                    for (x, y, dx, dy) in [
-                        (2., 5.5, 1., 1.),
-                        (14., 5.5, -1., 1.),
-                        (2., 10.5, 1., -1.),
-                        (14., 10.5, -1., -1.),
-                    ] {
-                        path.move_to(p(x, y));
-                        path.line_to(p(x, y - dy * 3.));
-                        path.line_to(p(x + dx * 3.5, y - dy * 3.));
-                    }
-                }
-                _ => {
-                    let radii = point(px(5.5), px(5.5));
-                    path.move_to(p(13.5, 8.));
-                    path.arc_to(radii, px(0.), true, true, p(2.5, 8.));
-                    path.arc_to(radii, px(0.), true, true, p(13.5, 8.));
-                    path.move_to(p(8., 5.));
-                    path.line_to(p(8., 8.));
-                    path.line_to(p(10., 9.5));
-                }
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, rgb(color));
-            }
-        },
-    )
-    .size(px(16.))
-    .flex_none()
-}
-
 pub(super) fn tab_target(key: &str, focused: usize, last: usize) -> Option<usize> {
     match key {
         "left" => Some(focused.saturating_sub(1)),
@@ -550,22 +503,318 @@ pub(super) fn tab_target(key: &str, focused: usize, last: usize) -> Option<usize
     }
 }
 
-fn roving(event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut App) {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum OpsNavTarget {
+    Projects,
+    Team,
+    Subagents,
+    Shells,
+    Context,
+    Usage,
+}
+
+impl OpsNavTarget {
+    pub(super) const ALL: [Self; 6] = [
+        Self::Projects,
+        Self::Team,
+        Self::Subagents,
+        Self::Shells,
+        Self::Context,
+        Self::Usage,
+    ];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Projects => "Projects",
+            Self::Team => "Team",
+            Self::Subagents => "Subagents",
+            Self::Shells => "Shells",
+            Self::Context => "Context",
+            Self::Usage => "Usage",
+        }
+    }
+
+    pub(super) fn id(self) -> &'static str {
+        match self {
+            Self::Projects => "ops-nav-projects",
+            Self::Team => "ops-nav-team",
+            Self::Subagents => "ops-nav-subagents",
+            Self::Shells => "ops-nav-shells",
+            Self::Context => "ops-nav-context",
+            Self::Usage => "ops-nav-usage",
+        }
+    }
+
+    pub(super) fn screen_id(self) -> usize {
+        match self {
+            Self::Projects => 7,
+            Self::Team => 8,
+            Self::Subagents => 9,
+            Self::Shells => 10,
+            Self::Context => 14,
+            Self::Usage => 16,
+        }
+    }
+
+    pub(super) fn icon(self) -> Icon {
+        match self {
+            Self::Projects => Icon::Folder,
+            Self::Team => Icon::People,
+            Self::Subagents => Icon::Bot,
+            Self::Shells => Icon::Terminal,
+            Self::Context => Icon::PieChart,
+            Self::Usage => Icon::Chart,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct OpsNavCounts {
+    pub subagents: Option<u64>,
+    pub shells: Option<usize>,
+    pub partial_shells: bool,
+    pub context_percent: Option<u64>,
+}
+
+pub(super) fn ops_nav_counts_from_facts(facts: &super::footer::Facts<'_>) -> OpsNavCounts {
+    OpsNavCounts {
+        subagents: facts.subagents,
+        shells: facts.shells,
+        partial_shells: facts.partial_shells,
+        context_percent: facts.context,
+    }
+}
+
+pub(super) fn ops_nav_active(
+    page: Page,
+    team_ops_route: Option<screen_index::TeamOpsRoute>,
+    companion_open: bool,
+    companion_tab: crate::companion::Tab,
+) -> Option<OpsNavTarget> {
+    match page {
+        Page::Projects => Some(OpsNavTarget::Projects),
+        Page::Team => match team_ops_route {
+            Some(screen_index::TeamOpsRoute::Subagents) => Some(OpsNavTarget::Subagents),
+            Some(screen_index::TeamOpsRoute::Shells) => Some(OpsNavTarget::Shells),
+            _ => Some(OpsNavTarget::Team),
+        },
+        Page::Usage => Some(OpsNavTarget::Usage),
+        Page::Chat if companion_open && companion_tab == crate::companion::Tab::Context => {
+            Some(OpsNavTarget::Context)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn ops_nav_height(width: f32) -> f32 {
+    if width <= 640. { 80. } else { 51. }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HeaderGlyph {
+    AudioLines,
+    MousePointer2,
+    AudioWaveform,
+    Settings2,
+    Ellipsis,
+}
+
+pub(super) fn header_glyph(glyph: HeaderGlyph, dimension: f32, color: u32) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let origin = bounds.origin;
+            let scale = dimension / 24.;
+            let p = |x: f32, y: f32| origin + point(px(x * scale), px(y * scale));
+            let radii = |r: f32| point(px(r * scale), px(r * scale));
+            let circle = |path: &mut gpui::PathBuilder, cx: f32, cy: f32, r: f32| {
+                path.move_to(p(cx + r, cy));
+                path.arc_to(radii(r), px(0.), true, true, p(cx - r, cy));
+                path.arc_to(radii(r), px(0.), true, true, p(cx + r, cy));
+            };
+            let mut path = if matches!(glyph, HeaderGlyph::Ellipsis) {
+                gpui::PathBuilder::fill()
+            } else {
+                gpui::PathBuilder::stroke(px(1.85 * scale.max(0.65)))
+            };
+            match glyph {
+                HeaderGlyph::AudioLines => {
+                    for (x, y0, y1) in [
+                        (2., 10., 13.),
+                        (6., 6., 17.),
+                        (10., 3., 21.),
+                        (14., 8., 15.),
+                        (18., 5., 18.),
+                        (22., 10., 13.),
+                    ] {
+                        path.move_to(p(x, y0));
+                        path.line_to(p(x, y1));
+                    }
+                }
+                HeaderGlyph::MousePointer2 => {
+                    path.move_to(p(4.04, 4.69));
+                    path.line_to(p(4.69, 4.04));
+                    path.line_to(p(20.69, 10.54));
+                    path.line_to(p(20.63, 11.48));
+                    path.line_to(p(14.50, 13.06));
+                    path.line_to(p(13.06, 14.50));
+                    path.line_to(p(11.48, 20.63));
+                    path.line_to(p(10.54, 20.69));
+                    path.close();
+                }
+                HeaderGlyph::AudioWaveform => {
+                    path.move_to(p(2., 13.));
+                    path.arc_to(radii(2.), px(0.), false, false, p(4., 11.));
+                    path.line_to(p(4., 7.));
+                    path.arc_to(radii(2.), px(0.), false, true, p(8., 7.));
+                    path.line_to(p(8., 20.));
+                    path.arc_to(radii(2.), px(0.), false, false, p(12., 20.));
+                    path.line_to(p(12., 4.));
+                    path.arc_to(radii(2.), px(0.), false, true, p(16., 4.));
+                    path.line_to(p(16., 17.));
+                    path.arc_to(radii(2.), px(0.), false, false, p(20., 17.));
+                    path.line_to(p(20., 13.));
+                    path.arc_to(radii(2.), px(0.), false, true, p(22., 11.));
+                }
+                HeaderGlyph::Settings2 => {
+                    path.move_to(p(14., 17.));
+                    path.line_to(p(5., 17.));
+                    path.move_to(p(19., 7.));
+                    path.line_to(p(10., 7.));
+                    circle(&mut path, 17., 17., 3.);
+                    circle(&mut path, 7., 7., 3.);
+                }
+                HeaderGlyph::Ellipsis => {
+                    circle(&mut path, 5., 12., 1.45);
+                    circle(&mut path, 12., 12., 1.45);
+                    circle(&mut path, 19., 12., 1.45);
+                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, rgb(color));
+            }
+        },
+    )
+    .size(px(dimension))
+    .flex_none()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct HeaderLayout {
+    pub pad_left: f32,
+    pub pad_right: f32,
+    pub gap: f32,
+    pub tabs_centered: bool,
+    pub tabs_left: f32,
+    pub tabs_right: f32,
+    pub left_max: Option<f32>,
+    pub right_max: Option<f32>,
+    pub title_max: f32,
+    pub show_workspace: bool,
+}
+
+pub(super) fn header_layout(width: f32, show_tabs: bool) -> HeaderLayout {
+    let (pad_left, pad_right, gap, title_max) = if width > 1230. {
+        (22., 27., 17., 240.)
+    } else if width >= 900. {
+        (16., 16., 12., 172.)
+    } else if width >= 520. {
+        (14., 14., 12., 172.)
+    } else {
+        (9., 9., 4., 140.)
+    };
+    let tabs_centered = show_tabs && width >= 900.;
+    let nav_width = nav_metrics(width).size().0;
+    let tabs_left = (width - nav_width) / 2.;
+    let tabs_right = tabs_left + nav_width;
+    let (left_max, right_max) = if tabs_centered {
+        (
+            Some((tabs_left - pad_left - gap).max(0.)),
+            Some((width - tabs_right - pad_right - gap).max(0.)),
+        )
+    } else {
+        (None, None)
+    };
+    HeaderLayout {
+        pad_left,
+        pad_right,
+        gap,
+        tabs_centered,
+        tabs_left,
+        tabs_right,
+        left_max,
+        right_max,
+        title_max,
+        show_workspace: width >= 980.,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct HeaderShortcut {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub glyph: HeaderGlyph,
+    pub screen_id: Option<usize>,
+}
+
+pub(super) fn header_shortcuts(live_meeting: bool) -> [HeaderShortcut; 5] {
+    [
+        HeaderShortcut {
+            id: "top-meetings",
+            label: if live_meeting {
+                "Open live meeting"
+            } else {
+                "Meetings"
+            },
+            glyph: HeaderGlyph::AudioLines,
+            screen_id: Some(if live_meeting { 24 } else { 23 }),
+        },
+        HeaderShortcut {
+            id: "top-live-control",
+            label: "Live Control",
+            glyph: HeaderGlyph::MousePointer2,
+            screen_id: Some(31),
+        },
+        HeaderShortcut {
+            id: "top-voice",
+            label: "Voice & audio",
+            glyph: HeaderGlyph::AudioWaveform,
+            screen_id: Some(28),
+        },
+        HeaderShortcut {
+            id: "top-settings",
+            label: "Settings",
+            glyph: HeaderGlyph::Settings2,
+            screen_id: Some(6),
+        },
+        HeaderShortcut {
+            id: "top-commands",
+            label: "Commands",
+            glyph: HeaderGlyph::Ellipsis,
+            screen_id: None,
+        },
+    ]
+}
+
+pub(super) fn show_header_shortcuts(width: f32, has_session: bool) -> bool {
+    if has_session {
+        width >= 1320.
+    } else {
+        width >= 950.
+    }
+}
+
+pub(super) fn shows_view_tabs(tabs_fit: bool, chat: bool, has_dot_thread: bool) -> bool {
+    tabs_fit && chat && !has_dot_thread
+}
+
+pub(super) fn roving(event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut App) {
     match event.keystroke.key.as_str() {
         "right" | "down" => window.focus_next(cx),
         "left" | "up" => window.focus_prev(cx),
         _ => return,
     }
     cx.stop_propagation();
-}
-
-fn landing_motion(state: &State, animate: bool) -> bool {
-    animate
-        && view::visible(&state.sessions, state.connection.revision()).is_some_and(|page| {
-            page.items
-                .iter()
-                .any(|row| row.status_known && row.running && !row.waiting)
-        })
 }
 
 fn row_tone(row: &ui::SessionRow) -> Tone {
@@ -613,6 +862,14 @@ impl Desktop {
             self.tab_slide = (from, to, self.tab_slide.2 + 1);
         }
         self.atelier_view = view;
+    }
+
+    pub(super) fn shows_ops_nav(&self) -> bool {
+        self.meeting.is_none()
+            && self.chrome_proposal.is_none()
+            && self.management_console.open.is_none()
+            && self.system.is_none()
+            && self.state.page != Page::Settings
     }
 
     pub(super) fn atelier_tab(&self) -> &FocusHandle {
@@ -671,10 +928,14 @@ impl Desktop {
             .absolute()
             .top(px(NAV_BORDER + NAV_PAD))
             .h(px(nav.tab))
-            .rounded(px(9.))
+            .rounded(px(8.))
             .border_1()
-            .border_color(alpha(palette.accent_line, 0.45))
-            .bg(rgb(palette.sheet))
+            .border_color(rgb(palette.field_edge))
+            .bg(rgb(if palette.daylight() {
+                palette.sheet
+            } else {
+                mix(palette.sheet, palette.hover, 0.55)
+            }))
             .shadow({
                 let mut shadow = lit_edge(palette);
                 shadow.push(
@@ -716,21 +977,7 @@ impl Desktop {
             buttons = buttons.child(
                 gpui_view::action_button_with_body(
                     format!("atelier-view-{}", mode.label()),
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(if width >= 1100. { 8. } else { 6. }))
-                        .when(nav.icons, |body| {
-                            body.child(view_glyph(
-                                index,
-                                if selected {
-                                    palette.accent_graphic
-                                } else {
-                                    ink
-                                },
-                            ))
-                        })
-                        .child(mode.label()),
+                    div().flex().items_center().child(mode.label()),
                     mode.label().into(),
                     None,
                     Rc::new(move || {
@@ -748,13 +995,13 @@ impl Desktop {
                 .w(px(nav.widths[index]))
                 .h(px(nav.tab))
                 .p_0()
-                .rounded(px(9.))
-                .font_family("Geist Pixel")
+                .rounded(px(8.))
+                .font_family(crate::fonts::SANS_FAMILY)
                 .text_size(px(nav.text))
                 .font_weight(if selected {
-                    FontWeight::BOLD
+                    FontWeight::SEMIBOLD
                 } else {
-                    FontWeight::NORMAL
+                    FontWeight::MEDIUM
                 })
                 .text_color(rgb(ink))
                 .when(!selected, |tab| {
@@ -789,10 +1036,14 @@ impl Desktop {
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded(px(13.))
+                    .rounded(px(12.))
                     .border_1()
-                    .border_color(rgb(palette.divider))
-                    .bg(rgb(palette.recess)),
+                    .border_color(rgb(palette.field_edge))
+                    .bg(rgb(if palette.daylight() {
+                        palette.recess
+                    } else {
+                        palette.canvas
+                    })),
             )
             .child(filled)
             .child(buttons)
@@ -803,9 +1054,9 @@ impl Desktop {
         state: &State,
         palette: ShellPalette,
         width: f32,
-        header: f32,
         animate: bool,
     ) -> Stateful<Div> {
+        let header = crate::presentation::shell_header_height(width);
         let session = state.chat.session.as_ref().filter(|_| {
             state.page == Page::Chat && state.dot_thread.is_none() && self.system.is_none()
         });
@@ -828,6 +1079,70 @@ impl Desktop {
         let narrow = width < 900.;
         let tight = width < 520.;
         let tabs_fit = width >= 400.;
+        let show_tabs = shows_view_tabs(tabs_fit, chat, state.dot_thread.is_some());
+        let layout = header_layout(width, show_tabs);
+        let tabs_centered = layout.tabs_centered;
+        let nav_size = nav_metrics(width).size();
+        let live_meeting = state
+            .meeting
+            .room
+            .as_ref()
+            .is_some_and(crate::meeting::Room::active);
+        let shortcut_slot = if session.is_none() && width >= 1200. {
+            36.
+        } else {
+            32.
+        };
+        let shortcut_glyph = if shortcut_slot >= 36. { 19. } else { 18. };
+        let shortcut_gap = if session.is_none() && width >= 1200. {
+            7.
+        } else {
+            4.
+        };
+        let shortcuts = show_header_shortcuts(width, session.is_some()).then(|| {
+            header_shortcuts(live_meeting).into_iter().map(|entry| {
+                let active = match entry.id {
+                    "top-meetings" => self.meeting.is_some(),
+                    "top-live-control" => self.live.open_surface.is_some(),
+                    "top-voice" => self.voice.lab.is_some(),
+                    "top-settings" => state.page == Page::Settings,
+                    "top-commands" => self.palette.is_open(),
+                    _ => false,
+                };
+                let fg = if active {
+                    palette.current_ink
+                } else {
+                    palette.secondary_ink
+                };
+                let icon_fg = if active { palette.accent_graphic } else { fg };
+                let action = entry
+                    .screen_id
+                    .map_or(Action::Palette, Action::ComposerDestination);
+                let tx = self.sender.clone();
+                gpui_view::action_button_with_body(
+                    entry.id.into(),
+                    header_glyph(entry.glyph, shortcut_glyph, icon_fg),
+                    entry.label.into(),
+                    Some(active),
+                    Rc::new(move || {
+                        let _ = tx.try_send(action.clone());
+                    }),
+                )
+                .tooltip(icons::hint(entry.label, palette))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_none()
+                .size(px(shortcut_slot))
+                .p_0()
+                .rounded(px(10.))
+                .when(active, |btn| btn.bg(alpha(palette.accent_graphic, 0.12)))
+                .when(!active, |btn| {
+                    btn.hover(move |style| style.bg(rgb(palette.hover)))
+                })
+                .focus_visible(move |style| style.shadow(glow(palette)))
+            })
+        });
         let tx = self.sender.clone();
         let switcher = gpui_view::action_button_with_body(
             "toggle-switcher".into(),
@@ -838,14 +1153,15 @@ impl Desktop {
                 .gap_2()
                 .text_size(px(14.))
                 .when_some(
-                    workspace.filter(|_| session.is_some() && !tight),
+                    workspace.filter(|_| session.is_some() && layout.show_workspace),
                     |row, workspace| {
                         row.child(
                             div()
-                                .flex_none()
+                                .flex_shrink(1.)
+                                .min_w_0()
                                 .max_w(px(if compact { 76. } else { 160. }))
                                 .truncate()
-                                .font_family("Menlo")
+                                .font_family(crate::fonts::MONO_FAMILY)
                                 .text_size(px(11.))
                                 .text_color(rgb(palette.secondary_ink))
                                 .child(workspace),
@@ -861,8 +1177,9 @@ impl Desktop {
                 .when_some(title, |row, title| {
                     row.child(
                         div()
-                            .min_w(px(if tight { 0. } else { 48. }))
-                            .max_w(px(if compact { 200. } else { 320. }))
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .max_w(px(layout.title_max))
                             .truncate()
                             .font_weight(if session.is_some() {
                                 FontWeight::SEMIBOLD
@@ -900,7 +1217,7 @@ impl Desktop {
         .flex_shrink(1.)
         .min_w_0()
         .h(px(32.))
-        .px_2()
+        .px_1()
         .py_0()
         .rounded(px(6.))
         .aria_expanded(self.atelier_switcher)
@@ -991,7 +1308,7 @@ impl Desktop {
         .items_center()
         .flex_none()
         .h(px(tokens::CONTROL_DENSE))
-        .px(px(tokens::RELATED))
+        .px_1p5()
         .py_0()
         .rounded(px(tokens::RADIUS_CONTROL))
         .when_some(connection_well, |bell, (well, edge)| {
@@ -1029,7 +1346,7 @@ impl Desktop {
                 .items_center()
                 .flex_none()
                 .h(px(32.))
-                .px_2()
+                .px_1p5()
                 .py_0()
                 .rounded(px(6.))
                 .hover(move |style| crate::gpui_host::shell::raise(style, palette))
@@ -1060,15 +1377,13 @@ impl Desktop {
             .id("main-header")
             .scene_probe("main-header")
             .h(px(header))
-            .px(px(tokens::GROUP))
+            .pl(px(layout.pad_left))
+            .pr(px(layout.pad_right))
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(if compact {
-                tokens::RELATED
-            } else {
-                tokens::GROUP
-            }))
+            .when(tabs_centered, |bar| bar.justify_between())
+            .gap(px(layout.gap))
             .relative()
             .bg(rgb(palette.chrome))
             .shadow(lit_edge(palette))
@@ -1083,34 +1398,37 @@ impl Desktop {
             )
             .child(
                 side()
-                    .gap(px(if compact { 6. } else { 12. }))
+                    .when_some(layout.left_max, |side, max| side.max_w(px(max)))
+                    .gap(px(if compact { 6. } else { 13. }))
                     .overflow_hidden()
                     .child(if tight {
-                        brand_lockup(palette)
+                        brand_lockup(palette, 31.)
                     } else {
-                        wordmark(palette)
+                        wordmark_for(palette, width)
                     })
                     .when(!tight, |side| {
                         side.child(
                             div()
                                 .flex_none()
+                                .font_family(crate::fonts::MONO_FAMILY)
+                                .text_size(px(18.))
+                                .line_height(px(23.))
                                 .text_color(rgb(palette.tertiary_ink))
                                 .child("/"),
                         )
                     })
                     .child(switcher),
             )
-            .when(
-                tabs_fit
-                    && (session.is_some()
-                        || (chat && state.dot_thread.is_none() && !state.chat.outbox.is_empty())),
-                |bar| bar.child(self.view_tabs(palette, width)),
-            )
+            .when(show_tabs && !tabs_centered, |bar| {
+                bar.child(self.view_tabs(palette, width))
+            })
             .child(
                 side()
+                    .when_some(layout.right_max, |side, max| side.max_w(px(max)))
+                    .overflow_hidden()
                     .when(narrow, |side| side.flex_none())
                     .justify_end()
-                    .gap(px(if compact { 4. } else { 8. }))
+                    .gap(px(shortcut_gap))
                     .child(match (failed, attention && connected) {
                         (true, _) => super::motion::feedback(
                             bell,
@@ -1130,10 +1448,20 @@ impl Desktop {
                     })
                     .children(cost.filter(|_| !narrow))
                     .children(execution.filter(|_| !narrow))
+                    .when_some(shortcuts, |side, buttons| side.children(buttons))
                     .when(session.is_some() && self.atelier_workspace(), |side| {
                         side.child(self.panel_controls(width, palette))
                     }),
             )
+            .when(tabs_centered, |bar| {
+                bar.child(
+                    div()
+                        .absolute()
+                        .left(px(layout.tabs_left))
+                        .top(px((header - nav_size.1) / 2.))
+                        .child(self.view_tabs(palette, width)),
+                )
+            })
     }
 
     pub(super) fn session_strip(&self, state: &State, palette: ShellPalette) -> Option<Div> {
@@ -1920,508 +2248,204 @@ impl Desktop {
         state: &State,
         palette: ShellPalette,
         focused: bool,
-        animate: bool,
+        _animate: bool,
         width: f32,
         anchor: &CompletionAnchor,
     ) -> AnyElement {
-        let connected = state.connection.revision().is_some();
-        let read = view::displayable(&state.chat.directories, &state.connection);
-        let directories = read.map_or(&[][..], Vec::as_slice);
-        let selected = self.draft.directory.as_deref().map(|path| {
-            directories
-                .iter()
-                .find(|dir| dir.path == path)
-                .map_or_else(|| basename(path), |dir| view::safe_text(&dir.name))
-        });
-        let picker = {
-            let tx = self.sender.clone();
-            gpui_view::action_button_with_body(
-                "landing-workspace".into(),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(rgb(palette.ink))
-                            .child(
-                                selected
-                                    .clone()
-                                    .unwrap_or_else(|| "Choose repository".into()),
-                            ),
-                    )
-                    .when(selected.is_none(), |line| {
-                        line.child(div().text_color(rgb(palette.tertiary_ink)).child("/"))
-                            .child(
-                                div()
-                                    .text_color(rgb(palette.current_ink))
-                                    .child("server default"),
-                            )
-                    })
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(rgb(palette.secondary_ink))
-                            .child("▾"),
-                    ),
-                "Choose the workspace for this chat".into(),
-                Some(self.picker_open),
-                Rc::new(move || {
-                    let _ = tx.try_send(Action::Picker);
-                }),
-            )
-            .aria_expanded(self.picker_open)
-            .min_w_0()
-            .max_w(px(360.))
-            .h(px(28.))
-            .px_2()
-            .py_0()
-            .flex()
-            .items_center()
-            .rounded(px(6.))
-            .text_size(px(13.))
-            .hover(move |style| crate::gpui_host::shell::raise(style, palette))
-            .focus_visible(move |style| style.shadow(glow(palette)))
-        };
-        let mut options = div()
-            .id("landing-workspace-options")
-            .role(Role::Group)
-            .aria_label("Workspaces")
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .p_1()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(palette.divider))
-            .bg(rgb(palette.sheet))
-            .shadow(raised(palette));
-        for dir in directories {
-            let current = self.draft.directory.as_deref() == Some(dir.path.as_str());
-            let tx = self.sender.clone();
-            let path = dir.path.clone();
-            options = options.child(
-                gpui_view::action_button_with_body(
-                    format!("landing-directory-{}", dir.path),
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(view::safe_text(&dir.name)),
-                        )
-                        .child(
-                            mono()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(rgb(palette.tertiary_ink))
-                                .child(view::safe_text(&dir.path)),
-                        ),
-                    view::safe_text(&dir.name),
-                    Some(current),
-                    Rc::new(move || {
-                        let _ = tx.try_send(Action::Directory(Some(path.clone())));
-                        let _ = tx.try_send(Action::Picker);
-                    }),
-                )
-                .px_3()
-                .h(px(32.))
-                .py_0()
-                .flex()
-                .items_center()
-                .rounded(px(6.))
-                .text_size(px(13.))
-                .when(current, |row| row.bg(rgb(palette.current)))
-                .hover(move |style| crate::gpui_host::shell::raise(style, palette)),
-            );
-        }
-        let tx = self.sender.clone();
-        options = options
-            .child(
-                gpui_view::action_button_with_body(
-                    "landing-choose-folder".into(),
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(icon(Icon::Plus, 14., palette.secondary_ink))
-                        .child("Choose folder…"),
-                    "Choose a folder".into(),
-                    None,
-                    Rc::new(move || {
-                        let _ = tx.try_send(Action::Picker);
-                        let _ = tx.try_send(Action::ChooseFolder);
-                    }),
-                )
-                .px_3()
-                .h(px(32.))
-                .py_0()
-                .flex()
-                .items_center()
-                .text_size(px(13.))
-                .hover(move |style| crate::gpui_host::shell::raise(style, palette)),
-            )
-            .child({
-                let tx = self.sender.clone();
-                gpui_view::action_button_with_body(
-                    "landing-manage-folders".into(),
-                    div().child("Manage folders…"),
-                    "Manage workspace folders".into(),
-                    None,
-                    Rc::new(move || {
-                        let _ = tx.try_send(Action::Picker);
-                        let _ = tx.try_send(Action::Pane(Pane::Workspaces));
-                    }),
-                )
-                .px_3()
-                .h(px(32.))
-                .py_0()
-                .flex()
-                .items_center()
-                .text_size(px(13.))
-                .hover(move |style| crate::gpui_host::shell::raise(style, palette))
-            });
-        let refresh = self
-            .icon_button(
-                "landing-refresh",
-                "Refresh workspaces",
-                Icon::Refresh,
-                palette,
-                Action::Intent(Intent::Refresh),
-            )
-            .size(px(28.));
-        let hint = match &selected {
-            Some(name) => format!("Sending to {name}. Your draft stays here."),
-            None => {
-                "No workspace chosen: this chat uses the server default. Your draft stays here."
-                    .to_owned()
-            }
-        };
-        let hero_width = (width - 48.).clamp(320., 768.);
-        let compact = hero_width < 560.;
-        let columns = if compact { 2. } else { 4. };
-        let card_width = ((hero_width - 10. * (columns - 1.)) / columns).floor();
-        let cards_row = STARTERS
-            .iter()
-            .enumerate()
-            .map(|(index, (text, title, detail))| {
-                let tx = self.sender.clone();
-                gpui_view::action_button_with_body(
-                    format!("landing-suggestion-{index}"),
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_start()
-                        .gap_1()
-                        .size_full()
-                        .child(
-                            div()
-                                .flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .child(icon(
-                                    [Icon::Lines, Icon::Refresh, Icon::Search, Icon::Folder][index],
-                                    14.,
-                                    palette.current_ink,
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(px(tokens::LABEL.size))
-                                        .text_color(rgb(palette.tertiary_ink))
-                                        .child(format!("0{}", index + 1)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(palette.ink))
-                                .child(*title),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(tokens::LABEL.size))
-                                .text_color(rgb(palette.tertiary_ink))
-                                .child(*detail),
-                        ),
-                    format!("Use the draft: {text}"),
-                    None,
-                    Rc::new(move || {
-                        let _ = tx.try_send(Action::Prefill(text));
-                    }),
-                )
-                .w(px(card_width))
-                .h(px(90.))
-                .px(px(14.))
-                .py_3()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(rgb(palette.divider))
-                .bg(sheen(palette))
-                .shadow(paper_shadow(palette))
-                .hover(move |style| {
-                    let mut layers = hovered(palette);
-                    layers.extend(accent_glow(palette, 0.22));
-                    style
-                        .border_color(rgb(palette.accent_graphic))
-                        .shadow(layers)
-                        .bg(rgb(palette.hover))
-                })
-                .focus_visible(move |style| style.shadow(glow(palette)))
-            });
-        let starters = div()
-            .id("landing-starters")
-            .role(Role::Group)
-            .aria_label("Starting points")
-            .flex()
-            .flex_wrap()
-            .gap(px(10.))
-            .on_key_down(roving)
-            .children(cards_row.enumerate().map(|(index, card)| {
-                super::motion::enter_nth(card, format!("landing-starter-in-{index}"), index)
-            }));
-        let recent = view::displayable_at(&state.sessions, &state.connection)
-            .map(|(page, revision)| {
-                let mut rows = page
-                    .items
-                    .iter()
-                    .filter(|row| row.ordinary && !row.archived)
-                    .collect::<Vec<_>>();
-                rows.sort_by_key(|row| (std::cmp::Reverse(row.activity), row.id.clone()));
-                rows.truncate(8);
-                (rows, revision)
-            })
-            .unwrap_or_default();
-        let (rows, revision) = recent;
-        let now = now_ms();
-        let empty = rows.is_empty();
-        let shelf_rows = rows.into_iter().take(RECENT).map(|row| {
-            let title = view::safe_text(&row.title);
-            let place = row.directory.as_deref().map(basename).unwrap_or_default();
-            let tone = row_tone(row);
-            let meta = [Some(place), relative_time(now, row.activity)]
-                .into_iter()
-                .flatten()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ");
-            let line = div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .h(px(44.))
-                .px_3()
-                .border_b_1()
-                .border_color(rgb(palette.divider))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(14.))
-                        .text_color(rgb(palette.ink))
-                        .child(title.clone()),
-                )
-                .when(!matches!(tone, Tone::Idle), |line| {
-                    line.child(state_label(view::session_status(row), tone, palette))
-                })
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(tokens::LABEL.size))
-                        .text_color(rgb(palette.tertiary_ink))
-                        .child(meta),
-                );
-            match revision {
-                Some(revision) => {
-                    let tx = self.sender.clone();
-                    let session_id = row.id.clone();
-                    let open = move || {
-                        let _ = tx.try_send(Action::Intent(Intent::SelectSession {
-                            revision,
-                            session_id: session_id.clone(),
-                        }));
-                    };
-                    let key = open.clone();
-                    line.id(format!("landing-recent-{}", row.id))
-                        .role(Role::Button)
-                        .aria_label(format!("Open Session {title}"))
-                        .focusable()
-                        .tab_stop(true)
-                        .cursor_pointer()
-                        .rounded(px(4.))
-                        .hover(move |style| crate::gpui_host::shell::raise(style, palette))
-                        .focus_visible(move |style| style.shadow(glow(palette)))
-                        .on_key_down(move |event, _, cx| {
-                            if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                                key();
-                                cx.stop_propagation();
-                            }
-                        })
-                        .on_click(move |_, _, cx| {
-                            open();
-                            cx.stop_propagation();
-                        })
-                        .into_any_element()
-                }
-                None => line.opacity(0.6).into_any_element(),
-            }
-        });
-        let shelf = if empty {
-            div()
-                .px_3()
-                .py_3()
-                .text_size(px(13.))
-                .text_color(rgb(palette.tertiary_ink))
-                .child("Your recent Sessions gather here once you start one.")
-                .into_any_element()
-        } else {
-            div()
-                .id("landing-recent")
-                .scene_probe("landing-recent")
-                .role(Role::Group)
-                .aria_label("Recent Sessions")
-                .rounded(px(8.))
-                .bg(rgb(palette.chrome))
-                .border_1()
-                .border_color(rgb(palette.divider))
-                .flex()
-                .flex_col()
-                .on_key_down(roving)
-                .children(shelf_rows)
-                .into_any_element()
-        };
-        let count = read.map(Vec::len);
-        let workspace = div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .child(if connected {
-                picker.into_any_element()
-            } else {
-                gpui_view::disabled_button(
-                    "landing-workspace".into(),
-                    "Connect to choose a repository",
-                    "Choose the workspace for this chat".into(),
-                )
-                .into_any_element()
-            })
-            .child(refresh)
-            .when_some(count, |row, count| {
-                row.child(
-                    div()
-                        .id("landing-repository-count")
-                        .scene_probe("landing-repository-count")
-                        .text_size(px(tokens::LABEL.size))
-                        .text_color(rgb(palette.tertiary_ink))
-                        .child(format!(
-                            "{count} {}",
-                            if count == 1 {
-                                "repository"
-                            } else {
-                                "repositories"
-                            }
-                        )),
-                )
-            });
-        let heading = div().flex().justify_center().child(
-            div()
-                .id("landing-brand")
-                .scene_probe("landing-brand")
-                .flex()
-                .items_center()
-                .gap_3()
-                .font_family("Geist Pixel")
-                .text_size(px(28.))
-                .line_height(px(34.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.ink))
-                .child(brand_mark(30., palette))
-                .child(WORDMARK),
-        );
-        let hero = column()
-            .id("landing")
-            .scene_probe("landing")
-            .relative()
-            .w(px(hero_width))
-            .gap_5()
-            .py_6()
-            .child(heading)
-            .child(workspace)
-            .when(self.picker_open && connected, |hero| hero.child(options))
-            .child(
-                column()
-                    .gap_2()
-                    .child(self.composer(palette, focused, anchor))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(palette.tertiary_ink))
-                            .child(format!("{} {hint}", greeting(local_hour()))),
-                    ),
-            )
-            .child(starters)
-            .child(
-                column()
-                    .gap_1()
-                    .child(
-                        div()
-                            .px_3()
-                            .text_size(px(tokens::LABEL.size))
-                            .text_color(rgb(palette.tertiary_ink))
-                            .child("RECENT SESSIONS"),
-                    )
-                    .child(shelf),
-            );
-        let living = div()
-            .scene_probe("living-canvas")
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .right_0()
-            .left_0()
-            .child(atelier::living::element(
-                palette,
-                landing_motion(state, animate),
-                if focused { 0.06 } else { 0.1 },
-            ));
-        div()
-            .relative()
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .overflow_hidden()
-            .child(living)
-            .child(
-                div()
-                    .id("landing-scroll")
-                    .relative()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(
-                        div()
-                            .flex()
-                            .w_full()
-                            .min_h_full()
-                            .items_center()
-                            .justify_center()
-                            .child(hero),
-                    ),
-            )
-            .into_any_element()
+        self.empty_atelier_workspace(state, palette, focused, width, anchor)
     }
 
     pub(super) fn composer_focused(&self, window: &Window, cx: &App) -> bool {
         self.composer.focus_handle(cx).contains_focused(window, cx)
+    }
+
+    pub(super) fn handle_ops_nav(
+        &mut self,
+        target: OpsNavTarget,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
+        self.open_screen_destination(target.screen_id(), window, cx);
+    }
+
+    pub(super) fn ops_nav(
+        &self,
+        state: &State,
+        palette: ShellPalette,
+        width: f32,
+    ) -> Stateful<Div> {
+        let counts = ops_nav_counts_from_facts(&self.footer_facts());
+        let active = ops_nav_active(
+            state.page,
+            self.team_ops_route,
+            self.companion.state.open,
+            self.companion.state.tab,
+        );
+        let narrow = width <= 640.;
+        let hide_icons = width <= 779.;
+        let medium = width <= 1000.;
+        let (pad_x, gap, item_pad) = if narrow {
+            (6., 2., 2.)
+        } else if width <= 850. {
+            (8., 2., 6.)
+        } else if medium {
+            (14., 4., 8.)
+        } else {
+            ((width * 0.02).clamp(14., 35.), 7., 11.)
+        };
+        let mut bar = div()
+            .id("ops-nav")
+            .scene_probe("ops-nav")
+            .role(Role::Group)
+            .aria_label("Workspace navigation")
+            .flex()
+            .flex_none()
+            .items_center()
+            .w_full()
+            .h(px(ops_nav_height(width)))
+            .px(px(pad_x))
+            .when(narrow, |bar| bar.grid().grid_cols(4).py(px(4.)))
+            .when(hide_icons && !narrow, |bar| bar.justify_evenly())
+            .gap(px(gap))
+            .bg(rgb(palette.chrome))
+            .border_b_1()
+            .border_color(rgb(palette.divider));
+
+        for target in OpsNavTarget::ALL {
+            if target == OpsNavTarget::Context && !hide_icons {
+                bar = bar.child(div().flex_1().min_w(px(8.)));
+            }
+            let selected = active == Some(target);
+            let badge = match target {
+                OpsNavTarget::Subagents => counts.subagents.map(|count| count.to_string()),
+                OpsNavTarget::Shells => counts.shells.map(|count| {
+                    if counts.partial_shells {
+                        format!("{count}+")
+                    } else {
+                        count.to_string()
+                    }
+                }),
+                OpsNavTarget::Context if narrow || width > 850. => {
+                    counts.context_percent.map(|percent| format!("{percent}%"))
+                }
+                _ => None,
+            };
+            let fg = if selected {
+                palette.current_ink
+            } else {
+                palette.secondary_ink
+            };
+            let tx = self.sender.clone();
+            let item = gpui_view::action_button_with_body(
+                target.id().into(),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(if medium { 5. } else { 8. }))
+                    .when(!hide_icons, |row| row.child(icon(target.icon(), 16., fg)))
+                    .child(
+                        div()
+                            .text_size(px(if narrow {
+                                12.
+                            } else if medium {
+                                13.
+                            } else {
+                                14.
+                            }))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(fg))
+                            .child(target.label()),
+                    )
+                    .when_some(badge, |row, value| {
+                        row.child(
+                            div()
+                                .px(px(if narrow { 3. } else { 6. }))
+                                .py(px(1.))
+                                .rounded(px(6.))
+                                .bg(alpha(palette.accent_graphic, 0.12))
+                                .font_family(crate::fonts::MONO_FAMILY)
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.current_ink))
+                                .child(value),
+                        )
+                    }),
+                target.label().into(),
+                Some(selected),
+                Rc::new(move || {
+                    let _ = tx.try_send(Action::OpsNav(target));
+                }),
+            )
+            .flex()
+            .items_center()
+            .flex_none()
+            .justify_center()
+            .h(px(if narrow { 32. } else { 36. }))
+            .px(px(item_pad))
+            .py_0()
+            .rounded(px(9.))
+            .border_1()
+            .border_color(if selected {
+                rgb(palette.accent_line).into()
+            } else {
+                gpui::transparent_black()
+            })
+            .when(selected, |btn| btn.bg(rgb(palette.current)))
+            .when(!selected, |btn| {
+                btn.hover(move |style| style.bg(rgb(palette.hover)).text_color(rgb(palette.ink)))
+            })
+            .focus_visible(move |style| style.shadow(glow(palette)));
+            bar = bar.child(item);
+        }
+
+        let screens_open = self.screen_index.index_open;
+        let screens_fg = if screens_open {
+            palette.ink
+        } else {
+            palette.note_graphic
+        };
+        let tx = self.sender.clone();
+        let screens = gpui_view::action_button_with_body(
+            "open-screen-index".into(),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(if medium { 5. } else { 8. }))
+                .child(icon(Icon::Grid, 16., screens_fg))
+                .child(
+                    div()
+                        .text_size(px(if narrow {
+                            12.
+                        } else if medium {
+                            13.
+                        } else {
+                            14.
+                        }))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(screens_fg))
+                        .child("Screens"),
+                ),
+            "Review all 135 screens".into(),
+            Some(screens_open),
+            Rc::new(move || {
+                let _ = tx.try_send(Action::ScreenIndex(screen_index::Action::OpenIndex));
+            }),
+        )
+        .flex()
+        .items_center()
+        .flex_none()
+        .justify_center()
+        .when(narrow, |button| button.col_span(2))
+        .h(px(if narrow { 32. } else { 36. }))
+        .px(px(item_pad))
+        .py_0()
+        .rounded(px(9.))
+        .border_1()
+        .border_color(alpha(palette.note_graphic, 0.34))
+        .bg(alpha(palette.note_graphic, 0.14))
+        .hover(move |style| style.bg(alpha(palette.note_graphic, 0.22)))
+        .focus_visible(move |style| style.shadow(glow(palette)));
+        bar.child(screens)
     }
 }
 
@@ -2471,27 +2495,30 @@ mod tests {
 
     #[test]
     fn the_view_nav_is_the_preview_segmented_control_at_the_reference_size() {
-        let nav = nav_metrics(1440.);
-        assert_eq!(nav.widths, [107.; 3]);
-        assert_eq!((nav.text, nav.icons, nav.tab), (14., true, 32.));
-        assert_eq!(nav.size(), (335., 42.), "333 by 40 inside its 1pt border");
-        assert_eq!(nav.starts(), [0., 109., 218.]);
+        for width in [950., 1363., 1440.] {
+            let nav = nav_metrics(width);
+            assert_eq!(nav.widths, [110., 109., 110.]);
+            assert_eq!((nav.text, nav.tab), (15., 32.));
+            assert_eq!(
+                nav.size(),
+                (339., 42.),
+                "339 by 42 centered v3 control at {width}"
+            );
+            assert_eq!(nav.starts(), [0., 110., 219.]);
+        }
     }
 
     #[test]
-    fn the_view_nav_narrows_in_two_steps_and_drops_icons_last() {
-        assert_eq!(nav_metrics(1100.).widths, [107.; 3]);
-        let medium = nav_metrics(1099.9);
+    fn the_view_nav_narrows_in_two_steps_without_icons() {
+        assert_eq!(nav_metrics(900.).widths, [110., 109., 110.]);
+        let medium = nav_metrics(899.9);
         assert_eq!(medium.widths, [87.; 3]);
-        assert_eq!((medium.text, medium.icons, medium.tab), (13., true, 32.));
-        assert_eq!(medium.size(), (275., 42.));
+        assert_eq!((medium.text, medium.tab), (13., 32.));
+        assert_eq!(medium.size(), (271., 42.));
         assert_eq!(nav_metrics(590.1).widths, [87.; 3]);
         let compact = nav_metrics(590.);
-        assert_eq!(
-            (compact.text, compact.icons, compact.tab),
-            (13., false, 30.)
-        );
-        assert_eq!(compact.size().1, 40.);
+        assert_eq!((compact.text, compact.tab), (13., 26.));
+        assert_eq!(compact.size().1, 36.);
         assert!(compact.size().0 < medium.size().0);
         assert_eq!(nav_metrics(f32::NAN).widths, compact.widths);
     }
@@ -2499,10 +2526,10 @@ mod tests {
     #[test]
     fn the_filled_tab_sits_under_the_selected_button_and_glides_between_them() {
         let nav = nav_metrics(1440.);
-        assert_eq!(nav.place(0.), (5., 107.));
-        assert_eq!(nav.place(1.), (114., 107.));
-        assert_eq!(nav.place(2.), (223., 107.));
-        assert_eq!(nav.place(0.5), (59.5, 107.));
+        assert_eq!(nav.place(0.), (5., 110.));
+        assert_eq!(nav.place(1.), (115., 109.));
+        assert_eq!(nav.place(2.), (224., 110.));
+        assert_eq!(nav.place(0.5), (60., 109.5));
         let compact = nav_metrics(500.);
         let (left, width) = compact.place(1.5);
         assert_eq!(left, 5. + (compact.starts()[1] + compact.starts()[2]) / 2.);
@@ -2538,53 +2565,6 @@ mod tests {
             motion::begin_frame();
             status_dot(tone, palette, animate, "ses_a");
             assert_eq!(motion::running(), expected);
-        }
-    }
-
-    #[test]
-    fn signal_landing_requires_confirmed_current_work_and_motion() {
-        let mut state = State::default();
-        state.connection.phase = ui::ConnectionPhase::Ready {
-            revision: 3,
-            version: "fixture".into(),
-            pid: 1,
-        };
-        for (revision, status_known, running, waiting, expected) in [
-            (3, true, true, false, 1),
-            (3, true, true, true, 0),
-            (3, true, false, false, 0),
-            (3, false, true, false, 0),
-            (2, true, true, false, 0),
-        ] {
-            state.sessions = ui::Read::Ready(ui::AtRevision {
-                revision,
-                value: ui::SessionPage {
-                    items: vec![ui::SessionRow {
-                        id: "ses_board".into(),
-                        title: "Sort files".into(),
-                        directory: None,
-                        parent_id: None,
-                        origin: None,
-                        activity: 1,
-                        archived: false,
-                        pinned: false,
-                        ordinary: true,
-                        status_known,
-                        running,
-                        waiting,
-                    }],
-                    next: None,
-                },
-            });
-            for animate in [true, false] {
-                motion::begin_frame();
-                atelier::living::element(
-                    shell_palette("dark", true),
-                    landing_motion(&state, animate),
-                    1.,
-                );
-                assert_eq!(motion::running(), if animate { expected } else { 0 });
-            }
         }
     }
 
@@ -2657,28 +2637,201 @@ mod brand_tests {
     use super::*;
 
     #[test]
-    fn the_chrome_mark_is_the_canonical_branch_y_geometry() {
-        let canonical = include_str!("../../../../assets/brand/ycoding-wordmark.svg");
-        for path in [
-            r##"<path d="M40 40h40l48 64-24 32z" fill="#67D7A4"/>"##,
-            r##"<path d="M176 40h40l-64 96-24-32z" fill="#F2F3F5"/>"##,
-            r##"<path d="M104 112h48v104h-48z" fill="#F2F3F5"/>"##,
-            r##"<rect x="116" y="104" width="24" height="24" transform="rotate(45 128 116)" fill="#F0BE62"/>"##,
-            ">YCoding</text>",
-        ] {
-            assert!(
-                canonical.contains(path),
-                "the canonical wordmark still draws {path}"
-            );
-        }
+    fn the_chrome_mark_is_the_canonical_pixel_y_geometry() {
+        let canonical = include_str!("../../../../assets/brand/ycoding-mark.svg");
+        assert!(
+            canonical.contains(
+                r##"d="M40 40h32v64H40zm144 0h32v64h-32zM40 112h64v64H72v-32H40zm112 0h64v32h-32v32h-32zm-40 72h32v32h-32z""##
+            ),
+            "canonical mark uses the v3 pixel-Y path"
+        );
+        assert!(
+            canonical.contains(r##"fill="#67D7A4""##),
+            "canonical mark uses brand green"
+        );
         assert_eq!(
-            BRAND_ARMS,
+            BRAND_PIXELS,
             [
-                [(40., 40.), (80., 40.), (128., 104.), (104., 136.)],
-                [(176., 40.), (216., 40.), (152., 136.), (128., 104.)],
-                [(104., 112.), (152., 112.), (152., 216.), (104., 216.)],
+                (40., 40., 32., 64.),
+                (184., 40., 32., 64.),
+                (40., 112., 32., 32.),
+                (72., 112., 32., 64.),
+                (152., 112., 32., 64.),
+                (184., 112., 32., 32.),
+                (112., 184., 32., 32.),
             ]
         );
         assert_eq!(WORDMARK, "YCoding");
+    }
+
+    #[test]
+    fn view_tabs_show_on_empty_chat_and_hide_outside_chat_or_in_dot_threads() {
+        assert!(shows_view_tabs(true, true, false));
+        assert!(!shows_view_tabs(false, true, false));
+        assert!(!shows_view_tabs(true, false, false));
+        assert!(!shows_view_tabs(true, true, true));
+    }
+
+    #[test]
+    fn header_layout_reserves_centered_tabs_without_title_overlap() {
+        let wide = header_layout(1363., true);
+        assert_eq!((wide.pad_left, wide.pad_right, wide.gap), (22., 27., 17.));
+        assert!(wide.tabs_centered);
+        assert_eq!((wide.tabs_left, wide.tabs_right), (512., 851.));
+        assert_eq!(wide.left_max, Some(473.));
+        assert_eq!(wide.right_max, Some(468.));
+        assert_eq!(wide.title_max, 240.);
+        assert!(wide.show_workspace);
+        assert!(wide.pad_left + wide.left_max.unwrap() + wide.gap <= wide.tabs_left);
+        assert!(wide.tabs_right + wide.gap + wide.right_max.unwrap() <= 1363. - wide.pad_right);
+
+        for width in [900., 950., 1100., 1230., 1280., 1440.] {
+            let layout = header_layout(width, true);
+            assert!(layout.tabs_centered, "centered at {width}");
+            assert!(
+                layout.pad_left + layout.left_max.unwrap() + layout.gap <= layout.tabs_left + 0.01,
+                "left side never enters tabs at {width}"
+            );
+            assert!(
+                layout.tabs_right + layout.gap + layout.right_max.unwrap()
+                    <= width - layout.pad_right + 0.01,
+                "right side never enters tabs at {width}"
+            );
+        }
+
+        let mid = header_layout(1230., true);
+        assert_eq!((mid.pad_left, mid.pad_right, mid.gap), (16., 16., 12.));
+        assert_eq!(mid.title_max, 172.);
+        assert!(!header_layout(979., true).show_workspace);
+
+        let narrow = header_layout(700., true);
+        assert!(!narrow.tabs_centered);
+        assert_eq!(narrow.left_max, None);
+        assert_eq!(crate::presentation::shell_header_height(700.), 54.);
+        assert_eq!(crate::presentation::shell_header_height(701.), 65.);
+    }
+
+    #[test]
+    fn brand_mark_preserves_canonical_256_viewbox_padding() {
+        let first = brand_pixel_rect(35., BRAND_PIXELS[0]);
+        let last = brand_pixel_rect(35., BRAND_PIXELS[6]);
+        let scale = 35. / 256.;
+        assert!((first.0 - 40. * scale).abs() < 0.001);
+        assert!((first.1 - 40. * scale).abs() < 0.001);
+        assert!((first.2 - 32. * scale).abs() < 0.001);
+        assert!((first.3 - 64. * scale).abs() < 0.001);
+        assert!(((last.1 + last.3) - 216. * scale).abs() < 0.001);
+        assert!(((first.1 + (last.1 + last.3)) / 2. - 17.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn header_shortcuts_route_to_real_surfaces_and_fit_breakpoints() {
+        let idle = header_shortcuts(false);
+        assert_eq!(
+            idle.map(|item| (item.id, item.glyph, item.screen_id)),
+            [
+                ("top-meetings", HeaderGlyph::AudioLines, Some(23)),
+                ("top-live-control", HeaderGlyph::MousePointer2, Some(31)),
+                ("top-voice", HeaderGlyph::AudioWaveform, Some(28)),
+                ("top-settings", HeaderGlyph::Settings2, Some(6)),
+                ("top-commands", HeaderGlyph::Ellipsis, None),
+            ]
+        );
+        assert_eq!(header_shortcuts(true)[0].screen_id, Some(24));
+        assert!(show_header_shortcuts(1363., false));
+        assert!(show_header_shortcuts(950., false));
+        assert!(!show_header_shortcuts(949., false));
+        assert!(show_header_shortcuts(1363., true));
+        assert!(!show_header_shortcuts(1280., true));
+    }
+
+    #[test]
+    fn ops_nav_targets_match_v3_order_and_real_screen_routes() {
+        let summary: Vec<(&str, usize)> = OpsNavTarget::ALL
+            .into_iter()
+            .map(|target| (target.label(), target.screen_id()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("Projects", 7),
+                ("Team", 8),
+                ("Subagents", 9),
+                ("Shells", 10),
+                ("Context", 14),
+                ("Usage", 16),
+            ]
+        );
+        assert_eq!(ops_nav_height(1363.), 51.);
+        assert_eq!(ops_nav_height(640.1), 51.);
+        assert_eq!(ops_nav_height(640.), 80.);
+        assert_eq!(ops_nav_height(639.9), 80.);
+    }
+
+    #[test]
+    fn ops_nav_active_tracks_pages_team_subroutes_and_context_tab() {
+        assert_eq!(
+            ops_nav_active(Page::Projects, None, false, crate::companion::Tab::Context),
+            Some(OpsNavTarget::Projects)
+        );
+        assert_eq!(
+            ops_nav_active(Page::Team, None, false, crate::companion::Tab::Context),
+            Some(OpsNavTarget::Team)
+        );
+        assert_eq!(
+            ops_nav_active(
+                Page::Team,
+                Some(screen_index::TeamOpsRoute::Subagents),
+                false,
+                crate::companion::Tab::Context
+            ),
+            Some(OpsNavTarget::Subagents)
+        );
+        assert_eq!(
+            ops_nav_active(
+                Page::Team,
+                Some(screen_index::TeamOpsRoute::Shells),
+                false,
+                crate::companion::Tab::Context
+            ),
+            Some(OpsNavTarget::Shells)
+        );
+        assert_eq!(
+            ops_nav_active(Page::Usage, None, false, crate::companion::Tab::Context),
+            Some(OpsNavTarget::Usage)
+        );
+        assert_eq!(
+            ops_nav_active(Page::Chat, None, true, crate::companion::Tab::Context),
+            Some(OpsNavTarget::Context)
+        );
+        assert_eq!(
+            ops_nav_active(Page::Chat, None, false, crate::companion::Tab::Context),
+            None
+        );
+        assert_eq!(
+            ops_nav_active(Page::Chat, None, true, crate::companion::Tab::Activity),
+            None
+        );
+    }
+
+    #[test]
+    fn ops_nav_counts_never_fabricate_values_on_empty_facts() {
+        let empty = ops_nav_counts_from_facts(&super::super::footer::Facts::default());
+        assert_eq!(empty.subagents, None);
+        assert_eq!(empty.shells, None);
+        assert!(!empty.partial_shells);
+        assert_eq!(empty.context_percent, None);
+
+        let populated = ops_nav_counts_from_facts(&super::super::footer::Facts {
+            subagents: Some(2),
+            shells: Some(1),
+            partial_shells: true,
+            context: Some(42),
+            ..Default::default()
+        });
+        assert_eq!(populated.subagents, Some(2));
+        assert_eq!(populated.shells, Some(1));
+        assert!(populated.partial_shells);
+        assert_eq!(populated.context_percent, Some(42));
     }
 }

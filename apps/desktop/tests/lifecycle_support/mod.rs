@@ -675,6 +675,7 @@ async fn meeting_composer(loss: AdmissionLoss) {
         pastes: Default::default(),
         restored: None,
         editor: None,
+        answer_targets: Vec::new(),
         revert: None,
     };
     let original = draft(revision, FIRST, TEXT);

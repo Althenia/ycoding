@@ -81,6 +81,14 @@ pub fn standard() -> Result<Dispatcher, RegistrationError> {
     dispatcher.handle("usage.get", usage::get)?;
     dispatcher.handle("usage.report", usage::report)?;
     dispatcher.handle("usage.dashboard", crate::usage_dashboard::read)?;
+    dispatcher.handle(
+        "providerUsage.refreshInterval.get",
+        provider_usage::refresh_interval_get,
+    )?;
+    dispatcher.handle(
+        "providerUsage.refreshInterval.set",
+        provider_usage::refresh_interval_set,
+    )?;
     dispatcher.handle("providerUsage.get", provider_usage::get)?;
     dispatcher.handle("providerUsage.list", provider_usage::list)?;
     dispatcher.handle("providerUsage.forecast", provider_usage::forecast)?;

@@ -42,6 +42,29 @@ test("chat-first Meet submission in dark theme opens Focus without New Meeting c
   } finally { await page.close() }
 }, 30_000)
 
+test("the workspace default agent applies only to a new chat in that workspace", async () => {
+  const page = await browser!.openPage()
+  try {
+    const url = `http://127.0.0.1:${port}/verify/remote.html`
+    await page.navigate(`${url}?view=settings#screen/55`)
+    await wait(page, `document.querySelector('select[aria-label="Default agent"] option[value="architect"]')`)
+    await page.evaluate(`(() => { const select = document.querySelector('select[aria-label="Default agent"]'); select.value = 'architect'; select.dispatchEvent(new Event('change', { bubbles: true })) })()`)
+    await page.navigate(`${url}?view=chat&noSelection=1`)
+    await pickLandingRepository(page, "YCoding")
+    const trigger = `document.querySelector('.new-session-composer button[aria-label="Agent"]:not([disabled])')`
+    await wait(page, trigger)
+    expect(await page.evaluate(`${trigger}.textContent.trim()`)).toContain("architect")
+    await pickLandingRepository(page, "Other repository")
+    await wait(page, trigger)
+    expect(await page.evaluate(`${trigger}.textContent.trim()`)).not.toContain("architect")
+    await pickLandingRepository(page, "YCoding")
+    await wait(page, trigger)
+    await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="New chat"]').click()`)
+    await wait(page, `remoteMutationReport().some(item => item.operation === 'session.create')`)
+    expect(await page.evaluate(`remoteMutationReport().find(item => item.operation === 'session.create').input`)).toMatchObject({ workspace: "workspace_fixture", agent: "architect" })
+  } finally { await page.close() }
+}, 30_000)
+
 test("landing model is selectable before a repository without inheriting the previous Session footer", async () => {
   const page = await browser!.openPage()
   try {

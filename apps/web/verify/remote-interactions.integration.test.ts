@@ -172,7 +172,7 @@ describe("remote and public product interactions", () => {
       expect(before).toContain("Theme:")
       await signedOut.evaluate(`document.querySelector('[aria-label^="Theme:"]')?.click()`)
       expect(await signedOut.evaluate(`document.querySelector('[aria-label^="Theme:"]')?.getAttribute('aria-label') ?? ''`)).not.toBe(before)
-      expect(await signedOut.evaluate(`document.body.innerText.includes('Sign in to your workspace')`)).toBe(true)
+      expect(await signedOut.evaluate(`document.body.innerText.includes('Sign in to YCoding')`)).toBe(true)
       await signedOut.evaluate(`[...document.querySelectorAll('.sign-in__provider')].find(button => button.textContent?.trim() === 'Continue with Google')?.click()`)
       for (let attempt = 0; attempt < 40 && !(await signedOut.evaluate(`location.pathname === '/api/auth/google/start'`)); attempt += 1) await Bun.sleep(50)
       expect(await signedOut.evaluate(`location.pathname + location.search`)).toBe("/api/auth/google/start?redirect_after=%2Fremote%2Fsettings%3Fscenario%3Dsigned-out-390")

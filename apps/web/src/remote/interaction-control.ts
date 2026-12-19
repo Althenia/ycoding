@@ -227,6 +227,63 @@ export function interactionPauseReasonLabel(reason: InteractionPauseReason) {
   return pauseReasonLabels[reason]
 }
 
+const capabilityMeta: Record<string, { readonly label: string; readonly detail: string; readonly settingsUrl: string }> = {
+  accessibility: { label: "Accessibility", detail: "Control the pointer and keyboard", settingsUrl: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" },
+  screenRecording: { label: "Screen Recording", detail: "Read the selected screen", settingsUrl: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture" },
+  microphone: { label: "Microphone", detail: "Optional voice input", settingsUrl: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone" },
+  helperAttended: { label: "Mac helper", detail: "Run actions on this Mac", settingsUrl: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" },
+  extensionAttended: { label: "Chrome extension", detail: "Connect to the selected Chrome tab", settingsUrl: "x-apple.systempreferences:com.apple.preference.security" },
+}
+
+export type MacCapabilityFeatures = {
+  readonly macControl?: boolean
+  readonly voice?: boolean
+  readonly chrome?: boolean
+}
+
+export type MacCapabilityStatus = "granted" | "missing" | "unsupported" | "unknown"
+
+export type MacCapabilityRow = {
+  readonly key: string
+  readonly label: string
+  readonly detail: string
+  readonly status: MacCapabilityStatus
+  readonly statusLabel: string
+  readonly settingsUrl: string
+}
+
+export function requiredMacCapabilities(features: MacCapabilityFeatures): readonly string[] {
+  const keys: string[] = []
+  if (features.macControl) keys.push("accessibility", "screenRecording")
+  if (features.voice) keys.push("microphone")
+  if (features.chrome) keys.push("extensionAttended")
+  return keys
+}
+
+export function macCapabilityRows(capabilities: Readonly<Record<string, unknown>>, features: MacCapabilityFeatures): readonly MacCapabilityRow[] {
+  return requiredMacCapabilities(features).map((key) => {
+    const meta = capabilityMeta[key]!
+    const raw = capabilities[key]
+    const status: MacCapabilityStatus = raw === "granted" || raw === "missing" || raw === "unsupported" ? raw : "unknown"
+    const statusLabel = status === "granted" ? "Available" : status === "missing" ? "Off" : status === "unsupported" ? "Unsupported" : "Checking…"
+    return { key, label: meta.label, detail: meta.detail, status, statusLabel, settingsUrl: meta.settingsUrl }
+  })
+}
+
+export function macAccessRecovery(status: InteractionView["status"], missing: readonly string[] | undefined) {
+  if (!missing || missing.length === 0) return undefined
+  if (typeof status === "string" || (status.state !== "stopped" && status.state !== "paused") || status.platform !== "macos") return undefined
+  const entries = missing.map((key) => capabilityMeta[key] ?? { label: key, settingsUrl: "x-apple.systempreferences:com.apple.preference.security" })
+  const labels = entries.map((entry) => entry.label)
+  return {
+    blocked: true as const,
+    missing: [...missing],
+    labels,
+    label: `Mac access is off: ${labels.join(", ")}`,
+    settingsUrl: entries[0]!.settingsUrl,
+  }
+}
+
 export function interactionViewLabel(status: InteractionView["status"]) {
   if (status === "checking") return "Checking interaction…"
   if (status === "unsupported") return "Interaction not supported"
@@ -273,6 +330,7 @@ export function createInteractionControl(publish: (view: InteractionView | undef
   let mutationRevision = 0
   let steerFlight: { readonly generation: string; readonly key: string; readonly abort: AbortController; readonly result: Promise<boolean> } | undefined
   let steerPending: { readonly generation: string; readonly key: string; readonly requestID: string } | undefined
+  let lastStoppable: string | undefined
 
   const update = (patch: Partial<InteractionView>) => {
     view = { ...view, ...patch }
@@ -327,6 +385,9 @@ export function createInteractionControl(publish: (view: InteractionView | undef
       return
     }
     const next = active(status)
+    const stoppable = stoppableGeneration(status)
+    if (stoppable !== undefined) lastStoppable = stoppable
+    else lastStoppable = undefined
     if (!next || next.generation !== active(view.status)?.generation) clearPreview()
     if (steerPending && typeof status !== "string" && !((status.state === "active" || status.state === "paused") && status.generation === steerPending.generation)) steerPending = undefined
     update({ status, revealed: !!next && view.revealed })
@@ -343,6 +404,7 @@ export function createInteractionControl(publish: (view: InteractionView | undef
     owner = source ? { source, signal: new AbortController() } : undefined
     steerFlight?.abort.abort()
     steerFlight = undefined
+    if (!options?.preserve) lastStoppable = undefined
     if (!options?.preserve) steerPending = undefined
     if (options?.preserve) {
       if (view.readingFrame || view.busy !== undefined || view.revealed || view.frame) update({ readingFrame: false, busy: undefined, revealed: false, frame: undefined })
@@ -385,11 +447,14 @@ export function createInteractionControl(publish: (view: InteractionView | undef
     const steering = view.busy === "steer"
     const priority = kind === "pause" || kind === "stop_action"
     if (!scope || view.busy === "stop" || view.busy === kind || (kind !== "stop" && !priority && view.busy && !(steering && kind !== "steer"))) return false
+    if (kind === "stop") statusFlight = undefined
     const supersedes = steering && steerFlight !== undefined
     if (supersedes) steerFlight?.abort.abort()
     const revision = ++mutationRevision
     const current = () => owner === scope && revision === mutationRevision
     clearPreview()
+    const remembered = stoppableGeneration(view.status)
+    if (remembered !== undefined) lastStoppable = remembered
     update({ busy: kind, revealed: false, notice: supersedes ? interrupted : undefined })
     const confirmed = await send().then(() => true, () => false)
     if (!confirmed && current()) update({ notice: unconfirmed[kind] })
@@ -409,7 +474,8 @@ export function createInteractionControl(publish: (view: InteractionView | undef
     setSource, change, reveal, refresh,
     stop: (generation: string) => {
       const scope = owner
-      if (scope && stoppableGeneration(view.status) === generation) void mutate("stop", () => scope.source.stop(generation))
+      const allowed = stoppableGeneration(view.status) === generation || (view.status === "checking" && lastStoppable === generation)
+      if (scope && allowed) void mutate("stop", () => scope.source.stop(generation))
     },
     steer: (generation: string, text: string) => {
       const control = owner?.source.control

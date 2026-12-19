@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { createInteractionControl, createSteerDraft, createSteerField, InteractionRejected, interactionMachineLabel, interactionTaskLabel, interactionViewLabel, readInteractionStatus, type InteractionView } from "./interaction-control"
+import { createInteractionControl, createSteerDraft, createSteerField, InteractionRejected, interactionMachineLabel, interactionTaskLabel, interactionViewLabel, readInteractionStatus, type InteractionStatus, type InteractionView } from "./interaction-control"
 
 const generation = "cf3aa01e-85ca-42fd-af3a-dd706075cb34"
 const attended = {
@@ -495,4 +495,59 @@ test("a pause keeps the step it interrupted and a resume or a stop leaves nothin
   expect(interactionTaskLabel(resumed)).toBe(interactionTaskLabel(active))
   expect(interactionTaskLabel(stopped)).toBeUndefined()
   expect(interactionViewLabel(stopped)).toBe("macOS control stopped · Cleanup complete")
+})
+
+test("R01: Stop still reaches the active generation during refresh immediately after an action succeeds", async () => {
+  const ops: string[] = []
+  let view: InteractionView | undefined
+  let statusResolve: ((next: InteractionStatus) => void) | undefined
+  let pauseResolve: ((value?: unknown) => void) | undefined
+  let stopResolve: ((value?: unknown) => void) | undefined
+  let readCount = 0
+  const control = createInteractionControl((next) => { view = next })
+  control.setSource({
+    status: () => {
+      readCount++
+      if (readCount === 1) return Promise.resolve(readInteractionStatus(attended)!)
+      return new Promise((resolve) => { statusResolve = resolve })
+    },
+    preview: async () => undefined,
+    stop: () => { ops.push("stop"); return new Promise((resolve) => { stopResolve = resolve }) },
+    control: (_g, action) => { ops.push(action); return new Promise((resolve) => { pauseResolve = resolve }) },
+  })
+  await settled()
+  control.pause(generation)
+  expect(ops).toEqual(["pause"])
+  pauseResolve?.()
+  await settled()
+  expect(view?.status).toBe("checking")
+  control.stop(generation)
+  expect(ops).toEqual(["pause", "stop"])
+  statusResolve?.(readInteractionStatus(attended)!)
+  stopResolve?.()
+  await settled()
+  statusResolve?.(readInteractionStatus({ state: "stopped", platform: "macos", generation, reason: "stopped", cleanup: "complete" })!)
+  await settled()
+  expect(view?.status).toMatchObject({ state: "stopped", generation })
+})
+
+test("115: Mac setup filters capabilities strictly to the selected features", async () => {
+  const logic = await import("./interaction-control")
+  const rows = logic.macCapabilityRows(
+    { accessibility: "granted", screenRecording: "missing", microphone: "missing", extensionAttended: "granted" },
+    { macControl: true, voice: false, chrome: false },
+  )
+  expect(rows.map((row) => row.key)).toEqual(["accessibility", "screenRecording"])
+  expect(rows.map((row) => row.statusLabel)).toEqual(["Available", "Off"])
+  const voiceOnly = logic.macCapabilityRows(
+    { accessibility: "missing", screenRecording: "missing", microphone: "missing" },
+    { macControl: false, voice: true, chrome: false },
+  )
+  expect(voiceOnly.map((row) => row.key)).toEqual(["microphone"])
+  const chromeOnly = logic.macCapabilityRows(
+    { accessibility: "missing", screenRecording: "missing", extensionAttended: "granted" },
+    { macControl: false, voice: false, chrome: true },
+  )
+  expect(chromeOnly.map((row) => row.key)).toEqual(["extensionAttended"])
+  expect(chromeOnly[0]?.statusLabel).toBe("Available")
 })

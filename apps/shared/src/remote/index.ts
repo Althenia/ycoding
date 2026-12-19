@@ -2,6 +2,7 @@ import { enumLabels } from "../client/generated/domain"
 import { Telemetry_RequestSample_operationSchema } from "../protocol/generated/v5/ycoding/v5/platform_pb"
 import { parseProviderAuthInput, providerAuthOperations } from "./provider-auth.ts"
 import { isSessionDirectoryPath } from "./session-directory.ts"
+import { validSessionForkMessageID, validSessionRelocateWorkspaceID, validSessionRenameTitle } from "./session-actions.ts"
 export { customEndpointChoice, isBuiltInProvider, providerChoices } from "../protocol/provider-choices"
 export { parseProviderAuthInput, providerAuthOperations, isProviderAuthorizationURL, type ProviderAuthOperation, type ProviderAuthInput, type ProviderAuthTarget, type ProviderAuthInfo, type ProviderAuthAttempt, type ProviderAuthStatus, type ProviderAuthRefresh, type ProviderAuthPrompt } from "./provider-auth.ts"
 export { RemoteProtocolVersion, RemoteWebSocketPath, RelayLimits, remoteDescriptors, relayDescriptors, remoteEventTypes, createRelayConnection, receiveBinary, frameReservation, handoffBinary, Connection, ReservationBudget, FailureCategory, PeerRole, WireLimit } from "./binary"
@@ -17,6 +18,20 @@ export { MOQ_SUBPROTOCOL, MoqCarrier, type MoqClose } from "../protocol/v5/moq"
 export { create, encodeStrict, decodeStrict, encodeLossless, decodeLossless, FrameSchema, ScopeSchema, LosslessStringSchema, ControlSchema, TypedPayloadSchema, ResultSchema, PublicEventSchema, SessionLogItemSchema, EventRecordSchema, EventBatchSchema, StreamEndSchema, BulkStartSchema, BulkPieceSchema, BulkEndSchema, LedgerClass, ContentKind, Streaming, MutationClass, Settlement, ScopeKind, PriorityMode, AttentionNeed, NoticeCategory } from "../protocol/v5/index"
 export type { Frame, Scope, LosslessString, Control, TypedPayload, PublicEvent, SessionLogItem, EventRecord, EventBatch, BulkStart, BulkPiece, BulkEnd, AssetMetadataResult, OperationDescriptor, Notice, Presentation, Status, Completion } from "../protocol/v5/index"
 export { isSessionDirectoryPath } from "./session-directory.ts"
+export {
+  REMOTE_SESSION_ACTIONS,
+  isRemoteSessionActionAuthorized,
+  remoteSessionActionAvailability,
+  remoteSessionActionEligibilityReason,
+  remoteSessionActionOperation,
+  remoteSessionActionUnavailableReason,
+  validSessionForkMessageID,
+  validSessionRelocateWorkspaceID,
+  validSessionRenameTitle,
+  type RemoteSessionAction,
+  type RemoteSessionActionAvailability,
+  type RemoteSessionEligibilityTarget,
+} from "./session-actions.ts"
 
 /** Operations the relay proxies. Every other operation is rejected. */
 export const remoteOperations = [
@@ -28,6 +43,8 @@ export const remoteOperations = [
   "session.active",
   "session.get",
   "session.fork",
+  "session.rename",
+  "session.relocate",
   "session.delete",
   "session.messages",
   "session.capturedChanges.list",
@@ -61,12 +78,17 @@ export const remoteOperations = [
   "session.todo.list",
   "session.subagent.list",
   "session.pin",
+  "session.archive",
+  "session.unarchive",
   "session.unpin",
   "session.subagent.cancel",
+  "session.subagent.message",
+  "session.subagent.resume",
   "session.subagent.answer",
   "session.team.economics",
   "session.team.shell.list",
   "session.team.shell.kill",
+  "session.team.shell.control",
   "session.side-chat.list",
   "session.side-chat.create",
   "session.family.activity",
@@ -109,6 +131,8 @@ export const remoteOperations = [
   "dots.detach",
   "dots.remove",
   "session.skill",
+  "session.skills",
+  "session.resolveSkillConflict",
   "usage.providers",
   "usage.summary",
   "usage.report",
@@ -145,6 +169,8 @@ export const remoteOperations = [
 export const remoteSessionOperations = [
   "session.get",
   "session.fork",
+  "session.rename",
+  "session.relocate",
   "session.delete",
   "session.messages",
   "session.capturedChanges.list",
@@ -178,12 +204,17 @@ export const remoteSessionOperations = [
   "session.todo.list",
   "session.subagent.list",
   "session.pin",
+  "session.archive",
+  "session.unarchive",
   "session.unpin",
   "session.subagent.cancel",
+  "session.subagent.message",
+  "session.subagent.resume",
   "session.subagent.answer",
   "session.team.economics",
   "session.team.shell.list",
   "session.team.shell.kill",
+  "session.team.shell.control",
   "session.side-chat.list",
   "session.side-chat.create",
   "session.family.activity",
@@ -217,6 +248,8 @@ export const remoteSessionOperations = [
   "session.switchAgent",
   "session.command",
   "session.skill",
+  "session.skills",
+  "session.resolveSkillConflict",
   "session.usageReport",
   "session.promptCosts",
   "session.taskCosts",
@@ -344,6 +377,8 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "session.get": "read",
   "session.delete": "mutation",
   "session.fork": "mutation",
+  "session.rename": "mutation",
+  "session.relocate": "mutation",
   "session.messages": "read",
   "session.capturedChanges.list": "read",
   "session.compaction.list": "read",
@@ -376,12 +411,17 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "session.todo.list": "read",
   "session.subagent.list": "read",
   "session.pin": "mutation",
+  "session.archive": "mutation",
+  "session.unarchive": "mutation",
   "session.unpin": "mutation",
   "session.subagent.cancel": "mutation",
+  "session.subagent.message": "mutation",
+  "session.subagent.resume": "mutation",
   "session.subagent.answer": "mutation",
   "session.team.economics": "read",
   "session.team.shell.list": "read",
   "session.team.shell.kill": "mutation",
+  "session.team.shell.control": "mutation",
   "session.side-chat.list": "read",
   "session.side-chat.create": "mutation",
   "session.family.activity": "read",
@@ -424,6 +464,8 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "dots.detach": "mutation",
   "dots.remove": "mutation",
   "session.skill": "mutation",
+  "session.skills": "read",
+  "session.resolveSkillConflict": "mutation",
   "usage.providers": "read",
   "usage.summary": "read",
   "usage.report": "read",
@@ -1097,7 +1139,13 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
   if (operation === "session.delete") return input === undefined || isRecord(input) && Object.keys(input).length === 0
   if (operation === "session.fork") return input === undefined || isRecord(input) &&
     Object.keys(input).every((key) => key === "messageID") &&
-    (input.messageID === undefined || typeof input.messageID === "string" && /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) && input.messageID.length <= 128)
+    validSessionForkMessageID(input.messageID)
+  if (operation === "session.rename") return isRecord(input) &&
+    Object.keys(input).length === 1 &&
+    validSessionRenameTitle(input.title)
+  if (operation === "session.relocate") return isRecord(input) &&
+    Object.keys(input).length === 1 &&
+    validSessionRelocateWorkspaceID(input.workspaceID)
   if (operation.startsWith("coordination.")) return validCoordinationInput(operation, input)
   if (operation === "session.list") return input === undefined || isRecord(input) &&
     (input.status === undefined || input.status === "waiting" || input.status === "running" || input.status === "idle") &&
@@ -1242,13 +1290,18 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
     ((typeof input.directory === "string" && input.parent === undefined && input.name === undefined) ||
       (input.directory === undefined && typeof input.parent === "string" && typeof input.name === "string"))
   if (operation === "session.subagent.list") return input === undefined || (isRecord(input) && typeof input.cursor === "string" && input.cursor.length > 0 && input.cursor.length <= 1_024 && Object.keys(input).length === 1)
-  if (operation === "session.pin" || operation === "session.unpin") return input === undefined
-  if (operation === "session.subagent.cancel") return isRecord(input) && isSessionID(input.childID) && Object.keys(input).length === 1
+  if (operation === "session.pin" || operation === "session.unpin" || operation === "session.archive" || operation === "session.unarchive") return input === undefined
+  if (operation === "session.subagent.message") return isRecord(input) && isSessionID(input.childID) &&
+    typeof input.messageID === "string" && /^msg_[A-Za-z0-9_-]{1,124}$/.test(input.messageID) && typeof input.text === "string" && input.text.trim().length > 0 && input.text.length <= 65_536 &&
+    (input.delivery === "steer" || input.delivery === "queue") && Object.keys(input).length === 4
+  if (operation === "session.subagent.cancel" || operation === "session.subagent.resume") return isRecord(input) && isSessionID(input.childID) && Object.keys(input).length === 1
   if (operation === "session.subagent.answer") return isRecord(input) && isSessionID(input.childID) && typeof input.questionID === "string" && /^qst_[A-Za-z0-9_-]+$/.test(input.questionID) && input.questionID.length <= 128 &&
     typeof input.text === "string" && input.text.trim().length > 0 && input.text.length <= 8_192 && Object.keys(input).every((key) => key === "childID" || key === "questionID" || key === "text")
   if (operation === "session.team.economics") return isRecord(input) && Object.keys(input).length === 1 && Array.isArray(input.sessionIDs) && input.sessionIDs.length > 0 && input.sessionIDs.length < RemoteLimits.maxFamilyMembers &&
     input.sessionIDs.every((id) => isSessionID(id) && id.length <= RemoteLimits.maxSessionIDChars) && new Set(input.sessionIDs).size === input.sessionIDs.length
   if (operation === "session.team.shell.list") return input === undefined
+  if (operation === "session.team.shell.control") return isRecord(input) && typeof input.shellID === "string" && /^sh_[A-Za-z0-9_-]{1,125}$/.test(input.shellID) &&
+    (input.action === "stop" || input.action === "remove" || input.action === "restore" || input.action === "restart") && Object.keys(input).length === 2
   if (operation === "session.team.shell.kill") return isRecord(input) && typeof input.shellID === "string" && /^sh_[A-Za-z0-9_-]+$/.test(input.shellID) && input.shellID.length <= 128 && Object.keys(input).length === 1
   if (operation === "session.side-chat.list") return input === undefined || isRecord(input) && typeof input.cursor === "string" && input.cursor.length > 0 && input.cursor.length <= 1_024 && Object.keys(input).length === 1
   if (operation === "session.side-chat.create") return isRecord(input) && isSessionID(input.id) && Object.keys(input).length === 1
@@ -1270,6 +1323,10 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
     (input.mode === "start" || input.mode === "steer" || input.mode === "queue" || input.mode === "goal") &&
     typeof input.intent === "string" && input.intent.length <= 4_000 && input.intent.trim().length > 0 &&
     Object.keys(input).every((key) => key === "mode" || key === "intent" || key === "memory")
+  if (operation === "session.skills") return input === undefined
+  if (operation === "session.resolveSkillConflict") return isRecord(input) && Object.keys(input).length === 2 &&
+    typeof input.winner === "string" && typeof input.loser === "string" && input.winner !== input.loser &&
+    [input.winner, input.loser].every((id) => validName(id) && id.trim() === id)
   if (operation === "session.skill") return isRecord(input) && validName(input.skill) &&
     (input.id === undefined || (typeof input.id === "string" && /^msg_[A-Za-z0-9_-]+$/.test(input.id) && input.id.length <= 128)) &&
     (input.resume === undefined || typeof input.resume === "boolean") &&
@@ -1760,6 +1817,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isOperation(value: string): value is RemoteOperation {
   return (remoteOperations as readonly string[]).includes(value)
+}
+
+export function isRemoteOperation(value: string): value is RemoteOperation {
+  return isOperation(value)
+}
+
+export function isRemoteSessionOperation(value: string): value is (typeof remoteSessionOperations)[number] {
+  return (remoteSessionOperations as readonly string[]).includes(value)
+}
+
+export function validRemoteInput(operation: RemoteOperation, input: unknown): boolean {
+  return validOperationInput(operation, input)
 }
 
 /** Session IDs are `packages/schema` session identifiers; reject anything else before forwarding. */

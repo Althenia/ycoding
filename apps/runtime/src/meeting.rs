@@ -7,13 +7,19 @@ use crate::{
 };
 use std::sync::Arc;
 use ycoding_core::{
-    meeting::participant::{Control, Coordinator, Error, Join, Overrides, Snapshot, Start},
-    session::pending,
+    meeting::participant::{
+        CaptureSource, Control, Coordinator, Error, Join, Overrides, Snapshot, Start, Summary,
+        evidence_from_database, list_from_database, rename_in_database,
+    },
+    meeting::store::MeetingDatabase,
+    session::{pending, prompt_cache::sha256},
     ycoding_schema::{
-        DomainDecode, DomainEncode, JsonValue, location,
+        DomainDecode, DomainEncode, JsonPath, JsonValue, LosslessString, ObjectDecoder,
+        ObjectEncoder, domain, location,
         meeting::{Mode, Phase},
         session_delivery, session_pending,
     },
+    ycoding_store::{resources::ExternalInvocation, session::Document},
 };
 use ycoding_protocol::v5;
 
@@ -26,7 +32,9 @@ pub fn register(dispatcher: &mut Dispatcher) -> Result<(), RegistrationError> {
     dispatcher.handle("meeting.prompt", prompt)?;
     dispatcher.handle("meeting.speak", speak)?;
     dispatcher.handle("meeting.leave", leave)?;
-    dispatcher.handle("meeting.intelligence", intelligence)
+    dispatcher.handle("meeting.intelligence", intelligence)?;
+    dispatcher.handle("meeting.list", list)?;
+    dispatcher.handle("meeting.rename", rename)
 }
 
 fn failed(error: Error) -> Failure {
@@ -243,6 +251,8 @@ fn wire(snapshot: Snapshot) -> Result<v5::MeetingSnapshot, Failure> {
         latency_ms: snapshot.latency_ms,
         partial_transcript: snapshot.partial_transcript.as_deref().map(text),
         speaking: snapshot.speaking,
+        source: snapshot.source.map(|s| text(s.as_str())),
+        include_mic: snapshot.include_mic,
     })
 }
 
@@ -373,6 +383,13 @@ async fn join(
     request: v5::MeetingJoinRequest,
 ) -> Result<v5::MeetingSnapshot, Failure> {
     let target = target(&invocation, &request.query).await?;
+    let source = match optional(&request.source)? {
+        Some(value) => Some(
+            CaptureSource::parse(&value)
+                .ok_or_else(|| Failure::Invalid("Unknown Meeting capture source".into()))?,
+        ),
+        None => None,
+    };
     let join = Join {
         meet: read(&request.meet)?,
         mode: request
@@ -382,6 +399,8 @@ async fn join(
             .transpose()?
             .unwrap_or(Mode::DEFAULT),
         speaking_enabled: request.speaking_enabled,
+        source,
+        include_mic: request.include_mic,
     };
     wire(
         target
@@ -420,6 +439,9 @@ async fn control(
     let action = match (read(&request.action)?.as_str(), request.mode.as_ref()) {
         ("mute", None) => Control::Mute(true),
         ("unmute", None) => Control::Mute(false),
+        ("pause", None) => Control::Pause,
+        ("resume", None) => Control::Resume,
+        ("retry", None) => Control::Retry,
         ("interrupt", None) => Control::Interrupt,
         ("enable-speaking", None) => Control::EnableSpeaking(true),
         ("disable-speaking", None) => Control::EnableSpeaking(false),
@@ -546,16 +568,459 @@ fn bounded(value: &str, max: usize) -> v5::LosslessString {
         .sum::<usize>();
     text(&value[..count])
 }
+fn wire_summary(summary: Summary) -> v5::MeetingSummary {
+    v5::MeetingSummary {
+        meeting_id: text(&summary.meeting_id),
+        session_id: summary.session_id.as_deref().map(text),
+        title: bounded(&summary.title, 256),
+        status: text(&summary.status),
+        updated_at: text(&summary.updated_at),
+        created_at: text(&summary.created_at),
+        elapsed_ms: summary.elapsed_ms,
+    }
+}
+
+fn length_prefixed(parts: &[&str]) -> String {
+    let mut out = String::new();
+    for part in parts {
+        out.push_str(&part.len().to_string());
+        out.push(':');
+        out.push_str(part);
+        out.push(';');
+    }
+    out
+}
+
+fn rename_document(value: JsonValue) -> Result<Document<domain::Json>, Failure> {
+    let json = domain::Json::new(value)
+        .map_err(|_| Failure::Unavailable("Meeting rename receipt unavailable".into()))?;
+    Document::from_domain(&json)
+        .map_err(|_| Failure::Unavailable("Meeting rename receipt unavailable".into()))
+}
+
+fn encode_summary_outcome(summary: &Summary) -> Result<Document<domain::Json>, Failure> {
+    let session_id = summary.session_id.as_deref().map(LosslessString::from);
+    let elapsed_ms = summary.elapsed_ms.map(|value| value as f64);
+    rename_document(
+        ObjectEncoder::new()
+            .field("type", "completed")
+            .field("meeting_id", summary.meeting_id.as_str())
+            .optional("session_id", &session_id)
+            .field("title", summary.title.as_str())
+            .field("status", summary.status.as_str())
+            .field("created_at", summary.created_at.as_str())
+            .field("updated_at", summary.updated_at.as_str())
+            .optional("elapsed_ms", &elapsed_ms)
+            .finish(),
+    )
+}
+
+fn encode_failed_outcome(error: Error) -> Result<Document<domain::Json>, Failure> {
+    let (kind, message) = match error {
+        Error::Invalid(message) => ("invalid", message),
+        Error::Conflict(message) => ("conflict", message),
+        Error::Unavailable(message) => ("unavailable", message),
+    };
+    rename_document(
+        ObjectEncoder::new()
+            .field("type", "failed")
+            .field("kind", kind)
+            .field("message", message)
+            .finish(),
+    )
+}
+
+fn decode_summary_outcome(row: &ExternalInvocation) -> Result<Summary, Failure> {
+    let outcome = row
+        .outcome
+        .as_ref()
+        .ok_or_else(|| Failure::Conflict("Meeting rename receipt is incomplete".into()))?
+        .domain()
+        .map_err(|_| Failure::Conflict("Meeting rename receipt is unreadable".into()))?;
+    let path = JsonPath::default();
+    let object = ObjectDecoder::new(outcome.as_value(), &path)
+        .map_err(|_| Failure::Conflict("Meeting rename receipt is unreadable".into()))?;
+    let text_field = |key: &str| -> Result<String, Failure> {
+        object
+            .field::<LosslessString>(key)
+            .map_err(|_| Failure::Conflict("Meeting rename receipt is unreadable".into()))?
+            .to_utf8()
+            .map_err(|_| Failure::Conflict("Meeting rename receipt is unreadable".into()))
+    };
+    let session_id = match object.optional::<LosslessString>("session_id") {
+        Ok(Some(value)) => Some(
+            value
+                .to_utf8()
+                .map_err(|_| Failure::Conflict("Meeting rename receipt is unreadable".into()))?,
+        ),
+        Ok(None) => None,
+        Err(_) => {
+            return Err(Failure::Conflict(
+                "Meeting rename receipt is unreadable".into(),
+            ));
+        }
+    };
+    let elapsed_ms = match object.optional::<f64>("elapsed_ms") {
+        Ok(Some(value)) if value.is_finite() && value >= 0.0 => Some(value as u64),
+        Ok(None) => None,
+        _ => {
+            return Err(Failure::Conflict(
+                "Meeting rename receipt is unreadable".into(),
+            ));
+        }
+    };
+    Ok(Summary {
+        meeting_id: text_field("meeting_id")?,
+        session_id,
+        title: text_field("title")?,
+        status: text_field("status")?,
+        created_at: text_field("created_at")?,
+        updated_at: text_field("updated_at")?,
+        elapsed_ms,
+    })
+}
+
+fn decode_failed_outcome(row: &ExternalInvocation) -> Failure {
+    let decoded = row
+        .outcome
+        .as_ref()
+        .and_then(|doc| doc.domain().ok())
+        .and_then(|value| {
+            let path = JsonPath::default();
+            let object = ObjectDecoder::new(value.as_value(), &path).ok()?;
+            let kind = object
+                .field::<LosslessString>("kind")
+                .ok()?
+                .to_utf8()
+                .ok()?;
+            let message = object
+                .field::<LosslessString>("message")
+                .ok()?
+                .to_utf8()
+                .ok()?;
+            Some((kind, message))
+        });
+    match decoded {
+        Some((kind, message)) if kind == "invalid" => Failure::Invalid(message),
+        Some((_, message)) => Failure::Conflict(message),
+        None => Failure::Conflict(
+            "Previous meeting rename failed; refresh meetings before retrying".into(),
+        ),
+    }
+}
+
+async fn history_target(
+    invocation: &Invocation,
+    query: &v5::LocationQuery,
+) -> Result<
+    Option<(
+        Option<Arc<Coordinator>>,
+        MeetingDatabase,
+        bool,
+        location::Ref,
+    )>,
+    Failure,
+> {
+    match resolve(invocation, query).await? {
+        Some(Resolved::Ready {
+            coordinator,
+            location,
+        }) => {
+            let database = coordinator.database();
+            Ok(Some((Some(coordinator), database, false, location)))
+        }
+        Some(Resolved::Lazy { meeting, location }) => {
+            let Some(database) = meeting.history_database().map_err(Failure::Unavailable)? else {
+                return Ok(None);
+            };
+            Ok(Some((None, database, true, location)))
+        }
+        None => Err(Failure::Unavailable(
+            "Enable Meeting with ycoding-runtime serve --meeting".into(),
+        )),
+    }
+}
+
+async fn list(
+    invocation: Invocation,
+    request: v5::MeetingListRequest,
+) -> Result<v5::MeetingList, Failure> {
+    let search = optional(&request.search)?.unwrap_or_default();
+    if search.encode_utf16().count() > 256 {
+        return Err(Failure::Invalid(
+            "Meeting search must be at most 256 characters".into(),
+        ));
+    }
+    let limit = match request.limit {
+        Some(0) => {
+            return Err(Failure::Invalid(
+                "Meeting list limit must be between 1 and 100".into(),
+            ));
+        }
+        Some(value) => value.clamp(1, 100) as usize,
+        None => 50,
+    };
+    let Some((_, database, transient, _)) = history_target(&invocation, &request.query).await?
+    else {
+        return Ok(v5::MeetingList {
+            meetings: Vec::new(),
+        });
+    };
+    let result = list_from_database(&database, &search, limit).await;
+    if transient {
+        let _ = database.close().await;
+    }
+    let meetings = result
+        .map_err(failed)?
+        .into_iter()
+        .map(wire_summary)
+        .collect();
+    Ok(v5::MeetingList { meetings })
+}
+
+async fn rename(
+    invocation: Invocation,
+    request: v5::MeetingRenameRequest,
+) -> Result<v5::MeetingSummary, Failure> {
+    let id = read(&request.meeting_id)?;
+    let id = id.trim().to_owned();
+    if id.is_empty() || id.encode_utf16().count() > 128 {
+        return Err(Failure::Invalid(
+            "Meeting ID must be 1 to 128 characters".into(),
+        ));
+    }
+    let request_id = read(&request.request_id)?;
+    let request_id = request_id.trim().to_owned();
+    if request_id.is_empty() || request_id.encode_utf16().count() > 128 {
+        return Err(Failure::Invalid(
+            "Meeting rename request ID must be 1 to 128 characters".into(),
+        ));
+    }
+    let title = read(&request.title)?;
+    let checked = session_create::session_title(title.as_str().into())?;
+    let title = checked
+        .to_utf8()
+        .map_err(|_| Failure::Invalid("Meeting title must be valid Unicode".into()))?;
+    let Some((coordinator, database, transient, location)) =
+        history_target(&invocation, &request.query).await?
+    else {
+        return Err(failed(Error::Conflict(
+            "Select the current meeting before continuing",
+        )));
+    };
+    let core = match invocation.core() {
+        Ok(core) => core,
+        Err(error) => {
+            if transient {
+                let _ = database.close().await;
+            }
+            return Err(error);
+        }
+    };
+    let directory = location
+        .directory
+        .as_lossless()
+        .to_utf8()
+        .unwrap_or_default();
+    let workspace_id = location
+        .workspace_id
+        .as_ref()
+        .and_then(|value| value.as_lossless().to_utf8().ok())
+        .unwrap_or_default();
+    let receipt_id: LosslessString = sha256(&length_prefixed(&[
+        "ycoding.meeting.rename.v1",
+        &workspace_id,
+        &directory,
+        &id,
+        &request_id,
+    ]))
+    .into();
+    let request_digest: LosslessString =
+        sha256(&length_prefixed(&["meeting.rename", &id, &title])).into();
+    let now = ids::now_millis().max(0);
+    let source = match rename_document(
+        ObjectEncoder::new()
+            .field("kind", "meeting_rename")
+            .field("directory", directory.as_str())
+            .field("workspace_id", workspace_id.as_str())
+            .finish(),
+    ) {
+        Ok(source) => source,
+        Err(error) => {
+            if transient {
+                let _ = database.close().await;
+            }
+            return Err(error);
+        }
+    };
+    let nested = match rename_document(JsonValue::Object(Default::default())) {
+        Ok(nested) => nested,
+        Err(error) => {
+            if transient {
+                let _ = database.close().await;
+            }
+            return Err(error);
+        }
+    };
+    let existing = match core
+        .sessions
+        .admit_external_invocation(ExternalInvocation {
+            id: receipt_id.clone(),
+            source,
+            target_session_id: None,
+            name: "meeting.rename".into(),
+            request_digest,
+            state: "admitted".into(),
+            cancel_requested: 0,
+            nested,
+            outcome: None,
+            time_created: now,
+            time_updated: now,
+        })
+        .await
+    {
+        Ok(row) => row,
+        Err(error) => {
+            if transient {
+                let _ = database.close().await;
+            }
+            return Err(match error {
+                ycoding_core::ycoding_store::Error::Rejected(_) => {
+                    Failure::Conflict("Conflicting meeting rename request ID".into())
+                }
+                _ => Failure::Unavailable("Meeting rename receipt unavailable".into()),
+            });
+        }
+    };
+    match existing.state.as_str() {
+        Some("completed") => {
+            if transient {
+                let _ = database.close().await;
+            }
+            return decode_summary_outcome(&existing).map(wire_summary);
+        }
+        Some("failed") => {
+            if transient {
+                let _ = database.close().await;
+            }
+            return Err(decode_failed_outcome(&existing));
+        }
+        Some("dispatched" | "outcome_unknown") => {
+            if transient {
+                let _ = database.close().await;
+            }
+            return Err(Failure::Conflict(
+                "Previous meeting rename outcome is uncertain; refresh meetings before retrying"
+                    .into(),
+            ));
+        }
+        Some("admitted") => {}
+        _ => {
+            if transient {
+                let _ = database.close().await;
+            }
+            return Err(Failure::Conflict(
+                "Meeting rename receipt state is invalid".into(),
+            ));
+        }
+    }
+    let dispatched = match core
+        .sessions
+        .dispatch_external_invocation(receipt_id.clone(), ids::now_millis().max(now))
+        .await
+    {
+        Ok(value) => value,
+        Err(_) => {
+            if transient {
+                let _ = database.close().await;
+            }
+            return Err(Failure::Unavailable(
+                "Meeting rename receipt unavailable".into(),
+            ));
+        }
+    };
+    if !dispatched {
+        if transient {
+            let _ = database.close().await;
+        }
+        return Err(Failure::Conflict(
+            "Meeting rename is already in progress".into(),
+        ));
+    }
+    let result = match coordinator {
+        Some(coordinator) => coordinator.rename(&id, &title).await,
+        None => rename_in_database(&database, &id, &title).await,
+    };
+    if transient {
+        let _ = database.close().await;
+    }
+    let settled_at = ids::now_millis().max(now);
+    match result {
+        Ok(summary) => {
+            if let Ok(outcome) = encode_summary_outcome(&summary) {
+                let _ = core
+                    .sessions
+                    .settle_external_invocation(
+                        receipt_id,
+                        "completed".into(),
+                        Some(outcome),
+                        settled_at,
+                    )
+                    .await;
+            }
+            Ok(wire_summary(summary))
+        }
+        Err(error @ (Error::Invalid(_) | Error::Conflict(_))) => {
+            if let Ok(outcome) = encode_failed_outcome(error) {
+                let _ = core
+                    .sessions
+                    .settle_external_invocation(
+                        receipt_id,
+                        "failed".into(),
+                        Some(outcome),
+                        settled_at,
+                    )
+                    .await;
+            }
+            Err(failed(error))
+        }
+        Err(error @ Error::Unavailable(_)) => {
+            if let Ok(outcome) = encode_failed_outcome(error) {
+                let _ = core
+                    .sessions
+                    .settle_external_invocation(
+                        receipt_id,
+                        "outcome_unknown".into(),
+                        Some(outcome),
+                        settled_at,
+                    )
+                    .await;
+            }
+            Err(failed(error))
+        }
+    }
+}
+
 async fn intelligence(
     invocation: Invocation,
     request: v5::MeetingIntelligenceRequest,
 ) -> Result<v5::MeetingIntelligence, Failure> {
-    let target = target(&invocation, &request.query).await?;
-    let evidence = target
-        .coordinator
-        .evidence(&read(&request.meeting_id)?)
-        .await
-        .map_err(failed)?;
+    let Some((coordinator, database, transient, _)) =
+        history_target(&invocation, &request.query).await?
+    else {
+        return Err(failed(Error::Conflict(
+            "Select the current meeting before continuing",
+        )));
+    };
+    let id = read(&request.meeting_id)?;
+    let result = match coordinator {
+        Some(coordinator) => coordinator.evidence(&id).await,
+        None => evidence_from_database(&database, &id).await,
+    };
+    if transient {
+        let _ = database.close().await;
+    }
+    let evidence = result.map_err(failed)?;
     let ids = |ids: Vec<String>| ids.iter().map(|v| text(v)).collect::<Vec<_>>();
     let content =
         |value: Option<String>| value.filter(|s| !s.is_empty()).map(|s| bounded(&s, 32768));
@@ -567,7 +1032,7 @@ async fn intelligence(
             .map(|v| v5::MeetingSegment {
                 id: text(&v.id),
                 text: bounded(&v.text, 16384),
-                source: Some(text("remote")),
+                source: Some(text(&v.source)),
                 start_ms: Some(v.start_ms),
                 end_ms: Some(v.end_ms),
             })

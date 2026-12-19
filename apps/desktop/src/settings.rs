@@ -337,8 +337,8 @@ mod tests {
             save_presentation(&file, loaded, PresentationChange::Companion(true));
         assert!(notice.is_none());
         assert_eq!(load_presentation(&file), (opened, None));
-        assert!(opened.startup_companion_open(1181.));
-        assert!(!opened.startup_companion_open(1180.));
+        assert!(opened.startup_companion_open(780.));
+        assert!(!opened.startup_companion_open(779.));
         let (closed, notice) =
             save_presentation(&file, opened, PresentationChange::Companion(false));
         assert!(notice.is_none());
@@ -570,8 +570,9 @@ pub(crate) async fn backend(
             .await
             .map(|(_, rules)| rules)
     };
-    let (keep_awake, telemetry, saved_permissions, monitoring) = futures_util::join!(
+    let (keep_awake, quota_refresh, telemetry, saved_permissions, monitoring) = futures_util::join!(
         workspace.read(&lease, "keepAwake.get", machine(), json!({})),
+        crate::quota_interval::read(workspace, &lease),
         workspace.read(&lease, "telemetry.consent.get", machine(), json!({})),
         permissions,
         crate::runtime::timeout(
@@ -606,6 +607,7 @@ pub(crate) async fn backend(
         value: BackendSettings {
             source,
             keep_awake: read(keep_awake),
+            quota_refresh: read(quota_refresh),
             telemetry: read(telemetry),
             samples,
             monitoring: read(
@@ -627,6 +629,13 @@ pub fn allows_backend_change(settings: &BackendSettings, change: &BackendSetting
             Read::Ready(current) if current != Some(*enabled)),
         BackendSettingsChange::RemovePermission(id) => matches!(&settings.saved_permissions,
             Read::Ready(rules) if rules.iter().any(|rule| &rule.id == id)),
+        BackendSettingsChange::QuotaRefreshInterval(seconds) => {
+            crate::quota_interval::allows_local_change(
+                Some(crate::ui::Mode::Own),
+                &settings.quota_refresh,
+                *seconds,
+            )
+        }
     }
 }
 
@@ -691,6 +700,9 @@ pub(crate) async fn apply_backend_change(
                     json!({"params":{"id":id}}),
                 )
                 .await?;
+        }
+        BackendSettingsChange::QuotaRefreshInterval(seconds) => {
+            crate::quota_interval::write(workspace, revision, seconds).await?;
         }
     }
     Ok(())

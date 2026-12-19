@@ -1,4 +1,5 @@
-import { afterAll, beforeEach, expect, mock, test } from "bun:test"
+import { afterAll, beforeEach, expect, test } from "bun:test"
+import { purgeAnswers } from "../../answer-purge"
 
 const MAIN = "ycoding.remote.answer-state.v1"
 const LEGACY = "ycoding.remote.answer-state.legacy-saved.v1"
@@ -16,9 +17,6 @@ class Disk {
 const disk = new Disk()
 const network = { calls: 0 }
 const original = { localStorage: globalThis.localStorage, fetch: globalThis.fetch, WebSocket: globalThis.WebSocket, XMLHttpRequest: globalThis.XMLHttpRequest }
-const listeners = new Set<(deviceID: string, sessionID: string) => void>()
-const purgeAnswers = (deviceID: string, sessionID: string) => { for (const listener of listeners) listener(deviceID, sessionID) }
-mock.module("../../answer-purge", () => ({ onAnswerPurge: (listener: (deviceID: string, sessionID: string) => void) => listeners.add(listener), purgeAnswers }))
 afterAll(() => Object.assign(globalThis, original))
 Object.assign(globalThis, {
   localStorage: disk,
@@ -37,7 +35,6 @@ const seed = () => disk.map.set(MAIN, JSON.stringify({
 }))
 
 beforeEach(() => {
-  listeners.clear()
   disk.map.clear()
   disk.refused.clear()
   network.calls = 0

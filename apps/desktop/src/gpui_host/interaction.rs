@@ -32,6 +32,17 @@ pub(super) enum Action {
     Mode(ChromeMode),
     Submit,
     Cancel,
+    OpenSettings(&'static str),
+}
+
+pub(super) fn allowed_settings_url(view: &View, url: &str) -> bool {
+    view.report.as_ref().is_some_and(|report| {
+        report
+            .missing_capabilities()
+            .into_iter()
+            .filter_map(|capability| capability.settings_url())
+            .any(|allowed| allowed == url)
+    })
 }
 
 pub(super) struct Proposal {
@@ -198,6 +209,13 @@ impl Desktop {
                 }
             }
             Action::Cancel => self.close_chrome(window, cx),
+            Action::OpenSettings(url)
+                if self
+                    .interaction()
+                    .is_some_and(|view| allowed_settings_url(view, url)) =>
+            {
+                cx.open_url(url);
+            }
             _ => {}
         }
     }
@@ -433,6 +451,30 @@ fn panel(
         return None;
     }
     let send = |command| Action::Send(view.owner.clone(), command);
+    let recovery = super::live_control::missing_capability_notice(view);
+    let takeover = match &view.status {
+        Read::Ready(Status::Paused {
+            generation,
+            label,
+            reason: PauseReason::UserTakeover,
+            ..
+        }) => {
+            let step = view
+                .live
+                .as_ref()
+                .and_then(|live| live.task.as_ref())
+                .and_then(|task| task.step.as_deref())
+                .map(str::to_owned)
+                .or_else(|| {
+                    let text = view::safe_text(&String::from_utf16_lossy(
+                        &label.code_units().collect::<Vec<_>>(),
+                    ));
+                    (!text.is_empty()).then_some(text)
+                });
+            Some((generation.clone(), step))
+        }
+        _ => None,
+    };
     let mut controls = div().flex().gap_1().flex_wrap();
     if let Read::Ready(Status::Active { generation, .. }) = &view.status
         && view.busy.is_none()
@@ -451,8 +493,11 @@ fn panel(
         };
         controls = controls.child(button(label, Some(revealed), send(command), &emit, palette));
     }
-    if let Read::Ready(Status::Paused { generation, .. }) = &view.status
+    if let Read::Ready(Status::Paused {
+        generation, reason, ..
+    }) = &view.status
         && view.busy.is_none()
+        && *reason != PauseReason::UserTakeover
     {
         controls = controls.child(button(
             "Resume interaction",
@@ -468,6 +513,7 @@ fn panel(
         | Status::Pending { generation, .. },
     ) = &view.status
         && view.busy != Some(Mutation::Stop)
+        && takeover.is_none()
     {
         controls = controls.child(button(
             "Stop interaction",
@@ -543,7 +589,78 @@ fn panel(
                     .role(Role::Status)
                     .child(shell::state_mark(status_label(view), ink, dot)),
             )
+            .when_some(recovery, |panel, (notice, settings_url)| {
+                let mut actions = div().flex().gap_1().flex_wrap();
+                if let Some(url) = settings_url {
+                    actions = actions.child(button(
+                        "Open Settings",
+                        None,
+                        Action::OpenSettings(url),
+                        &emit,
+                        palette,
+                    ));
+                }
+                actions = actions.child(button(
+                    "Recheck access",
+                    None,
+                    send(Command::Refresh),
+                    &emit,
+                    palette,
+                ));
+                panel.child(
+                    div()
+                        .id("interaction-recovery")
+                        .debug_selector(|| "interaction-recovery".into())
+                        .role(Role::Alert)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .text_color(rgb(palette.warning_ink))
+                        .child(notice)
+                        .child(actions),
+                )
+            })
             .child(controls)
+            .when_some(takeover, |panel, (generation, step)| {
+                panel.child(
+                    div()
+                        .id("interaction-takeover")
+                        .debug_selector(|| "interaction-takeover".into())
+                        .role(Role::Status)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .text_color(rgb(palette.warning_ink))
+                        .child("You have control")
+                        .when_some(step, |box_el, last| {
+                            box_el.child(
+                                div()
+                                    .text_color(rgb(palette.secondary_ink))
+                                    .child(format!("Last step · {last}")),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                .flex_wrap()
+                                .child(button(
+                                    "Resume",
+                                    None,
+                                    send(Command::Resume(generation.clone())),
+                                    &emit,
+                                    palette,
+                                ))
+                                .child(button(
+                                    "Stop",
+                                    None,
+                                    send(Command::Stop(generation)),
+                                    &emit,
+                                    palette,
+                                )),
+                        ),
+                )
+            })
             .when_some(view.notice, |panel, notice| {
                 panel.child(
                     div()
@@ -827,5 +944,117 @@ mod tests {
                 matches!(mode.request(" https://synthetic.test "), Some(Request::ChromeOwned { url, .. }) if url.as_str() == Some("https://synthetic.test/"))
             );
         }
+    }
+
+    #[gpui::test]
+    fn missing_capability_recovery_validates_settings_url_and_rechecks_without_replay(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let owner = Owner {
+            revision: 7,
+            session: crate::session_tools::Session {
+                id: "ses_fixture".into(),
+                directory: "/synthetic".into(),
+                workspace_id: None,
+                parent_id: None,
+                btw: false,
+                standalone: false,
+            },
+        };
+        let generation = Generation("cf3aa01e-85ca-42fd-af3a-dd706075cb34".into());
+        let report = crate::live_control::Report::parse(&serde_json::json!({
+            "pill": false,
+            "capabilities": {
+                "accessibility": "granted",
+                "screenRecording": "missing"
+            }
+        }));
+        let view = View {
+            owner: owner.clone(),
+            local: true,
+            status: Read::Ready(Status::Stopped {
+                platform: Platform::Macos,
+                generation,
+                reason: StopReason::Permission,
+                cleanup: Cleanup::Complete,
+            }),
+            revealed: None,
+            preview: Read::Unavailable,
+            busy: None,
+            notice: None,
+            live: None,
+            report: Some(report),
+            pill_action: None,
+        };
+        assert!(allowed_settings_url(
+            &view,
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        ));
+        assert!(
+            !allowed_settings_url(
+                &view,
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            ),
+            "granted capability settings URL must not be allowed as missing-capability recovery"
+        );
+        assert!(
+            !allowed_settings_url(
+                &view,
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+            ),
+            "unreported capability settings URL must not be allowed"
+        );
+        assert!(!allowed_settings_url(&view, "https://example.test"));
+        let actions = Rc::new(RefCell::new(Vec::<String>::new()));
+        let trace = actions.clone();
+        struct Recovery {
+            view: View,
+            focus: FocusHandle,
+            trace: Rc<RefCell<Vec<String>>>,
+        }
+        impl Render for Recovery {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let trace = self.trace.clone();
+                let palette = presentation::shell_palette("dark", true);
+                div().track_focus(&self.focus).when_some(
+                    panel(
+                        &self.view,
+                        false,
+                        palette,
+                        Rc::new(move |action| match action {
+                            Action::OpenSettings(url) => {
+                                trace.borrow_mut().push(format!("settings:{url}"))
+                            }
+                            Action::Send(_, Command::Refresh) => {
+                                trace.borrow_mut().push("refresh".into())
+                            }
+                            _ => trace.borrow_mut().push("unexpected".into()),
+                        }),
+                    ),
+                    |root, panel| root.child(panel),
+                )
+            }
+        }
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            Recovery { view, focus, trace }
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("interaction-recovery").is_some());
+        assert!(cx.debug_bounds("Open Settings").is_some());
+        assert!(cx.debug_bounds("Recheck access").is_some());
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        assert!(
+            actions
+                .borrow()
+                .iter()
+                .any(|a| a == "settings:x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+        );
+        assert!(actions.borrow().iter().any(|a| a == "refresh"));
+        assert!(!actions.borrow().iter().any(|a| a == "unexpected"));
     }
 }

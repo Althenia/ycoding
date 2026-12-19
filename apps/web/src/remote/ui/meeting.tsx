@@ -2,9 +2,11 @@ import { For, Show, batch, createEffect, createMemo, createSignal, on, onCleanup
 import { Icon } from "../../ui/icon"
 import { Modal } from "../../ui/modal"
 import { appUpdate } from "../../pwa/update"
-import { canSpeak, inCall, meetingGate, meetingReadiness, participation, phaseOf, readMeetingReadiness, readVoiceReadiness, setMeetingReadiness, textOf, validJoin, validLabel, validMeet, type Join, type MeetingReadiness, type MeetingWorkspace } from "../meeting"
+import { canSpeak, inCall, isDisconnectedSnapshot, isPausedSnapshot, meetingGate, meetingPreferences, meetingReadiness, participation, phaseOf, readMeetingReadiness, readMeetingScreen, readVoiceReadiness, setMeetingReadiness, textOf, validJoin, validLabel, validMeet, type Join, type MeetingControlAction, type MeetingReadiness, type MeetingScreen, type MeetingWorkspace } from "../meeting"
 import { setVoiceReadiness } from "../voice-preference"
 import type { MeetingIntelligence, MeetingSnapshot } from "../../../../shared/src/protocol/generated/v5/ycoding/v5/meeting_pb"
+import { onScreenEvent } from "./intelligent/screen-events"
+import { MeetingSurface } from "./meeting-surfaces"
 import "./meeting.css"
 
 type Desk = { readonly meeting: MeetingWorkspace }
@@ -142,13 +144,14 @@ function Speech(props: Editor & { generation?: number }) {
   </section>
 }
 
-export function MeetingBar(props: Desk & { connected: boolean; generation: number; activity?: string; readiness?: MeetingReadiness }) {
+export function MeetingBar(props: Desk & { connected: boolean; generation: number; activity?: string; readiness?: MeetingReadiness; managedByHost?: boolean }) {
   const drafts = createDrafts(props.meeting)
   const room = () => props.meeting.room()!
   const snapshot = () => room().snapshot
   const phase = createMemo(() => phaseOf(snapshot()))
   const live = createMemo(() => inCall(phase()))
   const [trigger, setTrigger] = createSignal<HTMLButtonElement>()
+  const [surfaceScreen, setSurfaceScreen] = createSignal<MeetingScreen | undefined>()
   const [join, setJoin] = createSignal(emptyJoin)
   const [visible, setVisible] = createSignal(typeof document !== "undefined" && !document.hidden)
   const [configured, setConfigured] = createSignal(false)
@@ -157,8 +160,10 @@ export function MeetingBar(props: Desk & { connected: boolean; generation: numbe
   const currentReadiness = () => props.readiness ?? meetingReadiness()
   const setupIssue = () => meetingGate(currentReadiness())
   const disabled = () => !props.connected || props.meeting.pending() || !props.meeting.verified() || setupIssue() !== undefined
-  const status = () => !props.connected ? "Disconnected" : !props.meeting.verified() ? "Check status" : phase() === "listening" ? snapshot().speaking ? "Speaking" : "Live" : phase()
-  const control = (action: "mute" | "unmute" | "interrupt" | "enable-speaking" | "disable-speaking") => !disabled() && void props.meeting.act({ operation: "meeting.control", input: { action } })
+  const paused = createMemo(() => isPausedSnapshot(snapshot()))
+  const disconnected = createMemo(() => isDisconnectedSnapshot(snapshot()))
+  const status = () => !props.connected ? "Disconnected" : !props.meeting.verified() ? "Check status" : disconnected() ? "Reconnecting" : paused() ? "Paused" : phase() === "listening" ? snapshot().speaking ? "Speaking" : "Live" : phase()
+  const control = (action: MeetingControlAction) => !disabled() && void props.meeting.act({ operation: "meeting.control", input: { action } })
   const problem = () => props.meeting.readError() || textOf(snapshot().reason) || props.meeting.error() || setupIssue()
   const mode = () => participation.find(item => item.value === textOf(snapshot().mode))?.label ?? "Unknown mode"
   const audio = () => snapshot().muted ? "Muted" : !snapshot().speakingEnabled ? "Speech off" : snapshot().speaking ? "Speaking" : "Speech enabled"
@@ -167,7 +172,19 @@ export function MeetingBar(props: Desk & { connected: boolean; generation: numbe
   onMount(() => {
     const visibility = () => setVisible(!document.hidden)
     document.addEventListener("visibilitychange", visibility)
-    onCleanup(() => document.removeEventListener("visibilitychange", visibility))
+    const stopScreens = props.managedByHost ? undefined : onScreenEvent(detail => {
+      const target = readMeetingScreen(detail)
+      if (!target) return
+      setSurfaceScreen(target)
+      if (!trigger()) {
+        const button = document.querySelector<HTMLButtonElement>(".meeting-bar [aria-haspopup='dialog']")
+        if (button) setTrigger(button)
+      }
+    })
+    onCleanup(() => {
+      document.removeEventListener("visibilitychange", visibility)
+      stopScreens?.()
+    })
   })
   const connection = createMemo(() => props.connected ? props.generation : undefined)
   createEffect(on([connection, visible, trigger, phase, props.meeting.pending, retry], () => {
@@ -196,12 +213,18 @@ export function MeetingBar(props: Desk & { connected: boolean; generation: numbe
     <span role="status" class="meeting-phase">{status()}</span><strong>Private chat</strong>
     <div class="meeting-controls">
       <Show when={live()}>
+        <Show when={disconnected()} fallback={
+          <button type="button" class="button button--secondary button--small" aria-disabled={disabled()} data-tooltip={setupIssue()} onClick={() => control(paused() ? "resume" : "pause")}>{paused() ? "Resume" : "Pause"}</button>
+        }>
+          <button type="button" class="button button--secondary button--small" aria-disabled={disabled()} data-tooltip={setupIssue()} onClick={() => control("retry")}>Retry</button>
+        </Show>
         <button type="button" class="button button--secondary button--small" aria-disabled={disabled()} data-tooltip={setupIssue()} onClick={() => control(snapshot().muted ? "unmute" : "mute")}>{snapshot().muted ? "Unmute" : "Mute"}</button>
         <button type="button" class="button button--secondary button--small" aria-disabled={disabled()} data-tooltip={setupIssue()} onClick={() => control("interrupt")}>Interrupt speech</button>
       </Show>
       <Show when={live() || phase() === "ready"}><button type="button" class="button button--secondary button--small" disabled={!props.connected || props.meeting.pending()} onClick={() => void props.meeting.act({ operation: "meeting.leave" })}>Leave</button></Show>
     </div>
-    <Show when={trigger()}>{opener => <Modal label="Meeting details" class="overlay--dialog meeting" returnFocus={opener()} onClose={() => setTrigger(undefined)}>
+    <Show when={trigger()}>{opener => <Modal label="Meeting details" class="overlay--dialog meeting" returnFocus={opener()} onClose={() => { setTrigger(undefined); setSurfaceScreen(undefined) }}>
+      <Show when={surfaceScreen()} fallback={
       <div class="meeting-body">
         <div class="meeting-actions"><strong role="status">{status()}</strong><span>{[textOf(snapshot().liveProvider), textOf(snapshot().liveModel), textOf(snapshot().liveProfile), textOf(snapshot().voice)].filter(value => value && validLabel(value)).join(" · ")}</span>
           <button type="button" class="button button--secondary button--small" autofocus disabled={!props.connected || props.meeting.pending()} onClick={() => setRetry(value => value + 1)}><Icon name="refresh" size={16} />Refresh</button>
@@ -214,7 +237,7 @@ export function MeetingBar(props: Desk & { connected: boolean; generation: numbe
         <Show when={phase() === "ready"}>
           <MeetingJoinFields value={join()} change={setJoin} disabled={!configured() || disabled()} />
           <Show when={issue()}><p role="status">{issue()}</p></Show>
-          <button type="button" class="button button--primary" aria-label="Join meeting" aria-disabled={!configured() || disabled() || !validJoin(join())} data-tooltip={setupIssue() || (issue() || undefined)} onClick={() => { if (configured() && !disabled() && validJoin(join())) void props.meeting.act({ operation: "meeting.join", input: join() }) }}>Join meeting</button>
+          <button type="button" class="button button--primary" aria-label="Join meeting" aria-disabled={!configured() || disabled() || !validJoin(join())} data-tooltip={setupIssue() || (issue() || undefined)} onClick={() => { if (configured() && !disabled() && validJoin(join())) { const prefs = meetingPreferences(); void props.meeting.act({ operation: "meeting.join", input: { ...join(), source: prefs.source, include_mic: prefs.includeMic } }) } }}>Join meeting</button>
         </Show>
         <Show when={live()}>
           <Picker label="Participation" options={participation} value={textOf(snapshot().mode) ?? ""} disabled={!props.connected || !props.meeting.verified()} change={mode => !disabled() && void props.meeting.act({ operation: "meeting.control", input: { action: "mode", mode } })} />
@@ -233,6 +256,7 @@ export function MeetingBar(props: Desk & { connected: boolean; generation: numbe
           <MeetingNotes notes={room().notes} partial={textOf(snapshot().partialTranscript)} />
         </Show>
       </div>
+      }>{screen => <MeetingSurface meeting={props.meeting} connected={props.connected} generation={props.generation} readiness={currentReadiness()} snapshot={snapshot()} notes={room().notes} initialScreen={screen()} onBack={() => setSurfaceScreen(undefined)} />}</Show>
     </Modal>}</Show>
   </div>
 }

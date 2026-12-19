@@ -18,7 +18,7 @@ export function UsageSectionFeedback(props: {
   const phase = () => props.state?.phase
   return <>
     <Show when={props.connected && props.retained !== true && props.state?.data === undefined && (phase() === undefined || phase() === "loading" || phase() === "preparing")}>
-      <LoadingPlaceholder kind={props.kind ?? "usage"} label={phase() === "preparing" ? `Waiting for this machine to prepare ${props.label}…` : `Loading ${props.label}…`} />
+      <LoadingPlaceholder kind={props.kind ?? "usage"} label={phase() === "preparing" ? `Preparing ${props.label}…` : `Loading ${props.label}…`} />
     </Show>
     <Show when={phase() === "error"}>
       <p class="usage-message" role="alert">{props.state?.message} <button class="button button--secondary" type="button" disabled={!props.connected} onClick={props.retry}>Retry</button></p>

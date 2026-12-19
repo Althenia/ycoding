@@ -1,7 +1,7 @@
-use crate::ui::{Intent, Page, Read, State, Team, TeamChild};
+use crate::ui::{Intent, Page, Read, State, Team, TeamChild, TeamShell};
 use crate::workspace::{INVALID_DATA, WorkspaceError, array, field, integer, text};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const TITLE: &str = "Master-Session Team View";
 pub const EMPTY: &str = "No direct subagents reported.";
@@ -14,6 +14,566 @@ pub const COLUMNS: [(&str, &str); 4] = [
     ("elapsed", "Elapsed"),
     ("tokens", "Tokens"),
 ];
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OpsView {
+    #[default]
+    Tree,
+    Subagents,
+    Shells,
+    Running,
+}
+
+impl OpsView {
+    pub const ALL: [Self; 4] = [Self::Tree, Self::Subagents, Self::Shells, Self::Running];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Tree => "tree",
+            Self::Subagents => "subagents",
+            Self::Shells => "shells",
+            Self::Running => "running",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tree => "Tree",
+            Self::Subagents => "Subagents",
+            Self::Shells => "Shells",
+            Self::Running => "Running",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpsDetail {
+    Agent,
+    Shell,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OpsJump {
+    pub view: OpsView,
+    pub detail: Option<OpsDetail>,
+    pub machine_menu_open: bool,
+}
+
+pub fn ops_jump_for_screen(id: usize) -> Option<OpsJump> {
+    match id {
+        8 => Some(OpsJump {
+            view: OpsView::Tree,
+            detail: None,
+            machine_menu_open: false,
+        }),
+        9 => Some(OpsJump {
+            view: OpsView::Subagents,
+            detail: None,
+            machine_menu_open: false,
+        }),
+        10 => Some(OpsJump {
+            view: OpsView::Shells,
+            detail: None,
+            machine_menu_open: false,
+        }),
+        11 => Some(OpsJump {
+            view: OpsView::Subagents,
+            detail: Some(OpsDetail::Agent),
+            machine_menu_open: false,
+        }),
+        12 => Some(OpsJump {
+            view: OpsView::Shells,
+            detail: Some(OpsDetail::Shell),
+            machine_menu_open: false,
+        }),
+        13 => Some(OpsJump {
+            view: OpsView::Running,
+            detail: None,
+            machine_menu_open: false,
+        }),
+        39 => Some(OpsJump {
+            view: OpsView::Tree,
+            detail: None,
+            machine_menu_open: true,
+        }),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StateFilter {
+    #[default]
+    All,
+    Active,
+    Waiting,
+    Failed,
+    Completed,
+}
+
+impl StateFilter {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Active,
+        Self::Waiting,
+        Self::Failed,
+        Self::Completed,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Active => "active",
+            Self::Waiting => "waiting",
+            Self::Failed => "failed",
+            Self::Completed => "completed",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All states",
+            Self::Active => "Active",
+            Self::Waiting => "Waiting",
+            Self::Failed => "Failed",
+            Self::Completed => "Completed",
+        }
+    }
+
+    pub fn matches_child(self, status: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Active => matches!(
+                status,
+                "running" | "starting" | "supervising" | "cancelling"
+            ),
+            Self::Waiting => status == "waiting",
+            Self::Failed => matches!(status, "failed" | "lost"),
+            Self::Completed => matches!(status, "completed" | "cancelled"),
+        }
+    }
+
+    pub fn matches_shell(self, status: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Active => matches!(status, "running" | "starting"),
+            Self::Waiting => false,
+            Self::Failed => status == "failed",
+            Self::Completed => !matches!(status, "running" | "starting" | "failed"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct OpsFilters {
+    pub project_id: Option<String>,
+    pub machine_id: Option<String>,
+    pub state: StateFilter,
+}
+
+impl OpsFilters {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.project_id.is_some() || self.machine_id.is_some() || self.state != StateFilter::All
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RemovedGroup {
+    pub label: String,
+    pub master_id: String,
+    pub revision: u64,
+    pub task_ids: Vec<String>,
+    pub shell_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct OpsState {
+    pub view: OpsView,
+    pub detail: Option<(OpsDetail, Option<String>)>,
+    pub filters: OpsFilters,
+    pub machine_menu_open: bool,
+    pub removed_tasks: BTreeSet<String>,
+    pub removed_shells: BTreeSet<String>,
+    pub undo_stack: Vec<RemovedGroup>,
+}
+
+impl OpsState {
+    pub fn apply_jump(&mut self, screen_id: usize, team: &Team, selected_child: Option<&str>) {
+        let Some(jump) = ops_jump_for_screen(screen_id) else {
+            return;
+        };
+        self.view = jump.view;
+        self.machine_menu_open = jump.machine_menu_open;
+        self.detail = match jump.detail {
+            Some(OpsDetail::Agent) => {
+                let id = selected_child
+                    .filter(|id| team.children.iter().any(|child| child.session_id == *id))
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        team.children
+                            .iter()
+                            .find(|child| !self.removed_tasks.contains(&child.session_id))
+                            .map(|child| child.session_id.clone())
+                    });
+                Some((OpsDetail::Agent, id))
+            }
+            Some(OpsDetail::Shell) => {
+                let id = team
+                    .shells
+                    .iter()
+                    .find(|shell| !self.removed_shells.contains(&shell.id))
+                    .map(|shell| shell.id.clone());
+                Some((OpsDetail::Shell, id))
+            }
+            None => None,
+        };
+    }
+
+    pub fn remove_group(&mut self, group: RemovedGroup) {
+        self.removed_tasks.extend(group.task_ids.iter().cloned());
+        self.removed_shells.extend(group.shell_ids.iter().cloned());
+        self.undo_stack.push(group);
+    }
+
+    pub fn latest_undo(&self, master_id: &str, revision: u64) -> Option<&RemovedGroup> {
+        self.undo_stack
+            .last()
+            .filter(|group| group.master_id == master_id && group.revision == revision)
+    }
+
+    pub fn restore_last(&mut self, master_id: &str, revision: u64) -> Option<RemovedGroup> {
+        self.latest_undo(master_id, revision)?;
+        let group = self.undo_stack.pop()?;
+        for id in &group.task_ids {
+            self.removed_tasks.remove(id);
+        }
+        for id in &group.shell_ids {
+            self.removed_shells.remove(id);
+        }
+        Some(group)
+    }
+
+    pub fn reset_for_scope(&mut self) {
+        self.detail = None;
+        self.removed_tasks.clear();
+        self.removed_shells.clear();
+        self.undo_stack.clear();
+        self.machine_menu_open = false;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShellRecord {
+    pub id: String,
+    pub owner_id: String,
+    pub command: String,
+    pub status: String,
+    pub started_at: f64,
+    pub completed_at: Option<f64>,
+    pub cwd: Option<String>,
+    pub shell: Option<String>,
+    pub pid: Option<u64>,
+    pub exit: Option<f64>,
+    pub owner_agent: Option<String>,
+    pub owner_title: Option<String>,
+    pub project_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShellOutputPage {
+    pub output: String,
+    pub cursor: u64,
+    pub size: u64,
+    pub truncated: bool,
+}
+
+pub const SHELL_OUTPUT_PAGE_LIMIT: u64 = 16_384;
+pub const SHELL_OUTPUT_MAX_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ShellOutputBuffer {
+    pub shell_id: String,
+    pub text: String,
+    pub cursor: u64,
+    pub size: u64,
+    pub truncated: bool,
+    pub dropped_prefix: bool,
+    pub initialized: bool,
+}
+
+impl ShellOutputBuffer {
+    pub fn reset(&mut self, shell_id: &str) {
+        self.shell_id.clear();
+        self.shell_id.push_str(shell_id);
+        self.text.clear();
+        self.cursor = 0;
+        self.size = 0;
+        self.truncated = false;
+        self.dropped_prefix = false;
+        self.initialized = false;
+    }
+
+    pub fn merge_page(&mut self, shell_id: &str, page: &ShellOutputPage) -> bool {
+        if page.cursor > page.size {
+            return false;
+        }
+        if self.shell_id != shell_id {
+            self.reset(shell_id);
+        }
+        if self.initialized {
+            if page.cursor < self.cursor {
+                return false;
+            }
+            if page.cursor == self.cursor {
+                let changed = self.size != page.size || self.truncated != page.truncated;
+                self.size = page.size;
+                self.truncated = page.truncated;
+                return changed;
+            }
+            self.text.push_str(&page.output);
+        } else {
+            self.text.push_str(&page.output);
+            self.initialized = true;
+        }
+        if self.text.len() > SHELL_OUTPUT_MAX_BYTES {
+            let mut start = self.text.len() - SHELL_OUTPUT_MAX_BYTES;
+            while start < self.text.len() && !self.text.is_char_boundary(start) {
+                start += 1;
+            }
+            self.text.drain(..start);
+            self.dropped_prefix = true;
+        }
+        self.cursor = page.cursor;
+        self.size = page.size;
+        self.truncated = page.truncated;
+        true
+    }
+}
+
+pub fn shell_record_for<'a>(records: &'a [ShellRecord], shell_id: &str) -> Option<&'a ShellRecord> {
+    records.iter().find(|record| record.id == shell_id)
+}
+
+pub fn subagent_message_id(child_id: &str, seq: u64) -> String {
+    format!("steer-{child_id}-{seq}")
+}
+
+pub(crate) fn parse_shell_record(item: &Value) -> Result<ShellRecord, WorkspaceError> {
+    let opt_str = |key: &str| item.get(key).and_then(Value::as_str).map(str::to_owned);
+    Ok(ShellRecord {
+        id: text(item, "id")?.to_owned(),
+        owner_id: text(item, "ownerID")?.to_owned(),
+        command: text(item, "command")?.to_owned(),
+        status: text(item, "status")?.to_owned(),
+        started_at: item
+            .get("startedAt")
+            .and_then(Value::as_f64)
+            .ok_or(INVALID_DATA)?,
+        completed_at: item.get("completedAt").and_then(Value::as_f64),
+        cwd: opt_str("cwd"),
+        shell: opt_str("shell"),
+        pid: item.get("pid").and_then(Value::as_u64),
+        exit: item.get("exit").and_then(Value::as_f64),
+        owner_agent: opt_str("ownerAgent"),
+        owner_title: opt_str("ownerTitle"),
+        project_id: opt_str("projectID"),
+    })
+}
+
+pub(crate) fn parse_shell_output(data: &Value) -> Result<ShellOutputPage, WorkspaceError> {
+    Ok(ShellOutputPage {
+        output: text(data, "output")?.to_owned(),
+        cursor: integer(data, "cursor")?,
+        size: integer(data, "size")?,
+        truncated: data
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .ok_or(INVALID_DATA)?,
+    })
+}
+
+pub fn shell_pid_matches(shell: &TeamShell, expected_pid: Option<u64>) -> bool {
+    expected_pid.is_none_or(|expected| shell.pid == Some(expected))
+}
+
+pub fn shell_owner_label(team: &Team, master_title: Option<&str>, owner_id: &str) -> String {
+    if owner_id == team.session_id {
+        return master_title
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or("Master Session")
+            .to_owned();
+    }
+    if let Some(child) = team
+        .children
+        .iter()
+        .find(|child| child.session_id == owner_id)
+    {
+        let agent_name = agent(child);
+        if !child.title.trim().is_empty() {
+            return format!("{agent_name} · {}", child.title);
+        }
+        return agent_name.to_owned();
+    }
+    owner_id.to_owned()
+}
+
+pub fn is_child_active(status: &str) -> bool {
+    matches!(
+        status,
+        "running" | "starting" | "supervising" | "waiting" | "cancelling"
+    )
+}
+
+pub fn is_shell_running(status: &str) -> bool {
+    matches!(status, "running" | "starting")
+}
+
+pub fn filter_children<'a>(
+    team: &'a Team,
+    ops: &OpsState,
+    project_sessions: Option<&BTreeSet<String>>,
+    active_machine_id: Option<&str>,
+) -> Vec<&'a TeamChild> {
+    team.children
+        .iter()
+        .filter(|child| {
+            if ops.removed_tasks.contains(&child.session_id) {
+                return false;
+            }
+            if !ops.filters.state.matches_child(&child.status) {
+                return false;
+            }
+            if let Some(machine_filter) = ops.filters.machine_id.as_deref()
+                && active_machine_id.is_some_and(|active| active != machine_filter)
+            {
+                return false;
+            }
+            if let Some(members) = project_sessions
+                && !members.contains(&child.session_id)
+                && !members.contains(&team.session_id)
+            {
+                return false;
+            }
+            true
+        })
+        .collect()
+}
+
+pub fn filter_shells<'a>(
+    team: &'a Team,
+    ops: &OpsState,
+    project_sessions: Option<&BTreeSet<String>>,
+    active_machine_id: Option<&str>,
+) -> Vec<&'a TeamShell> {
+    team.shells
+        .iter()
+        .filter(|shell| {
+            if ops.removed_shells.contains(&shell.id) {
+                return false;
+            }
+            if !ops.filters.state.matches_shell(&shell.status) {
+                return false;
+            }
+            if let Some(machine_filter) = ops.filters.machine_id.as_deref()
+                && active_machine_id.is_some_and(|active| active != machine_filter)
+            {
+                return false;
+            }
+            if let Some(members) = project_sessions
+                && !members.contains(&shell.owner_session_id)
+            {
+                return false;
+            }
+            true
+        })
+        .collect()
+}
+
+pub struct TeamTree<'a> {
+    pub root_shells: Vec<&'a TeamShell>,
+    pub nodes: Vec<(&'a TeamChild, Vec<&'a TeamShell>)>,
+}
+
+pub fn build_team_tree<'a>(
+    team: &'a Team,
+    ops: &OpsState,
+    project_sessions: Option<&BTreeSet<String>>,
+    active_machine_id: Option<&str>,
+) -> TeamTree<'a> {
+    let matching_children: BTreeSet<&str> =
+        filter_children(team, ops, project_sessions, active_machine_id)
+            .into_iter()
+            .map(|child| child.session_id.as_str())
+            .collect();
+    let matching_shells = filter_shells(team, ops, project_sessions, active_machine_id);
+    let mut nodes = Vec::new();
+    for child in &team.children {
+        if ops.removed_tasks.contains(&child.session_id) {
+            continue;
+        }
+        let owned: Vec<&TeamShell> = matching_shells
+            .iter()
+            .copied()
+            .filter(|shell| shell.owner_session_id == child.session_id)
+            .collect();
+        if matching_children.contains(child.session_id.as_str()) || !owned.is_empty() {
+            nodes.push((child, owned));
+        }
+    }
+    let child_ids: BTreeSet<&str> = team
+        .children
+        .iter()
+        .map(|child| child.session_id.as_str())
+        .collect();
+    let root_shells: Vec<&TeamShell> = matching_shells
+        .into_iter()
+        .filter(|shell| {
+            shell.owner_session_id == team.session_id
+                || !child_ids.contains(shell.owner_session_id.as_str())
+        })
+        .collect();
+    TeamTree { root_shells, nodes }
+}
+
+pub fn running_groups<'a>(
+    team: &'a Team,
+    ops: &OpsState,
+) -> (Vec<&'a TeamChild>, Vec<&'a TeamShell>) {
+    let active_children = team
+        .children
+        .iter()
+        .filter(|child| {
+            !ops.removed_tasks.contains(&child.session_id) && is_child_active(&child.status)
+        })
+        .collect();
+    let active_shells = team
+        .shells
+        .iter()
+        .filter(|shell| !ops.removed_shells.contains(&shell.id) && is_shell_running(&shell.status))
+        .collect();
+    (active_children, active_shells)
+}
+
+pub fn collect_owned_subtree(team: &Team, root_task_id: &str) -> (Vec<String>, Vec<String>) {
+    if root_task_id.trim().is_empty()
+        || !team
+            .children
+            .iter()
+            .any(|child| child.session_id == root_task_id)
+    {
+        return (Vec::new(), Vec::new());
+    }
+    let shell_ids = team
+        .shells
+        .iter()
+        .filter(|shell| shell.owner_session_id == root_task_id)
+        .map(|shell| shell.id.clone())
+        .collect();
+    (vec![root_task_id.to_owned()], shell_ids)
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Layout {
@@ -555,5 +1115,218 @@ mod tests {
             Some("1.3K tokens")
         );
         assert_eq!(row(&team.children[2], 9_000).tokens, None);
+    }
+
+    #[test]
+    fn ops_jump_maps_08_through_13_and_39_distinctly() {
+        assert_eq!(
+            ops_jump_for_screen(8),
+            Some(OpsJump {
+                view: OpsView::Tree,
+                detail: None,
+                machine_menu_open: false,
+            })
+        );
+        assert_eq!(
+            ops_jump_for_screen(9),
+            Some(OpsJump {
+                view: OpsView::Subagents,
+                detail: None,
+                machine_menu_open: false,
+            })
+        );
+        assert_eq!(
+            ops_jump_for_screen(10),
+            Some(OpsJump {
+                view: OpsView::Shells,
+                detail: None,
+                machine_menu_open: false,
+            })
+        );
+        assert_eq!(
+            ops_jump_for_screen(11),
+            Some(OpsJump {
+                view: OpsView::Subagents,
+                detail: Some(OpsDetail::Agent),
+                machine_menu_open: false,
+            })
+        );
+        assert_eq!(
+            ops_jump_for_screen(12),
+            Some(OpsJump {
+                view: OpsView::Shells,
+                detail: Some(OpsDetail::Shell),
+                machine_menu_open: false,
+            })
+        );
+        assert_eq!(
+            ops_jump_for_screen(13),
+            Some(OpsJump {
+                view: OpsView::Running,
+                detail: None,
+                machine_menu_open: false,
+            })
+        );
+        assert_eq!(
+            ops_jump_for_screen(39),
+            Some(OpsJump {
+                view: OpsView::Tree,
+                detail: None,
+                machine_menu_open: true,
+            })
+        );
+        assert_eq!(ops_jump_for_screen(7), None);
+        assert_eq!(ops_jump_for_screen(82), None);
+    }
+
+    #[test]
+    fn ops_state_filters_tree_running_and_scoped_undo() {
+        let mut team = team();
+        team.shells = vec![
+            TeamShell {
+                id: "sh_root".into(),
+                owner_session_id: "ses_master".into(),
+                status: "running".into(),
+                directory: "/repo".into(),
+                pid: Some(42),
+            },
+            TeamShell {
+                id: "sh_child".into(),
+                owner_session_id: "ses_c".into(),
+                status: "running".into(),
+                directory: "/repo".into(),
+                pid: Some(99),
+            },
+        ];
+        let mut ops = OpsState::default();
+        ops.apply_jump(11, &team, Some("ses_b"));
+        assert_eq!(ops.view, OpsView::Subagents);
+        assert_eq!(ops.detail, Some((OpsDetail::Agent, Some("ses_b".into()))));
+
+        ops.apply_jump(12, &team, None);
+        assert_eq!(ops.view, OpsView::Shells);
+        assert_eq!(ops.detail, Some((OpsDetail::Shell, Some("sh_root".into()))));
+
+        ops.filters.state = StateFilter::Active;
+        let tree = build_team_tree(&team, &ops, None, Some("dev_1"));
+        assert_eq!(tree.root_shells.len(), 1);
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(c, shells)| c.session_id == "ses_c" && shells.len() == 1)
+        );
+
+        let (active_children, active_shells) = running_groups(&team, &ops);
+        assert_eq!(active_children.len(), 2);
+        assert_eq!(active_shells.len(), 2);
+
+        ops.filters.state = StateFilter::All;
+        ops.filters.machine_id = Some("dev_other".into());
+        assert!(filter_children(&team, &ops, None, Some("dev_1")).is_empty());
+        assert!(filter_shells(&team, &ops, None, Some("dev_1")).is_empty());
+
+        ops.filters.clear();
+        ops.remove_group(RemovedGroup {
+            label: "Task ses_c".into(),
+            master_id: "ses_master".into(),
+            revision: 7,
+            task_ids: vec!["ses_c".into()],
+            shell_ids: vec!["sh_child".into()],
+        });
+        assert!(ops.restore_last("ses_other", 7).is_none());
+        assert!(ops.restore_last("ses_master", 8).is_none());
+        assert!(ops.restore_last("ses_master", 7).is_some());
+        assert!(!ops.removed_tasks.contains("ses_c"));
+        assert!(!ops.removed_shells.contains("sh_child"));
+
+        assert_eq!(collect_owned_subtree(&team, ""), (vec![], vec![]));
+        assert_eq!(
+            collect_owned_subtree(&team, "ses_c"),
+            (vec!["ses_c".into()], vec!["sh_child".into()])
+        );
+        assert!(shell_pid_matches(&team.shells[0], Some(42)));
+        assert!(!shell_pid_matches(&team.shells[0], Some(43)));
+    }
+
+    #[test]
+    fn shell_record_and_output_parsers_match_wire_contract() {
+        let record = parse_shell_record(&serde_json::json!({
+            "id": "sh_1234",
+            "ownerID": "ses_master",
+            "command": "bun test",
+            "status": "exited",
+            "startedAt": 100.0,
+            "completedAt": 250.0,
+            "cwd": "/repo",
+            "shell": "/bin/zsh",
+            "pid": 4242,
+            "exit": 0.0,
+            "ownerAgent": "lead",
+            "ownerTitle": "Lead session",
+            "projectID": "cgrp_1"
+        }))
+        .unwrap();
+        assert_eq!(record.id, "sh_1234");
+        assert_eq!(record.pid, Some(4242));
+        assert_eq!(record.project_id.as_deref(), Some("cgrp_1"));
+
+        let page = parse_shell_output(&serde_json::json!({
+            "output": "ok\n",
+            "cursor": 3,
+            "size": 3,
+            "truncated": false
+        }))
+        .unwrap();
+        assert_eq!(page.output, "ok\n");
+        assert_eq!(page.cursor, 3);
+        assert!(!page.truncated);
+    }
+
+    #[test]
+    fn shell_output_buffer_orders_guards_stale_and_bounds_utf8() {
+        let mut buf = ShellOutputBuffer::default();
+        let first = ShellOutputPage {
+            output: "hello ".into(),
+            cursor: 6,
+            size: 11,
+            truncated: true,
+        };
+        assert!(buf.merge_page("sh_1", &first));
+        assert_eq!(buf.text, "hello ");
+        assert_eq!(buf.cursor, 6);
+
+        assert!(!buf.merge_page("sh_1", &first));
+        assert_eq!(buf.text, "hello ");
+
+        let stale = ShellOutputPage {
+            output: "old".into(),
+            cursor: 3,
+            size: 11,
+            truncated: true,
+        };
+        assert!(!buf.merge_page("sh_1", &stale));
+        assert_eq!(buf.cursor, 6);
+
+        let second = ShellOutputPage {
+            output: "world".into(),
+            cursor: 11,
+            size: 11,
+            truncated: false,
+        };
+        assert!(buf.merge_page("sh_1", &second));
+        assert_eq!(buf.text, "hello world");
+        assert_eq!(buf.cursor, 11);
+        assert!(!buf.truncated);
+
+        let oversized = ShellOutputPage {
+            output: "é".repeat(SHELL_OUTPUT_MAX_BYTES),
+            cursor: (SHELL_OUTPUT_MAX_BYTES * 2) as u64,
+            size: (SHELL_OUTPUT_MAX_BYTES * 2) as u64,
+            truncated: false,
+        };
+        assert!(buf.merge_page("sh_2", &oversized));
+        assert_eq!(buf.shell_id, "sh_2");
+        assert!(buf.dropped_prefix);
+        assert!(buf.text.len() <= SHELL_OUTPUT_MAX_BYTES);
     }
 }

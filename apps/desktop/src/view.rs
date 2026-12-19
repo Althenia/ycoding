@@ -580,6 +580,7 @@ impl DraftEditor {
             restored,
             revert,
             editor: None,
+            answer_targets: Vec::new(),
         };
         draft.editor = state
             .editor_context
@@ -601,6 +602,52 @@ impl DraftEditor {
     pub fn notice(&self, _state: &State) -> Option<&str> {
         None
     }
+}
+
+pub(crate) const STALE_ANSWER: &str = "Draft kept. The referenced answer changed or is unavailable. Reopen it and select the part or scenario again.";
+
+pub(crate) fn answer_targets_current(
+    state: &State,
+    session: &str,
+    targets: &[crate::ui::AnswerTarget],
+) -> bool {
+    if targets.is_empty() {
+        return true;
+    }
+    if state.chat.selected_session.as_deref() != Some(session) {
+        return false;
+    }
+    let Some(messages) = visible(&state.chat.transcript, state.connection.revision()) else {
+        return false;
+    };
+    targets.iter().all(|target| {
+        let Some(message) = messages
+            .iter()
+            .find(|message| !message.from_user && message.id == target.key.message)
+        else {
+            return false;
+        };
+        transcript_blocks(message, Default::default())
+            .into_iter()
+            .any(|run| {
+                let TranscriptBlock::Text { index, text } = run else {
+                    return false;
+                };
+                if index as u64 != target.key.part {
+                    return false;
+                }
+                ycoding_client::atelier::compile(&text)
+                    .block(&target.key.block)
+                    .is_some_and(|block| {
+                        block.revision == target.revision
+                            && target.part.as_ref().is_none_or(|id| {
+                                block.spec.scene.as_ref().is_some_and(|scene| {
+                                    scene.parts.iter().any(|part| &part.id == id)
+                                })
+                            })
+                    })
+            })
+    })
 }
 
 pub fn manage_session(

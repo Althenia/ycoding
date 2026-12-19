@@ -30,6 +30,27 @@ const open = async (query: string, width = 1440, height = 900) => {
   return page
 }
 
+const closeCompanion = async (page: Page) => {
+  await page.evaluate(`document.fonts.ready.then(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))).then(() => Promise.allSettled(document.getAnimations().filter(a => a.effect.getTiming().iterations === 1).map(a => a.finished))).then(() => true)`)
+  await page.evaluate(`document.querySelector('#session-companion-panel .reader-panel__grip').focus({ preventScroll: true }); true`)
+  await until(page, `!!document.querySelector('.owned-tooltip')`, "panel grip tooltip")
+  await page.pressEscape()
+  expect(await page.evaluate(`!document.querySelector('.owned-tooltip') && !!document.querySelector('#session-companion-panel:not([inert])')`)).toBe(true)
+  await page.pressEscape()
+  await until(page, `document.querySelector('#session-companion-panel') === null`, "companion dismissed")
+  expect(await page.evaluate(`remoteMutationReport().some(entry => entry.operation === 'session.interrupt')`)).toBe(false)
+}
+
+const openWorkflow = async (page: Page) => {
+  await until(page, `document.querySelector('[data-action="board-workflow"]') !== null`, "the Workflow control")
+  await page.evaluate(`document.querySelector('[data-action="board-workflow"]').click(); true`)
+}
+
+const scrollWorkflowStart = async (page: Page) => {
+  await until(page, `document.querySelector('#board-workflow') !== null`, "the retained workflow")
+  await page.evaluate(`(() => { const scroller = document.querySelector('.workspace__scroll'); const flow = document.querySelector('#board-workflow'); scroller.scrollTop += flow.getBoundingClientRect().top - scroller.getBoundingClientRect().top; window.dispatchEvent(new Event('resize')); return true })()`)
+}
+
 test("the Canvas lays the unit out as role lanes, opens the Focus Sheet at its prompt and returns on Escape", async () => {
   const page = await open("scenario=atelier-board-1440&sessionView=board&details=folded&theme=light")
   try {
@@ -44,11 +65,13 @@ test("the Canvas lays the unit out as role lanes, opens the Focus Sheet at its p
     await until(page, `document.querySelector('.conversation-pane')?.dataset.sessionView === 'focus'`, "the Focus Sheet")
     const unitID = String(prompt).replace(/^prompt:/, "")
     await until(page, `(() => { const row = document.querySelector('.transcript [data-message-id="${unitID}"]'); if (!row) return false; const box = row.getBoundingClientRect(); return box.top >= 0 && box.top < innerHeight })()`, "the unit prompt in view")
+    await closeCompanion(page)
     await page.pressEscape()
     await until(page, `document.querySelector('.decision-dock__collapsed') !== null`, "the pending decision folded first")
     expect(await page.evaluate(`document.querySelector('.conversation-pane').dataset.sessionView`)).toBe("focus")
     await page.pressEscape()
     await until(page, `remoteMutationReport().filter(entry => entry.operation === 'session.interrupt').length === 1`, "the running step interrupted before leaving")
+    await until(page, `document.querySelector('.composer-resident [aria-label="Send prompt"]') !== null`, "the interrupted step settled")
     expect(await page.evaluate(`document.querySelector('.conversation-pane').dataset.sessionView`)).toBe("focus")
     await page.pressEscape()
     await until(page, `document.querySelector('.conversation-pane')?.dataset.sessionView === 'board'`, "the Canvas again")
@@ -59,6 +82,8 @@ test("the Canvas lays the unit out as role lanes, opens the Focus Sheet at its p
 test("the Canvas shows real prompt media and previews recorded patch lines", async () => {
   const page = await open("scenario=atelier-showcase-1440&sessionView=board&details=folded&theme=light")
   try {
+    await closeCompanion(page)
+    await openWorkflow(page)
     await until(page, `Boolean(document.querySelector('.canvas [data-kind="prompt"] img')?.naturalWidth)`, "the managed image")
     await until(page, `document.querySelectorAll('.canvas__group[data-latest] .canvas__lane').length === 4`, "all four lanes")
     await until(page, `(() => { const dock = document.querySelector('.board-zoom')?.getBoundingClientRect(); const composer = document.querySelector('.composer__body')?.getBoundingClientRect(); return dock && composer && dock.bottom <= composer.top && composer.top - dock.bottom < 48 && dock.left >= 0 && dock.left <= innerWidth * .1 && document.querySelector('.minimap')?.getBoundingClientRect().right >= innerWidth * .9 })()`, "the bottom-left zoom control resting clear above the composer opposite the minimap")
@@ -194,14 +219,18 @@ test("the Board stacks every resident unit with no pager, opens on the newest an
       expect.stringMatching(/Trace how the relay/), expect.stringMatching(/Cap the backoff/), expect.stringMatching(/Check the other transports/),
     ])
     expect(await page.evaluate(`document.querySelectorAll('.board-sheet[data-kind="gate"]').length === document.querySelectorAll('.canvas__group[data-latest] .board-sheet[data-kind="gate"]').length`)).toBe(true)
+    expect(await page.evaluate(`document.querySelectorAll('.session-board__lane').length`)).toBe(3)
+    expect(await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop`)).toBe(0)
+    await openWorkflow(page)
     await until(page, `(() => { const scroll = document.querySelector('.workspace__scroll').getBoundingClientRect(); const newest = document.querySelector('.canvas__group[data-latest]').getBoundingClientRect(); const root = document.querySelector('.workspace__scroll'); return newest.top >= scroll.top - 1 && newest.top < scroll.bottom - 200 && (newest.top < scroll.top + 120 || root.scrollTop >= root.scrollHeight - root.clientHeight - 1) })()`, "the newest unit at the top of the view, or as high as the desk scrolls")
-    expect(await page.evaluate(`document.querySelector('.canvas__newest') === null`)).toBe(true)
+    await until(page, `document.querySelector('.canvas__newest') === null`, "Newest prompt button cleared")
   } finally { await page.close() }
 }, 60_000)
 
 test("live updates keep every Board sheet mounted and the reader's place, and Newest prompt returns to the newest unit", async () => {
   const page = await open("scenario=atelier-showcase-1440&sessionView=board&details=folded&theme=light&promptImages=wide")
   try {
+    await openWorkflow(page)
     await until(page, `document.querySelectorAll('.canvas__group[data-latest] .board-sheet__images img').length === 2 && [...document.querySelectorAll('.canvas__group[data-latest] .board-sheet__images img')].every((image) => image.complete && image.naturalWidth > 0)`, "both prompt images")
     expect(await page.evaluate(`[...document.querySelectorAll('.canvas__group[data-latest] .board-sheet__images img')].map((image) => { const box = image.getBoundingClientRect(); return Math.abs(box.width / box.height - image.naturalWidth / image.naturalHeight) < 0.2 && box.width > 0 })`, decodeArray(decodeBoolean))).toEqual([true, true])
     expect(await page.evaluate(`(() => { const sheet = document.querySelector('.canvas__group[data-latest] .board-sheet[data-kind="prompt"]').getBoundingClientRect(); const meta = document.querySelector('.canvas__group[data-latest] .board-sheet[data-kind="prompt"] .board-sheet__meta').getBoundingClientRect(); return meta.height > 0 && meta.bottom <= sheet.bottom })()`)).toBe(true)
@@ -264,10 +293,7 @@ for (const [width, height] of [[1440, 440], [390, 844]] as const) {
     const page = await open(`scenario=atelier-board-${width}&sessionView=board&details=folded&theme=light`, width, height)
     try {
       await until(page, `document.querySelector('.board-sheet[data-kind="gate"] .request') !== null`, "the gate sheet")
-      if (width === 1440) {
-        await page.wheel(width / 2, 200, 0, -4000)
-        await until(page, `document.querySelector('.workspace__scroll').scrollTop === 0`, "the oldest unit in view")
-      }
+      await scrollWorkflowStart(page)
       await until(page, `document.querySelector('.needs-you') !== null`, "the Needs you control")
       expect(await page.evaluate(`document.querySelectorAll('.board-sheet[data-kind="gate"]').length`)).toBe(1)
       expect(await page.evaluate(`document.querySelectorAll('#pending-requests .request').length`)).toBe(0)
@@ -298,11 +324,11 @@ test("scrolling a decision that was reached out of reach brings Needs you back",
   const page = await open("scenario=atelier-board-1440&sessionView=board&details=folded&theme=light", 1440, 440)
   try {
     await until(page, `document.querySelector('.board-sheet[data-kind="gate"] .request') !== null`, "the gate sheet")
-    await page.wheel(720, 200, 0, -4000)
+    await scrollWorkflowStart(page)
     await until(page, `document.querySelector('.needs-you') !== null`, "the Needs you control")
     await click(page, await center(page, ".needs-you"))
     await until(page, `document.querySelector('.needs-you') === null`, "the gate in reach")
-    await page.evaluate(`document.querySelector('.workspace__scroll').scrollTo({ top: 0 })`)
+    await scrollWorkflowStart(page)
     await until(page, `document.querySelector('.needs-you') !== null`, "Needs you after the gate scrolled away")
   } finally { await page.close() }
 }, 60_000)
@@ -312,6 +338,10 @@ test("three pending decisions each get a gate and a live wire, a settled one lea
   try {
     await until(page, `document.querySelectorAll('.canvas .board-sheet[data-kind="gate"]').length === 3`, "three gates")
     await until(page, `document.querySelectorAll('.canvas__wire[data-tone="pending"]:not([data-leaving])').length === 3`, "three pending wires")
+    await page.evaluate(`document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); true`)
+    await openWorkflow(page)
+    await page.evaluate(`window.dispatchEvent(new Event('resize')); true`)
+    await until(page, `document.querySelector('.canvas .needs-you') === null`, "all three gates settled in reach")
     expect(await page.evaluate(`document.querySelector('.canvas').hasAttribute('data-live')`)).toBe(true)
     expect(await page.evaluate(`getComputedStyle(document.querySelector('.canvas__wire[data-tone="pending"] .canvas__wire-path')).animationName`, decodeString)).toBe("wire-flow")
     expect(await page.evaluate(`getComputedStyle(document.querySelector('.canvas__wire[data-tone="pending"] .canvas__wire-glow')).animationName`, decodeString)).toBe("wire-breathe")
@@ -347,6 +377,7 @@ for (const width of [1440, 1280]) test(`at ${width}px pending wires fan straight
   try {
     await until(page, `document.querySelectorAll('.canvas__wire[data-tone="pending"]').length === 3`, "three pending wires")
     await page.evaluate(`document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); true`)
+    await openWorkflow(page)
     await Bun.sleep(500)
     const report = await page.evaluate(`(() => {
       const plane = document.querySelector('.canvas__plane')

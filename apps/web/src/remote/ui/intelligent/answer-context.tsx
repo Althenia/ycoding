@@ -1,13 +1,16 @@
 import { For, Show, createSignal } from "solid-js"
 import { Icon } from "../../../ui/icon"
+import { onAnswerPurge } from "../../answer-purge"
 import type { SessionView } from "../../projection"
 import { answerBlocks, answerText } from "./answer"
 import { partLabel, reading, stateFor, type Spec } from "./engine"
-import type { Values } from "./block-state"
+import { answerOwner, type Values } from "./block-state"
 
 export type AnswerChip = {
   readonly key: string
   readonly kind: "part" | "scenario"
+  readonly deviceID?: string
+  readonly sessionID?: string
   readonly messageID: string
   readonly ordinal: number
   readonly blockID: string
@@ -18,23 +21,29 @@ export type AnswerChip = {
   readonly text: string
 }
 
-type Origin = { readonly messageID: string; readonly ordinal: number; readonly blockID: string; readonly revision: number; readonly spec: Spec }
+type Origin = { readonly deviceID?: string; readonly sessionID?: string; readonly messageID: string; readonly ordinal: number; readonly blockID: string; readonly revision: number; readonly spec: Spec }
 
 const [chips, setChips] = createSignal<readonly AnswerChip[]>([])
+
+onAnswerPurge((deviceID, sessionID) => {
+  setChips(current => current.filter(chip => !(chip.deviceID === deviceID && chip.sessionID === sessionID)))
+})
 
 const provenance = (spec: Spec, origin: Origin) => `From the interactive answer "${spec.title}" (block ${origin.blockID}, revision ${origin.revision}; illustrative model calculation, not a measurement)`
 
 export function partChip(origin: Origin, part: string): AnswerChip | undefined {
   const label = partLabel(origin.spec, part)
   if (!label) return undefined
+  const owner = answerOwner()
   const about = (origin.spec.scene?.parts ?? []).filter(entry => entry.id === part || entry.group === part).flatMap(entry => entry.text ? [entry.text] : []).join(" ")
-  return { key: `${origin.messageID}/${origin.ordinal}/${origin.blockID}/part`, kind: "part", messageID: origin.messageID, ordinal: origin.ordinal, blockID: origin.blockID, revision: origin.revision, part,
+  return { key: `${origin.messageID}/${origin.ordinal}/${origin.blockID}/part`, kind: "part", deviceID: origin.deviceID ?? owner?.deviceID, sessionID: origin.sessionID ?? owner?.sessionID, messageID: origin.messageID, ordinal: origin.ordinal, blockID: origin.blockID, revision: origin.revision, part,
     label: `Part · ${label}`, text: `${provenance(origin.spec, origin)}\n- Selected part: ${label}${about ? ` — ${about}` : ""}` }
 }
 
 export type Snapshot = { readonly id: string; readonly label: string; readonly revision: number }
 
 export function scenarioChip(origin: Origin, values: Values, snapshot?: Snapshot): AnswerChip {
+  const owner = answerOwner()
   const state = stateFor(origin.spec, values)
   const inputs = origin.spec.inputs.filter(input => input.control.type !== "scenario").map(input => {
     const control = input.control
@@ -44,7 +53,7 @@ export function scenarioChip(origin: Origin, values: Values, snapshot?: Snapshot
     return `${input.label} ${option ?? (typeof value === "boolean" ? (value ? "on" : "off") : `${value}${unit}`)}`
   })
   const result = reading(origin.spec, values)
-  return { key: `${origin.messageID}/${origin.ordinal}/${origin.blockID}/scenario`, kind: "scenario", messageID: origin.messageID, ordinal: origin.ordinal, blockID: origin.blockID, revision: origin.revision, values: { ...values },
+  return { key: `${origin.messageID}/${origin.ordinal}/${origin.blockID}/scenario`, kind: "scenario", deviceID: origin.deviceID ?? owner?.deviceID, sessionID: origin.sessionID ?? owner?.sessionID, messageID: origin.messageID, ordinal: origin.ordinal, blockID: origin.blockID, revision: origin.revision, values: { ...values },
     label: `Scenario · ${result ? `${result.label} ${result.value}` : origin.spec.title}`,
     text: `${provenance(origin.spec, origin)}${snapshot ? `\n- Referenced snapshot: ${snapshot.label} (${snapshot.id}, saved at revision ${snapshot.revision}${snapshot.revision === origin.revision ? "" : `; the answer is now revision ${origin.revision}`})` : ""}\n- Scenario: ${inputs.join(", ")}${result ? ` → ${result.label} ${result.value}` : ""}` }
 }

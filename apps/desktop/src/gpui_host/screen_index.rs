@@ -1,0 +1,2229 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gpui::{
+    AnyElement, App, Context, FocusHandle, FontWeight, MouseButton, Role, Window, div, prelude::*,
+    px, rgb,
+};
+use serde::{Deserialize, Serialize};
+
+use super::{Action as HostAction, Desktop, Pane, Root, column, icons, motion, shell};
+use crate::management;
+use crate::presentation::ShellPalette;
+use crate::ui::{Intent, Mode, Page, Settings};
+use crate::view::RailFilter;
+
+pub(super) const TOTAL_SCREENS: usize = 135;
+const REVIEW_SCHEMA_VERSION: u32 = 3;
+pub(super) const SEARCH_FIELD: &str = "screen-index-search";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ScreenEntry {
+    pub id: usize,
+    pub group: &'static str,
+    pub label: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ScreenGroup {
+    pub title: &'static str,
+    pub icon: icons::Icon,
+    pub items: &'static [ScreenEntry],
+}
+
+pub(super) const GROUPS: &[ScreenGroup] = &[
+    ScreenGroup {
+        title: "Workspace",
+        icon: icons::Icon::Inspector,
+        items: &[
+            ScreenEntry {
+                id: 1,
+                group: "Workspace",
+                label: "Focus & composer",
+            },
+            ScreenEntry {
+                id: 2,
+                group: "Workspace",
+                label: "Board",
+            },
+            ScreenEntry {
+                id: 3,
+                group: "Workspace",
+                label: "Timeline",
+            },
+            ScreenEntry {
+                id: 4,
+                group: "Workspace",
+                label: "Sessions",
+            },
+            ScreenEntry {
+                id: 5,
+                group: "Workspace",
+                label: "Activity",
+            },
+            ScreenEntry {
+                id: 6,
+                group: "Workspace",
+                label: "Settings",
+            },
+        ],
+    },
+    ScreenGroup {
+        title: "Projects & team",
+        icon: icons::Icon::People,
+        items: &[
+            ScreenEntry {
+                id: 7,
+                group: "Projects & team",
+                label: "Projects",
+            },
+            ScreenEntry {
+                id: 8,
+                group: "Projects & team",
+                label: "Team tree",
+            },
+            ScreenEntry {
+                id: 9,
+                group: "Projects & team",
+                label: "Subagents",
+            },
+            ScreenEntry {
+                id: 10,
+                group: "Projects & team",
+                label: "Shells",
+            },
+            ScreenEntry {
+                id: 11,
+                group: "Projects & team",
+                label: "Agent detail",
+            },
+            ScreenEntry {
+                id: 12,
+                group: "Projects & team",
+                label: "Shell output",
+            },
+            ScreenEntry {
+                id: 13,
+                group: "Projects & team",
+                label: "Running tasks",
+            },
+        ],
+    },
+    ScreenGroup {
+        title: "Context & usage",
+        icon: icons::Icon::Gauge,
+        items: &[
+            ScreenEntry {
+                id: 14,
+                group: "Context & usage",
+                label: "Context window",
+            },
+            ScreenEntry {
+                id: 15,
+                group: "Context & usage",
+                label: "Tool breakdown",
+            },
+            ScreenEntry {
+                id: 16,
+                group: "Context & usage",
+                label: "Token usage",
+            },
+            ScreenEntry {
+                id: 17,
+                group: "Context & usage",
+                label: "Spend & quotas",
+            },
+        ],
+    },
+    ScreenGroup {
+        title: "Conversation",
+        icon: icons::Icon::Chat,
+        items: &[
+            ScreenEntry {
+                id: 18,
+                group: "Conversation",
+                label: "3D assembly",
+            },
+            ScreenEntry {
+                id: 19,
+                group: "Conversation",
+                label: "Rollout sliders",
+            },
+            ScreenEntry {
+                id: 20,
+                group: "Conversation",
+                label: "Artifacts",
+            },
+            ScreenEntry {
+                id: 21,
+                group: "Conversation",
+                label: "Changes",
+            },
+            ScreenEntry {
+                id: 22,
+                group: "Conversation",
+                label: "Review",
+            },
+        ],
+    },
+    ScreenGroup {
+        title: "Meetings",
+        icon: icons::Icon::Sessions,
+        items: &[
+            ScreenEntry {
+                id: 23,
+                group: "Meetings",
+                label: "Meeting home",
+            },
+            ScreenEntry {
+                id: 24,
+                group: "Meetings",
+                label: "Live transcript",
+            },
+            ScreenEntry {
+                id: 25,
+                group: "Meetings",
+                label: "Pause & resume",
+            },
+            ScreenEntry {
+                id: 26,
+                group: "Meetings",
+                label: "Ask about meeting",
+            },
+            ScreenEntry {
+                id: 27,
+                group: "Meetings",
+                label: "Recap & actions",
+            },
+        ],
+    },
+    ScreenGroup {
+        title: "Voice & Mac",
+        icon: icons::Icon::Microphone,
+        items: &[
+            ScreenEntry {
+                id: 28,
+                group: "Voice & Mac",
+                label: "Gemini Live",
+            },
+            ScreenEntry {
+                id: 29,
+                group: "Voice & Mac",
+                label: "OpenAI Realtime",
+            },
+            ScreenEntry {
+                id: 30,
+                group: "Voice & Mac",
+                label: "Persona & sounds",
+            },
+            ScreenEntry {
+                id: 31,
+                group: "Voice & Mac",
+                label: "Live Control",
+            },
+            ScreenEntry {
+                id: 32,
+                group: "Voice & Mac",
+                label: "Active pill",
+            },
+            ScreenEntry {
+                id: 33,
+                group: "Voice & Mac",
+                label: "Draw on screen",
+            },
+        ],
+    },
+    ScreenGroup {
+        title: "Composer controls",
+        icon: icons::Icon::Plus,
+        items: &[
+            ScreenEntry {
+                id: 34,
+                group: "Composer controls",
+                label: "Attachments",
+            },
+            ScreenEntry {
+                id: 35,
+                group: "Composer controls",
+                label: "Model picker",
+            },
+            ScreenEntry {
+                id: 36,
+                group: "Composer controls",
+                label: "Voice commands",
+            },
+            ScreenEntry {
+                id: 37,
+                group: "Composer controls",
+                label: "Meeting shortcuts",
+            },
+            ScreenEntry {
+                id: 38,
+                group: "Composer controls",
+                label: "More tools",
+            },
+        ],
+    },
+    ScreenGroup {
+        title: "Detail controls",
+        icon: icons::Icon::Sliders,
+        items: &[
+            ScreenEntry {
+                id: 39,
+                group: "Detail controls",
+                label: "Machine filter",
+            },
+            ScreenEntry {
+                id: 40,
+                group: "Detail controls",
+                label: "Agent context",
+            },
+            ScreenEntry {
+                id: 41,
+                group: "Detail controls",
+                label: "Compaction",
+            },
+            ScreenEntry {
+                id: 42,
+                group: "Detail controls",
+                label: "Meeting sources",
+            },
+            ScreenEntry {
+                id: 43,
+                group: "Detail controls",
+                label: "Drawing tools",
+            },
+        ],
+    },
+    ScreenGroup {
+        title: "Recovery",
+        icon: icons::Icon::Refresh,
+        items: &[
+            ScreenEntry {
+                id: 44,
+                group: "Recovery",
+                label: "Model list offline",
+            },
+            ScreenEntry {
+                id: 45,
+                group: "Recovery",
+                label: "Interrupted update",
+            },
+            ScreenEntry {
+                id: 46,
+                group: "Recovery",
+                label: "Voice busy",
+            },
+            ScreenEntry {
+                id: 47,
+                group: "Recovery",
+                label: "Disconnected audio",
+            },
+            ScreenEntry {
+                id: 48,
+                group: "Recovery",
+                label: "Mac access off",
+            },
+        ],
+    },
+    ScreenGroup {
+        title: "Settings pages",
+        icon: icons::Icon::Sliders,
+        items: &[
+            ScreenEntry {
+                id: 49,
+                group: "Settings pages",
+                label: "Appearance",
+            },
+            ScreenEntry {
+                id: 50,
+                group: "Settings pages",
+                label: "Workspace",
+            },
+            ScreenEntry {
+                id: 51,
+                group: "Settings pages",
+                label: "Notifications",
+            },
+            ScreenEntry {
+                id: 52,
+                group: "Settings pages",
+                label: "Keyboard shortcuts",
+            },
+            ScreenEntry {
+                id: 53,
+                group: "Settings pages",
+                label: "Office",
+            },
+            ScreenEntry {
+                id: 54,
+                group: "Settings pages",
+                label: "Models & providers",
+            },
+            ScreenEntry {
+                id: 55,
+                group: "Settings pages",
+                label: "Agents & skills",
+            },
+            ScreenEntry {
+                id: 56,
+                group: "Settings pages",
+                label: "Voice & audio",
+            },
+            ScreenEntry {
+                id: 57,
+                group: "Settings pages",
+                label: "Meetings",
+            },
+            ScreenEntry {
+                id: 58,
+                group: "Settings pages",
+                label: "Live Control",
+            },
+            ScreenEntry {
+                id: 59,
+                group: "Settings pages",
+                label: "Machine & pairing",
+            },
+            ScreenEntry {
+                id: 60,
+                group: "Settings pages",
+                label: "Integrations",
+            },
+            ScreenEntry {
+                id: 61,
+                group: "Settings pages",
+                label: "Privacy & permissions",
+            },
+            ScreenEntry {
+                id: 62,
+                group: "Settings pages",
+                label: "App & diagnostics",
+            },
+            ScreenEntry {
+                id: 63,
+                group: "Settings pages",
+                label: "Account & devices",
+            },
+        ],
+    },
+    ScreenGroup {
+        title: "Access & navigation",
+        icon: icons::Icon::Grid,
+        items: &[
+            ScreenEntry {
+                id: 64,
+                group: "Access & navigation",
+                label: "Start YCoding",
+            },
+            ScreenEntry {
+                id: 65,
+                group: "Access & navigation",
+                label: "Sign in",
+            },
+            ScreenEntry {
+                id: 66,
+                group: "Access & navigation",
+                label: "Workspace invitation",
+            },
+            ScreenEntry {
+                id: 67,
+                group: "Access & navigation",
+                label: "Pair a device",
+            },
+            ScreenEntry {
+                id: 68,
+                group: "Access & navigation",
+                label: "Connection recovery",
+            },
+            ScreenEntry {
+                id: 69,
+                group: "Access & navigation",
+                label: "Command palette",
+            },
+            ScreenEntry {
+                id: 70,
+                group: "Access & navigation",
+                label: "Notifications inbox",
+            },
+        ],
+    },
+    ScreenGroup {
+        title: "Session tools",
+        icon: icons::Icon::Chat,
+        items: &[
+            ScreenEntry {
+                id: 71,
+                group: "Session tools",
+                label: "Session library",
+            },
+            ScreenEntry {
+                id: 72,
+                group: "Session tools",
+                label: "New chat location",
+            },
+            ScreenEntry {
+                id: 73,
+                group: "Session tools",
+                label: "Manage session",
+            },
+            ScreenEntry {
+                id: 74,
+                group: "Session tools",
+                label: "Side chats",
+            },
+            ScreenEntry {
+                id: 75,
+                group: "Session tools",
+                label: "Pending messages",
+            },
+            ScreenEntry {
+                id: 76,
+                group: "Session tools",
+                label: "Session goal",
+            },
+            ScreenEntry {
+                id: 77,
+                group: "Session tools",
+                label: "Profile & effort",
+            },
+            ScreenEntry {
+                id: 78,
+                group: "Session tools",
+                label: "Prompt map",
+            },
+            ScreenEntry {
+                id: 79,
+                group: "Session tools",
+                label: "Tool details",
+            },
+            ScreenEntry {
+                id: 80,
+                group: "Session tools",
+                label: "Cue & Recall",
+            },
+        ],
+    },
+    ScreenGroup {
+        title: "Project coordination",
+        icon: icons::Icon::Folder,
+        items: &[
+            ScreenEntry {
+                id: 81,
+                group: "Project coordination",
+                label: "Workspaces",
+            },
+            ScreenEntry {
+                id: 82,
+                group: "Project coordination",
+                label: "New project",
+            },
+            ScreenEntry {
+                id: 83,
+                group: "Project coordination",
+                label: "Project Home",
+            },
+            ScreenEntry {
+                id: 84,
+                group: "Project coordination",
+                label: "Project members",
+            },
+            ScreenEntry {
+                id: 85,
+                group: "Project coordination",
+                label: "Project settings",
+            },
+            ScreenEntry {
+                id: 86,
+                group: "Project coordination",
+                label: "Swarm board",
+            },
+            ScreenEntry {
+                id: 87,
+                group: "Project coordination",
+                label: "Office floor",
+            },
+        ],
+    },
+    ScreenGroup {
+        title: "Decisions & recovery",
+        icon: icons::Icon::Check,
+        items: &[
+            ScreenEntry {
+                id: 88,
+                group: "Decisions & recovery",
+                label: "Team review",
+            },
+            ScreenEntry {
+                id: 89,
+                group: "Decisions & recovery",
+                label: "Agent question",
+            },
+            ScreenEntry {
+                id: 90,
+                group: "Decisions & recovery",
+                label: "Structured request",
+            },
+            ScreenEntry {
+                id: 91,
+                group: "Decisions & recovery",
+                label: "Guardrail decision",
+            },
+            ScreenEntry {
+                id: 92,
+                group: "Decisions & recovery",
+                label: "Access request",
+            },
+            ScreenEntry {
+                id: 93,
+                group: "Decisions & recovery",
+                label: "Restart recovery",
+            },
+            ScreenEntry {
+                id: 94,
+                group: "Decisions & recovery",
+                label: "Decision history",
+            },
+            ScreenEntry {
+                id: 95,
+                group: "Decisions & recovery",
+                label: "Skill conflict",
+            },
+        ],
+    },
+    ScreenGroup {
+        title: "Files & results",
+        icon: icons::Icon::Changes,
+        items: &[
+            ScreenEntry {
+                id: 96,
+                group: "Files & results",
+                label: "Workspace files",
+            },
+            ScreenEntry {
+                id: 97,
+                group: "Files & results",
+                label: "Compare revisions",
+            },
+            ScreenEntry {
+                id: 98,
+                group: "Files & results",
+                label: "Restore changes",
+            },
+            ScreenEntry {
+                id: 99,
+                group: "Files & results",
+                label: "Artifact viewer",
+            },
+            ScreenEntry {
+                id: 100,
+                group: "Files & results",
+                label: "MCP app",
+            },
+        ],
+    },
+    ScreenGroup {
+        title: "Management",
+        icon: icons::Icon::Inspector,
+        items: &[
+            ScreenEntry {
+                id: 101,
+                group: "Management",
+                label: "System overview",
+            },
+            ScreenEntry {
+                id: 102,
+                group: "Management",
+                label: "Provider registry",
+            },
+            ScreenEntry {
+                id: 103,
+                group: "Management",
+                label: "Provider accounts",
+            },
+            ScreenEntry {
+                id: 104,
+                group: "Management",
+                label: "MCP servers",
+            },
+            ScreenEntry {
+                id: 105,
+                group: "Management",
+                label: "Skills",
+            },
+            ScreenEntry {
+                id: 106,
+                group: "Management",
+                label: "Plugins",
+            },
+            ScreenEntry {
+                id: 107,
+                group: "Management",
+                label: "Dots",
+            },
+            ScreenEntry {
+                id: 108,
+                group: "Management",
+                label: "Browser targets",
+            },
+            ScreenEntry {
+                id: 109,
+                group: "Management",
+                label: "Machine manager",
+            },
+            ScreenEntry {
+                id: 110,
+                group: "Management",
+                label: "Runtime diagnostics",
+            },
+            ScreenEntry {
+                id: 111,
+                group: "Management",
+                label: "Updates",
+            },
+        ],
+    },
+    ScreenGroup {
+        title: "Audio & access",
+        icon: icons::Icon::Microphone,
+        items: &[
+            ScreenEntry {
+                id: 112,
+                group: "Audio & access",
+                label: "Voice conversation",
+            },
+            ScreenEntry {
+                id: 113,
+                group: "Audio & access",
+                label: "Meeting translation",
+            },
+            ScreenEntry {
+                id: 114,
+                group: "Audio & access",
+                label: "Meeting without speech",
+            },
+            ScreenEntry {
+                id: 115,
+                group: "Audio & access",
+                label: "Mac setup",
+            },
+            ScreenEntry {
+                id: 116,
+                group: "Audio & access",
+                label: "Manual takeover",
+            },
+        ],
+    },
+    ScreenGroup {
+        title: "Usage reports",
+        icon: icons::Icon::Gauge,
+        items: &[
+            ScreenEntry {
+                id: 117,
+                group: "Usage reports",
+                label: "Usage overview",
+            },
+            ScreenEntry {
+                id: 118,
+                group: "Usage reports",
+                label: "Models",
+            },
+            ScreenEntry {
+                id: 119,
+                group: "Usage reports",
+                label: "Daily usage",
+            },
+            ScreenEntry {
+                id: 120,
+                group: "Usage reports",
+                label: "Hourly usage",
+            },
+            ScreenEntry {
+                id: 121,
+                group: "Usage reports",
+                label: "Monthly usage",
+            },
+            ScreenEntry {
+                id: 122,
+                group: "Usage reports",
+                label: "Session usage",
+            },
+            ScreenEntry {
+                id: 123,
+                group: "Usage reports",
+                label: "Project usage",
+            },
+            ScreenEntry {
+                id: 124,
+                group: "Usage reports",
+                label: "Performance stats",
+            },
+            ScreenEntry {
+                id: 125,
+                group: "Usage reports",
+                label: "Agent usage",
+            },
+            ScreenEntry {
+                id: 126,
+                group: "Usage reports",
+                label: "Prompt usage",
+            },
+            ScreenEntry {
+                id: 127,
+                group: "Usage reports",
+                label: "Task usage",
+            },
+            ScreenEntry {
+                id: 128,
+                group: "Usage reports",
+                label: "Model incidents",
+            },
+            ScreenEntry {
+                id: 129,
+                group: "Usage reports",
+                label: "Provider limits",
+            },
+        ],
+    },
+    ScreenGroup {
+        title: "Component states",
+        icon: icons::Icon::Sliders,
+        items: &[
+            ScreenEntry {
+                id: 130,
+                group: "Component states",
+                label: "Buttons & feedback",
+            },
+            ScreenEntry {
+                id: 131,
+                group: "Component states",
+                label: "Inputs & selectors",
+            },
+            ScreenEntry {
+                id: 132,
+                group: "Component states",
+                label: "Loading & recovery",
+            },
+            ScreenEntry {
+                id: 133,
+                group: "Component states",
+                label: "Overlays & sheets",
+            },
+            ScreenEntry {
+                id: 134,
+                group: "Component states",
+                label: "Composer states",
+            },
+            ScreenEntry {
+                id: 135,
+                group: "Component states",
+                label: "Motion & typography",
+            },
+        ],
+    },
+];
+
+pub(super) fn entry(id: usize) -> Option<&'static ScreenEntry> {
+    GROUPS
+        .iter()
+        .flat_map(|group| group.items.iter())
+        .find(|item| item.id == id)
+}
+
+pub(super) fn sanitize_endpoint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "default".into();
+    }
+    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    let (scheme, rest) = match without_query.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), rest),
+        None => (None, without_query),
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
+        .to_ascii_lowercase();
+    match scheme {
+        Some(scheme) => format!("{scheme}://{host}{path}"),
+        None => format!("{host}{path}"),
+    }
+}
+
+pub(super) fn review_scope(settings: &Settings) -> String {
+    match settings.mode {
+        Mode::Own => "own".into(),
+        Mode::Shared => {
+            let endpoint = settings
+                .shared_endpoint
+                .as_deref()
+                .map_or_else(|| "default".to_owned(), sanitize_endpoint);
+            format!("shared:{endpoint}")
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum Action {
+    OpenIndex,
+    Close,
+    Step(usize),
+    EndReview,
+    ToggleCheck(usize),
+    RecheckAll,
+    JumpFirstMatch,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TeamOpsRoute {
+    Projects,
+    TeamTree,
+    Subagents,
+    Shells,
+    AgentDetail,
+    ShellOutput,
+    Running,
+    MachineFilter,
+}
+
+impl TeamOpsRoute {
+    pub(super) fn for_screen(id: usize) -> Option<Self> {
+        match id {
+            7 => Some(Self::Projects),
+            8 => Some(Self::TeamTree),
+            9 => Some(Self::Subagents),
+            10 => Some(Self::Shells),
+            11 => Some(Self::AgentDetail),
+            12 => Some(Self::ShellOutput),
+            13 => Some(Self::Running),
+            39 => Some(Self::MachineFilter),
+            _ => None,
+        }
+    }
+
+    pub(super) fn page(self) -> Page {
+        match self {
+            Self::Projects => Page::Projects,
+            Self::TeamTree
+            | Self::Subagents
+            | Self::Shells
+            | Self::AgentDetail
+            | Self::ShellOutput
+            | Self::Running
+            | Self::MachineFilter => Page::Team,
+        }
+    }
+
+    pub(super) fn subview_label(self) -> Option<&'static str> {
+        match self {
+            Self::Projects => None,
+            Self::TeamTree => Some("Tree"),
+            Self::Subagents => Some("Subagents"),
+            Self::Shells => Some("Shells"),
+            Self::AgentDetail => Some("Subagents · detail"),
+            Self::ShellOutput => Some("Shells · output"),
+            Self::Running => Some("Running"),
+            Self::MachineFilter => Some("Tree · machine filter"),
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedReview {
+    version: u32,
+    scopes: BTreeMap<String, BTreeSet<usize>>,
+}
+
+pub(super) struct ReviewStore {
+    scopes: BTreeMap<String, BTreeSet<usize>>,
+    scope: String,
+    pub review_at: Option<usize>,
+    save_failed: bool,
+    pending_workspace: Option<usize>,
+    pub index_open: bool,
+    pub query: String,
+    opener_focus: Option<FocusHandle>,
+    path: PathBuf,
+}
+
+impl ReviewStore {
+    pub(super) fn load(path: PathBuf, scope: String) -> Self {
+        let scopes = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<PersistedReview>(&raw).ok())
+            .filter(|persisted| persisted.version == REVIEW_SCHEMA_VERSION)
+            .map(|persisted| {
+                persisted
+                    .scopes
+                    .into_iter()
+                    .map(|(key, values)| {
+                        let filtered = values
+                            .into_iter()
+                            .filter(|id| (1..=TOTAL_SCREENS).contains(id))
+                            .collect();
+                        (key, filtered)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            scopes,
+            scope,
+            review_at: None,
+            save_failed: false,
+            pending_workspace: None,
+            index_open: false,
+            query: String::new(),
+            opener_focus: None,
+            path,
+        }
+    }
+
+    fn save_checks(&mut self, checked: BTreeSet<usize>) {
+        let mut payload = PersistedReview {
+            version: REVIEW_SCHEMA_VERSION,
+            scopes: self.scopes.clone(),
+        };
+        if checked.is_empty() {
+            payload.scopes.remove(&self.scope);
+        } else {
+            payload.scopes.insert(self.scope.clone(), checked);
+        }
+        self.save_failed = serde_json::to_vec(&payload)
+            .map_err(|_| ())
+            .and_then(|bytes| crate::preferences::write_atomic(&self.path, &bytes, "screen-review"))
+            .is_err();
+        if !self.save_failed {
+            self.scopes = payload.scopes;
+        }
+    }
+
+    pub(super) fn set_scope(&mut self, scope: String) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.save_failed = false;
+            self.pending_workspace = None;
+            self.review_at = None;
+            self.index_open = false;
+            self.query.clear();
+        }
+    }
+
+    fn request_workspace(&mut self, id: usize) {
+        self.pending_workspace =
+            matches!(id, 7..=13 | 39 | 73..=75 | 78..=80 | 82..=86).then_some(id);
+    }
+
+    pub(super) fn take_workspace(&mut self, state: &crate::ui::State) -> Option<usize> {
+        use crate::ui::Read;
+        match (self.pending_workspace?, state.page) {
+            (73..=75 | 78..=80, Page::Chat) => self.pending_workspace.take(),
+            (7 | 82, Page::Projects) => self.pending_workspace.take(),
+            (83..=86, Page::Projects) if !matches!(state.projects, Read::Loading) => {
+                self.pending_workspace.take()
+            }
+            (8..=13 | 39, Page::Team) if !matches!(state.team, Read::Loading) => {
+                self.pending_workspace.take()
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn cancel_workspace(&mut self) {
+        self.pending_workspace = None;
+    }
+
+    pub(super) fn set_query(&mut self, query: String) {
+        self.query = query;
+    }
+
+    pub(super) fn filtered_groups(&self) -> Vec<(&'static ScreenGroup, Vec<&'static ScreenEntry>)> {
+        let needle = self.query.trim().to_ascii_lowercase();
+        GROUPS
+            .iter()
+            .filter_map(|group| {
+                let items: Vec<&'static ScreenEntry> = group
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        if needle.is_empty() {
+                            return true;
+                        }
+                        let padded = format!("{:02}", item.id);
+                        let raw_id = item.id.to_string();
+                        padded.contains(&needle)
+                            || raw_id.contains(&needle)
+                            || item.label.to_ascii_lowercase().contains(&needle)
+                            || item.group.to_ascii_lowercase().contains(&needle)
+                    })
+                    .collect();
+                (!items.is_empty()).then_some((group, items))
+            })
+            .collect()
+    }
+
+    pub(super) fn first_match(&self) -> Option<usize> {
+        self.filtered_groups()
+            .first()
+            .and_then(|(_, items)| items.first())
+            .map(|item| item.id)
+    }
+
+    fn current_set(&self) -> Option<&BTreeSet<usize>> {
+        self.scopes.get(&self.scope)
+    }
+
+    pub(super) fn is_checked(&self, id: usize) -> bool {
+        self.current_set().is_some_and(|set| set.contains(&id))
+    }
+
+    pub(super) fn checked_count(&self) -> usize {
+        self.current_set().map_or(0, BTreeSet::len)
+    }
+
+    pub(super) fn toggle_check(&mut self, id: usize) {
+        if !(1..=TOTAL_SCREENS).contains(&id) {
+            return;
+        }
+        let mut checked = self.current_set().cloned().unwrap_or_default();
+        if !checked.insert(id) {
+            checked.remove(&id);
+        }
+        self.save_checks(checked);
+    }
+
+    pub(super) fn clear_all(&mut self) {
+        self.save_checks(BTreeSet::new());
+    }
+
+    pub(super) fn next_unchecked(&self) -> usize {
+        (1..=TOTAL_SCREENS)
+            .find(|id| !self.is_checked(*id))
+            .unwrap_or(1)
+    }
+}
+
+impl Desktop {
+    fn close_screen_index(&mut self, window: &mut Window, cx: &mut App) {
+        self.screen_index.index_open = false;
+        self.screen_index.query.clear();
+        self.inputs.remove(SEARCH_FIELD);
+        if let Some(handle) = self.screen_index.opener_focus.take() {
+            window.focus(&handle, cx);
+        }
+    }
+
+    pub(super) fn open_screen_destination(
+        &mut self,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
+        self.quick_panel = None;
+        self.composer_menu = None;
+        if !matches!(id, 23..=27 | 42 | 47 | 113 | 114)
+            && self
+                .meeting
+                .as_ref()
+                .is_some_and(|panel| panel.review.is_none())
+            && self.state.meeting.room.is_none()
+        {
+            self.meeting_action(super::meeting::Action::Close, window, cx);
+        }
+        if !matches!(id, 28..=30 | 46 | 112)
+            && self.voice.lab.as_ref().is_some_and(|host| {
+                host.screen.is_some() && host.lab.playing().is_none() && !host.lab.dirty()
+            })
+        {
+            self.close_voice_lab(window, cx);
+        }
+        if !matches!(id, 31..=33 | 43 | 48 | 115 | 116) {
+            self.live.open_surface = None;
+        }
+        if !matches!(id, 96..=100) {
+            self.files_panel.active = None;
+        }
+        if self.pane == Pane::Models && id != 35 {
+            self.handle(HostAction::CloseModels, window, cx);
+        }
+        if self.palette.is_open() && !matches!(id, 69 | 133) {
+            self.close_palette(window, cx);
+        }
+        if self.atelier_switcher && id != 4 {
+            self.close_switcher(window, cx);
+        }
+        self.team_ops_route = None;
+        self.screen_index.cancel_workspace();
+        if !matches!(id, 101..=111) {
+            self.management_console.open = None;
+        }
+        if !matches!(id, 101..=109) && self.system.is_some() {
+            self.system = None;
+            self.clear_pairing_disclosure();
+            self.reset_service_form();
+            self.system_opener = None;
+        }
+        if let Some(route) = TeamOpsRoute::for_screen(id) {
+            self.dispatch(Intent::Show(route.page()));
+            if route.page() == Page::Team {
+                self.team_ops_route = Some(route);
+            }
+            self.screen_index.request_workspace(id);
+            cx.notify();
+            return;
+        }
+        if let Some(reset) = shell::quick_panel::transition_for_screen(id) {
+            self.dispatch(Intent::Show(Page::Chat));
+            self.set_atelier_view(match id {
+                2 => crate::atelier::View::Canvas,
+                3 => crate::atelier::View::Timeline,
+                _ => crate::atelier::View::Focus,
+            });
+            self.sync_evidence_tab();
+            self.pane = Pane::Transcript;
+            if reset.close_left_sessions && self.reading.left {
+                self.reading_action(super::reading::Action::Left, window, cx);
+            }
+            if reset.close_companion && self.inspector_open() {
+                self.handle_companion(super::companion::Action::Close, window, cx);
+            }
+            if let Some(tab) = reset.companion_tab {
+                self.handle_companion(super::companion::Action::Show(tab), window, cx);
+            }
+            self.quick_panel = reset.quick_panel;
+            cx.notify();
+            return;
+        }
+        match id {
+            14 | 15 | 40 | 41 => {
+                if self.state.page != Page::Chat {
+                    self.dispatch(Intent::Show(Page::Chat));
+                }
+                self.pane = Pane::Transcript;
+                self.handle_companion(super::companion::Action::OpenContextScreen(id), window, cx);
+            }
+            16 | 17 => {
+                if self.state.page != Page::Chat {
+                    self.dispatch(Intent::Show(Page::Chat));
+                }
+                self.pane = Pane::Transcript;
+                self.handle_companion(super::companion::Action::OpenUsageScreen(id), window, cx);
+            }
+            117..=129 => {
+                self.dispatch(Intent::Show(Page::Usage));
+                if let Some(view) = crate::usage::View::for_screen(id) {
+                    self.write(Intent::Usage(crate::usage::Control::Select(view)));
+                }
+            }
+            18..=20 | 45 => {
+                self.open_intelligent_screen(id, window, cx);
+            }
+            96..=100 => {
+                self.open_files_screen(id as u16, window, cx);
+            }
+            21 => {
+                if self.state.page != Page::Chat {
+                    self.dispatch(Intent::Show(Page::Chat));
+                }
+                self.pane = Pane::Transcript;
+                self.handle_companion(
+                    super::companion::Action::Show(crate::companion::Tab::Changes),
+                    window,
+                    cx,
+                );
+            }
+            22 | 88 => {
+                if self.state.page != Page::Chat {
+                    self.dispatch(Intent::Show(Page::Chat));
+                }
+                self.pane = Pane::Transcript;
+                self.handle_companion(
+                    super::companion::Action::Show(crate::companion::Tab::Review),
+                    window,
+                    cx,
+                );
+            }
+            23..=27 | 42 | 47 | 113 | 114 => {
+                self.open_meeting_screen(id, window, cx);
+            }
+            28..=30 | 46 | 112 => self.open_voice_screen(id, window, cx),
+            31..=33 | 43 | 48 => {
+                self.open_screen(id, window, cx);
+            }
+            34..=38 | 44 => {
+                if self.state.page != Page::Chat {
+                    self.dispatch(Intent::Show(Page::Chat));
+                }
+                self.set_atelier_view(crate::atelier::View::Focus);
+                self.open_composer_screen(id, window, cx);
+            }
+            49..=63 => {
+                self.open_settings_page(id, window, cx);
+            }
+            64 => {
+                self.dispatch(Intent::Show(Page::Chat));
+                self.set_atelier_view(crate::atelier::View::Focus);
+                self.pane = Pane::Transcript;
+            }
+            65 => {
+                self.open_settings_page(63, window, cx);
+            }
+            66 => {
+                self.open_settings_page(50, window, cx);
+            }
+            67 => {
+                self.open_settings_page(59, window, cx);
+            }
+            68 => {
+                self.open_settings_page(62, window, cx);
+            }
+            69 | 133 => {
+                if !self.palette.is_open() {
+                    self.toggle_palette(window, cx);
+                }
+            }
+            70 => {
+                if self.state.chat.session.is_some() {
+                    if self.state.page != Page::Chat {
+                        self.dispatch(Intent::Show(Page::Chat));
+                    }
+                    self.pane = Pane::Transcript;
+                    self.handle_companion(
+                        super::companion::Action::Show(crate::companion::Tab::Activity),
+                        window,
+                        cx,
+                    );
+                    self.notice = Some(
+                        "Showing Session activity feed. No notifications were marked read.".into(),
+                    );
+                } else {
+                    self.rail_filter = RailFilter::Waiting;
+                    if !self.atelier_switcher {
+                        self.handle(HostAction::ToggleSwitcher, window, cx);
+                    }
+                    self.notice =
+                        Some("No active Session; showing Sessions waiting for attention.".into());
+                }
+            }
+            71 => {
+                self.dispatch(Intent::Show(Page::Sessions));
+            }
+            72 => {
+                self.dispatch(Intent::Show(Page::Workspaces));
+            }
+            73..=75 | 78..=80 => {
+                if self.state.page != Page::Chat && self.state.chat.session.is_some() {
+                    self.screen_index.request_workspace(id);
+                    self.dispatch(Intent::Show(Page::Chat));
+                } else {
+                    self.open_session_screen(id, window, cx);
+                }
+            }
+            76 => {
+                if self.state.page != Page::Chat {
+                    self.dispatch(Intent::Show(Page::Chat));
+                }
+                self.pane = Pane::Transcript;
+                self.goal_command(String::new(), window, cx);
+            }
+            77 => {
+                if self.state.page != Page::Chat {
+                    self.dispatch(Intent::Show(Page::Chat));
+                }
+                self.handle(HostAction::Pane(Pane::Models), window, cx);
+            }
+            81 => {
+                self.dispatch(Intent::Show(Page::Workspaces));
+            }
+            82..=86 => {
+                self.dispatch(Intent::Show(Page::Projects));
+                self.screen_index.request_workspace(id);
+                cx.notify();
+            }
+            87 => {
+                self.open_office();
+            }
+            89..=93 => {
+                if self.state.page != Page::Chat {
+                    self.dispatch(Intent::Show(Page::Chat));
+                }
+                self.pane = Pane::Transcript;
+                if let Some((key, is_review)) = super::requests::request_key_for_screen(
+                    &self.state,
+                    &self.sent_requests,
+                    &self.sent_child_answers,
+                    id,
+                ) {
+                    if is_review {
+                        self.handle_companion(
+                            super::companion::Action::Show(crate::companion::Tab::Review),
+                            window,
+                            cx,
+                        );
+                        self.open_inspector_review(key, window, cx);
+                    } else {
+                        self.open_request(key, window, cx);
+                    }
+                    self.notice = Some(
+                        "Opened pending decision for inspection. No decision or recovery action was submitted."
+                            .into(),
+                    );
+                } else {
+                    self.handle_companion(
+                        super::companion::Action::Show(crate::companion::Tab::Review),
+                        window,
+                        cx,
+                    );
+                    let kind_label = match id {
+                        89 => "agent question",
+                        90 => "structured request",
+                        91 => "guardrail decision",
+                        92 => "access request",
+                        93 => "restart recovery item",
+                        _ => "decision",
+                    };
+                    self.notice = Some(format!(
+                        "No pending {kind_label} to open. Showing Review queue; no decision was triggered."
+                    ));
+                }
+            }
+            94 => {
+                if self.state.page != Page::Chat {
+                    self.dispatch(Intent::Show(Page::Chat));
+                }
+                self.pane = Pane::Transcript;
+                const GUARDRAILS: &str = "Guardrail decisions";
+                if !self.companion.expanded.contains(&GUARDRAILS) {
+                    self.companion.expanded.push(GUARDRAILS);
+                }
+                self.handle_companion(
+                    super::companion::Action::Show(crate::companion::Tab::Context),
+                    window,
+                    cx,
+                );
+                if self.state.chat.session.is_none() {
+                    self.notice = Some(
+                        "Open a Session to inspect its Guardrail decision history in Context."
+                            .into(),
+                    );
+                }
+            }
+            95 => {
+                self.open_settings_page(55, window, cx);
+                self.handle(
+                    HostAction::System(management::Tab::AgentsSkills),
+                    window,
+                    cx,
+                );
+            }
+            101..=111 => {
+                self.open_management_screen(id, window, cx);
+            }
+            115 | 116 => {
+                self.open_screen(id, window, cx);
+            }
+            130 => self.dispatch(Intent::Show(Page::Sessions)),
+            131 => self.open_settings_page(54, window, cx),
+            132 => self.open_settings_page(59, window, cx),
+            135 => self.open_settings_page(49, window, cx),
+            134 => {
+                self.dispatch(Intent::Show(Page::Chat));
+                self.set_atelier_view(crate::atelier::View::Focus);
+                self.pane = Pane::Transcript;
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    pub(super) fn screen_index_action(
+        &mut self,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
+        self.composer_menu = None;
+        match action {
+            Action::OpenIndex => {
+                if self.screen_index.index_open {
+                    self.close_screen_index(window, cx);
+                } else {
+                    self.screen_index.opener_focus = window.focused(cx);
+                    self.screen_index.index_open = true;
+                    self.focus_field(SEARCH_FIELD, window, cx);
+                }
+            }
+            Action::Close => {
+                self.close_screen_index(window, cx);
+            }
+            Action::Step(id) => {
+                if (1..=TOTAL_SCREENS).contains(&id) {
+                    self.close_screen_index(window, cx);
+                    self.screen_index.review_at = Some(id);
+                    self.open_screen_destination(id, window, cx);
+                }
+            }
+            Action::JumpFirstMatch => {
+                if let Some(id) = self.screen_index.first_match() {
+                    self.close_screen_index(window, cx);
+                    self.screen_index.review_at = Some(id);
+                    self.open_screen_destination(id, window, cx);
+                }
+            }
+            Action::EndReview => {
+                self.screen_index.cancel_workspace();
+                self.screen_index.review_at = None;
+                self.close_screen_index(window, cx);
+            }
+            Action::ToggleCheck(id) => {
+                self.screen_index.toggle_check(id);
+            }
+            Action::RecheckAll => {
+                self.screen_index.clear_all();
+                if self.screen_index.save_failed {
+                    cx.notify();
+                    return;
+                }
+                self.close_screen_index(window, cx);
+                self.screen_index.review_at = Some(1);
+                self.open_screen_destination(1, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn screen_index_overlay(
+        &mut self,
+        palette: ShellPalette,
+        animate: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let query = self.screen_index.query.clone();
+        let search_input = self.field(
+            SEARCH_FIELD,
+            "Search screens by number or name",
+            &query,
+            None,
+            window,
+            cx,
+        );
+        let viewport = window.viewport_size();
+        let dialog_width = (f32::from(viewport.width) * 0.95).min(926.);
+        let dialog_height = f32::from(viewport.height) * 0.92;
+        let inner_width = dialog_width - 48.;
+        let columns = ((inner_width + 26.) / 271.).floor().clamp(1., 3.);
+        let group_width = ((inner_width + 26.) / columns - 26.).floor();
+
+        let checked = self.screen_index.checked_count();
+        let all_done = checked == TOTAL_SCREENS;
+        let next = self.screen_index.next_unchecked();
+        let filtered = self.screen_index.filtered_groups();
+        let matched: usize = filtered.iter().map(|(_, items)| items.len()).sum();
+        let tx = self.sender.clone();
+        let close_tx = tx.clone();
+
+        let backdrop = div()
+            .id("screen-index-backdrop")
+            .debug_selector(|| "screen-index-backdrop".into())
+            .absolute()
+            .inset_0()
+            .bg(shell::alpha(0x050810, 0.56))
+            .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                let _ = close_tx.try_send(HostAction::ScreenIndex(Action::Close));
+            });
+
+        let mut grid = div()
+            .flex()
+            .flex_wrap()
+            .items_start()
+            .gap_x(px(26.))
+            .gap_y(px(24.))
+            .w_full();
+        for (group, items) in filtered {
+            let mut section = column().flex_none().w(px(group_width)).gap_0().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(17.))
+                    .mb_2()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.note_graphic))
+                    .child(icons::icon(group.icon, 16., palette.note_graphic))
+                    .child(group.title),
+            );
+            for item in items {
+                let id = item.id;
+                let is_checked = self.screen_index.is_checked(id);
+                let is_here = self.screen_index.review_at == Some(id);
+                let label = div()
+                    .flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(24.))
+                            .font_family(crate::fonts::MONO_FAMILY)
+                            .text_size(px(12.))
+                            .text_color(rgb(palette.tertiary_ink))
+                            .child(format!("{id:02}")),
+                    )
+                    .child(div().min_w_0().whitespace_normal().child(item.label));
+                let jump = super::gpui_view::action_button_with_body(
+                    format!("screen-index-jump-{id}"),
+                    label,
+                    format!("Open {id:02} {}", item.label),
+                    None,
+                    {
+                        let sender = tx.clone();
+                        Rc::new(move || {
+                            let _ = sender.try_send(HostAction::ScreenIndex(Action::Step(id)));
+                        })
+                    },
+                )
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .min_h(px(34.))
+                .items_center()
+                .px_1()
+                .py_0()
+                .text_size(px(14.))
+                .line_height(px(19.))
+                .text_color(rgb(if is_here {
+                    palette.current_ink
+                } else {
+                    palette.ink
+                }))
+                .hover(move |style| style.bg(rgb(palette.hover)));
+                let circle = div()
+                    .flex()
+                    .size(px(15.))
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(if is_checked {
+                        palette.accent_graphic
+                    } else {
+                        palette.subtle
+                    }))
+                    .when(is_checked, |mark| {
+                        mark.child(icons::icon(icons::Icon::Check, 11., palette.current_ink))
+                    });
+                let check = super::gpui_view::action_button_with_body(
+                    format!("screen-index-check-{id}"),
+                    circle,
+                    format!("Mark {} checked", item.label),
+                    Some(is_checked),
+                    {
+                        let sender = tx.clone();
+                        Rc::new(move || {
+                            let _ =
+                                sender.try_send(HostAction::ScreenIndex(Action::ToggleCheck(id)));
+                        })
+                    },
+                )
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .p_0()
+                .size(px(30.));
+                section = section.child(
+                    div()
+                        .id(format!("screen-index-row-{id}"))
+                        .flex()
+                        .items_center()
+                        .w_full()
+                        .min_h(px(35.))
+                        .border_b_1()
+                        .border_color(shell::alpha(palette.divider, 0.55))
+                        .when(is_here, |row| row.bg(rgb(palette.current)))
+                        .child(jump)
+                        .child(check),
+                );
+            }
+            grid = grid.child(section);
+        }
+
+        let summary = if query.trim().is_empty() {
+            format!("{checked} of {TOTAL_SCREENS} checked")
+        } else {
+            format!("{matched} of {TOTAL_SCREENS} matching · {checked} checked")
+        };
+
+        let primary_label = if all_done {
+            "Recheck all"
+        } else if checked > 0 {
+            "Continue"
+        } else {
+            "Start review"
+        };
+        let primary_action = if all_done {
+            Action::RecheckAll
+        } else {
+            Action::Step(next)
+        };
+
+        let body = if matched == 0 {
+            div()
+                .id("screen-index-empty")
+                .py_6()
+                .text_size(px(13.))
+                .text_color(rgb(palette.tertiary_ink))
+                .child("No screens match your search.")
+                .into_any_element()
+        } else {
+            grid.into_any_element()
+        };
+
+        let dialog = div()
+            .id("screen-index-dialog")
+            .debug_selector(|| "screen-index-dialog".into())
+            .role(Role::Dialog)
+            .aria_label("Screen index")
+            .relative()
+            .flex()
+            .flex_col()
+            .w(px(dialog_width))
+            .h(px(dialog_height))
+            .rounded(px(21.))
+            .overflow_hidden()
+            .bg(rgb(palette.sheet))
+            .border_1()
+            .border_color(rgb(palette.divider))
+            .shadow(shell::lifted(palette))
+            .occlude()
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .h(px(85.))
+                    .px(px(24.))
+                    .items_center()
+                    .gap_4()
+                    .border_b_1()
+                    .border_color(rgb(palette.divider))
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(21.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.ink))
+                                    .child("Screen index"),
+                            )
+                            .child(
+                                div()
+                                    .id("screen-index-total")
+                                    .text_size(px(13.))
+                                    .text_color(rgb(palette.current_ink))
+                                    .child(summary),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .px(px(14.))
+                            .w(px((dialog_width - 50.) * 0.33))
+                            .h(px(38.))
+                            .rounded(px(11.))
+                            .bg(rgb(palette.canvas))
+                            .border_1()
+                            .border_color(rgb(palette.divider))
+                            .child(div().flex_1().min_w_0().child(search_input)),
+                    )
+                    .child(self.icon_chip(
+                        "screen-index-close",
+                        "Close screen index",
+                        icons::Icon::Close,
+                        palette,
+                        HostAction::ScreenIndex(Action::Close),
+                    )),
+            )
+            .child(
+                div()
+                    .id("screen-index-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(23.))
+                    .py(px(20.))
+                    .child(body),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .h(px(65.))
+                    .px(px(24.))
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(rgb(palette.divider))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(14.))
+                            .text_color(rgb(palette.tertiary_ink))
+                            .child(if self.screen_index.save_failed {
+                                "Checks could not be saved. Retry after restoring storage."
+                            } else {
+                                "Checks stay on this Mac"
+                            }),
+                    )
+                    .child(
+                        self.button(
+                            "screen-index-primary",
+                            primary_label,
+                            None,
+                            HostAction::ScreenIndex(primary_action),
+                        )
+                        .px_4()
+                        .h(px(40.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(10.))
+                        .bg(rgb(palette.accent_solid))
+                        .text_size(px(15.))
+                        .text_color(rgb(palette.on_accent))
+                        .font_weight(FontWeight::SEMIBOLD),
+                    ),
+            );
+
+        let wrapped = if animate {
+            motion::directory(dialog, dialog_width, dialog_height)
+        } else {
+            dialog.into_any_element()
+        };
+
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(backdrop)
+            .child(wrapped)
+            .into_any_element()
+    }
+
+    pub(super) fn screen_review_bar(&self, palette: ShellPalette) -> Option<AnyElement> {
+        let current = self.screen_index.review_at?;
+        let item = entry(current)?;
+        let is_checked = self.screen_index.is_checked(current);
+        let prev = if current > 1 {
+            current - 1
+        } else {
+            TOTAL_SCREENS
+        };
+        let next = if current < TOTAL_SCREENS {
+            current + 1
+        } else {
+            1
+        };
+        let tx = self.sender.clone();
+        let check_tx = tx.clone();
+
+        Some(
+            div()
+                .flex_none()
+                .w_full()
+                .h(px(46.))
+                .bg(rgb(palette.sheet))
+                .border_t_1()
+                .border_color(rgb(palette.divider))
+                .px_3()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("screen-review-bar")
+                        .debug_selector(|| "screen-review-bar".into())
+                        .w_full()
+                        .max_w(px(520.))
+                        .h_full()
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .occlude()
+                        .child(self.button(
+                            "review-open-index",
+                            format!("Screens {current}/{TOTAL_SCREENS}"),
+                            None,
+                            HostAction::ScreenIndex(Action::OpenIndex),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.ink))
+                                .child(
+                                    self.team_ops_route
+                                        .filter(|_| self.state.page == Page::Team)
+                                        .and_then(TeamOpsRoute::subview_label)
+                                        .map(|sub| format!("{} ({sub})", item.label))
+                                        .unwrap_or_else(|| item.label.to_owned()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("review-toggle-check")
+                                .role(Role::CheckBox)
+                                .aria_label(format!("Check {}", item.label))
+                                .px_2()
+                                .h(px(26.))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(rgb(if is_checked {
+                                    palette.accent_graphic
+                                } else {
+                                    palette.divider
+                                }))
+                                .text_size(px(11.))
+                                .text_color(rgb(if is_checked {
+                                    palette.current_ink
+                                } else {
+                                    palette.secondary_ink
+                                }))
+                                .on_click(move |_, _, _| {
+                                    let _ = check_tx.try_send(HostAction::ScreenIndex(
+                                        Action::ToggleCheck(current),
+                                    ));
+                                })
+                                .when(is_checked, |pill| {
+                                    pill.child(icons::icon(
+                                        icons::Icon::Check,
+                                        10.,
+                                        palette.current_ink,
+                                    ))
+                                })
+                                .child(if self.screen_index.save_failed {
+                                    "Not saved"
+                                } else if is_checked {
+                                    "Checked"
+                                } else {
+                                    "Mark checked"
+                                }),
+                        )
+                        .child(self.button(
+                            "review-prev",
+                            "‹",
+                            None,
+                            HostAction::ScreenIndex(Action::Step(prev)),
+                        ))
+                        .child(self.button(
+                            "review-next",
+                            "›",
+                            None,
+                            HostAction::ScreenIndex(Action::Step(next)),
+                        ))
+                        .child(self.icon_chip(
+                            "review-end",
+                            "End review",
+                            icons::Icon::Close,
+                            palette,
+                            HostAction::ScreenIndex(Action::EndReview),
+                        )),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_contains_all_135_unique_screens_across_19_groups() {
+        assert_eq!(GROUPS.len(), 19);
+        let all: Vec<&ScreenEntry> = GROUPS.iter().flat_map(|g| g.items.iter()).collect();
+        assert_eq!(all.len(), TOTAL_SCREENS);
+        let mut ids: Vec<usize> = all.iter().map(|entry| entry.id).collect();
+        ids.sort_unstable();
+        let expected: Vec<usize> = (1..=TOTAL_SCREENS).collect();
+        assert_eq!(ids, expected);
+        for item in all {
+            assert!(!item.label.trim().is_empty());
+            assert_eq!(entry(item.id), Some(item));
+        }
+        assert_eq!(entry(0), None);
+        assert_eq!(entry(136), None);
+        assert_eq!(entry(49).map(|item| item.label), Some("Appearance"));
+        assert_eq!(entry(63).map(|item| item.label), Some("Account & devices"));
+        assert_eq!(entry(64).map(|item| item.label), Some("Start YCoding"));
+        assert_eq!(entry(117).map(|item| item.label), Some("Usage overview"));
+        assert_eq!(
+            entry(135).map(|item| item.label),
+            Some("Motion & typography")
+        );
+    }
+
+    #[test]
+    fn review_scope_sanitizes_endpoint_credentials_query_and_fragment() {
+        let own = Settings {
+            mode: Mode::Own,
+            shared_endpoint: Some("https://secret:pass@host:8443/api?token=1#frag".into()),
+        };
+        assert_eq!(review_scope(&own), "own");
+
+        let shared_default = Settings {
+            mode: Mode::Shared,
+            shared_endpoint: None,
+        };
+        assert_eq!(review_scope(&shared_default), "shared:default");
+
+        let shared_clean = Settings {
+            mode: Mode::Shared,
+            shared_endpoint: Some("https://alice:secret@Example.COM:8443/api?key=abc#top".into()),
+        };
+        assert_eq!(
+            review_scope(&shared_clean),
+            "shared:https://example.com:8443/api"
+        );
+    }
+
+    #[test]
+    fn failed_review_save_keeps_the_last_confirmed_checks_and_can_be_retried() {
+        let path = std::env::temp_dir().join(format!("review-failure-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let mut store = ReviewStore::load(path.clone(), "own".into());
+        store.toggle_check(19);
+        std::fs::remove_dir(&path).unwrap();
+        assert!(!store.is_checked(19));
+        store.toggle_check(19);
+        assert!(ReviewStore::load(path.clone(), "own".into()).is_checked(19));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        store.clear_all();
+        std::fs::remove_dir(&path).unwrap();
+        assert!(store.is_checked(19));
+    }
+
+    #[test]
+    fn manual_review_checks_persist_per_scope_v3_and_never_mark_on_navigation() {
+        let dir = std::env::temp_dir().join(format!(
+            "ycoding-screen-index-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("screen-review-v3.json");
+        std::fs::write(&path, r#"{"checked":[1,2,3]}"#).unwrap();
+
+        let mut store = ReviewStore::load(path.clone(), "own".into());
+        assert_eq!(store.checked_count(), 0);
+        assert_eq!(store.next_unchecked(), 1);
+        store.review_at = Some(1);
+        assert_eq!(store.checked_count(), 0);
+
+        store.toggle_check(1);
+        store.toggle_check(135);
+        assert!(store.is_checked(1));
+        assert!(store.is_checked(135));
+        assert_eq!(store.checked_count(), 2);
+
+        store.set_scope("shared:https://example.com".into());
+        assert_eq!(store.checked_count(), 0);
+        assert_eq!(store.review_at, None);
+        store.toggle_check(49);
+        assert!(store.is_checked(49));
+        assert!(!store.is_checked(1));
+
+        let reloaded_own = ReviewStore::load(path.clone(), "own".into());
+        assert!(reloaded_own.is_checked(1));
+        assert!(reloaded_own.is_checked(135));
+        assert!(!reloaded_own.is_checked(49));
+
+        let reloaded_shared = ReviewStore::load(path, "shared:https://example.com".into());
+        assert!(reloaded_shared.is_checked(49));
+        assert!(!reloaded_shared.is_checked(1));
+
+        let mut cleared = reloaded_shared;
+        cleared.clear_all();
+        assert_eq!(cleared.checked_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_filters_by_number_label_and_group_case_insensitively() {
+        let dir = std::env::temp_dir().join("ycoding-screen-index-search-unused");
+        let mut store = ReviewStore::load(dir, "own".into());
+        assert_eq!(store.first_match(), Some(1));
+
+        store.set_query("135".into());
+        assert_eq!(store.first_match(), Some(135));
+        assert_eq!(
+            store
+                .filtered_groups()
+                .iter()
+                .map(|(_, items)| items.len())
+                .sum::<usize>(),
+            1
+        );
+
+        store.set_query("MOTION & TYPO".into());
+        assert_eq!(store.first_match(), Some(135));
+
+        store.set_query("usage reports".into());
+        assert_eq!(
+            store
+                .filtered_groups()
+                .iter()
+                .map(|(_, items)| items.len())
+                .sum::<usize>(),
+            13
+        );
+
+        store.set_query("definitely-no-such-screen".into());
+        assert_eq!(store.first_match(), None);
+        assert!(store.filtered_groups().is_empty());
+    }
+
+    #[test]
+    fn session_tool_navigation_waits_for_chat_and_drops_superseded_requests() {
+        let mut store = ReviewStore::load(PathBuf::new(), "own".into());
+        let mut state = crate::ui::State {
+            page: Page::Projects,
+            ..Default::default()
+        };
+        for id in [73, 74, 75, 78, 79, 80] {
+            store.request_workspace(id);
+            assert_eq!(store.take_workspace(&state), None);
+            state.page = Page::Chat;
+            assert_eq!(store.take_workspace(&state), Some(id));
+            assert_eq!(store.take_workspace(&state), None);
+            state.page = Page::Projects;
+        }
+        store.request_workspace(79);
+        store.cancel_workspace();
+        state.page = Page::Chat;
+        assert_eq!(store.take_workspace(&state), None);
+    }
+
+    #[test]
+    fn pending_workspace_navigation_is_local_to_the_window_and_consumed_once_after_loading() {
+        let mut first = ReviewStore::load(PathBuf::new(), "own".into());
+        let mut second = ReviewStore::load(PathBuf::new(), "own".into());
+        first.request_workspace(85);
+        second.request_workspace(12);
+        let mut state = crate::ui::State {
+            page: Page::Projects,
+            projects: crate::ui::Read::Loading,
+            ..Default::default()
+        };
+        assert_eq!(first.take_workspace(&state), None);
+        assert_eq!(second.take_workspace(&state), None);
+        state.projects = crate::ui::Read::Failed("Offline".into());
+        assert_eq!(first.take_workspace(&state), Some(85));
+        assert_eq!(first.take_workspace(&state), None);
+        first.request_workspace(7);
+        assert_eq!(first.take_workspace(&state), Some(7));
+        assert_eq!(first.take_workspace(&state), None);
+        state.page = Page::Team;
+        assert_eq!(second.take_workspace(&state), Some(12));
+        assert_eq!(second.take_workspace(&state), None);
+        first.request_workspace(9);
+        first.set_scope("shared:another".into());
+        assert_eq!(first.take_workspace(&state), None);
+    }
+
+    #[test]
+    fn team_ops_routes_match_team_hooks_contract() {
+        let expected = [
+            (7, TeamOpsRoute::Projects, Page::Projects, None),
+            (8, TeamOpsRoute::TeamTree, Page::Team, Some("Tree")),
+            (9, TeamOpsRoute::Subagents, Page::Team, Some("Subagents")),
+            (10, TeamOpsRoute::Shells, Page::Team, Some("Shells")),
+            (
+                11,
+                TeamOpsRoute::AgentDetail,
+                Page::Team,
+                Some("Subagents · detail"),
+            ),
+            (
+                12,
+                TeamOpsRoute::ShellOutput,
+                Page::Team,
+                Some("Shells · output"),
+            ),
+            (13, TeamOpsRoute::Running, Page::Team, Some("Running")),
+            (
+                39,
+                TeamOpsRoute::MachineFilter,
+                Page::Team,
+                Some("Tree · machine filter"),
+            ),
+        ];
+        for (id, route, page, label) in expected {
+            assert_eq!(TeamOpsRoute::for_screen(id), Some(route));
+            assert_eq!(route.page(), page);
+            assert_eq!(route.subview_label(), label);
+        }
+        for non_team in [0, 1, 6, 14, 38, 40, 48, 49, 135] {
+            assert_eq!(TeamOpsRoute::for_screen(non_team), None);
+        }
+    }
+
+    #[test]
+    fn management_routes_map_101_through_111_to_management_console_pages() {
+        let expected = [
+            (101, Some(management::Tab::Status)),
+            (102, Some(management::Tab::Providers)),
+            (103, Some(management::Tab::Providers)),
+            (104, Some(management::Tab::Mcp)),
+            (105, Some(management::Tab::AgentsSkills)),
+            (106, Some(management::Tab::Plugins)),
+            (107, Some(management::Tab::Dots)),
+            (108, Some(management::Tab::Browser)),
+            (109, Some(management::Tab::RemotePairing)),
+            (110, None),
+            (111, None),
+        ];
+        for (id, tab) in expected {
+            let page = crate::gpui_host::management_console::Page::from_screen(id);
+            assert_eq!(page.map(|page| page.screen_id()), Some(id));
+            assert_eq!(page.and_then(|page| page.tab()), tab);
+        }
+        for other in [0, 68, 100, 112, 135] {
+            assert_eq!(
+                crate::gpui_host::management_console::Page::from_screen(other),
+                None
+            );
+        }
+    }
+}

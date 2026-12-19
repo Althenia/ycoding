@@ -2038,8 +2038,10 @@ mod tests {
             ..Presentation::default()
         };
         assert!(Companion::startup(&launched, 1440.0).open);
-        assert!(!Companion::startup(&launched, 1000.0).open);
-        assert!(!Companion::docked(1180.0));
+        assert!(Companion::startup(&launched, 780.0).open);
+        assert!(!Companion::startup(&launched, 779.0).open);
+        assert!(Companion::docked(780.0));
+        assert!(!Companion::docked(779.0));
     }
 
     #[test]

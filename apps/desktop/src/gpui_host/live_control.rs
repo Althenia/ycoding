@@ -1,9 +1,222 @@
 use super::{Action as HostAction, *};
-use crate::interaction::{Command, Owner, PauseReason, Platform, Status, View};
-use crate::live_control::{ENTRY_LABEL, Escapes, Listening, Mode, Transcript};
+use crate::interaction::{
+    Cleanup, Command, Generation, Mutation, Owner, PauseReason, Platform, Status, StopReason, View,
+};
+use crate::live_control::{
+    Access, AnchorStore, Capability, ENTRY_LABEL, Escapes, Ink, Listening, Mode, PillAnchor,
+    PillGeometry, PillPaletteV3, PillTiming, Point, Transcript,
+};
 use ycoding_client::voice_device::LiveVoiceEvent;
 
 const PILL_CAPTION: usize = 160;
+pub(super) const PILL_INPUT_FIELD: &str = "live-pill-input";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ScreenTarget {
+    Pill,
+    ActivePill,
+    DrawOnScreen,
+    DrawingTools,
+    MacAccessOff,
+    MacSetup,
+    ManualTakeover,
+}
+
+pub(super) fn screen_target_for_id(id: usize) -> Option<ScreenTarget> {
+    match id {
+        31 => Some(ScreenTarget::Pill),
+        32 => Some(ScreenTarget::ActivePill),
+        33 => Some(ScreenTarget::DrawOnScreen),
+        43 => Some(ScreenTarget::DrawingTools),
+        48 => Some(ScreenTarget::MacAccessOff),
+        115 => Some(ScreenTarget::MacSetup),
+        116 => Some(ScreenTarget::ManualTakeover),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SetupFeature {
+    MacControl,
+    Voice,
+    Chrome,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct MacSetupFeatures {
+    pub(super) mac_control: bool,
+    pub(super) voice: bool,
+    pub(super) chrome: bool,
+}
+
+impl Default for MacSetupFeatures {
+    fn default() -> Self {
+        Self {
+            mac_control: true,
+            voice: true,
+            chrome: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PillVisual {
+    Idle,
+    Active,
+    Paused,
+    Takeover,
+    Blocked,
+    Done,
+}
+
+pub(super) fn pill_visual_state(view: &View) -> PillVisual {
+    if matches!(view.status, Read::Failed(_)) {
+        return PillVisual::Blocked;
+    }
+    match &view.status {
+        Read::Ready(Status::Pending { .. } | Status::Active { .. }) => PillVisual::Active,
+        Read::Ready(Status::Paused {
+            reason: PauseReason::UserTakeover,
+            ..
+        }) => PillVisual::Takeover,
+        Read::Ready(Status::Paused { .. }) => PillVisual::Paused,
+        Read::Ready(Status::Stopped {
+            reason: StopReason::Permission | StopReason::Uncertain,
+            ..
+        }) => PillVisual::Blocked,
+        Read::Ready(Status::Stopped {
+            cleanup: Cleanup::Failed,
+            ..
+        }) => PillVisual::Blocked,
+        Read::Ready(Status::Stopped { .. }) => PillVisual::Done,
+        _ if missing_capability_notice(view).is_some() => PillVisual::Blocked,
+        _ => PillVisual::Idle,
+    }
+}
+
+pub(super) fn pill_has_draft(text: &str) -> bool {
+    !text.trim().is_empty()
+}
+
+pub(super) fn pill_status_copy(view: &View) -> String {
+    if let Some(busy) = view.busy {
+        return match busy {
+            Mutation::Request => "Requesting platform approval…",
+            Mutation::Stop => "Stopping immediately…",
+            Mutation::Resume => "Resuming control…",
+            Mutation::Steer => "Sending instruction…",
+            Mutation::Pause => "Pausing control…",
+            Mutation::StopAction => "Stopping current action…",
+        }
+        .into();
+    }
+    if let Some((notice, _)) = missing_capability_notice(view) {
+        return notice;
+    }
+    let task_detail = |view: &View| {
+        view.live
+            .as_ref()
+            .and_then(|live| live.task.as_ref())
+            .map(|task| {
+                let mut parts = Vec::new();
+                if let Some(step) = &task.step {
+                    parts.push(step.clone());
+                }
+                if let Some(phase) = task.outcome {
+                    parts.push(phase.label().to_owned());
+                }
+                if let Some(summary) = &task.summary {
+                    parts.push(summary.clone());
+                }
+                parts.join(" · ")
+            })
+            .filter(|text| !text.is_empty())
+    };
+    match &view.status {
+        Read::Loading => "Checking Live Control status…".into(),
+        Read::Failed(_) => "Live Control status could not be read.".into(),
+        Read::Unavailable | Read::Ready(Status::Unavailable) => {
+            "Live Control is idle · no active capture".into()
+        }
+        Read::Ready(Status::Pending {
+            platform: Platform::Macos,
+            ..
+        }) => "Awaiting approval in macOS…".into(),
+        Read::Ready(Status::Pending { .. }) => "Chrome control · Awaiting local approval…".into(),
+        Read::Ready(Status::Active {
+            platform, label, ..
+        }) => {
+            let target = view::safe_text(&String::from_utf16_lossy(
+                &label.code_units().collect::<Vec<_>>(),
+            ));
+            let prefix = match platform {
+                Platform::Macos => "Mac",
+                Platform::Chrome => "Chrome",
+            };
+            match task_detail(view) {
+                Some(detail) => format!("{prefix} · {detail}"),
+                None if !target.is_empty() => format!("{prefix} · {target}"),
+                None => format!("{prefix} control active"),
+            }
+        }
+        Read::Ready(Status::Paused {
+            reason: PauseReason::UserTakeover,
+            label,
+            ..
+        }) => {
+            let step = view
+                .live
+                .as_ref()
+                .and_then(|live| live.task.as_ref())
+                .and_then(|task| task.step.as_deref())
+                .map(str::to_owned)
+                .or_else(|| {
+                    let text = view::safe_text(&String::from_utf16_lossy(
+                        &label.code_units().collect::<Vec<_>>(),
+                    ));
+                    (!text.is_empty()).then_some(text)
+                });
+            match step {
+                Some(step) => format!("You have control · Last step · {step}"),
+                None => "You have control".into(),
+            }
+        }
+        Read::Ready(Status::Paused { reason, .. }) => match reason {
+            PauseReason::ForegroundRequired => "Paused · Waiting for window focus".into(),
+            PauseReason::FileChooser => "Paused · File picker needs you".into(),
+            PauseReason::Dialog => "Paused · Dialog needs you".into(),
+            PauseReason::Captcha => "Paused · CAPTCHA needs you".into(),
+            PauseReason::Sensitive => "Paused · Private field needs you".into(),
+            PauseReason::UserTakeover => "You have control".into(),
+            PauseReason::Protected => "Paused · Protected app needs you".into(),
+            PauseReason::PlannerOffline => "Paused · Planner offline".into(),
+        },
+        Read::Ready(Status::Stopped {
+            reason: StopReason::Uncertain,
+            ..
+        }) => "Stopped · Last uncertain action is not replayed.".into(),
+        Read::Ready(Status::Stopped {
+            reason: StopReason::Permission,
+            ..
+        }) => "Mac access is off. Last uncertain action is not replayed.".into(),
+        Read::Ready(Status::Stopped {
+            cleanup: Cleanup::Failed,
+            ..
+        }) => "Stopped · Cleanup failed. Check the reported status.".into(),
+        Read::Ready(Status::Stopped { reason, .. }) => match reason {
+            StopReason::Stopped => "Stopped".into(),
+            StopReason::Rejected => "Approval declined".into(),
+            StopReason::Expired => "Grant expired".into(),
+            StopReason::Disconnected => "Platform disconnected".into(),
+            StopReason::TargetLost => "Target window lost".into(),
+            StopReason::Shutdown => "Backend stopped".into(),
+            StopReason::Permission => {
+                "Mac access is off. Last uncertain action is not replayed.".into()
+            }
+            StopReason::Uncertain => "Stopped · Last uncertain action is not replayed.".into(),
+        },
+    }
+}
 
 #[derive(Clone)]
 pub(super) enum Action {
@@ -11,6 +224,22 @@ pub(super) enum Action {
     Listen(Owner),
     EndVoice,
     Escape,
+    OpenScreen(usize),
+    CloseSurface,
+    ToggleDraw,
+    UndoDraw,
+    ClearDraw,
+    ResetPillAnchor,
+    ToggleSetupFeature(SetupFeature),
+    RecheckAccess,
+    OpenSettings(&'static str),
+    SubmitCommand,
+    Pause(Owner, Generation),
+    StopStep(Owner, Generation),
+    Resume(Owner, Generation),
+    Stop(Owner, Generation),
+    ReturnToTarget,
+    DismissDone,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -26,10 +255,19 @@ struct Active {
     owner: Owner,
     listening: Box<dyn Listening>,
     narrator: crate::live_control::Narrator,
-    grant: Option<crate::interaction::Generation>,
+    grant: Option<Generation>,
     paused: bool,
     ready: bool,
     _reader: gpui::Task<()>,
+}
+
+#[derive(Clone, Debug)]
+struct DragState {
+    start: (f32, f32),
+    offset: (f32, f32),
+    moved: bool,
+    display_key: String,
+    viewport: (f32, f32),
 }
 
 #[derive(Default)]
@@ -41,6 +279,18 @@ pub(super) struct Panel {
     generation: u64,
     voice_request: Option<bool>,
     pill_seen: Option<(Owner, u64)>,
+    pub(super) open_surface: Option<ScreenTarget>,
+    pub(super) expanded: bool,
+    pub(super) draw_mode: bool,
+    pub(super) ink: Ink,
+    pub(super) anchors: AnchorStore,
+    drag: Option<DragState>,
+    pub(super) setup_features: MacSetupFeatures,
+    pill_draft_nonempty: bool,
+    last_grant: Option<Generation>,
+    last_owner: Option<Owner>,
+    last_paused: bool,
+    last_missing_caps: bool,
 }
 
 impl Panel {
@@ -53,6 +303,24 @@ impl Panel {
             .observe(self.generation, &LiveVoiceEvent::Ended);
         if !matches!(self.voice, Voice::Failed(_)) {
             self.voice = Voice::Off;
+        }
+    }
+
+    pub(super) fn clear_annotations(&mut self) {
+        self.ink.clear();
+        self.draw_mode = false;
+    }
+
+    fn sync_scope(
+        &mut self,
+        generation: Option<&str>,
+        origin: (f32, f32),
+        scale: f32,
+        viewport: (f32, f32),
+    ) {
+        let key = Ink::scope_key(generation, origin, scale, viewport);
+        if self.ink.set_scope(Some(key)) {
+            self.draw_mode = false;
         }
     }
 }
@@ -82,6 +350,9 @@ fn pill_unavailable_reason(view: &View) -> &'static str {
 }
 
 fn entry_tooltip(view: &View, voice_ready: bool, voice_issue: &str) -> String {
+    if let Some((notice, _)) = missing_capability_notice(view) {
+        return format!("{ENTRY_LABEL}. {notice}");
+    }
     if !pill_available(view) && view.controlled().is_none() {
         return format!("{ENTRY_LABEL}. {}", pill_unavailable_reason(view));
     }
@@ -89,6 +360,154 @@ fn entry_tooltip(view: &View, voice_ready: bool, voice_issue: &str) -> String {
         return format!("{ENTRY_LABEL}. {voice_issue}");
     }
     ENTRY_LABEL.to_owned()
+}
+
+pub(super) fn missing_capability_notice(view: &View) -> Option<(String, Option<&'static str>)> {
+    let report = view.report.as_ref()?;
+    let missing = report.missing_capabilities();
+    if missing.is_empty() {
+        return None;
+    }
+    let labels = missing
+        .iter()
+        .map(|capability| capability.label())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let url = missing
+        .iter()
+        .find_map(|capability| capability.settings_url());
+    Some((
+        format!("Mac access is off: {labels}. Last uncertain action is not replayed."),
+        url,
+    ))
+}
+
+fn capability_detail(capability: Capability) -> &'static str {
+    match capability {
+        Capability::Helper => "Runs local Mac automation safely",
+        Capability::Accessibility => "Control the pointer and keyboard",
+        Capability::ScreenRecording => "Read the selected screen",
+        Capability::ChromeExtension => "Observe and act in the selected tab",
+        Capability::Microphone => "Optional voice input",
+    }
+}
+
+fn access_label(access: Access) -> &'static str {
+    match access {
+        Access::Granted => "Available",
+        Access::Missing => "Off",
+        Access::Unsupported => "Unsupported",
+        Access::Unknown => "Unknown",
+    }
+}
+
+fn rounded_rect_points(
+    bounds: Bounds<gpui::Pixels>,
+    radius: f32,
+    per_corner: usize,
+) -> Vec<(f32, f32)> {
+    let x0 = f32::from(bounds.origin.x);
+    let y0 = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width).max(1.0);
+    let h = f32::from(bounds.size.height).max(1.0);
+    let r = radius.clamp(0.0, (w / 2.0).min(h / 2.0));
+    let mut pts = Vec::with_capacity((per_corner + 1) * 4);
+    let corners = [
+        (x0 + w - r, y0 + r, -std::f32::consts::FRAC_PI_2),
+        (x0 + w - r, y0 + h - r, 0.0),
+        (x0 + r, y0 + h - r, std::f32::consts::FRAC_PI_2),
+        (x0 + r, y0 + r, std::f32::consts::PI),
+    ];
+    for (cx, cy, start) in corners {
+        for step in 0..=per_corner {
+            let angle = start + (step as f32 / per_corner as f32) * std::f32::consts::FRAC_PI_2;
+            pts.push((cx + r * angle.cos(), cy + r * angle.sin()));
+        }
+    }
+    pts
+}
+
+fn conic_border_canvas(
+    border: f32,
+    radius: f32,
+    phase: f32,
+    alpha: f32,
+    bloom: bool,
+) -> gpui::Canvas<()> {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds: Bounds<gpui::Pixels>, (), window, _| {
+            if bloom {
+                let count = 16usize;
+                let step = f32::from(bounds.size.width) / count as f32;
+                let half_h = bounds.size.height / 2.0;
+                for index in 0..count {
+                    let t = index as f32 / count as f32;
+                    let top_hue = PillPaletteV3::conic_hue(t * 0.5 - phase);
+                    let bot_hue = PillPaletteV3::conic_hue(1.0 - t * 0.5 - phase);
+                    for (y, hue) in [(gpui::px(0.), top_hue), (half_h, bot_hue)] {
+                        let anchor = Bounds::new(
+                            bounds.origin + gpui::point(gpui::px(step * index as f32), y),
+                            gpui::size(gpui::px(step), half_h),
+                        );
+                        window.paint_drop_shadows(
+                            anchor,
+                            gpui::Corners::all(gpui::px(radius)),
+                            &[gpui::BoxShadow {
+                                color: super::shell::alpha(hue, 0.68 * alpha * 0.42),
+                                offset: gpui::point(gpui::px(0.), gpui::px(0.)),
+                                blur_radius: gpui::px(13.),
+                                spread_radius: gpui::px(0.),
+                                inset: false,
+                            }],
+                        );
+                    }
+                }
+            }
+            let inset_bounds = Bounds::new(
+                bounds.origin + gpui::point(gpui::px(border * 0.5), gpui::px(border * 0.5)),
+                gpui::size(
+                    gpui::px((f32::from(bounds.size.width) - border).max(1.0)),
+                    gpui::px((f32::from(bounds.size.height) - border).max(1.0)),
+                ),
+            );
+            let pts = rounded_rect_points(inset_bounds, (radius - border * 0.5).max(0.0), 6);
+            let len = pts.len();
+            if len < 2 {
+                return;
+            }
+            for i in 0..len {
+                let a = pts[i];
+                let b = pts[(i + 1) % len];
+                let t = i as f32 / len as f32;
+                let mut path = gpui::PathBuilder::stroke(gpui::px(border));
+                path.move_to(gpui::point(gpui::px(a.0), gpui::px(a.1)));
+                path.line_to(gpui::point(gpui::px(b.0), gpui::px(b.1)));
+                if let Ok(built) = path.build() {
+                    window.paint_path(
+                        built,
+                        super::shell::alpha(PillPaletteV3::conic_hue(t - phase), alpha),
+                    );
+                }
+            }
+        },
+    )
+}
+
+fn grip_dots() -> impl IntoElement {
+    let dot = || {
+        div()
+            .size(px(2.5))
+            .rounded(px(2.))
+            .bg(rgb(PillPaletteV3::HANDLE_INK))
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.5))
+        .items_center()
+        .justify_center()
+        .children((0..3).map(|_| div().flex().gap(px(2.5)).child(dot()).child(dot())))
 }
 
 impl Desktop {
@@ -143,8 +562,86 @@ impl Desktop {
         self.live.active.is_some() || self.live_view().and_then(View::engaged).is_some()
     }
 
+    pub(super) fn open_screen(
+        &mut self,
+        id: usize,
+        _window: &mut Window,
+        cx: &mut Context<Root>,
+    ) -> bool {
+        let Some(target) = screen_target_for_id(id) else {
+            return false;
+        };
+        self.live.open_surface = Some(target);
+        match target {
+            ScreenTarget::Pill => {
+                self.live.expanded = false;
+                self.live.draw_mode = false;
+            }
+            ScreenTarget::ActivePill => {
+                self.live.expanded = true;
+                self.live.draw_mode = false;
+            }
+            ScreenTarget::DrawOnScreen => {
+                self.live.expanded = true;
+                self.live.draw_mode = false;
+            }
+            ScreenTarget::DrawingTools => {
+                self.live.expanded = true;
+                self.live.draw_mode = true;
+            }
+            ScreenTarget::MacAccessOff | ScreenTarget::MacSetup | ScreenTarget::ManualTakeover => {
+                self.live.draw_mode = false;
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn sync_pill_draft(&mut self, field: &str) {
+        if field == PILL_INPUT_FIELD {
+            self.live.pill_draft_nonempty = pill_has_draft(&self.field_text(PILL_INPUT_FIELD));
+        }
+    }
+
+    pub(super) fn on_window_focus_recheck(&mut self) {
+        if matches!(
+            self.live.open_surface,
+            Some(ScreenTarget::MacAccessOff | ScreenTarget::MacSetup)
+        ) && let Some(view) = self.live_view().cloned()
+        {
+            self.dispatch(Intent::Interaction(view.owner, Command::Refresh));
+        }
+    }
+
     pub(super) fn sync_live(&mut self, _window: &mut Window, _cx: &mut App) {
         let view = self.live_view().cloned();
+        let current_owner = view.as_ref().map(|v| v.owner.clone());
+        let current_grant = view.as_ref().and_then(View::engaged).cloned();
+        let current_paused = view
+            .as_ref()
+            .is_some_and(|v| matches!(v.status, Read::Ready(Status::Paused { .. })));
+        let current_missing = view
+            .as_ref()
+            .is_some_and(|v| missing_capability_notice(v).is_some());
+
+        let owner_changed = self.live.last_owner != current_owner;
+        let grant_changed = self.live.last_grant != current_grant;
+        let became_paused = current_paused && !self.live.last_paused;
+        let became_missing = current_missing && !self.live.last_missing_caps;
+
+        if owner_changed || grant_changed || became_paused || became_missing {
+            if self.live.last_grant.is_some() || owner_changed || became_missing {
+                self.live.clear_annotations();
+            }
+            if became_missing && self.live.active.is_some() {
+                self.live.end_voice();
+            }
+        }
+        self.live.last_owner = current_owner;
+        self.live.last_grant = current_grant;
+        self.live.last_paused = current_paused;
+        self.live.last_missing_caps = current_missing;
+
         if self
             .live
             .active
@@ -260,6 +757,159 @@ impl Desktop {
                     self.dispatch(Intent::Interaction(view.owner, Command::Refresh));
                 }
             }
+            Action::OpenScreen(id) => {
+                self.open_screen(id, window, cx);
+            }
+            Action::CloseSurface => {
+                self.live.clear_annotations();
+                self.live.drag = None;
+                self.live.open_surface = None;
+                cx.notify();
+            }
+            Action::ToggleDraw => {
+                self.live.draw_mode = !self.live.draw_mode;
+                if !self.live.draw_mode {
+                    self.live.ink.end();
+                }
+                cx.notify();
+            }
+            Action::UndoDraw => {
+                self.live.ink.undo();
+                cx.notify();
+            }
+            Action::ClearDraw => {
+                self.live.ink.clear();
+                cx.notify();
+            }
+            Action::ResetPillAnchor => {
+                let key = window
+                    .display(cx)
+                    .map(|display| format!("{:?}", display.id()))
+                    .unwrap_or_else(|| "default".into());
+                self.live.anchors.reset(&key);
+                cx.notify();
+            }
+            Action::ToggleSetupFeature(feature) => {
+                match feature {
+                    SetupFeature::MacControl => {
+                        self.live.setup_features.mac_control =
+                            !self.live.setup_features.mac_control;
+                    }
+                    SetupFeature::Voice => {
+                        self.live.setup_features.voice = !self.live.setup_features.voice;
+                    }
+                    SetupFeature::Chrome => {
+                        self.live.setup_features.chrome = !self.live.setup_features.chrome;
+                    }
+                }
+                cx.notify();
+            }
+            Action::RecheckAccess => {
+                if let Some(view) = view {
+                    self.dispatch(Intent::Interaction(view.owner, Command::Refresh));
+                }
+            }
+            Action::OpenSettings(url) => {
+                if let Some(view) = view
+                    && super::interaction::allowed_settings_url(&view, url)
+                {
+                    cx.open_url(url);
+                }
+            }
+            Action::SubmitCommand => {
+                let text = self.field_text(PILL_INPUT_FIELD);
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    if let Some(view) = view {
+                        if self.live.active.is_some() {
+                            self.live_action(Action::EndVoice, window, cx);
+                        } else {
+                            self.start_listening(view.owner, window, cx);
+                        }
+                    }
+                    return;
+                }
+                let lower = trimmed.to_lowercase();
+                if matches!(lower.as_str(), "stop" | "cancel") {
+                    if let Some(view) = view
+                        && let Some(generation) = view.engaged().cloned()
+                    {
+                        self.live_action(Action::Stop(view.owner, generation), window, cx);
+                    } else {
+                        self.live.clear_annotations();
+                    }
+                    if let Some(field) = self.inputs.get(PILL_INPUT_FIELD) {
+                        field.set_text("");
+                    }
+                    self.live.pill_draft_nonempty = false;
+                    return;
+                }
+                if lower == "clear" {
+                    self.live.clear_annotations();
+                    if let Some(field) = self.inputs.get(PILL_INPUT_FIELD) {
+                        field.set_text("");
+                    }
+                    self.live.pill_draft_nonempty = false;
+                    self.notice = Some("Annotations cleared.".into());
+                    cx.notify();
+                    return;
+                }
+                if let Some(view) = view {
+                    if let Some(generation) = view.controlled().cloned() {
+                        self.dispatch(Intent::Interaction(
+                            view.owner,
+                            Command::Steer {
+                                generation,
+                                text: trimmed.to_owned(),
+                                spoken: false,
+                            },
+                        ));
+                        if let Some(field) = self.inputs.get(PILL_INPUT_FIELD) {
+                            field.set_text("");
+                        }
+                        self.live.pill_draft_nonempty = false;
+                    } else {
+                        self.notice = Some(
+                            "Live Control is not active. Start control before sending instructions."
+                                .into(),
+                        );
+                    }
+                }
+                cx.notify();
+            }
+            Action::Pause(owner, generation) => {
+                self.live.clear_annotations();
+                self.dispatch(Intent::Interaction(owner, Command::Pause(generation)));
+            }
+            Action::StopStep(owner, generation) => {
+                self.live.clear_annotations();
+                self.dispatch(Intent::Interaction(owner, Command::StopAction(generation)));
+            }
+            Action::Resume(owner, generation) => {
+                self.dispatch(Intent::Interaction(owner, Command::Resume(generation)));
+            }
+            Action::Stop(owner, generation) => {
+                self.live.end_voice();
+                self.live.clear_annotations();
+                self.interaction_image = None;
+                self.companion.preview = None;
+                self.dispatch(Intent::Interaction(owner, Command::Stop(generation)));
+            }
+            Action::ReturnToTarget => {
+                self.live.clear_annotations();
+                self.live.open_surface = None;
+                cx.notify();
+            }
+            Action::DismissDone => {
+                self.live.expanded = false;
+                if matches!(
+                    self.live.open_surface,
+                    Some(ScreenTarget::ActivePill | ScreenTarget::DrawOnScreen)
+                ) {
+                    self.live.open_surface = Some(ScreenTarget::Pill);
+                }
+                cx.notify();
+            }
             Action::Listen(owner)
                 if self.live.active.is_none()
                     && view.as_ref().is_some_and(|view| view.owner == owner) =>
@@ -280,15 +930,29 @@ impl Desktop {
                 }
             }
             Action::Escape => {
+                let exited_draw = if self.live.draw_mode {
+                    self.live.clear_annotations();
+                    cx.notify();
+                    true
+                } else {
+                    false
+                };
                 if let Some(view) = view
                     && let Some(generation) = view.engaged()
-                    && self.live.escapes.press(std::time::Instant::now())
                 {
-                    self.live.end_voice();
-                    self.dispatch(Intent::Interaction(
-                        view.owner.clone(),
-                        Command::Stop(generation.clone()),
-                    ));
+                    if self.live.escapes.press(std::time::Instant::now()) {
+                        self.live.end_voice();
+                        self.live.clear_annotations();
+                        self.interaction_image = None;
+                        self.companion.preview = None;
+                        self.dispatch(Intent::Interaction(
+                            view.owner.clone(),
+                            Command::Stop(generation.clone()),
+                        ));
+                    }
+                } else if !exited_draw && self.live.open_surface.is_some() {
+                    self.live.open_surface = None;
+                    cx.notify();
                 }
             }
             _ => {}
@@ -296,6 +960,23 @@ impl Desktop {
     }
 
     fn start_listening(&mut self, owner: Owner, window: &mut Window, cx: &mut Context<Root>) {
+        if self
+            .live_view()
+            .and_then(|view| view.report.as_ref())
+            .is_some_and(|report| report.access(Capability::Microphone) == Access::Missing)
+        {
+            let error = "Mac access is off: Microphone. Last uncertain action is not replayed.";
+            self.live.voice = Voice::Failed(error.into());
+            self.dispatch(Intent::Interaction(
+                owner,
+                Command::PillAudio {
+                    phase: "failed".into(),
+                    text: error.into(),
+                    level: None,
+                },
+            ));
+            return;
+        }
         if !self.voice_ready() {
             let error = self.voice_setup_issue().to_owned();
             self.live.voice = Voice::Failed(error.clone());
@@ -515,23 +1196,1216 @@ impl Desktop {
         self.dispatch(Intent::Interaction(view.owner.clone(), command));
     }
 
-    pub(super) fn live_entry(
-        &self,
-        palette: presentation::ShellPalette,
-    ) -> Option<gpui::Stateful<Div>> {
+    pub(super) fn live_entry_hint(&self) -> Option<String> {
         let view = self.live_view()?;
-        let hint = entry_tooltip(view, self.voice_ready(), self.voice_setup_issue());
-        Some(
-            self.icon_chip(
-                "live-control-entry",
-                ENTRY_LABEL,
-                super::icons::Icon::Hand,
-                palette,
-                HostAction::Live(Action::Toggle),
+        Some(entry_tooltip(
+            view,
+            self.voice_ready(),
+            self.voice_setup_issue(),
+        ))
+    }
+
+    pub(super) fn live_overlay(
+        &mut self,
+        palette: presentation::ShellPalette,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) -> Option<AnyElement> {
+        let view = self.live_view().cloned();
+        let target = self.live.open_surface;
+        let engaged = view.as_ref().and_then(|v| v.engaged().cloned());
+        if target.is_none() && engaged.is_none() {
+            return None;
+        }
+        let viewport_sz = window.viewport_size();
+        let viewport = (f32::from(viewport_sz.width), f32::from(viewport_sz.height));
+        let scale = window.scale_factor();
+        let (display_key, origin) = window
+            .display(cx)
+            .map(|display| {
+                let bounds = display.bounds();
+                (
+                    format!("{:?}", display.id()),
+                    (f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
+                )
+            })
+            .unwrap_or_else(|| ("default".into(), (0.0, 0.0)));
+        let gen_str = engaged.as_ref().and_then(|g| g.0.as_str());
+        self.live.sync_scope(gen_str, origin, scale, viewport);
+
+        match target {
+            Some(ScreenTarget::MacSetup) => {
+                return Some(self.mac_setup_card(view.as_ref(), palette));
+            }
+            Some(ScreenTarget::MacAccessOff) => {
+                return Some(self.mac_access_off_card(view.as_ref(), palette));
+            }
+            Some(ScreenTarget::ManualTakeover) => {
+                return Some(self.manual_takeover_card(view.as_ref(), palette));
+            }
+            _ => {}
+        }
+
+        let visual = view.as_ref().map_or(PillVisual::Idle, pill_visual_state);
+        let is_open = self.live.expanded
+            || visual != PillVisual::Idle
+            || matches!(
+                target,
+                Some(
+                    ScreenTarget::ActivePill
+                        | ScreenTarget::DrawOnScreen
+                        | ScreenTarget::DrawingTools
+                )
+            );
+        let has_draft = pill_has_draft(&self.field_text(PILL_INPUT_FIELD));
+        self.live.pill_draft_nonempty = has_draft;
+        let review_bar_open = self.screen_index.index_open;
+        let anchor = self.live.anchors.get(&display_key);
+        let (pill_w, pill_h) = PillGeometry::size_v3(is_open, viewport.0);
+        let (center_x, top_y) = PillGeometry::place_v3(anchor, viewport, is_open, review_bar_open);
+        let (left_x, _) = PillGeometry::top_left_v3(anchor, viewport, is_open, review_bar_open);
+        let border_pad = if is_open {
+            PillPaletteV3::BORDER_OPEN
+        } else {
+            PillPaletteV3::BORDER_COMPACT
+        };
+        let status_text = view.as_ref().map_or_else(
+            || "Live Control is idle · no active capture".to_owned(),
+            pill_status_copy,
+        );
+        let draw_mode = self.live.draw_mode;
+        let strokes = self.live.ink.strokes.clone();
+        let is_dragging = self.live.drag.is_some();
+        let is_drawing = self.live.ink.drawing;
+        let voice_listening = matches!(self.live.voice, Voice::Listening);
+        let sender = self.sender.clone();
+        let animate = gpui_view::frame_motion();
+        let placeholder = if is_open {
+            "Add an instruction…"
+        } else {
+            "Ask YCoding…"
+        };
+        let input_el = self.field(
+            PILL_INPUT_FIELD,
+            placeholder,
+            "",
+            Some(HostAction::Live(Action::SubmitCommand)),
+            window,
+            cx,
+        );
+
+        let rim: AnyElement = match visual {
+            PillVisual::Active if animate => super::motion::cycle(
+                gpui::ElementId::Name("live-pill-conic".into()),
+                Duration::from_millis(PillTiming::ORBIT_MS),
+                move |phase| {
+                    conic_border_canvas(border_pad, PillPaletteV3::RADIUS, phase, 1.0, is_open)
+                        .size_full()
+                },
+            ),
+            PillVisual::Active => {
+                conic_border_canvas(border_pad, PillPaletteV3::RADIUS, 0.0, 1.0, is_open)
+                    .size_full()
+                    .into_any_element()
+            }
+            PillVisual::Paused | PillVisual::Takeover => {
+                conic_border_canvas(border_pad, PillPaletteV3::RADIUS, 0.0, 0.42, false)
+                    .size_full()
+                    .into_any_element()
+            }
+            PillVisual::Done => div()
+                .size_full()
+                .rounded(px(PillPaletteV3::RADIUS))
+                .bg(gpui::linear_gradient(
+                    137.,
+                    gpui::linear_color_stop(rgb(PillPaletteV3::DONE_FROM), 0.),
+                    gpui::linear_color_stop(rgb(PillPaletteV3::DONE_TO), 1.),
+                ))
+                .into_any_element(),
+            PillVisual::Blocked => div()
+                .size_full()
+                .rounded(px(PillPaletteV3::RADIUS))
+                .bg(rgb(PillPaletteV3::BLOCKED))
+                .into_any_element(),
+            PillVisual::Idle => div()
+                .size_full()
+                .rounded(px(PillPaletteV3::RADIUS))
+                .bg(gpui::linear_gradient(
+                    125.,
+                    gpui::linear_color_stop(rgb(PillPaletteV3::IDLE_EDGE_FROM), 0.),
+                    gpui::linear_color_stop(rgb(PillPaletteV3::IDLE_EDGE_TO), 1.),
+                ))
+                .into_any_element(),
+        };
+
+        let glass_bg = if is_open {
+            gpui::linear_gradient(
+                125.,
+                gpui::linear_color_stop(rgb(PillPaletteV3::GLASS_OPEN_FROM), 0.),
+                gpui::linear_color_stop(rgb(PillPaletteV3::GLASS_OPEN_TO), 1.),
             )
-            .tooltip(super::icons::hint(&hint, palette)),
+        } else {
+            gpui::linear_gradient(
+                102.,
+                gpui::linear_color_stop(
+                    super::shell::alpha(PillPaletteV3::GLASS_COMPACT_FROM, 0.96),
+                    0.,
+                ),
+                gpui::linear_color_stop(
+                    super::shell::alpha(PillPaletteV3::GLASS_COMPACT_TO, 0.96),
+                    1.,
+                ),
+            )
+        };
+
+        let tx_handle = sender.clone();
+        let drag_display = display_key.clone();
+        let handle = div()
+            .id("live-pill-handle")
+            .debug_selector(|| "live-pill-handle".into())
+            .w(px(20.))
+            .h(px(38.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .cursor(if is_dragging {
+                gpui::CursorStyle::ClosedHand
+            } else {
+                gpui::CursorStyle::OpenHand
+            })
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |root, event: &gpui::MouseDownEvent, _, cx| {
+                    let Some(desktop) = &mut root.0 else {
+                        return;
+                    };
+                    if event.click_count >= 2 {
+                        let _ = tx_handle.try_send(HostAction::Live(Action::ResetPillAnchor));
+                        cx.stop_propagation();
+                        return;
+                    }
+                    let pos = (f32::from(event.position.x), f32::from(event.position.y));
+                    desktop.live.drag = Some(DragState {
+                        start: pos,
+                        offset: (pos.0 - center_x, pos.1 - top_y),
+                        moved: false,
+                        display_key: drag_display.clone(),
+                        viewport,
+                    });
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(grip_dots());
+
+        let tx_draw = sender.clone();
+        let draw_btn = gpui_view::action_button_with_body(
+            "live-pill-draw".into(),
+            super::icons::icon(
+                super::icons::Icon::Edit,
+                16.,
+                if draw_mode {
+                    PillPaletteV3::INK_STROKE
+                } else {
+                    PillPaletteV3::ICON_INK
+                },
+            ),
+            "Draw on screen".into(),
+            Some(draw_mode),
+            Rc::new(move || {
+                let _ = tx_draw.try_send(HostAction::Live(Action::ToggleDraw));
+            }),
+        )
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(32.))
+        .p_0()
+        .rounded(px(16.));
+
+        let tx_submit = sender.clone();
+        let right_icon = if has_draft {
+            super::icons::Icon::ArrowUp
+        } else {
+            super::icons::Icon::Microphone
+        };
+        let right_label = if has_draft {
+            "Send"
+        } else if voice_listening {
+            "Stop listening"
+        } else {
+            "Try a spoken command"
+        };
+        let right_btn = gpui_view::action_button_with_body(
+            "live-pill-submit".into(),
+            super::icons::icon(
+                right_icon,
+                18.,
+                if has_draft || voice_listening {
+                    PillPaletteV3::INK_STROKE
+                } else {
+                    PillPaletteV3::ICON_INK
+                },
+            ),
+            right_label.into(),
+            Some(voice_listening && !has_draft),
+            Rc::new(move || {
+                let _ = tx_submit.try_send(HostAction::Live(Action::SubmitCommand));
+            }),
+        )
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(32.))
+        .p_0()
+        .rounded(px(16.));
+
+        let status_row = is_open.then(|| {
+            let mut actions = div().flex().flex_none().items_center().gap(px(4.));
+            if let Some(ref current_view) = view {
+                if visual == PillVisual::Blocked
+                    && let Some((_, Some(url))) = missing_capability_notice(current_view)
+                    && super::interaction::allowed_settings_url(current_view, url)
+                {
+                    let tx_settings = sender.clone();
+                    actions = actions.child(
+                        gpui_view::action_button_with_body(
+                            "live-pill-open-settings".into(),
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(PillPaletteV3::INK_STROKE))
+                                .child("Open Settings"),
+                            "Open Settings".into(),
+                            None,
+                            Rc::new(move || {
+                                let _ = tx_settings
+                                    .try_send(HostAction::Live(Action::OpenSettings(url)));
+                            }),
+                        )
+                        .px(px(6.))
+                        .h(px(26.))
+                        .rounded(px(13.)),
+                    );
+                }
+                if let Read::Ready(Status::Active { generation, .. }) = &current_view.status
+                    && current_view.busy.is_none()
+                {
+                    let tx_pause = sender.clone();
+                    let owner = current_view.owner.clone();
+                    let grant = generation.clone();
+                    actions = actions.child(
+                        gpui_view::action_button_with_body(
+                            "live-pill-pause".into(),
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(PillPaletteV3::INPUT_INK))
+                                .child("Pause"),
+                            "Pause".into(),
+                            None,
+                            Rc::new(move || {
+                                let _ = tx_pause.try_send(HostAction::Live(Action::Pause(
+                                    owner.clone(),
+                                    grant.clone(),
+                                )));
+                            }),
+                        )
+                        .px(px(6.))
+                        .h(px(26.))
+                        .rounded(px(13.)),
+                    );
+                }
+                if let Some(generation) = current_view.controlled()
+                    && !matches!(
+                        current_view.busy,
+                        Some(Mutation::Stop | Mutation::StopAction)
+                    )
+                {
+                    let tx_act = sender.clone();
+                    let owner = current_view.owner.clone();
+                    let grant = generation.clone();
+                    actions = actions.child(
+                        gpui_view::action_button_with_body(
+                            "live-pill-stop-action".into(),
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(PillPaletteV3::INPUT_PLACEHOLDER_OPEN))
+                                .child("Cut step"),
+                            "Stop current action".into(),
+                            None,
+                            Rc::new(move || {
+                                let _ = tx_act.try_send(HostAction::Live(Action::StopStep(
+                                    owner.clone(),
+                                    grant.clone(),
+                                )));
+                            }),
+                        )
+                        .px(px(5.))
+                        .h(px(24.))
+                        .rounded(px(12.)),
+                    );
+                }
+                if let Read::Ready(Status::Paused { generation, .. }) = &current_view.status
+                    && current_view.busy.is_none()
+                {
+                    let tx_res = sender.clone();
+                    let owner = current_view.owner.clone();
+                    let grant = generation.clone();
+                    actions = actions.child(
+                        gpui_view::action_button_with_body(
+                            "live-pill-resume".into(),
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(PillPaletteV3::INK_STROKE))
+                                .child("Resume"),
+                            "Resume".into(),
+                            None,
+                            Rc::new(move || {
+                                let _ = tx_res.try_send(HostAction::Live(Action::Resume(
+                                    owner.clone(),
+                                    grant.clone(),
+                                )));
+                            }),
+                        )
+                        .px(px(6.))
+                        .h(px(26.))
+                        .rounded(px(13.)),
+                    );
+                }
+                if let Some(generation) = current_view.engaged()
+                    && current_view.busy != Some(Mutation::Stop)
+                {
+                    let tx_stop = sender.clone();
+                    let owner = current_view.owner.clone();
+                    let grant = generation.clone();
+                    actions = actions.child(
+                        gpui_view::action_button_with_body(
+                            "live-pill-stop".into(),
+                            super::icons::icon(
+                                super::icons::Icon::Stop,
+                                14.,
+                                PillPaletteV3::BLOCKED,
+                            ),
+                            "Stop immediately".into(),
+                            None,
+                            Rc::new(move || {
+                                let _ = tx_stop.try_send(HostAction::Live(Action::Stop(
+                                    owner.clone(),
+                                    grant.clone(),
+                                )));
+                            }),
+                        )
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(26.))
+                        .p_0()
+                        .rounded(px(13.))
+                        .bg(super::shell::alpha(0xFFFFFF, 0.06)),
+                    );
+                } else {
+                    let tx_dismiss = sender.clone();
+                    actions = actions.child(
+                        gpui_view::action_button_with_body(
+                            "live-pill-dismiss".into(),
+                            super::icons::icon(
+                                super::icons::Icon::Close,
+                                14.,
+                                PillPaletteV3::ICON_INK,
+                            ),
+                            "Dismiss".into(),
+                            None,
+                            Rc::new(move || {
+                                let _ = tx_dismiss.try_send(HostAction::Live(Action::DismissDone));
+                            }),
+                        )
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(26.))
+                        .p_0()
+                        .rounded(px(13.))
+                        .bg(super::shell::alpha(0xFFFFFF, 0.06)),
+                    );
+                }
+            }
+            let lead: AnyElement = if visual == PillVisual::Done {
+                super::icons::icon(super::icons::Icon::Check, 18., PillPaletteV3::INK_STROKE)
+                    .into_any_element()
+            } else {
+                super::shell::brand_mark(22., palette).into_any_element()
+            };
+            div()
+                .id("live-pill-status")
+                .debug_selector(|| "live-pill-status".into())
+                .role(Role::Status)
+                .aria_label(status_text.clone())
+                .flex_1()
+                .min_h_0()
+                .mx(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .border_b_1()
+                .border_color(super::shell::alpha(0xFFFFFF, 0.11))
+                .child(lead)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(14.))
+                        .line_height(px(17.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(PillPaletteV3::INPUT_INK))
+                        .overflow_hidden()
+                        .child(status_text),
+                )
+                .child(actions)
+        });
+
+        let pill = div()
+            .id("live-control-pill")
+            .debug_selector(|| "live-control-pill".into())
+            .role(Role::Group)
+            .aria_label("Live Control pill")
+            .absolute()
+            .left(px(left_x))
+            .top(px(top_y))
+            .w(px(pill_w))
+            .h(px(pill_h))
+            .rounded(px(PillPaletteV3::RADIUS))
+            .p(px(border_pad))
+            .shadow(vec![gpui::BoxShadow {
+                color: super::shell::alpha(0x000000, 0.44),
+                offset: gpui::point(px(0.), px(6.)),
+                blur_radius: px(26.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .child(div().absolute().inset_0().child(rim))
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .rounded(px((PillPaletteV3::RADIUS - border_pad).max(0.0)))
+                    .bg(glass_bg)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .shadow(vec![gpui::BoxShadow {
+                        color: super::shell::alpha(0xFFFFFF, 0.082),
+                        offset: gpui::point(px(0.), px(1.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(0.),
+                        inset: true,
+                    }])
+                    .children(status_row)
+                    .child(
+                        div()
+                            .id("live-pill-form")
+                            .h(px(44.))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(3.))
+                            .pl(px(7.))
+                            .pr(px(9.))
+                            .when(is_open, |form| form.mx(px(5.)).mb(px(4.)).pt(px(2.)))
+                            .child(handle)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(15.))
+                                    .text_color(rgb(PillPaletteV3::INPUT_INK))
+                                    .child(input_el),
+                            )
+                            .child(draw_btn)
+                            .child(right_btn),
+                    ),
+            );
+
+        let root_entity = cx.entity();
+        let drag_listener = (is_dragging || is_drawing).then(|| {
+            gpui::canvas(
+                |_, _, _| (),
+                move |_, (), window, _| {
+                    let moving = root_entity.clone();
+                    window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                        if phase != gpui::DispatchPhase::Bubble {
+                            return;
+                        }
+                        let pos = (f32::from(event.position.x), f32::from(event.position.y));
+                        moving.update(cx, |root, cx| {
+                            let Some(desktop) = &mut root.0 else {
+                                return;
+                            };
+                            if let Some(drag) = &mut desktop.live.drag {
+                                if !drag.moved
+                                    && !PillGeometry::drag_exceeds_threshold(drag.start, pos)
+                                {
+                                    return;
+                                }
+                                drag.moved = true;
+                                let anchor = PillAnchor::from_point(
+                                    pos.0 - drag.offset.0,
+                                    pos.1 - drag.offset.1,
+                                    drag.viewport,
+                                );
+                                desktop.live.anchors.set(drag.display_key.clone(), anchor);
+                                cx.notify();
+                            } else if desktop.live.ink.drawing {
+                                desktop.live.ink.extend(Point::from_canvas(
+                                    pos,
+                                    (0.0, 0.0),
+                                    viewport,
+                                ));
+                                cx.notify();
+                            }
+                        });
+                    });
+                    let releasing = root_entity.clone();
+                    window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _, cx| {
+                        if phase != gpui::DispatchPhase::Bubble
+                            || event.button != gpui::MouseButton::Left
+                        {
+                            return;
+                        }
+                        releasing.update(cx, |root, cx| {
+                            let Some(desktop) = &mut root.0 else {
+                                return;
+                            };
+                            if desktop.live.drag.take().is_some() || desktop.live.ink.drawing {
+                                desktop.live.ink.end();
+                                cx.notify();
+                            }
+                        });
+                    });
+                },
+            )
+            .absolute()
+            .inset_0()
+        });
+
+        let paint_strokes = move |strokes_vec: Vec<Vec<Point>>| {
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds: Bounds<gpui::Pixels>, (), window, _| {
+                    let origin = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                    let sz = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                    for stroke in &strokes_vec {
+                        let Some((first, rest)) = stroke.split_first() else {
+                            continue;
+                        };
+                        if rest.is_empty() {
+                            continue;
+                        }
+                        let mut glow = gpui::PathBuilder::stroke(px(PillPaletteV3::INK_GLOW_WIDTH));
+                        let mut line = gpui::PathBuilder::stroke(px(PillPaletteV3::INK_WIDTH));
+                        let p0 = first.to_canvas(origin, sz);
+                        glow.move_to(gpui::point(px(p0.0), px(p0.1)));
+                        line.move_to(gpui::point(px(p0.0), px(p0.1)));
+                        for pt in rest {
+                            let p = pt.to_canvas(origin, sz);
+                            glow.line_to(gpui::point(px(p.0), px(p.1)));
+                            line.line_to(gpui::point(px(p.0), px(p.1)));
+                        }
+                        if let Ok(path) = glow.build() {
+                            window.paint_path(
+                                path,
+                                super::shell::alpha(PillPaletteV3::INK_STROKE, 0.35),
+                            );
+                        }
+                        if let Ok(path) = line.build() {
+                            window.paint_path(path, rgb(PillPaletteV3::INK_STROKE));
+                        }
+                    }
+                },
+            )
+            .size_full()
+        };
+
+        let ink_layer = if draw_mode {
+            Some(
+                div()
+                    .id("live-ink-canvas")
+                    .debug_selector(|| "live-ink-canvas".into())
+                    .absolute()
+                    .inset_0()
+                    .cursor(gpui::CursorStyle::Crosshair)
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |root, event: &gpui::MouseDownEvent, _, cx| {
+                            if let Some(desktop) = &mut root.0 {
+                                let pos =
+                                    (f32::from(event.position.x), f32::from(event.position.y));
+                                desktop.live.ink.begin(Point::from_canvas(
+                                    pos,
+                                    (0.0, 0.0),
+                                    viewport,
+                                ));
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(paint_strokes(strokes))
+                    .into_any_element(),
+            )
+        } else if !strokes.is_empty() && target == Some(ScreenTarget::DrawOnScreen) {
+            Some(
+                div()
+                    .id("live-ink-readonly")
+                    .absolute()
+                    .inset_0()
+                    .child(paint_strokes(strokes))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let draw_tools = draw_mode.then(|| {
+            let tx_undo = sender.clone();
+            let tx_clear = sender.clone();
+            let tx_done = sender.clone();
+            div()
+                .id("live-draw-tools")
+                .debug_selector(|| "live-draw-tools".into())
+                .role(Role::Toolbar)
+                .aria_label("Drawing tools")
+                .absolute()
+                .bottom(px(PillPaletteV3::DRAW_BAR_BOTTOM))
+                .left(px(((viewport.0 - 180.0) / 2.0).max(12.0)))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .px(px(9.))
+                .py(px(6.))
+                .rounded(px(PillPaletteV3::DRAW_BAR_RADIUS))
+                .bg(super::shell::alpha(PillPaletteV3::DRAW_BAR_BG, 0.96))
+                .border_1()
+                .border_color(rgb(PillPaletteV3::DRAW_BAR_BORDER))
+                .shadow(vec![gpui::BoxShadow {
+                    color: super::shell::alpha(0x000000, 0.44),
+                    offset: gpui::point(px(0.), px(8.)),
+                    blur_radius: px(40.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }])
+                .child(
+                    gpui_view::action_button_with_body(
+                        "live-draw-undo".into(),
+                        super::icons::icon(super::icons::Icon::Undo, 16., PillPaletteV3::ICON_INK),
+                        "Undo stroke".into(),
+                        None,
+                        Rc::new(move || {
+                            let _ = tx_undo.try_send(HostAction::Live(Action::UndoDraw));
+                        }),
+                    )
+                    .size(px(30.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(15.)),
+                )
+                .child(
+                    gpui_view::action_button_with_body(
+                        "live-draw-clear".into(),
+                        super::icons::icon(super::icons::Icon::Close, 16., PillPaletteV3::ICON_INK),
+                        "Clear annotations".into(),
+                        None,
+                        Rc::new(move || {
+                            let _ = tx_clear.try_send(HostAction::Live(Action::ClearDraw));
+                        }),
+                    )
+                    .size(px(30.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(15.)),
+                )
+                .child(
+                    gpui_view::action_button_with_body(
+                        "live-draw-done".into(),
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(PillPaletteV3::INK_STROKE))
+                            .child("Done"),
+                        "Done".into(),
+                        None,
+                        Rc::new(move || {
+                            let _ = tx_done.try_send(HostAction::Live(Action::ToggleDraw));
+                        }),
+                    )
+                    .px(px(10.))
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(15.)),
+                )
+        });
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .children(ink_layer)
+                .children(drag_listener)
+                .child(pill)
+                .children(draw_tools)
+                .into_any_element(),
         )
     }
+
+    fn mac_setup_card(
+        &self,
+        view: Option<&View>,
+        palette: presentation::ShellPalette,
+    ) -> AnyElement {
+        let machine = view
+            .and_then(|v| v.report.as_ref())
+            .and_then(|r| r.machine.as_deref())
+            .unwrap_or("This Mac")
+            .to_owned();
+        let f = self.live.setup_features;
+        let report = view
+            .and_then(|v| v.report.as_ref())
+            .cloned()
+            .unwrap_or_default();
+        let rows = report.rows_for(f.mac_control, f.voice, f.chrome);
+        let sender = self.sender.clone();
+        let toggle = |label: &'static str, feature: SetupFeature, active: bool| {
+            let tx = sender.clone();
+            super::panels::choice(
+                gpui_view::action_button(
+                    label.into(),
+                    label.into(),
+                    label.into(),
+                    Some(active),
+                    Rc::new(move || {
+                        let _ = tx.try_send(HostAction::Live(Action::ToggleSetupFeature(feature)));
+                    }),
+                ),
+                active,
+                palette,
+            )
+        };
+        let mut card = super::shell::overlay(column(), palette)
+            .id("mac-setup-card")
+            .debug_selector(|| "mac-setup-card".into())
+            .role(Role::Dialog)
+            .aria_label("Mac setup")
+            .w_full()
+            .max_w(px(560.))
+            .mx_auto()
+            .mt(px(72.))
+            .p_6()
+            .gap_4()
+            .child(super::panels::page_head(
+                &machine,
+                "Set up Live Control",
+                palette,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(toggle(
+                        "Mac control",
+                        SetupFeature::MacControl,
+                        f.mac_control,
+                    ))
+                    .child(toggle("Voice input", SetupFeature::Voice, f.voice))
+                    .child(toggle("Chrome extension", SetupFeature::Chrome, f.chrome)),
+            );
+        if rows.is_empty() {
+            card = card.child(
+                div()
+                    .text_color(rgb(palette.secondary_ink))
+                    .child("Select a feature to see its required capabilities."),
+            );
+        } else {
+            for (capability, access) in rows {
+                let mut row = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(palette.divider))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.ink))
+                                    .child(capability.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(palette.secondary_ink))
+                                    .child(capability_detail(capability)),
+                            ),
+                    )
+                    .child(
+                        div().flex().items_center().gap_2().child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(match access {
+                                    Access::Granted => palette.success_ink,
+                                    Access::Missing => palette.warning_ink,
+                                    _ => palette.secondary_ink,
+                                }))
+                                .child(access_label(access)),
+                        ),
+                    );
+                if access == Access::Missing
+                    && let Some(url) = capability.settings_url()
+                    && view.is_some_and(|v| super::interaction::allowed_settings_url(v, url))
+                {
+                    let tx = sender.clone();
+                    row = row.child(super::shell::text_action(
+                        gpui_view::action_button(
+                            format!("mac-setup-open-{}", capability.label()),
+                            "Open Settings".into(),
+                            "Open Settings".into(),
+                            None,
+                            Rc::new(move || {
+                                let _ = tx.try_send(HostAction::Live(Action::OpenSettings(url)));
+                            }),
+                        ),
+                        palette,
+                    ));
+                }
+                card = card.child(row);
+            }
+        }
+        let tx_open = sender.clone();
+        let tx_recheck = sender.clone();
+        let tx_close = sender.clone();
+        div()
+            .absolute()
+            .inset_0()
+            .px_4()
+            .child(
+                card.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .justify_end()
+                        .child(super::shell::text_action(
+                            gpui_view::action_button(
+                                "mac-setup-open-pill".into(),
+                                "Open Live Control".into(),
+                                "Open Live Control".into(),
+                                None,
+                                Rc::new(move || {
+                                    let _ =
+                                        tx_open.try_send(HostAction::Live(Action::OpenScreen(31)));
+                                }),
+                            ),
+                            palette,
+                        ))
+                        .child(super::shell::text_action(
+                            gpui_view::action_button(
+                                "mac-setup-recheck".into(),
+                                "Recheck access".into(),
+                                "Recheck access".into(),
+                                None,
+                                Rc::new(move || {
+                                    let _ = tx_recheck
+                                        .try_send(HostAction::Live(Action::RecheckAccess));
+                                }),
+                            ),
+                            palette,
+                        ))
+                        .child(super::shell::text_action(
+                            gpui_view::action_button(
+                                "mac-setup-close".into(),
+                                "Close".into(),
+                                "Close".into(),
+                                None,
+                                Rc::new(move || {
+                                    let _ =
+                                        tx_close.try_send(HostAction::Live(Action::CloseSurface));
+                                }),
+                            ),
+                            palette,
+                        )),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn mac_access_off_card(
+        &self,
+        view: Option<&View>,
+        palette: presentation::ShellPalette,
+    ) -> AnyElement {
+        let sender = self.sender.clone();
+        let notice = view.and_then(missing_capability_notice);
+        let mut actions = div().flex().gap_2().flex_wrap().justify_end();
+        if let Some((_, Some(url))) = notice
+            && view.is_some_and(|v| super::interaction::allowed_settings_url(v, url))
+        {
+            let tx = sender.clone();
+            actions = actions.child(super::shell::text_action(
+                gpui_view::action_button(
+                    "mac-access-open-settings".into(),
+                    "Open Settings".into(),
+                    "Open Settings".into(),
+                    None,
+                    Rc::new(move || {
+                        let _ = tx.try_send(HostAction::Live(Action::OpenSettings(url)));
+                    }),
+                ),
+                palette,
+            ));
+        }
+        let tx_recheck = sender.clone();
+        let tx_setup = sender.clone();
+        let tx_close = sender.clone();
+        actions = actions
+            .child(super::shell::text_action(
+                gpui_view::action_button(
+                    "mac-access-recheck".into(),
+                    "Recheck access".into(),
+                    "Recheck access".into(),
+                    None,
+                    Rc::new(move || {
+                        let _ = tx_recheck.try_send(HostAction::Live(Action::RecheckAccess));
+                    }),
+                ),
+                palette,
+            ))
+            .child(super::shell::text_action(
+                gpui_view::action_button(
+                    "mac-access-setup".into(),
+                    "Mac setup".into(),
+                    "Mac setup".into(),
+                    None,
+                    Rc::new(move || {
+                        let _ = tx_setup.try_send(HostAction::Live(Action::OpenScreen(115)));
+                    }),
+                ),
+                palette,
+            ))
+            .child(super::shell::text_action(
+                gpui_view::action_button(
+                    "mac-access-close".into(),
+                    "Close".into(),
+                    "Close".into(),
+                    None,
+                    Rc::new(move || {
+                        let _ = tx_close.try_send(HostAction::Live(Action::CloseSurface));
+                    }),
+                ),
+                palette,
+            ));
+        let message = notice.map(|(text, _)| text).unwrap_or_else(|| {
+            "No missing Mac permissions reported. Last uncertain action is not replayed.".into()
+        });
+        div()
+            .absolute()
+            .inset_0()
+            .px_4()
+            .child(
+                super::shell::overlay(column(), palette)
+                    .id("mac-access-off-card")
+                    .debug_selector(|| "mac-access-off-card".into())
+                    .role(Role::AlertDialog)
+                    .aria_label("Mac access off")
+                    .w_full()
+                    .max_w(px(520.))
+                    .mx_auto()
+                    .mt(px(72.))
+                    .p_6()
+                    .gap_4()
+                    .child(super::panels::page_head(
+                        "Recovery · Permissions",
+                        "Mac access off",
+                        palette,
+                    ))
+                    .child(div().text_color(rgb(palette.warning_ink)).child(message))
+                    .child(actions),
+            )
+            .into_any_element()
+    }
+
+    fn manual_takeover_card(
+        &self,
+        view: Option<&View>,
+        palette: presentation::ShellPalette,
+    ) -> AnyElement {
+        let sender = self.sender.clone();
+        let takeover = view.and_then(|v| match &v.status {
+            Read::Ready(Status::Paused {
+                generation,
+                label,
+                reason: PauseReason::UserTakeover,
+                ..
+            }) => {
+                let step = v
+                    .live
+                    .as_ref()
+                    .and_then(|live| live.task.as_ref())
+                    .and_then(|task| task.step.as_deref())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        let text = view::safe_text(&String::from_utf16_lossy(
+                            &label.code_units().collect::<Vec<_>>(),
+                        ));
+                        (!text.is_empty()).then_some(text)
+                    });
+                Some((v.owner.clone(), generation.clone(), step))
+            }
+            _ => None,
+        });
+        let mut body = super::shell::overlay(column(), palette)
+            .id("manual-takeover-card")
+            .debug_selector(|| "manual-takeover-card".into())
+            .role(Role::Dialog)
+            .aria_label("Manual takeover")
+            .w_full()
+            .max_w(px(500.))
+            .mx_auto()
+            .mt(px(72.))
+            .p_6()
+            .gap_4()
+            .child(super::panels::page_head(
+                "Live Control · Paused",
+                if takeover.is_some() {
+                    "You have control"
+                } else {
+                    "Manual takeover"
+                },
+                palette,
+            ));
+        let mut actions = div().flex().gap_2().flex_wrap().justify_end();
+        if let Some((owner, generation, step)) = takeover {
+            if let Some(step) = step {
+                body = body.child(
+                    div()
+                        .text_color(rgb(palette.secondary_ink))
+                        .child(format!("Last step · {step}")),
+                );
+            }
+            let tx_res = sender.clone();
+            let o1 = owner.clone();
+            let g1 = generation.clone();
+            let tx_stop = sender.clone();
+            actions = actions
+                .child(super::shell::text_action(
+                    gpui_view::action_button(
+                        "takeover-resume".into(),
+                        "Resume".into(),
+                        "Resume".into(),
+                        None,
+                        Rc::new(move || {
+                            let _ = tx_res
+                                .try_send(HostAction::Live(Action::Resume(o1.clone(), g1.clone())));
+                        }),
+                    ),
+                    palette,
+                ))
+                .child(
+                    super::shell::text_action(
+                        gpui_view::action_button(
+                            "takeover-stop".into(),
+                            "Stop".into(),
+                            "Stop".into(),
+                            None,
+                            Rc::new(move || {
+                                let _ = tx_stop.try_send(HostAction::Live(Action::Stop(
+                                    owner.clone(),
+                                    generation.clone(),
+                                )));
+                            }),
+                        ),
+                        palette,
+                    )
+                    .text_color(rgb(palette.danger_ink)),
+                );
+        } else {
+            let status = view
+                .map(pill_status_copy)
+                .unwrap_or_else(|| "No active Live Control session.".into());
+            body = body.child(
+                div()
+                    .text_color(rgb(palette.secondary_ink))
+                    .child(format!("No manual takeover is active. {status}")),
+            );
+        }
+        let tx_return = sender.clone();
+        let tx_setup = sender.clone();
+        actions = actions
+            .child(super::shell::text_action(
+                gpui_view::action_button(
+                    "takeover-return".into(),
+                    "Return to target".into(),
+                    "Return to target".into(),
+                    None,
+                    Rc::new(move || {
+                        let _ = tx_return.try_send(HostAction::Live(Action::ReturnToTarget));
+                    }),
+                ),
+                palette,
+            ))
+            .child(super::shell::text_action(
+                gpui_view::action_button(
+                    "takeover-setup".into(),
+                    "Mac setup".into(),
+                    "Mac setup".into(),
+                    None,
+                    Rc::new(move || {
+                        let _ = tx_setup.try_send(HostAction::Live(Action::OpenScreen(115)));
+                    }),
+                ),
+                palette,
+            ));
+        div()
+            .absolute()
+            .inset_0()
+            .px_4()
+            .child(body.child(actions))
+            .into_any_element()
+    }
+}
+
+pub(super) fn live_entry(
+    hint: String,
+    palette: presentation::ShellPalette,
+    on_toggle: Rc<dyn Fn()>,
+) -> gpui::Stateful<Div> {
+    gpui_view::action_button_with_body(
+        "live-control-entry".into(),
+        super::icons::icon(super::icons::Icon::Hand, 16., palette.secondary_ink),
+        ENTRY_LABEL.into(),
+        None,
+        on_toggle,
+    )
+    .flex()
+    .items_center()
+    .justify_center()
+    .size(px(26.))
+    .p_0()
+    .rounded(px(6.))
+    .bg(rgb(palette.sheet))
+    .hover(move |style| super::shell::raise(style, palette))
+    .focus_visible(move |style| style.shadow(super::shell::glow(palette)))
+    .tooltip(super::icons::hint(&hint, palette))
 }
 
 #[cfg(test)]

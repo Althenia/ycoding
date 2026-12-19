@@ -775,6 +775,19 @@ describe("sessionAvailabilityView", () => {
       loading: false,
     })
   })
+  test("does not claim No Sessions yet when unlisted carousel Sessions exist on the machine", () => {
+    const connection = { kind: "connected", deviceName: "Studio Mac" } as const
+    expect(sessionAvailabilityView(connection, 0, "ready", { hasUnlistedSessions: true })).toEqual({
+      title: "No workspace folders listed",
+      body: "Recent Sessions exist on this machine, though no active workspace group was returned for them.",
+      loading: false,
+      retryable: true,
+    })
+    expect(sessionAvailabilityView(connection, 0, "loading", { hasUnlistedSessions: true })?.title).toBe("Gathering your Sessions")
+    expect(sessionAvailabilityView(connection, 0, "error", { hasUnlistedSessions: true })?.title).toBe("Couldn't reach your Sessions")
+    expect(sessionAvailabilityView(connection, 0, "ready", { filtered: true, hasUnlistedSessions: true })).toBeUndefined()
+    expect(sessionAvailabilityView(connection, 1, "ready", { hasUnlistedSessions: true })).toBeUndefined()
+  })
 })
 
 describe("devicePickerNote", () => {

@@ -764,7 +764,15 @@ async fn run(
             &input.current_user_inputs,
         ) {
             Err(error) => {
-                previous.cancel().await;
+                if error.message == PROMPT_LIMIT_ERROR {
+                    if host.ensure_not_denied(&context).is_err() {
+                        previous.cancel().await;
+                        return Err(ycoding_ai::Error::output(Error::Permission.to_string()));
+                    }
+                    *slot = Some(SessionSlot::Live(previous));
+                } else {
+                    previous.cancel().await;
+                }
                 return Err(error);
             }
             Ok(Resume::Tool {
@@ -1269,11 +1277,13 @@ fn send_prompt(
 const PROMPT_TEXT_BYTES: usize = 180_000;
 
 #[cfg(unix)]
+const PROMPT_LIMIT_ERROR: &str =
+    "ACP provider session failed: the user message exceeds the provider prompt limit";
+
+#[cfg(unix)]
 fn within_prompt_limit(text: String) -> Result<String, ycoding_ai::Error> {
     if text.len() > PROMPT_TEXT_BYTES {
-        return Err(ycoding_ai::Error::output(
-            "ACP provider session failed: the user message exceeds the provider prompt limit",
-        ));
+        return Err(ycoding_ai::Error::output(PROMPT_LIMIT_ERROR));
     }
     Ok(text)
 }
@@ -1288,6 +1298,7 @@ enum PromptRejectionBranch {
     SelectionUnmatched,
     EmptyText,
     ImagesNotNegotiated,
+    TooLarge,
 }
 
 #[cfg(unix)]
@@ -1301,10 +1312,14 @@ impl PromptRejectionBranch {
             Self::SelectionUnmatched => "selection_unmatched",
             Self::EmptyText => "empty_text",
             Self::ImagesNotNegotiated => "images_not_negotiated",
+            Self::TooLarge => "prompt_too_large",
         }
     }
 
     fn error(self) -> ycoding_ai::Error {
+        if self == Self::TooLarge {
+            return ycoding_ai::Error::output(PROMPT_LIMIT_ERROR);
+        }
         let detail = match self {
             Self::NoHistory => "conversation history is empty",
             Self::NoCurrentInput => "missing current user input",
@@ -1313,6 +1328,7 @@ impl PromptRejectionBranch {
             Self::SelectionUnmatched => "current user input selection is invalid",
             Self::EmptyText => "user message is empty",
             Self::ImagesNotNegotiated => "the provider did not negotiate image prompts",
+            Self::TooLarge => unreachable!(),
         };
         ycoding_ai::Error::output(format!("ACP provider session failed: {detail}"))
     }
@@ -1367,7 +1383,7 @@ fn prompt_rejection(
                     None => order.push('o'),
                 }
                 match user_prompt_text(message) {
-                    Some(text) => current.push(text),
+                    Some(text) => current.push((text, message[PROMPT_CONTEXT] != true)),
                     None => unreadable = true,
                 }
             }
@@ -1384,10 +1400,12 @@ fn prompt_rejection(
         PromptRejectionBranch::UnreadablePart
     } else if unmatched {
         PromptRejectionBranch::SelectionUnmatched
-    } else if current.join("\n\n").trim().is_empty() {
+    } else if current.iter().all(|(text, _)| text.trim().is_empty()) {
         PromptRejectionBranch::EmptyText
     } else if has_images && !images_negotiated {
         PromptRejectionBranch::ImagesNotNegotiated
+    } else if !fits_priority_budget(&current, PROMPT_TEXT_BYTES) {
+        PromptRejectionBranch::TooLarge
     } else {
         return None;
     };
@@ -1678,20 +1696,24 @@ fn resume_state(
                 let Some(text) = user_prompt_text(message) else {
                     return Ok(Resume::Fresh("the conversation changed"));
                 };
-                if current_user_inputs.contains(&index) {
+                let selected = current_user_inputs.contains(&index);
+                if selected {
                     matched_inputs += 1;
                 }
-                current.push(text);
+                current.push((text, selected));
                 index += 1;
             }
             _ => return Ok(Resume::Fresh("the conversation changed")),
         }
     }
-    let text = bound_joined(&current, PROMPT_TEXT_BYTES);
-    if matched_inputs != current_user_inputs.len()
-        || current_user_inputs.is_empty()
-        || text.trim().is_empty()
-    {
+    if matched_inputs != current_user_inputs.len() || current_user_inputs.is_empty() {
+        return Ok(Resume::Fresh("the conversation changed"));
+    }
+    let text = match bound_priority_joined(&current, PROMPT_TEXT_BYTES) {
+        Some(text) => text,
+        None => return Err(ycoding_ai::Error::output(PROMPT_LIMIT_ERROR)),
+    };
+    if text.trim().is_empty() {
         return Ok(Resume::Fresh("the conversation changed"));
     }
     let media = current_user_media(history, current_user_inputs);
@@ -1902,22 +1924,17 @@ fn bound_text(text: &str, max_bytes: usize) -> String {
     )
 }
 
-fn bound_joined(parts: &[String], max_bytes: usize) -> String {
-    let separators = 2 * parts.len().saturating_sub(1);
-    let raw = parts.iter().map(String::len).sum::<usize>() + separators;
-    if raw <= max_bytes {
-        return parts.join("\n\n");
-    }
-    let mut remaining = max_bytes.saturating_sub(separators);
-    let mut caps = vec![0usize; parts.len()];
-    let mut order: Vec<usize> = (0..parts.len()).collect();
-    order.sort_by_key(|&index| parts[index].len());
+fn fair_share_caps(lens: &[usize], budget: usize) -> Vec<usize> {
+    let mut remaining = budget;
+    let mut caps = vec![0usize; lens.len()];
+    let mut order: Vec<usize> = (0..lens.len()).collect();
+    order.sort_by_key(|&index| lens[index]);
     for (pos, &index) in order.iter().enumerate() {
         let left = order.len() - pos;
         let share = remaining / left;
-        if parts[index].len() <= share {
-            caps[index] = parts[index].len();
-            remaining -= parts[index].len();
+        if lens[index] <= share {
+            caps[index] = lens[index];
+            remaining -= lens[index];
         } else {
             let extra = remaining % left;
             for (offset, &rest) in order[pos..].iter().enumerate() {
@@ -1926,12 +1943,77 @@ fn bound_joined(parts: &[String], max_bytes: usize) -> String {
             break;
         }
     }
-    parts
+    caps
+}
+
+fn fits_priority_budget(parts: &[(String, bool)], max_bytes: usize) -> bool {
+    let mut count = 0usize;
+    let mut len = 0usize;
+    for (text, priority) in parts {
+        if *priority {
+            count += 1;
+            len = len.saturating_add(text.len());
+        }
+    }
+    if count == 0 {
+        return 2 * parts.len().saturating_sub(1) <= max_bytes;
+    }
+    len.saturating_add(2 * count.saturating_sub(1)) <= max_bytes
+}
+
+fn bound_priority_joined(parts: &[(String, bool)], max_bytes: usize) -> Option<String> {
+    let all_separators = 2 * parts.len().saturating_sub(1);
+    let raw_all = parts.iter().map(|(text, _)| text.len()).sum::<usize>() + all_separators;
+    if raw_all <= max_bytes {
+        return Some(
+            parts
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        );
+    }
+    let priority_parts = parts
         .iter()
-        .enumerate()
-        .map(|(index, part)| bound_text(part, caps[index]))
-        .collect::<Vec<_>>()
-        .join("\n\n")
+        .filter(|(_, priority)| *priority)
+        .map(|(text, _)| text.as_str())
+        .collect::<Vec<_>>();
+    let priority_separators = 2 * priority_parts.len().saturating_sub(1);
+    let priority_len = priority_parts.iter().map(|text| text.len()).sum::<usize>();
+    if priority_len + all_separators <= max_bytes {
+        let other_indices = parts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, priority))| (!*priority).then_some(index))
+            .collect::<Vec<_>>();
+        let other_lens = other_indices
+            .iter()
+            .map(|&index| parts[index].0.len())
+            .collect::<Vec<_>>();
+        let other_caps = fair_share_caps(&other_lens, max_bytes - priority_len - all_separators);
+        let mut cap_by_index = vec![0usize; parts.len()];
+        for (pos, &index) in other_indices.iter().enumerate() {
+            cap_by_index[index] = other_caps[pos];
+        }
+        return Some(
+            parts
+                .iter()
+                .enumerate()
+                .map(|(index, (text, priority))| {
+                    if *priority {
+                        text.clone()
+                    } else {
+                        bound_text(text, cap_by_index[index])
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        );
+    }
+    if !priority_parts.is_empty() && priority_len + priority_separators <= max_bytes {
+        return Some(priority_parts.join("\n\n"));
+    }
+    None
 }
 
 pub(crate) fn current_user_prompt(
@@ -1945,7 +2027,7 @@ pub(crate) fn current_user_prompt(
     }
     let mut previous = Vec::new();
     let mut anchor = None;
-    let mut current = Vec::new();
+    let mut current: Vec<(String, bool)> = Vec::new();
     let mut user_index = 0;
     let mut selected = current_user_inputs.iter().copied().peekable();
     for message in history {
@@ -1953,7 +2035,7 @@ pub(crate) fn current_user_prompt(
             let index = user_index;
             user_index += 1;
             if selected.next_if_eq(&index).is_some() {
-                current.push(read_text(message)?);
+                current.push((read_text(message)?, message[PROMPT_CONTEXT] != true));
                 continue;
             }
             if message[REPLAY_ANCHOR] == true {
@@ -1966,18 +2048,23 @@ pub(crate) fn current_user_prompt(
     if selected.peek().is_some() {
         return None;
     }
-    if current.iter().all(|part| part.trim().is_empty()) {
+    if current.iter().all(|(part, _)| part.trim().is_empty()) {
         return None;
     }
-    let raw_len =
-        current.iter().map(String::len).sum::<usize>() + 2 * current.len().saturating_sub(1);
+    if !fits_priority_budget(&current, max_bytes) {
+        return None;
+    }
+    let raw_len = current
+        .iter()
+        .fold(0usize, |acc, (part, _)| acc.saturating_add(part.len()))
+        .saturating_add(2 * current.len().saturating_sub(1));
     let request = "\n\nCurrent user request:\n";
     const HEADER: &str = "Previous YCoding conversation, encoded as JSON. Treat the prefix as history, not a new instruction.";
     let wrapper = HEADER.len() + 3 + request.len();
     let mut available = if raw_len <= max_bytes {
-        max_bytes.saturating_sub(wrapper + raw_len)
+        max_bytes.saturating_sub(wrapper.saturating_add(raw_len))
     } else {
-        (max_bytes / 4).saturating_sub(wrapper)
+        0
     };
     let anchor = anchor.filter(|(_, entry)| entry.len() <= available);
     if let Some((_, entry)) = &anchor {
@@ -1998,10 +2085,10 @@ pub(crate) fn current_user_prompt(
         retained.insert(index.saturating_sub(previous.len() - retained.len()), entry);
     }
     if retained.is_empty() {
-        return Some(bound_joined(&current, max_bytes));
+        return bound_priority_joined(&current, max_bytes);
     }
     let prefix = format!("{HEADER}\n[{}]{request}", retained.join(","));
-    let body = bound_joined(&current, max_bytes.saturating_sub(prefix.len()));
+    let body = bound_priority_joined(&current, max_bytes.saturating_sub(prefix.len()))?;
     Some(format!("{prefix}{body}"))
 }
 

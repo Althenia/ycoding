@@ -286,6 +286,16 @@ impl Cache {
             .filter(|entry| entry.generation >= generation)
             .and_then(|entry| entry.value.clone()))
     }
+    pub fn retry_after(&self, key: &str, generation: i64, now: i64) -> Option<u64> {
+        let state = self.0.lock().ok()?;
+        let entry = state.entries.get(key)?;
+        if entry.generation < generation {
+            return None;
+        }
+        entry
+            .retry
+            .and_then(|(deadline, _)| (deadline > now).then(|| deadline.saturating_sub(now) as u64))
+    }
     pub fn put(&self, key: String, snapshot: Snapshot, now: i64, ttl: i64) -> Result<(), Error> {
         let mut state = self.0.lock().map_err(|_| Error::Worker)?;
         if state.closed {

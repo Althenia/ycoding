@@ -28,5 +28,6 @@ pub(crate) fn register(dispatcher: &mut Dispatcher) -> Result<(), RegistrationEr
     dispatcher.handle("session.team.economics", session::economics)?;
     dispatcher.handle("session.team.shell.list", session::shell_list)?;
     dispatcher.handle("session.team.shell.kill", session::shell_kill)?;
+    dispatcher.handle("session.team.shell.control", session::shell_control)?;
     Ok(())
 }

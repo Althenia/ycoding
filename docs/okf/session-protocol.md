@@ -35,6 +35,8 @@ sources:
   resource: repo:///docs/runtime.md#transcript-history
 - id: meeting-wire
   resource: repo:///specs/wire-operation-inventory.md#meeting-participant
+- id: runtime-voice
+  resource: repo:///docs/runtime.md#conversational-voice
 generated:
   by: agent:ycoding
   at: '2026-12-15T10:59:31Z'
@@ -44,7 +46,7 @@ verified: []
 
 ## Operations
 
-Nine private `meeting.*` operations use Location scope locally or the runtime-advertised workspace ID and empty query over Remote. `meeting.start` returns the private engineering Session ID without joining. `meeting.capabilities` carries `meeting.enable`/profile readiness and voice readiness with exact setup-issue text; a Meet link in the normal composer starts a meeting through the agent `meeting` tool. An explicit `meeting.join` requests admission directly from the host through the visible participant. Speech is off by default; deliberate public statements require reviewed text. Reconnect by snapshot, not by replaying Join, speech or work.[^meeting-wire]
+Eleven private `meeting.*` operations use Location scope locally or the runtime-advertised workspace ID and empty query over Remote. `meeting.start` returns the private engineering Session ID without joining. `meeting.capabilities` carries `meeting.enable`/profile readiness and voice readiness with exact setup-issue text; a Meet link in the normal composer starts a meeting through the agent `meeting` tool. An explicit `meeting.join` requests admission directly from the host through the visible participant, with optional `source` (`"meet-tab"` or `"system-audio"`) and `include_mic` echoed on the in-memory snapshot. `meeting.control` includes `pause`, `resume` and `retry` alongside mute, interrupt, mode and speaking controls. `meeting.list` and `meeting.rename` (and `meeting.intelligence`) resolve the active coordinator or transiently open `meetings.redb`; `meeting.rename` validates titles to 120 characters under a durable receipt. Speech is off by default; deliberate public statements require reviewed text. Reconnect by snapshot, not by replaying Join, speech or work.[^meeting-wire]
 
 A YCoding client sends `session.prompt` with text, attachments and a delivery of `steer` or `queue`.[^arch-doc] Every YCoding operation other than the runtime's eight HTTP routes is a v5 operation whose descriptor lists the peer roles that may call it.[^arch-doc]
 
@@ -97,6 +99,8 @@ Desktop revalidates the loaded reading range from the newest cursor when a small
 
 The terminal Session picker coalesces pending ancestor reads in one refresh and retains the last confirmed rows for any activity group that cannot be confirmed.[^runtime-picker]
 
+Session history retains missing directories without offering them as active workspaces. The remote connector checks recorded ownership for archive, unarchive and removal even when the working directory is gone. Removal of a previously deleted Session acknowledges its deletion marker without repeating the operation; unknown IDs are rejected.[^runtime-remote]
+
 The Web client keeps confirmed workspace and Session rows when an inventory read fails; an inventory service failure does not mark the connected machine offline.[^runtime-remote]
 
 The TUI reads Location Forms by directory and workspace independently of Session decisions. A failed read preserves the last confirmed list read-only, and a successful refresh clears the Forms error without changing Session status.[^runtime-forms]
@@ -119,7 +123,7 @@ YCoding stores each instruction hash body once in the machine-local `instruction
 
 ## Conversational Voice
 
-Voice uses authenticated tracks outside ordinary operation dispatch. The relay carries media without selecting a Location or gaining provider authority.[^arch-doc]
+Voice uses authenticated tracks outside ordinary operation dispatch. The relay carries media without selecting a Location or gaining provider authority.[^arch-doc] Audition previews may use sentinel `session_id` `"__preview__"` (`preview: true`, `check: false`, no live-control fields) without a Session, resolving voice settings, catalog policy and `live_control_checked()` from trusted global configuration, requiring an exact `options.profile` match when supplied, and skipping Session usage recording.[^runtime-voice]
 
 ## Related Concepts
 
@@ -130,6 +134,7 @@ Voice uses authenticated tracks outside ordinary operation dispatch. The relay c
 - [Cue and Recall](./cue-recall.md)
 
 [^meeting-wire]: repo:///specs/wire-operation-inventory.md#meeting-participant
+[^runtime-voice]: repo:///docs/runtime.md#conversational-voice
 [^arch-doc]: repo:///docs/architecture.md
 [^spec-session]: repo:///specs/session.md
 [^artifact-ranges]: repo:///docs/runtime.md#transcript-history

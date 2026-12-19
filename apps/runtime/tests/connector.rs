@@ -609,6 +609,53 @@ async fn descriptor_roles_close_local_and_remote_dispatch_in_both_directions() {
 }
 
 #[compio::test]
+async fn remote_removal_after_directory_loss_reconciles_tombstones_but_not_unknown_ids() {
+    let root =
+        std::env::temp_dir().join(format!("ycoding-connector-remove-{}", std::process::id()));
+    let directory = root.join("gone");
+    std::fs::create_dir_all(&root).unwrap();
+    let id = "ses_connector_remove";
+    support::insert_project("prj_connector_remove", root.to_str().unwrap()).await;
+    support::insert_session_of(
+        "prj_connector_remove",
+        id,
+        directory.to_str().unwrap(),
+        None,
+    )
+    .await;
+    let dispatcher = standard().unwrap();
+    let remove = async |id: &str, command: &str| {
+        dispatcher
+            .invoke_remote(
+                environment(None),
+                "remote-test".into(),
+                &peer(),
+                request(
+                    "session.remove",
+                    session_scope(id),
+                    v5::SessionRemoveRequest {
+                        params: v5::SessionRemoveRequestParams {
+                            command_id: Some(text(command)),
+                            session_id: text(id),
+                        },
+                    }
+                    .encode_to_vec(),
+                ),
+            )
+            .await
+    };
+    for command in ["remove-missing", "remove-missing", "reconcile-missing"] {
+        let _: v5::SessionRemoveResult = result(remove(id, command).await);
+        assert!(!directory.exists());
+    }
+    assert_eq!(
+        failure(remove("ses_connector_never_created", "unrelated").await).type_name,
+        v5::SessionNotFoundError::full_name()
+    );
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[compio::test]
 async fn scoped_shared_reads_follow_backend_movement_and_reject_unknown_or_deleted_placement() {
     let root = std::env::temp_dir().join(format!("ycoding-connector-scope-{}", std::process::id()));
     let first = root.join("first");
@@ -677,6 +724,49 @@ async fn scoped_shared_reads_follow_backend_movement_and_reject_unknown_or_delet
             .await,
     );
     assert_eq!(rejected.type_name, v5::SessionNotFoundError::full_name());
+    let id = "ses_connector_move";
+    for archived in [true, false] {
+        let change = if archived {
+            request(
+                "session.archive",
+                session_scope(id),
+                v5::SessionArchiveRequest {
+                    params: v5::SessionArchiveRequestParams {
+                        session_id: text(id),
+                    },
+                }
+                .encode_to_vec(),
+            )
+        } else {
+            request(
+                "session.unarchive",
+                session_scope(id),
+                v5::SessionUnarchiveRequest {
+                    params: v5::SessionUnarchiveRequestParams {
+                        session_id: text(id),
+                    },
+                }
+                .encode_to_vec(),
+            )
+        };
+        let outcome = dispatcher
+            .invoke_remote(environment(None), "remote-test".into(), &peer(), change)
+            .await;
+        if archived {
+            let _: v5::SessionArchiveResult = result(outcome);
+        } else {
+            let _: v5::SessionUnarchiveResult = result(outcome);
+        }
+        assert!(!second.exists());
+        std::fs::create_dir(&second).unwrap();
+        let read: v5::SessionGetResult = result(
+            dispatcher
+                .invoke_remote(environment(None), "remote-test".into(), &peer(), get())
+                .await,
+        );
+        assert_eq!(read.data.time.archived.is_some(), archived);
+        std::fs::remove_dir(&second).unwrap();
+    }
     let missing = failure(
         dispatcher
             .invoke_remote(

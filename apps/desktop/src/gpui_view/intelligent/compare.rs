@@ -42,7 +42,7 @@ fn items(spec: &Spec) -> Vec<(String, String)> {
         .collect()
 }
 
-fn number(state: &State, evaluation: &eval::Evaluation, id: &str) -> Option<f64> {
+pub(super) fn number(state: &State, evaluation: &eval::Evaluation, id: &str) -> Option<f64> {
     match evaluation.get(id) {
         Some(Ok(Value::Number(value))) => Some(*value),
         Some(_) => None,

@@ -1,6 +1,8 @@
 use super::*;
 use crate::gpui_host::{Action as HostAction, evidence};
 
+pub(super) mod lanes;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Zoom {
     Overview,
@@ -132,6 +134,29 @@ pub(in crate::gpui_host) struct State {
     origin: Option<(Option<String>, gpui::Point<Pixels>)>,
 }
 
+impl State {
+    pub(super) fn select_scope(&mut self, scope: Scope) {
+        self.scope = Some(scope);
+        self.inspected = None;
+        self.hover.borrow_mut().take();
+    }
+
+    pub(super) fn select_group(&mut self, id: String) {
+        self.group = Some(id);
+        self.scope = Some(Scope::Prompt);
+        self.inspected = None;
+        self.hover.borrow_mut().take();
+    }
+
+    pub(super) fn prune_selection(&mut self, units: &[atelier::Unit]) {
+        if let Some(id) = self.group.as_deref()
+            && !units.iter().any(|unit| unit.id == id)
+        {
+            self.group = None;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::gpui_host) enum Action {
     Scope(Scope),
@@ -188,11 +213,8 @@ impl Desktop {
             return;
         }
         match action {
-            Action::Scope(scope) => self.board.scope = Some(scope),
-            Action::Group(id) => {
-                self.board.group = Some(id);
-                self.board.scope = Some(Scope::Prompt);
-            }
+            Action::Scope(scope) => self.board.select_scope(scope),
+            Action::Group(id) => self.board.select_group(id),
             Action::Filter(filter) if filter != self.board.filter => {
                 self.board.hover.borrow_mut().take();
                 let mut anchor = self.atelier_board_anchor.borrow_mut();
@@ -218,17 +240,32 @@ impl Desktop {
     }
 
     pub(super) fn board_prompt<'a>(&self, units: &'a [atelier::Unit]) -> Option<&'a atelier::Unit> {
-        let interactive = |unit: &&atelier::Unit| !unit.blocks.is_empty();
-        let chosen = self
-            .board
-            .group
-            .as_deref()
-            .and_then(|id| units.iter().find(|unit| unit.id == id));
-        match self.board.scope {
-            Some(Scope::Project) => None,
-            Some(Scope::Prompt) => chosen.or_else(|| units.iter().rev().find(interactive)),
-            None => chosen.or_else(|| units.last().filter(interactive)),
-        }
+        lanes::selected_prompt(units, self.board.group.as_deref(), self.board.scope)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn board_lanes_view(
+        &self,
+        state: &ui::State,
+        units: &[atelier::Unit],
+        board: &atelier::Board,
+        unit: &atelier::Unit,
+        palette: ShellPalette,
+        chips: Option<AnyElement>,
+        available_width: f32,
+        zoom: Zoom,
+    ) -> AnyElement {
+        lanes::render(
+            self,
+            state,
+            units,
+            board,
+            unit,
+            palette,
+            chips,
+            available_width,
+            zoom,
+        )
     }
 
     pub(super) fn board_chips(
@@ -435,7 +472,9 @@ impl Desktop {
                 )));
             }),
         )
-        .track_focus(&self.atelier_sheets[&key]);
+        .when_some(self.atelier_sheets.get(&key), |button, handle| {
+            button.track_focus(handle)
+        });
         let mut row = div()
             .flex()
             .items_start()
@@ -640,5 +679,39 @@ mod tests {
         assert_eq!(Zoom::at(1.).lines(), 3);
         assert_eq!(Zoom::at(1.15).lines(), 8);
         assert_eq!(Zoom::at(1.30).lines(), 8);
+    }
+
+    #[test]
+    fn scope_and_group_selection_clear_stale_inspection_and_prune_missing_units() {
+        let mut state = State {
+            scope: Some(Scope::Project),
+            group: Some("stale".into()),
+            inspected: Some("agent:stale".into()),
+            ..Default::default()
+        };
+        *state.hover.borrow_mut() = Some("shell:stale".into());
+
+        state.select_group("a".into());
+        assert_eq!(state.scope, Some(Scope::Prompt));
+        assert_eq!(state.group.as_deref(), Some("a"));
+        assert_eq!(state.inspected, None);
+        assert_eq!(*state.hover.borrow(), None);
+
+        state.inspected = Some("agent:a".into());
+        *state.hover.borrow_mut() = Some("prompt:a".into());
+        state.select_scope(Scope::Project);
+        assert_eq!(state.scope, Some(Scope::Project));
+        assert_eq!(state.inspected, None);
+        assert_eq!(*state.hover.borrow(), None);
+
+        let board = model();
+        let units = board
+            .groups
+            .iter()
+            .filter_map(|group| group.unit.clone())
+            .collect::<Vec<_>>();
+        state.group = Some("removed".into());
+        state.prune_selection(&units);
+        assert_eq!(state.group, None);
     }
 }

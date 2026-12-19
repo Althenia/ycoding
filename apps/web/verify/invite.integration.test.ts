@@ -59,8 +59,9 @@ for (const width of [390, 1440]) for (const theme of ["light", "dark"] as const)
           if (input === '/api/me?relay=5') return Promise.resolve(Response.json({ error: { code: 'unauthorized' } }, { status: 401 }));
           if (input === '/api/auth/invite') {
             window.__inviteCalls.push({ url: input, body: JSON.parse(init.body) });
-            return Promise.resolve(Response.json(window.__invalidInvite ? { error: { code: 'not_found' } } :
-              { accessKey: '0123-4567-89AB-CDEF-GHJK-MNPQ-RSTV-WXYZ' }, { status: window.__invalidInvite ? 404 : 201 }));
+            const invalid = window.__invalidInvite || sessionStorage.getItem('invite-invalid') === '1';
+            return Promise.resolve(Response.json(invalid ? { error: { code: 'not_found' } } :
+              { accessKey: '0123-4567-89AB-CDEF-GHJK-MNPQ-RSTV-WXYZ' }, { status: invalid ? 404 : 201 }));
           }
           if (input === '/api/auth/key') return Promise.resolve(Response.json({ error: { code: 'unauthorized' } }, { status: window.__keyStatus }));
           return send(input, init);
@@ -120,6 +121,121 @@ for (const width of [390, 1440]) for (const theme of ["light", "dark"] as const)
         for (let i = 0; i < 50 && !document.querySelector('.sign-in__error[role="alert"]')?.textContent?.includes('Too many'); i++) await new Promise(resolve => setTimeout(resolve, 50));
         return document.querySelector('.sign-in__error[role="alert"]')?.textContent;
       })()`)).toBe("Too many attempts. Try again later.")
+    } finally { await page.close() }
+  }, 30_000)
+}
+
+for (const width of [390, 1440]) for (const theme of ["light", "dark"] as const) {
+  test(`invite shows real origin metadata, supports decline without redemption, and handles expired 410 at ${width}px in ${theme}`, async () => {
+    const page = await browser.openPage()
+    try {
+      await page.setViewport(width, width === 390 ? 844 : 900)
+      await page.setColorScheme(theme)
+      await page.injectOnNewDocument(`(() => {
+        localStorage.setItem('ycoding.theme', '${theme}');
+        window.__inviteCalls = [];
+        const send = window.fetch.bind(window);
+        window.fetch = (input, init) => {
+          if (input === '/api/me?relay=5') return Promise.resolve(Response.json({ error: { code: 'unauthorized' } }, { status: 401 }));
+          if (input === '/api/auth/invite') {
+            window.__inviteCalls.push({ url: input, body: JSON.parse(init.body) });
+            return Promise.resolve(Response.json({ error: { code: 'expired' } }, { status: 410 }));
+          }
+          return send(input, init);
+        };
+      })()`)
+      await page.navigate(`${origin}/remote/invite#${"C".repeat(43)}`)
+      const ready = await page.evaluate(`(() => {
+        const details = [...document.querySelectorAll('.invite__detail')].map(row => [row.querySelector('dt')?.textContent?.trim() ?? '', row.querySelector('dd')?.textContent?.trim() ?? '']);
+        const accept = [...document.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Accept invite');
+        const decline = [...document.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Decline');
+        return {
+          hash: location.hash,
+          details,
+          text: document.body.innerText,
+          overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+          acceptH: accept?.getBoundingClientRect().height ?? 0,
+          declineH: decline?.getBoundingClientRect().height ?? 0,
+          calls: window.__inviteCalls.length,
+        };
+      })()`, (value: unknown) => {
+        const record = decodeRecord(value)
+        return {
+          hash: decodeString(record["hash"]),
+          details: decodeArray((row: unknown) => decodeArray(decodeString)(row))(record["details"]),
+          text: decodeString(record["text"]),
+          overflow: decodeBoolean(record["overflow"]),
+          acceptH: Number(record["acceptH"]),
+          declineH: Number(record["declineH"]),
+          calls: Number(record["calls"]),
+        }
+      })
+      expect(ready.hash).toBe("")
+      expect(ready.calls).toBe(0)
+      expect(ready.overflow).toBe(false)
+      expect(ready.acceptH).toBeGreaterThanOrEqual(44)
+      expect(ready.declineH).toBeGreaterThanOrEqual(44)
+      expect(ready.details).toEqual([
+        ["Issuer", origin],
+        ["Destination", `YCoding Remote (${REMOTE_ROOT})`],
+        ["Account", "New remote account · one-time access key"],
+      ])
+      expect(ready.text).not.toContain("Studio")
+      expect(ready.text).not.toContain("Design lab")
+
+      await page.evaluate(`([...document.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Decline'))?.click()`)
+      const declined = await page.evaluate(`({
+        status: document.querySelector('.invite__status[role="status"]')?.textContent ?? '',
+        calls: window.__inviteCalls.length,
+        signIn: Boolean(document.querySelector('a[href="/remote"]')),
+        hasAccept: [...document.querySelectorAll('button')].some(button => button.textContent?.trim() === 'Accept invite'),
+        overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      })`, (value: unknown) => {
+        const record = decodeRecord(value)
+        return {
+          status: decodeString(record["status"]),
+          calls: Number(record["calls"]),
+          signIn: decodeBoolean(record["signIn"]),
+          hasAccept: decodeBoolean(record["hasAccept"]),
+          overflow: decodeBoolean(record["overflow"]),
+        }
+      })
+      expect(declined).toEqual({
+        status: "Invitation declined. No account or access key was created.",
+        calls: 0,
+        signIn: true,
+        hasAccept: false,
+        overflow: false,
+      })
+
+      await page.navigate(`${origin}/remote/invite#${"D".repeat(43)}`)
+      await page.evaluate(`([...document.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Accept invite'))?.click()`)
+      const expired = await page.evaluate(`(async () => {
+        for (let i = 0; i < 50 && !document.querySelector('[role="alert"]'); i++) await new Promise(resolve => setTimeout(resolve, 50));
+        return {
+          alert: document.querySelector('[role="alert"]')?.textContent ?? '',
+          calls: window.__inviteCalls.length,
+          signIn: Boolean(document.querySelector('a[href="/remote"]')),
+          hasAccept: [...document.querySelectorAll('button')].some(button => button.textContent?.trim() === 'Accept invite'),
+          overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        };
+      })()`, (value: unknown) => {
+        const record = decodeRecord(value)
+        return {
+          alert: decodeString(record["alert"]),
+          calls: Number(record["calls"]),
+          signIn: decodeBoolean(record["signIn"]),
+          hasAccept: decodeBoolean(record["hasAccept"]),
+          overflow: decodeBoolean(record["overflow"]),
+        }
+      })
+      expect(expired).toEqual({
+        alert: "This invite link has expired. Ask for a new invitation.",
+        calls: 1,
+        signIn: true,
+        hasAccept: false,
+        overflow: false,
+      })
     } finally { await page.close() }
   }, 30_000)
 }

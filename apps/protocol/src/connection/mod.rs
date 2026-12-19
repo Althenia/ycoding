@@ -43,8 +43,13 @@ pub fn independent_session_decision(name: &str) -> bool {
             | "session.interrupt"
             | "session.turn.interrupt"
             | "session.remove"
+            | "session.archive"
+            | "session.unarchive"
             | "session.subagent.cancel"
             | "session.team.shell.kill"
+            | "session.subagent.message"
+            | "session.subagent.resume"
+            | "session.team.shell.control"
             | "shell.remove"
             | "coordination.detach"
             | "coordination.delete"
@@ -70,8 +75,13 @@ pub fn request_priority(name: &str) -> RequestPriority {
         | "session.interaction.control"
         | "session.interrupt"
         | "session.remove"
+        | "session.archive"
+        | "session.unarchive"
         | "session.subagent.cancel"
         | "session.team.shell.kill"
+        | "session.subagent.message"
+        | "session.subagent.resume"
+        | "session.team.shell.control"
         | "shell.remove"
         | "coordination.detach"
         | "coordination.delete"
@@ -119,10 +129,15 @@ impl RequestTurns {
 fn deletion_and_interrupts_use_independent_control_capacity() {
     for operation in [
         "session.remove",
+        "session.archive",
+        "session.unarchive",
         "session.interrupt",
         "session.turn.interrupt",
         "session.subagent.cancel",
         "session.team.shell.kill",
+        "session.subagent.message",
+        "session.subagent.resume",
+        "session.team.shell.control",
         "shell.remove",
         "coordination.detach",
         "coordination.delete",

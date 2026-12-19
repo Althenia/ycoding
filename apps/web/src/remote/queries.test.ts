@@ -153,6 +153,52 @@ test("Usage refresh starts its cached forecast without waiting for provider quot
   }
 })
 
+test("usage.report and providerUsage.list forward AbortSignal so rapid navigation cancels superseded requests instead of failing", async () => {
+  const seen: { operation: string; signal: AbortSignal | undefined }[] = []
+  const client = createRemoteQueryClient()
+  const queries = createRemoteQueries({
+    recoveries: () => 0,
+    recovered: async () => false,
+    request: async (_scope, operation, request) => {
+      seen.push({ operation, signal: request?.signal })
+      if (request?.signal?.aborted) return { status: "unavailable", reason: "cancelled" }
+      return new Promise<RemoteRequestOutcome>((resolve) => {
+        request?.signal?.addEventListener("abort", () => resolve({ status: "unavailable", reason: "cancelled" }), { once: true })
+      })
+    },
+  }, client)
+  const report16 = queries.usageReport(scope, true, { group: "day", from: 1, to: 7, timeZone: "UTC", limit: 30, sort: "key", order: "asc" })
+  const providers16 = queries.usageProviders(scope, true)
+  const p1 = client.fetchQuery(report16).catch((error: unknown) => error)
+  const p2 = client.fetchQuery(providers16).catch((error: unknown) => error)
+  await client.cancelQueries({ queryKey: report16.queryKey })
+  await client.cancelQueries({ queryKey: providers16.queryKey })
+  const [e1, e2] = await Promise.all([p1, p2])
+  expect(seen.map((item) => item.operation)).toEqual(["usage.report", "providerUsage.list"])
+  expect(seen.every((item) => item.signal instanceof AbortSignal && item.signal.aborted)).toBe(true)
+  expect(e1).toBeInstanceOf(Error)
+  expect(e2).toBeInstanceOf(Error)
+  client.clear()
+})
+
+test("cancelled usage.report is not retried after an unknown outcome", async () => {
+  let calls = 0
+  const client = createRemoteQueryClient()
+  const queries = createRemoteQueries({
+    recoveries: () => 0,
+    recovered: async () => true,
+    request: async (_scope, _operation, request) => {
+      calls++
+      expect(request?.signal).toBeInstanceOf(AbortSignal)
+      return { status: "unavailable", reason: "cancelled" }
+    },
+  }, client)
+  const options = queries.usageReport(scope, true, { group: "project", from: 1, to: 7, timeZone: "UTC", limit: 12, sort: "tokens", order: "desc" })
+  await expect(client.fetchQuery(options)).rejects.toThrow(/cancelled/i)
+  expect(calls).toBe(1)
+  client.clear()
+})
+
 describe("incident queries", () => {
   test("report reads forward the exact bounded input without a Session and key on every field", async () => {
     const { calls, client, queries } = incidents()
@@ -455,6 +501,27 @@ describe("Projects reads and changes", () => {
     const next: QueryScope = { deviceID: "dev_1", generation: 2 }
     expect(members(await client.fetchQuery(queries.coordination(next, true)))).toEqual([])
     expect(calls.filter((call) => call.operation === "session.remove")).toHaveLength(1)
+  })
+
+  test("opening a folder updates the active machine inventory without a second relay read or duplicate rows", async () => {
+    const existing = { id: "wsp_prior", projectID: "prj_prior", directory: "/work/prior" }
+    const opened = { id: "wsp_screen", projectID: "prj_screen", directory: "/work/screen" }
+    const { calls, client, queries } = incidents(answers({
+      "workspace.list": { status: "ok", value: { data: [existing] } },
+      "workspace.open": { status: "ok", value: { data: { workspace: opened } } },
+    }))
+    const list = queries.workspaces(scope, true)
+    await client.fetchQuery(list)
+    const observer = new QueryObserver(client, list)
+    const close = observer.subscribe(() => {})
+    try {
+      for (const input of [{ parent: "/work", name: "screen" }, { directory: opened.directory }]) {
+        expect(await queries.openWorkspace(scope, input)).toEqual({ reached: true, workspace: opened })
+        expect(observer.getCurrentResult().data).toEqual([existing, opened])
+      }
+      expect(calls.map(call => call.operation)).toEqual(["workspace.list", "workspace.open", "workspace.open"])
+      expect(client.getQueryData(remoteKeys.workspaces({ ...scope, generation: scope.generation + 1 }))).toBeUndefined()
+    } finally { close() }
   })
 
   test("a new Project Session is created once in the chosen workspace and confirmed by its echoed id", async () => {

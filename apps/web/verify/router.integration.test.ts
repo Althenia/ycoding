@@ -365,12 +365,18 @@ test("landing workspace choices load documents and Rust sign-in keeps the deep l
       await waitFor(tab, `location.pathname === ${JSON.stringify(path)} && !!document.querySelector('#remote-access-key')`)
       expect(await tab.evaluate(`({ path: location.pathname, newDocument: window.beforeEditionNavigation === undefined, signIn: !!document.querySelector('#remote-access-key') })`)).toEqual({ path, newDocument: true, signIn: true })
     }
-    const deepLink = "/remote/session?session_id=ses_1&device_id=dev_1"
-    await tab.navigate(`${origin}${deepLink}`)
-    await waitFor(tab, `!!document.querySelector('#remote-access-key')`)
-    await tab.evaluate(`setTimeout(() => [...document.querySelectorAll('button')].find(button => button.textContent.includes('Continue with Google')).click(), 0)`)
-    await waitFor(tab, `location.pathname === '/api/auth/google/start'`)
-    expect(await tab.evaluate(`({ path: location.pathname, target: new URLSearchParams(location.search).get('redirect_after') })`)).toEqual({ path: "/api/auth/google/start", target: deepLink })
+    for (const [deepLink, expected] of [
+      ["/remote/session?session_id=ses_1&device_id=dev_1", "/remote/session?session_id=ses_1&device_id=dev_1"],
+      ["/remote/settings#screen/95", "/remote/settings#screen/95"],
+      ["/remote/settings#settings/voice", "/remote/settings#settings/voice"],
+      ["/remote/settings#invite=private", "/remote/settings"],
+    ]) {
+      await tab.navigate(`${origin}${deepLink}`)
+      await waitFor(tab, `!!document.querySelector('#remote-access-key')`)
+      await tab.evaluate(`setTimeout(() => [...document.querySelectorAll('button')].find(button => button.textContent.includes('Continue with Google')).click(), 0)`)
+      await waitFor(tab, `location.pathname === '/api/auth/google/start'`)
+      expect(await tab.evaluate(`({ path: location.pathname, target: new URLSearchParams(location.search).get('redirect_after') })`)).toEqual({ path: "/api/auth/google/start", target: expected })
+    }
   } finally {
     await tab.close()
   }

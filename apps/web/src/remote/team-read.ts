@@ -23,6 +23,16 @@ export type TeamTaskView = {
   readonly contextLimit?: number
   readonly cost?: number
   readonly tokens?: number
+  readonly directory?: string
+  readonly branch?: string
+  readonly machineID?: string
+  readonly machineName?: string
+  readonly projectID?: string
+}
+
+const optionalString = (value: unknown, key: string): string | undefined => {
+  const field = Reflect.get(value as object, key)
+  return typeof field === "string" && field.length > 0 ? field : undefined
 }
 
 export function readTeamTask(value: unknown): TeamTaskView | undefined {
@@ -50,10 +60,20 @@ export function readTeamTask(value: unknown): TeamTaskView | undefined {
     typeof revision !== "number" || !Number.isInteger(revision) || revision < 0 ||
     typeof updatedAt !== "number" || !Number.isFinite(updatedAt)) return undefined
   const model = readModelRef(Reflect.get(value, "model"))
+  const directory = optionalString(value, "directory")
+  const branch = optionalString(value, "branch")
+  const machineID = optionalString(value, "machineID")
+  const machineName = optionalString(value, "machineName")
+  const projectID = optionalString(value, "projectID")
   return { sessionID, parentID, description, ...(agent === undefined ? {} : { agent }),
     ...(model === undefined ? {} : { modelLabel: modelLabel(model) }), state, revision, updatedAt,
     ...(typeof startedAt === "number" && Number.isFinite(startedAt) ? { startedAt } : {}),
     ...(typeof pinnedAt === "number" && Number.isFinite(pinnedAt) ? { pinnedAt } : {}),
+    ...(directory === undefined ? {} : { directory }),
+    ...(branch === undefined ? {} : { branch }),
+    ...(machineID === undefined ? {} : { machineID }),
+    ...(machineName === undefined ? {} : { machineName }),
+    ...(projectID === undefined ? {} : { projectID }),
     ...(isRemoteReviewItemID(stoppedItemID) ? { stoppedRecovery: { itemID: stoppedItemID } } : {}),
     ...(typeof questionID === "string" && typeof questionText === "string" && state === "waiting" ? { question: { id: questionID, text: questionText, ...(questionDeferred ? { deferred: true as const } : {}) } } : {}) }
 }

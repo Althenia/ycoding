@@ -194,6 +194,12 @@
 .interaction-control--floating[data-paused="true"] .interaction-pill__rim { opacity: .62; }
 .interaction-control--floating[data-paused="true"] .interaction-pill__radiance { opacity: .28; animation: none; }
 .interaction-control--floating[data-paused="true"] :is(.interaction-pill__rim, .interaction-pill__radiance)::before { animation-play-state: paused; }
+.interaction-control--floating[data-blocked="true"] { background: linear-gradient(120deg, var(--yc-pill-plate-a), var(--yc-warning-tonal, var(--yc-pill-plate-b))); box-shadow: inset 0 0 0 1px var(--yc-pill-warn), 0 10px 28px -5px var(--yc-pill-shadow-far); }
+.interaction-control--docked[data-blocked="true"] { border-block-end-color: var(--yc-warning-ink); background: var(--yc-warning-tonal, var(--yc-plane-recess)); color: var(--yc-warning-ink); }
+.interaction-pill__grip { display: block; inline-size: 32px; block-size: 3px; border-radius: 999px; background: currentColor; opacity: .28; justify-self: center; align-self: start; margin-block-start: 4px; pointer-events: none; }
+.interaction-control__recovery { display: flex; flex-wrap: wrap; align-items: center; gap: var(--yc-space-1) var(--yc-space-2); margin: var(--yc-space-1) 0 0; }
+.interaction-control__recovery-note { color: var(--yc-warning-ink); font-weight: 500; }
+.interaction-draw-tools { position: fixed; inset-block-end: 20px; inset-inline-start: 50%; transform: translateX(-50%); z-index: calc(var(--yc-z-overlay) + 1); display: inline-flex; align-items: center; gap: var(--yc-space-1); padding: 6px 8px; border-radius: 25px; color: var(--yc-pill-ink); background: linear-gradient(120deg, var(--yc-pill-plate-a), var(--yc-pill-plate-b)); border: 1px solid var(--yc-pill-edge); box-shadow: 0 2px 6px var(--yc-pill-shadow-near), 0 10px 28px -5px var(--yc-pill-shadow-far); }
 
 @keyframes interaction-pill-orbit { to { transform: translate(-50%, -50%) rotate(1turn); } }
 @keyframes interaction-pill-bloom { 0% { opacity: .77; } 100% { opacity: 1; } }
@@ -294,3 +300,65 @@
   .interaction-control--floating { border: 1px solid CanvasText; background: Canvas; color: CanvasText; }
   .interaction-pill__skin, .interaction-pill__radiance, .interaction-pill__rim { display: none; }
 }
+
+.interaction-control__takeover {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--yc-space-2);
+  margin: var(--yc-space-1) 0 0;
+  padding: var(--yc-space-2) var(--yc-space-3);
+  border-radius: var(--yc-radius-control);
+  border: var(--yc-border-width) solid var(--yc-warning-ink);
+  background: var(--yc-plane-sheet);
+  color: var(--yc-ink);
+}
+
+.interaction-control__takeover-step {
+  color: var(--yc-ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+.mac-setup {
+  display: grid;
+  gap: var(--yc-space-3);
+  color: var(--yc-ink);
+  font: var(--yc-size-sm)/var(--yc-leading-sm) var(--yc-font-sans);
+}
+
+.mac-setup__band {
+  display: grid;
+  gap: var(--yc-space-1);
+  padding: var(--yc-space-3) var(--yc-space-4);
+  border: var(--yc-border-width) solid var(--yc-line-divider);
+  border-radius: var(--yc-radius-card);
+  background: var(--yc-plane-sheet);
+}
+
+.mac-setup__band small,
+.mac-setup__copy small { color: var(--yc-ink-secondary); font-size: var(--yc-size-xs); }
+
+.mac-setup__list {
+  display: grid;
+  gap: var(--yc-space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.mac-setup__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--yc-space-2);
+  padding: var(--yc-space-2) var(--yc-space-3);
+  border: var(--yc-border-width) solid var(--yc-line-divider);
+  border-radius: var(--yc-radius-control);
+  background: var(--yc-plane-recess);
+}
+
+.mac-setup__copy { display: grid; flex: 1 1 10rem; min-inline-size: 0; }
+.mac-setup__status { font-size: var(--yc-size-xs); color: var(--yc-ink-secondary); }
+.mac-setup__row[data-status="missing"] .mac-setup__status { color: var(--yc-warning-ink); }
+.mac-setup__row[data-status="granted"] .mac-setup__status { color: var(--yc-success-ink); }
+.mac-setup__actions { display: flex; flex-wrap: wrap; gap: var(--yc-space-2); }

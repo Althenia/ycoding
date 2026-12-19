@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -38,7 +38,7 @@ impl Endpoints {
 pub struct Service {
     credentials: crate::resources::credential::Service,
     cache: Cache,
-    refresh_interval_ms: i64,
+    refresh_interval_ms: Arc<AtomicI64>,
     client: crate::exec::HttpClient,
     endpoints: Endpoints,
     observations: Arc<Mutex<Observations>>,
@@ -63,15 +63,50 @@ pub struct Service {
 pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 const DEFAULT_REFRESH_INTERVAL_MS: i64 = 300_000;
+const MAX_BACKOFF: Duration = Duration::from_secs(3_600);
 const PROVIDER_CHECK_SLOTS: usize = 4;
 
 type OwnerKey = (LosslessString, Option<LosslessString>);
 type Target = (provider::Id, Option<LosslessString>);
 
+#[derive(Clone, Copy, Debug)]
+enum CheckOutcome {
+    Ok,
+    Failed { retry_after_ms: Option<u64> },
+}
+
 struct Slot {
     first: Instant,
+    last_started: Instant,
     next: Instant,
+    failures: u32,
+    retry_after: Option<Instant>,
+    force_refresh: bool,
     owners: BTreeSet<OwnerKey>,
+}
+
+fn backoff_wait(interval: Duration, failures: u32) -> Duration {
+    if failures <= 1 {
+        return interval;
+    }
+    let multiplier = 1u32.checked_shl((failures - 1).min(16)).unwrap_or(u32::MAX);
+    let cap = interval.max(MAX_BACKOFF);
+    interval.saturating_mul(multiplier).min(cap)
+}
+
+fn parse_refresh_interval_ms(configuration: &crate::resources::config::Configuration) -> i64 {
+    match configuration
+        .values("provider_usage")
+        .filter_map(|value| field(value, "refresh_interval_seconds"))
+        .next_back()
+    {
+        Some(JsonValue::Number(seconds))
+            if seconds.fract() == 0.0 && (1.0..=86_400.0).contains(seconds) =>
+        {
+            *seconds as i64 * 1_000
+        }
+        _ => DEFAULT_REFRESH_INTERVAL_MS,
+    }
 }
 
 struct CheckRun {
@@ -389,7 +424,7 @@ impl Service {
         Ok(Self {
             credentials,
             cache: Cache::new(),
-            refresh_interval_ms: DEFAULT_REFRESH_INTERVAL_MS,
+            refresh_interval_ms: Arc::new(AtomicI64::new(DEFAULT_REFRESH_INTERVAL_MS)),
             client: crate::exec::HttpClient::new(|| {
                 crate::exec::http_client_builder()
                     .use_rustls_default()
@@ -423,8 +458,46 @@ impl Service {
         self
     }
 
+    fn refresh_interval_ms(&self) -> i64 {
+        self.refresh_interval_ms.load(Ordering::Acquire)
+    }
+
     pub fn refresh_interval(&self) -> Duration {
-        Duration::from_millis(self.refresh_interval_ms as u64)
+        Duration::from_millis(self.refresh_interval_ms() as u64)
+    }
+
+    pub fn reload_configuration(
+        &self,
+        configuration: &crate::resources::config::Configuration,
+    ) -> bool {
+        let next_ms = parse_refresh_interval_ms(configuration);
+        let previous_ms = self.refresh_interval_ms.swap(next_ms, Ordering::AcqRel);
+        if previous_ms == next_ms {
+            return false;
+        }
+        let interval = Duration::from_millis(next_ms as u64);
+        let now = (self.clock)();
+        let mut checks = self
+            .checks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for slot in checks.slots.values_mut() {
+            let base = if slot.failures > 0 {
+                slot.last_started + backoff_wait(interval, slot.failures)
+            } else {
+                following_deadline(slot.first, slot.last_started, interval)
+            };
+            slot.next = match slot.retry_after {
+                Some(retry) if retry > base => retry,
+                _ => base,
+            };
+            if slot.next <= now {
+                slot.first = now;
+                slot.next = now;
+                slot.force_refresh = true;
+            }
+        }
+        true
     }
 
     pub fn next_check(&self) -> Option<Instant> {
@@ -669,7 +742,7 @@ impl Service {
                             observed,
                             &cached,
                             now,
-                            self.refresh_interval_ms,
+                            self.refresh_interval_ms(),
                         );
                         PreparedQuota::new(merged, account).with_observation(evidence, &windows)
                     }
@@ -1868,18 +1941,8 @@ impl Service {
         mut self,
         configuration: &crate::resources::config::Configuration,
     ) -> Result<Self, Error> {
-        self.refresh_interval_ms = match configuration
-            .values("provider_usage")
-            .filter_map(|value| field(value, "refresh_interval_seconds"))
-            .next_back()
-        {
-            Some(JsonValue::Number(seconds))
-                if seconds.fract() == 0.0 && (1.0..=86_400.0).contains(seconds) =>
-            {
-                *seconds as i64 * 1_000
-            }
-            _ => DEFAULT_REFRESH_INTERVAL_MS,
-        };
+        self.refresh_interval_ms
+            .store(parse_refresh_interval_ms(configuration), Ordering::Release);
         self.app_server = configuration
             .latest("provider_usage")
             .and_then(|value| field(value, "codex_app_server"))
@@ -2106,7 +2169,7 @@ impl Service {
                     key,
                     generation,
                     now,
-                    self.refresh_interval_ms,
+                    self.refresh_interval_ms(),
                     refresh,
                     move || async move {
                         record_refresh(service.load(provider_copy, &label_copy, input, now).await)
@@ -2201,7 +2264,7 @@ impl Service {
                     .any(|window| exhausted_window(window, now))
             {
                 let (mut merged, _) =
-                    merge_claude_observation(observed, &snapshot, now, self.refresh_interval_ms);
+                    merge_claude_observation(observed, &snapshot, now, self.refresh_interval_ms());
                 merged.profile = safe_profile(credential);
                 return (merged, profile_source.clone());
             }
@@ -2226,7 +2289,7 @@ impl Service {
                     && snapshot.source == "provider_internal_api".into()
                     && (snapshot.status == "available".into() || snapshot.status == "stale".into())
                 {
-                    merge_claude_observation(observed, &snapshot, now, self.refresh_interval_ms).0
+                    merge_claude_observation(observed, &snapshot, now, self.refresh_interval_ms()).0
                 } else {
                     observed
                 };
@@ -2281,6 +2344,7 @@ impl Service {
     async fn poll(
         &self,
         targets: &[(Target, bool)],
+        started: Option<Instant>,
         now: i64,
         live: &(dyn Fn() -> bool + Sync),
         accepted: &(dyn Fn() + Sync),
@@ -2292,11 +2356,12 @@ impl Service {
              (index, ((provider, credential), refresh)): (usize, (Target, bool))| {
                 let service = self.clone();
                 workers.spawn(async move {
-                    let started = std::time::Instant::now();
+                    let check_started = std::time::Instant::now();
+                    let target = (provider.clone(), credential.clone());
                     let loaded = service
                         .load_bound(provider, credential.as_ref(), refresh, now)
                         .await;
-                    (index, loaded, started.elapsed())
+                    (index, target, loaded, check_started.elapsed())
                 });
             };
         for target in pending.by_ref().take(PROVIDER_CHECK_SLOTS) {
@@ -2307,7 +2372,7 @@ impl Service {
             if let Some(target) = pending.next() {
                 spawn(&mut workers, target);
             }
-            let Ok((index, (snapshot, account), elapsed)) = result else {
+            let Ok((index, target, (snapshot, account), elapsed)) = result else {
                 tracing::debug!(
                     stage = "provider_check",
                     outcome = "worker_failed",
@@ -2326,6 +2391,17 @@ impl Service {
                     "quota stage"
                 );
                 continue;
+            }
+            if let Some(started) = started {
+                let retry_after_ms = self.cache_retry_after(&target.0, target.1.as_ref(), now);
+                let check_outcome = if retry_after_ms.is_some()
+                    || matches!(snapshot.status.as_str(), Some("error" | "stale"))
+                {
+                    CheckOutcome::Failed { retry_after_ms }
+                } else {
+                    CheckOutcome::Ok
+                };
+                self.record_outcome(&target, started, check_outcome);
             }
             let accepted_result = self.accept(&snapshot, account.as_ref());
             tracing::debug!(
@@ -2398,7 +2474,7 @@ impl Service {
                     "openai:codex-app-server".into(),
                     0,
                     now,
-                    self.refresh_interval_ms,
+                    self.refresh_interval_ms(),
                     refresh,
                     move || async move {
                         record_refresh(
@@ -2435,7 +2511,7 @@ impl Service {
                         "antigravity:cli-usage".into(),
                         0,
                         now,
-                        self.refresh_interval_ms,
+                        self.refresh_interval_ms(),
                         refresh,
                         move || async move {
                             record_refresh(super::load_antigravity(&source, now).await)
@@ -2475,6 +2551,58 @@ impl Service {
         snapshots
     }
 
+    fn cache_retry_after(
+        &self,
+        provider: &provider::Id,
+        credential_id: Option<&LosslessString>,
+        now: i64,
+    ) -> Option<u64> {
+        let saved = self.credentials.list(&provider.0).ok()?;
+        let selected = credential_id
+            .and_then(|id| saved.iter().find(|c| c.id() == id))
+            .or_else(|| {
+                if credential_id.is_none() {
+                    saved
+                        .iter()
+                        .rev()
+                        .find(|c| c.active())
+                        .or_else(|| saved.last())
+                } else {
+                    None
+                }
+            })?;
+        self.cache
+            .retry_after(&cache_key(provider, selected), selected.generation(), now)
+    }
+
+    fn record_outcome(&self, target: &Target, started: Instant, outcome: CheckOutcome) {
+        let interval = self.refresh_interval();
+        let mut checks = self
+            .checks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(slot) = checks.slots.get_mut(target) else {
+            return;
+        };
+        match outcome {
+            CheckOutcome::Ok => {
+                slot.failures = 0;
+                slot.retry_after = None;
+                slot.next = following_deadline(slot.first, started, interval);
+            }
+            CheckOutcome::Failed { retry_after_ms } => {
+                slot.failures = slot.failures.saturating_add(1);
+                let retry_at = retry_after_ms.map(|ms| started + Duration::from_millis(ms));
+                slot.retry_after = retry_at;
+                let backoff_at = started + backoff_wait(interval, slot.failures);
+                slot.next = match retry_at {
+                    Some(retry) if retry > backoff_at => retry,
+                    _ => backoff_at,
+                };
+            }
+        }
+    }
+
     async fn bound_list(
         &self,
         providers: &[provider::Id],
@@ -2493,6 +2621,7 @@ impl Service {
                     .into_iter()
                     .map(|target| (target, refresh))
                     .collect::<Vec<_>>(),
+                None,
                 now,
                 &|| true,
                 &|| {},
@@ -2588,18 +2717,23 @@ impl Service {
         for target in targets {
             let slot = checks.slots.entry(target.clone()).or_insert_with(|| Slot {
                 first: started,
+                last_started: started,
                 next: started,
+                failures: 0,
+                retry_after: None,
+                force_refresh: false,
                 owners: BTreeSet::new(),
             });
             slot.owners.insert(owner.clone());
             if slot.next <= started {
-                let scheduled = slot.next != slot.first;
+                let scheduled = slot.next != slot.first || std::mem::take(&mut slot.force_refresh);
                 tracing::debug!(
                     stage = "check_start",
                     scheduled,
                     start_lag_ms = started.saturating_duration_since(slot.next).as_millis() as u64,
                     "quota stage"
                 );
+                slot.last_started = started;
                 slot.next = following_deadline(slot.first, started, interval);
                 due.push((target, scheduled));
             }
@@ -2622,6 +2756,7 @@ impl Service {
                     },
                     due,
                     available,
+                    started,
                     now,
                     sender,
                 )
@@ -2648,6 +2783,7 @@ impl Service {
         }: CheckRun,
         due: Vec<(Target, bool)>,
         available: BTreeSet<provider::Id>,
+        started: Instant,
         now: i64,
         progress: see::sync::Sender<bool>,
     ) {
@@ -2657,7 +2793,7 @@ impl Service {
                 .is_ok_and(|checks| checks.live(&owner, token))
         };
         let accepted = || progress.send_modify(|_| {});
-        self.poll(&due, now, &live, &accepted).await;
+        self.poll(&due, Some(started), now, &live, &accepted).await;
         let auxiliary = self
             .auxiliary(&available, false, now)
             .await

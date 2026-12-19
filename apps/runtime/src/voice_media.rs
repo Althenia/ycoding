@@ -8,11 +8,13 @@ use ycoding_core::ycoding_schema::{session, voice::Playback};
 
 pub struct VoiceContext {
     pub core: Core,
-    pub session: session::Info,
-    pub services: Arc<LocationServices>,
+    pub session: Option<session::Info>,
+    pub services: Option<Arc<LocationServices>>,
     pub remote: bool,
     pub conversation_id: String,
 }
+
+pub const SESSIONLESS_PREVIEW_ID: &str = "__preview__";
 
 pub struct VoiceDuplex {
     pub commands: async_channel::Receiver<VoiceCommand>,
@@ -238,8 +240,8 @@ async fn receive(input: &mut TrackReceiver) -> Result<v5::VoicePacket, VoiceErro
 struct Admission {
     context: VoiceContext,
     start: VoiceStart,
-    _watch: Subscriber,
-    moved: async_channel::Receiver<()>,
+    _watch: Option<Subscriber>,
+    moved: Option<async_channel::Receiver<()>>,
 }
 
 async fn admit(
@@ -281,6 +283,32 @@ async fn admit(
         check: params.check.unwrap_or(false),
     };
     options.check(provider)?;
+    if params.session_id == SESSIONLESS_PREVIEW_ID {
+        if !options.preview || options.live() || options.check {
+            return Err(VoiceError::Invalid);
+        }
+        let conversation_id = crate::ids::prefixed("voice_")
+            .map_err(|_| VoiceError::Unavailable)?
+            .to_utf8()
+            .map_err(|_| VoiceError::Unavailable)?;
+        return Ok(Admission {
+            context: VoiceContext {
+                core,
+                session: None,
+                services: None,
+                remote,
+                conversation_id,
+            },
+            start: VoiceStart {
+                session_id: params.session_id,
+                provider,
+                client_epoch: packet.client_epoch,
+                options,
+            },
+            _watch: None,
+            moved: None,
+        });
+    }
     let id = session::Id::new(params.session_id.as_str()).map_err(|_| VoiceError::Invalid)?;
     let (signal, moved) = async_channel::bounded(1);
     let watch = core
@@ -312,8 +340,8 @@ async fn admit(
     Ok(Admission {
         context: VoiceContext {
             core,
-            session,
-            services,
+            session: Some(session),
+            services: Some(services),
             remote,
             conversation_id,
         },
@@ -323,8 +351,8 @@ async fn admit(
             client_epoch: packet.client_epoch,
             options,
         },
-        _watch: watch,
-        moved,
+        _watch: Some(watch),
+        moved: Some(moved),
     })
 }
 
@@ -338,6 +366,12 @@ async fn conversation(
         _ = output.publisher.closed().fuse() => return Err(VoiceError::Unavailable),
         start = exec::timeout(START_TIMEOUT, admit(core, peer.is_some(), input, &output.lease.epoch)).fuse() => start.map_err(|_| VoiceError::Unavailable)??,
     };
+    let Admission {
+        context,
+        start,
+        _watch,
+        moved,
+    } = admission;
     if peer.as_ref().is_some_and(|p| !p.authorized()) {
         return Err(VoiceError::Denied);
     }
@@ -350,13 +384,13 @@ async fn conversation(
         .clone();
     let (commands, receive_commands) = async_channel::bounded(QUEUE);
     let (send_events, events) = async_channel::bounded(QUEUE);
-    let conversation_id = admission.context.conversation_id.clone();
-    if admission.start.options.check {
+    let conversation_id = context.conversation_id.clone();
+    if start.options.check {
         exec::timeout(
             START_TIMEOUT,
             handler.run(
-                admission.context,
-                admission.start,
+                context,
+                start,
                 VoiceDuplex {
                     commands: receive_commands,
                     events: send_events,
@@ -373,8 +407,8 @@ async fn conversation(
     output.send(Body::Ready(v5::Empty {}))?;
     let mut run = handler
         .run(
-            admission.context,
-            admission.start,
+            context,
+            start,
             VoiceDuplex {
                 commands: receive_commands,
                 events: send_events,
@@ -394,7 +428,14 @@ async fn conversation(
         }
         let next = futures_util::select_biased! {
             _ = output.publisher.closed().fuse() => return Err(VoiceError::Unavailable),
-            _ = admission.moved.recv().fuse() => return Err(VoiceError::Denied),
+            _ = async {
+                match moved.as_ref() {
+                    Some(receiver) => {
+                        let _ = receiver.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            }.fuse() => return Err(VoiceError::Denied),
             result = run => Next::Done(result),
             item = async { futures_util::select! {
                 packet = receive(input).fuse() => Next::Input(packet),

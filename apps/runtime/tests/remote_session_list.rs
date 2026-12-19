@@ -301,6 +301,39 @@ async fn update(
 }
 
 #[compio::test]
+async fn missing_directory_stays_in_session_history_but_not_in_active_workspace_choices() {
+    let fixture = Fixture::new().await;
+    let token = workspace(&fixture).await;
+    let directory = std::path::Path::new(&fixture.directory);
+    let moved = directory.with_extension("relocated");
+    assert!(!moved.exists());
+    std::fs::rename(directory, &moved).unwrap();
+    let listed = async |sessions_only| {
+        let payload = request(
+            fixture.environment(true),
+            "workspace.list",
+            v5::WorkspaceListRequest {
+                payload: v5::WorkspaceListRequestPayload {
+                    sessions_only: Some(sessions_only),
+                },
+            }
+            .encode_to_vec(),
+        )
+        .await;
+        let page = decode_strict::<v5::WorkspaceListResult>(&payload.payload).unwrap();
+        page.data.items.iter().any(|item| item.id == token)
+    };
+    let history = listed(true).await;
+    let selectable = listed(false).await;
+    let page = list(fixture.environment(true), query(token.clone())).await;
+    assert!(!directory.exists());
+    std::fs::rename(moved, directory).unwrap();
+    let found = ids(&page).contains(&fixture.root);
+    fixture.close().await;
+    assert_eq!((history, selectable, found), (true, false, true));
+}
+
+#[compio::test]
 async fn remote_active_list_resolves_workspace_roots_limit_and_bidirectional_cursors() {
     let fixture = Fixture::new().await;
     let third = format!("{}_third", fixture.root);

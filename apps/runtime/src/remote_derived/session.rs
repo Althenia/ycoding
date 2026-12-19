@@ -607,8 +607,9 @@ pub async fn shell_list(
     let core = invocation.core()?.clone();
     ycoding_core::exec::spawn_read_blocking(move || {
         let mut items = Vec::new();
+        let mut history = Vec::new();
         for (location, platform) in platforms {
-            let jobs = platform.shell.list();
+            let jobs = platform.shell.retained();
             if jobs.is_empty() {
                 continue;
             }
@@ -641,7 +642,24 @@ pub async fn shell_list(
                         truncated: true,
                     });
                 }
-                items.push(v5::SessionTeamShellListResultDataItem {
+                let running = shell.status == shell::Status::Running;
+                if !running && history.len() > SHELL_LIMIT {
+                    continue;
+                }
+                let destination = if running { &mut items } else { &mut history };
+                destination.push(v5::SessionTeamShellListResultDataItem {
+                    cwd: Some(convert::wire(&shell.cwd)),
+                    shell: Some(convert::wire(&shell.shell)),
+                    pid: shell.pid.map(|value| value.get() as u64),
+                    exit: shell.exit.map(|value| value.get()),
+                    owner_agent: member
+                        .info
+                        .agent
+                        .as_ref()
+                        .map(convert::identity)
+                        .transpose()?,
+                    owner_title: Some(convert::wire(&member.info.title)),
+                    project_id: Some(convert::identity(&member.info.project_id)?),
                     id: convert::identity(&shell.id)?,
                     owner_id: convert::wire(id.as_lossless()),
                     command: convert::wire(&LosslessString::from_utf16(
@@ -653,9 +671,12 @@ pub async fn shell_list(
                 });
             }
         }
+        history.sort_by(|left, right| right.started_at.total_cmp(&left.started_at));
+        let truncated = items.len() + history.len() > SHELL_LIMIT;
+        items.extend(history.into_iter().take(SHELL_LIMIT - items.len()));
         Ok(v5::SessionTeamShellListResult {
             data: v5::SessionTeamShellListResultData { items },
-            truncated: false,
+            truncated,
         })
     })
     .await
@@ -666,11 +687,24 @@ pub async fn shell_kill(
     invocation: Invocation,
     request: v5::SessionTeamShellKillRequest,
 ) -> Result<v5::SessionTeamShellKillResult, Failure> {
-    let scoped = target::session_recorded_async(&invocation).await?;
-    let core = invocation.core()?;
     let id = convert::identifier::<shell::Id>(&request.payload.shell_id)?;
-    for (location, platform) in platforms(&invocation, &scoped).await? {
-        let shell = match platform.shell.get(&id).await {
+    let (platform, _, _) = owned_shell(&invocation, &id).await?;
+    platform
+        .shell
+        .revoke(&id)
+        .await
+        .map_err(|_| target::error(11, "Shell removal outcome is unknown"))?;
+    Ok(v5::SessionTeamShellKillResult { data: v5::Empty {} })
+}
+
+async fn owned_shell(
+    invocation: &Invocation,
+    id: &shell::Id,
+) -> Result<(Arc<crate::PlatformServices>, session::Info, shell::Info), Failure> {
+    let scoped = target::session_recorded_async(invocation).await?;
+    let core = invocation.core()?;
+    for (location, platform) in platforms(invocation, &scoped).await? {
+        let shell = match platform.shell.get(id).await {
             Ok(shell) => shell,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return Err(target::error(10, "Shell service unavailable")),
@@ -689,14 +723,101 @@ pub async fn shell_kill(
             return Err(target::error(12, "Shell Location does not match its owner"));
         }
 
-        platform
-            .shell
-            .revoke(&id)
-            .await
-            .map_err(|_| target::error(11, "Shell removal outcome is unknown"))?;
-        return Ok(v5::SessionTeamShellKillResult { data: v5::Empty {} });
+        return Ok((platform, member, shell));
     }
     Err(target::error(7, "Shell is unavailable in this family"))
+}
+
+pub async fn shell_control(
+    invocation: Invocation,
+    request: v5::SessionTeamShellControlRequest,
+) -> Result<v5::SessionTeamShellControlResult, Failure> {
+    let id = convert::identifier::<shell::Id>(&request.payload.shell_id)?;
+    let (platform, member, job) = owned_shell(&invocation, &id).await?;
+    let action = convert::domain(&request.payload.action)?;
+    let mut result = v5::SessionTeamShellControlResult { shell_id: None };
+    match action.as_str() {
+        Some("stop") => platform
+            .shell
+            .stop(&id)
+            .await
+            .map_err(|_| target::error(11, "Shell stop outcome is unknown"))?,
+        Some("remove" | "restore") => platform
+            .shell
+            .set_hidden(&id, action.as_str() == Some("remove"))
+            .map_err(|_| {
+                target::error(
+                    7,
+                    "Only retained terminal shells can be removed or restored",
+                )
+            })?,
+        Some("restart") => {
+            let core = invocation.core()?;
+            let (_, location) = core.locations.session_async(&member.id).await?;
+            let (_, services) = core.session_services(&location)?;
+            if services.runner.location() != &member.location {
+                return Err(target::error(12, "Shell owner moved"));
+            }
+            let shell = platform.shell.clone();
+            let cancelled = invocation.cancelled.clone();
+            let source = ycoding_core::ycoding_schema::tool_invocation::Source::External(
+                ycoding_core::ycoding_schema::tool_invocation::ExternalSource {
+                    invocation_id: ids::prefixed("restart_")
+                        .map_err(|_| target::error(10, "Could not allocate a new execution"))?,
+                },
+            );
+            let check_id = id.clone();
+            let scope = ycoding_core::exec::spawn_read_blocking(move || {
+                services.runner.external_scope(
+                    &member,
+                    source,
+                    Arc::new(move || {
+                        let current = !cancelled.load(std::sync::atomic::Ordering::Acquire)
+                            && shell.restart_current(&check_id);
+                        Box::pin(async move {
+                            current
+                                .then_some(())
+                                .ok_or(ycoding_core::tools::registry::Failure::Cancelled)
+                        })
+                    }),
+                    Default::default(),
+                )
+            })
+            .await
+            .map_err(|_| target::error(10, "Session tools unavailable"))?
+            .map_err(|_| target::error(12, "Session tools unavailable"))?;
+            let (timeout, memory) = platform.shell.claim_restart(&id).map_err(|_| {
+                target::error(7, "Select a stopped shell that has not already restarted")
+            })?;
+            let input = ObjectEncoder::new()
+                .field("command", &job.command)
+                .field("workdir", &job.cwd)
+                .field("background", &true)
+                .field("timeout", &(timeout as f64))
+                .optional("memory_limit_mb", &memory.map(|n| n as f64))
+                .finish();
+            let settlement = scope
+                .materialization
+                .invoke("shell", input, scope.context)
+                .await
+                .map_err(|_| target::error(11, "Check the shell inventory before retrying"))?;
+            let Some(output) = settlement.output else {
+                return Err(target::error(
+                    12,
+                    "Shell restart not admitted; check the Session policy and permissions",
+                ));
+            };
+            let JsonValue::Object(fields) = output.structured else {
+                return Err(target::error(11, "Missing shell execution receipt"));
+            };
+            let Some(JsonValue::String(new_id)) = fields.get(&"shellID".into()) else {
+                return Err(target::error(11, "Missing shell execution identity"));
+            };
+            result.shell_id = Some(convert::wire(new_id));
+        }
+        _ => return Err(target::error(1, "Unknown shell action")),
+    }
+    Ok(result)
 }
 
 pub async fn activity(

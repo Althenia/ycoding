@@ -5,7 +5,10 @@ use ycoding_client::atelier::{
     spec::{Control, Spec, Value, ViewBody},
 };
 
-use super::{assembly::Inspection, present::Presenter};
+use super::{
+    assembly::{Inspection, SceneState},
+    present::Presenter,
+};
 
 pub(crate) const UNDO_DEPTH: usize = 32;
 pub(crate) const SAVED_LIMIT: usize = 24;
@@ -25,7 +28,7 @@ pub(crate) struct Saved {
     pub revision: u32,
     pub values: State,
     pub summary: String,
-    pub selected: Option<String>,
+    pub scene: SceneState,
     pub origin: Origin,
     pub from: Option<usize>,
 }
@@ -202,7 +205,7 @@ impl Live {
         self.append(
             spec,
             self.values.clone(),
-            self.inspection.selected.clone(),
+            SceneState::from_inspection(&self.inspection),
             Origin::Save,
             None,
         )
@@ -212,7 +215,7 @@ impl Live {
         &mut self,
         spec: &Spec,
         values: State,
-        selected: Option<String>,
+        scene: SceneState,
         origin: Origin,
         from: Option<usize>,
     ) -> usize {
@@ -226,7 +229,7 @@ impl Live {
             revision: self.revision,
             summary: crate::atelier::result_summary(spec, &values),
             values,
-            selected,
+            scene,
             origin,
             from,
         });
@@ -238,11 +241,16 @@ impl Live {
             .saved
             .iter()
             .find(|saved| saved.number == number && saved.revision == self.revision)?;
-        let (values, selected) = (source.values.clone(), source.selected.clone());
+        if !source.scene.is_valid() {
+            return None;
+        }
+        let mut next_inspection = self.inspection.clone();
+        next_inspection.apply_scene(&source.scene);
+        let values = source.values.clone();
         self.undo
             .push(std::mem::replace(&mut self.values, values.clone()));
         self.touched.extend(values.keys().cloned());
-        self.inspection.select(selected);
+        self.inspection = next_inspection;
         self.inspecting = None;
         Some(())
     }
@@ -254,12 +262,12 @@ impl Live {
     fn adopt(&mut self, spec: &Spec, number: usize, origin: Origin) -> Option<usize> {
         self.take(number)?;
         let source = self.saved.iter().find(|saved| saved.number == number)?;
-        let (values, selected) = (source.values.clone(), source.selected.clone());
-        Some(self.append(spec, values, selected, origin, Some(number)))
+        let (values, scene) = (source.values.clone(), source.scene.clone());
+        Some(self.append(spec, values, scene, origin, Some(number)))
     }
 
     pub fn absorb(&mut self, spec: &Spec, incoming: Saved) -> bool {
-        if self.saved.iter().any(|saved| saved.id == incoming.id) {
+        if !incoming.scene.is_valid() || self.saved.iter().any(|saved| saved.id == incoming.id) {
             return false;
         }
         let number = self.saved.last().map_or(1, |last| last.number + 1);
@@ -305,14 +313,32 @@ impl Live {
         Some(
             labelled
                 .filter_map(|(id, label)| {
-                    let (saved, live) = (
+                    let (saved_text, live_text) = (
                         eval::display(spec, &saved.values, &then, id)?,
                         eval::display(spec, &self.values, &now, id)?,
                     );
-                    (saved != live).then(|| Changed {
+                    let raw_changed = match (
+                        then.get(id)
+                            .and_then(|v| v.as_ref().ok())
+                            .or_else(|| saved.values.get(id)),
+                        now.get(id)
+                            .and_then(|v| v.as_ref().ok())
+                            .or_else(|| self.values.get(id)),
+                    ) {
+                        (Some(Value::Bool(a)), Some(Value::Bool(b))) => a != b,
+                        (Some(Value::Number(a)), Some(Value::Number(b))) => a != b,
+                        (Some(_), Some(_)) => true,
+                        (None, None) => false,
+                        _ => true,
+                    };
+                    (saved_text != live_text || raw_changed).then(|| Changed {
                         label: label.clone(),
-                        saved,
-                        live,
+                        live: if saved_text == live_text && raw_changed {
+                            format!("{live_text} (differs)")
+                        } else {
+                            live_text
+                        },
+                        saved: saved_text,
                     })
                 })
                 .collect(),
@@ -323,6 +349,23 @@ impl Live {
         self.inspecting
             .and_then(|number| self.saved.iter().find(|saved| saved.number == number))
             .map_or(&self.values, |saved| &saved.values)
+    }
+
+    pub fn shown_inspection(&self) -> Inspection {
+        match self
+            .inspecting
+            .and_then(|number| self.saved.iter().find(|saved| saved.number == number))
+            .filter(|saved| saved.scene.is_valid())
+        {
+            Some(saved) => {
+                let mut preview = self.inspection.clone();
+                preview.apply_scene(&saved.scene);
+                preview.glide = None;
+                preview.camera_glide = None;
+                preview
+            }
+            None => self.inspection.clone(),
+        }
     }
 }
 
@@ -447,6 +490,34 @@ mod tests {
         assert!(changed.iter().all(|c| c.saved != c.live));
         assert!(!changed.iter().any(|c| c.label == "Fan speed"));
         assert!(live.compare(&spec, 99).is_none());
+    }
+
+    #[test]
+    fn compare_distinguishes_opposite_booleans_and_small_numeric_deltas() {
+        let spec = lens();
+        let mut live = Live::new(&spec, 1);
+        let number = live.save(&spec);
+        live.set(&spec, "rays", Value::Bool(true));
+        let bool_changes = live.compare(&spec, number).unwrap();
+        assert!(
+            bool_changes
+                .iter()
+                .any(|c| c.label.contains("ray") || c.saved != c.live)
+        );
+
+        let cooler_spec = cooler();
+        let mut cooler_live = Live::new(&cooler_spec, 1);
+        cooler_live.set(&cooler_spec, "power", Value::Number(60.0));
+        let saved_num = cooler_live.save(&cooler_spec);
+        cooler_live
+            .values
+            .insert("power".into(), Value::Number(60.01));
+        let delta_changes = cooler_live.compare(&cooler_spec, saved_num).unwrap();
+        assert!(
+            delta_changes
+                .iter()
+                .any(|c| c.label == "CPU power" && c.live.contains("differs"))
+        );
     }
 
     #[test]

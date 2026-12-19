@@ -23,6 +23,7 @@ import {
 } from "../artifact"
 import { useRemote } from "../context"
 import { ArtifactReport } from "./artifact-report"
+import { onScreenEvent } from "./intelligent/screen-events"
 import { Markdown } from "./markdown"
 import type { ResolvedFileReference } from "./transcript-links"
 import "./artifact-preview.css"
@@ -93,8 +94,47 @@ function joinRelativeResource(entryPath: string, resource: string): string {
   return nextParts.join("/")
 }
 
-function isTextMime(mime: string): boolean {
-  return mime.startsWith("text/") || mime === "application/json" || mime === "application/xml" || mime === "application/javascript"
+const fallbackTextExtensions = new Map(Object.entries({
+  md: "text/markdown", markdown: "text/markdown", html: "text/html", htm: "text/html",
+  csv: "text/csv", tsv: "text/tab-separated-values", json: "application/json", jsonl: "application/json",
+  ndjson: "application/json", xml: "application/xml", css: "text/css", scss: "text/css",
+  js: "text/javascript", mjs: "text/javascript", cjs: "text/javascript", log: "text/x-log",
+  sql: "application/sql", toml: "application/toml", yaml: "application/yaml", yml: "application/yaml",
+  txt: "text/plain", vtt: "text/vtt", rs: "text/plain", ts: "text/plain", tsx: "text/plain",
+  jsx: "text/plain", py: "text/plain", go: "text/plain", java: "text/plain", kt: "text/plain",
+  c: "text/plain", h: "text/plain", cpp: "text/plain", cc: "text/plain", hpp: "text/plain",
+  cs: "text/plain", rb: "text/plain", php: "text/plain", swift: "text/plain", sh: "text/plain",
+  bash: "text/plain", zsh: "text/plain", fish: "text/plain", diff: "text/plain", patch: "text/plain",
+  ini: "text/plain", conf: "text/plain",
+}))
+
+export function isTextMime(mime: string): boolean {
+  const normalized = mime.toLowerCase()
+  return normalized.startsWith("text/") ||
+    normalized === "application/json" ||
+    normalized === "application/xml" ||
+    normalized === "application/javascript" ||
+    normalized === "application/x-javascript" ||
+    normalized === "application/sql" ||
+    normalized === "application/toml" ||
+    normalized === "application/yaml"
+}
+
+export function previewMimeForPath(path: string, mime: string): string {
+  const normalized = mime.trim().toLowerCase()
+  if (normalized && normalized !== "application/octet-stream") return normalized
+  const guessed = artifactType(path).toLowerCase()
+  if (guessed !== "application/octet-stream") return guessed
+  const ext = path.replace(/[?#].*$/, "").split(".").at(-1)?.toLowerCase() ?? ""
+  return fallbackTextExtensions.get(ext) ?? "application/octet-stream"
+}
+
+export function hasBinaryNulByte(bytes: Uint8Array): boolean {
+  const limit = Math.min(bytes.length, 4096)
+  for (let index = 0; index < limit; index += 1) {
+    if (bytes[index] === 0) return true
+  }
+  return false
 }
 
 function entryKindLabel(kind: string): string {
@@ -241,6 +281,9 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
       window.removeEventListener("keydown", escape, true)
       if (target.opener instanceof HTMLElement && target.opener.isConnected) target.opener.focus({ preventScroll: true })
     })
+    onCleanup(onScreenEvent(screen => {
+      if (screen === 20 || screen === 99) closeButton?.focus({ preventScroll: true })
+    }))
   })
 
   const newTab = () => {
@@ -417,7 +460,8 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
       const head = await read(0, 0, signal, pinnedRevision)
       const size = head.size
       const revision = head.revision ?? pinnedRevision
-      const mime = head.mime ?? initialMime
+      const rawMime = head.mime ?? initialMime
+      const mime = previewMimeForPath(initialName, rawMime)
       const isMedia = /^(audio|video)\//.test(mime)
       const isArchive = mime === "application/zip" || initialKind === "trace"
       if (size > (isMedia ? 4 : 32) * chunkSize) {
@@ -428,7 +472,11 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
       const download = url(data.slice(0, size, "application/octet-stream"))
       if (isArchive) return { mime, kind: initialKind, name: initialName, size, revision, download }
       if (mime === "image/svg+xml") return { mime, kind: initialKind, name: initialName, size, revision, download, url: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(await data.text())}` }
-      if (isTextMime(mime)) return { mime, kind: initialKind, name: initialName, size, revision, download, text: await data.text() }
+      if (isTextMime(mime)) {
+        const headBytes = new Uint8Array(await data.slice(0, 4096).arrayBuffer())
+        if (hasBinaryNulByte(headBytes)) return { mime, kind: initialKind, name: initialName, size, revision, download }
+        return { mime, kind: initialKind, name: initialName, size, revision, download, text: await data.text() }
+      }
       return { mime, kind: initialKind, name: initialName, size, revision, download, url: url(data) }
     }
 
@@ -677,7 +725,16 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
 
 function Player(props: { src: string; type: string; fail: (reason: string) => void }) {
   const fail = () => props.fail("Cannot play this format or stream. Download the original instead.")
-  return props.type.startsWith("video/") ? <video controls playsinline preload="metadata" src={props.src} onError={fail} /> : <audio controls preload="metadata" src={props.src} onError={fail} />
+  let element: HTMLMediaElement | undefined
+  onCleanup(() => {
+    if (!element) return
+    element.pause()
+    element.removeAttribute("src")
+    element.load()
+  })
+  return props.type.startsWith("video/")
+    ? <video ref={el => { element = el }} controls playsinline preload="metadata" src={props.src} onError={fail} />
+    : <audio ref={el => { element = el }} controls preload="metadata" src={props.src} onError={fail} />
 }
 
 function ReportMedia(props: { read: ArtifactReader; resource: string; close: () => void }) {

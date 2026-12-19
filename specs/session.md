@@ -44,7 +44,7 @@ Attach freezes the selected source and displayed evidence locally. On explicit S
 
 ## Archive Is Reversible
 
-`Session.Info.time.archived` is optional and records the latest archive event time. `POST /api/session/:sessionID/archive` archives one existing Session; `DELETE /api/session/:sessionID/archive` unarchives it. Both operations are idempotent, return `204 No Content`, use Session Location middleware, and reject unknown Sessions with `SessionNotFoundError`.
+`Session.Info.time.archived` records the latest archive event time. The idempotent `session.archive` and `session.unarchive` operations check the authenticated Session scope against `params.sessionID` and reject unknown Sessions with `SessionNotFoundError`. They change stored lifecycle state without opening or recreating the recorded directory. The remote connector checks the recorded Project and Session, including the parent for a child. A missing directory still prevents operations that require its live placement.
 
 State transitions publish version-2 `session.archived` or `session.unarchived` events containing only `{ sessionID }`. The projector sets or clears `time_archived` without changing `time_updated`. Archive does not delete history or remove the Session from the default list. Unarchive clears archive state; it cannot restore a Session already explicitly deleted.
 
@@ -56,7 +56,7 @@ Archiving does not start a deletion timer. [Automatic Session retention](../docs
 
 `session.remove` checks the authenticated Session scope against `params.sessionID` without opening the recorded directory. The writer rechecks the covered family before committing `session.deleted.2` for each descendant and the target, in child-first order. A changed family requires a new set of execution reservations. Deletion removes Session records, not project files. Archive, detach and Project deletion are distinct operations.
 
-`params.commandID` is optional (1–128 UTF-16 units). Reuse it only to reconcile the same deletion. The root deletion event is the durable receipt: a matching retry succeeds without deleting again, including after reconnect, while a different target with the same command ID conflicts. Unknown Sessions without a matching receipt return `SessionNotFoundError`. A connection-local request number is not a command ID. Success signals cancellation, not completion of runner teardown or reversal of external effects.
+`params.commandID` is optional (1–128 UTF-16 units). Reuse it only to reconcile the same deletion. The root deletion event is the durable receipt: a matching retry succeeds without deleting again, including after reconnect, while a different target with the same command ID conflicts. A deletion marker also makes a later removal of the same Session a no-op, including a retry without a command ID. Unknown Sessions without a receipt or deletion marker return `SessionNotFoundError`. A connection-local request number is not a command ID. Success signals cancellation, not completion of runner teardown or reversal of external effects.
 
 ## Pin Is Shared Session State
 

@@ -56,6 +56,50 @@ impl CameraGlide {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct SceneState {
+    pub selected: Option<Option<String>>,
+    pub hidden: Option<BTreeSet<String>>,
+    pub isolated: Option<bool>,
+    pub explode: Option<f32>,
+    pub camera: Option<Option<Camera>>,
+}
+
+pub(crate) fn valid_camera(camera: Camera) -> bool {
+    camera.target.iter().all(|value| value.is_finite())
+        && camera.yaw.is_finite()
+        && camera.pitch.is_finite()
+        && camera.distance.is_finite()
+        && camera.distance > 0.
+}
+
+impl SceneState {
+    pub fn from_inspection(inspection: &Inspection) -> Self {
+        let explode = inspection
+            .explode
+            .is_finite()
+            .then(|| inspection.explode.clamp(0., 1.));
+        let camera = inspection.camera.filter(|camera| valid_camera(*camera));
+        Self {
+            selected: Some(inspection.selected.clone()),
+            hidden: Some(inspection.hidden.clone()),
+            isolated: Some(inspection.isolated && inspection.selected.is_some()),
+            explode,
+            camera: Some(camera),
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        let explode_ok = self
+            .explode
+            .is_none_or(|value| value.is_finite() && (0. ..=1.).contains(&value));
+        let camera_ok = self
+            .camera
+            .is_none_or(|camera| camera.is_none_or(valid_camera));
+        explode_ok && camera_ok
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Inspection {
     pub selected: Option<String>,
     pub hidden: BTreeSet<String>,
@@ -230,6 +274,33 @@ impl Assembly {
 }
 
 impl Inspection {
+    pub fn apply_scene(&mut self, scene: &SceneState) {
+        if let Some(selected) = &scene.selected {
+            if scene.hidden.is_none() {
+                self.select(selected.clone());
+            } else {
+                self.selected = selected.clone();
+                if selected.is_none() && scene.isolated.is_none() {
+                    self.isolated = false;
+                }
+            }
+        }
+        if let Some(hidden) = &scene.hidden {
+            self.hidden = hidden.clone();
+        }
+        if let Some(isolated) = scene.isolated {
+            self.isolated = isolated && self.selected.is_some();
+        }
+        if let Some(explode) = scene.explode {
+            self.explode = explode;
+            self.glide = None;
+        }
+        if let Some(camera) = scene.camera {
+            self.camera = camera;
+            self.camera_glide = None;
+        }
+    }
+
     pub fn select(&mut self, id: Option<String>) {
         if let Some(id) = &id {
             self.hidden.remove(id);
@@ -326,6 +397,10 @@ impl Inspection {
             self.selected = None;
             self.isolated = false;
         }
+    }
+
+    pub fn unhide(&mut self, id: &str) {
+        self.hidden.remove(id);
     }
 
     pub fn show_all(&mut self) {
@@ -675,6 +750,16 @@ mod tests {
         inspection.glide_explode(1., 2000., ASSEMBLE_MS, true);
         assert!(inspection.advance(2000. + CHANGE_MS + 1.));
         assert!(!inspection.advance(2000. + ASSEMBLE_MS));
+    }
+
+    #[test]
+    fn unhide_restores_one_part_and_keeps_other_hidden_parts_hidden() {
+        let mut inspection = Inspection::default();
+        inspection.hide("wheels");
+        inspection.hide("brakes");
+        inspection.unhide("wheels");
+        assert!(!inspection.hidden.contains("wheels"));
+        assert!(inspection.hidden.contains("brakes"));
     }
 
     #[test]

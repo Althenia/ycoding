@@ -110,6 +110,69 @@ pub fn evidence_prompt(
     ))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RolloutSchedule {
+    pub people: i64,
+    pub days: i64,
+    pub low: i64,
+    pub remainder: i64,
+    pub daily: Vec<i64>,
+    pub cumulative: Vec<i64>,
+    pub summary: String,
+}
+
+pub fn rollout_schedule(people: i64, days: i64) -> Option<RolloutSchedule> {
+    if !(10..=500).contains(&people) || people % 10 != 0 || !(1..=14).contains(&days) {
+        return None;
+    }
+    let low = people / days;
+    let remainder = people % days;
+    let mut daily = Vec::with_capacity(days as usize);
+    let mut cumulative = Vec::with_capacity(days as usize);
+    let mut total = 0;
+    for index in 0..days {
+        let count = low + i64::from(index < remainder);
+        total += count;
+        daily.push(count);
+        cumulative.push(total);
+    }
+    let range = if remainder > 0 {
+        format!("{low}–{}", low + 1)
+    } else {
+        low.to_string()
+    };
+    let unit = if days == 1 { "day" } else { "days" };
+    Some(RolloutSchedule {
+        people,
+        days,
+        low,
+        remainder,
+        daily,
+        cumulative,
+        summary: format!("Invite {range} people per day to reach {people} in {days} {unit}."),
+    })
+}
+
+pub fn detect_rollout_inputs(spec: &spec::Spec) -> Option<(String, String)> {
+    let people = spec.inputs.iter().find(|input| {
+        input.id == "people"
+            && matches!(
+                input.control,
+                spec::Control::Slider { min, max, step, .. }
+                    if min >= 10. && max <= 500. && (step - 10.).abs() < f64::EPSILON
+            )
+    })?;
+    let days = spec.inputs.iter().find(|input| {
+        input.id == "days"
+            && matches!(
+                input.control,
+                spec::Control::Slider { min, max, step, .. }
+                    if min >= 1. && max <= 14. && (step - 1.).abs() < f64::EPSILON
+            )
+    })?;
+    Some((people.id.clone(), days.id.clone()))
+}
+
 pub fn calculate(component: &Component, parameter: f64) -> Option<f64> {
     if component.kind != "artifact" || !parameter.is_finite() {
         return None;
@@ -425,5 +488,51 @@ mod tests {
         assert!(send(&refs, &resident).is_none());
         let oversized = [reference("tool:after", &"a".repeat(1024 * 1024 + 1))];
         assert!(send(&oversized, &oversized).is_none());
+    }
+
+    #[test]
+    fn rollout_schedule_distributes_remainder_to_earliest_days_and_rejects_invalid_inputs() {
+        let even = rollout_schedule(50, 5).expect("50 over 5 days is valid");
+        assert_eq!(even.daily, vec![10, 10, 10, 10, 10]);
+        assert_eq!(even.cumulative, vec![10, 20, 30, 40, 50]);
+        assert_eq!(
+            even.summary,
+            "Invite 10 people per day to reach 50 in 5 days."
+        );
+
+        let uneven = rollout_schedule(50, 7).expect("50 over 7 days is valid");
+        assert_eq!(uneven.daily, vec![8, 7, 7, 7, 7, 7, 7]);
+        assert_eq!(uneven.cumulative, vec![8, 15, 22, 29, 36, 43, 50]);
+        assert_eq!(
+            uneven.summary,
+            "Invite 7–8 people per day to reach 50 in 7 days."
+        );
+
+        let sparse = rollout_schedule(10, 14).expect("10 over 14 days is valid");
+        assert_eq!(&sparse.daily[..10], &[1; 10]);
+        assert_eq!(&sparse.daily[10..], &[0, 0, 0, 0]);
+        assert_eq!(sparse.cumulative.last().copied(), Some(10));
+
+        let single = rollout_schedule(500, 1).expect("500 over 1 day is valid");
+        assert_eq!(single.daily, vec![500]);
+        assert_eq!(
+            single.summary,
+            "Invite 500 people per day to reach 500 in 1 day."
+        );
+
+        for (people, days) in [(0, 5), (510, 5), (55, 5), (50, 0), (50, 15)] {
+            assert!(rollout_schedule(people, days).is_none());
+        }
+
+        let rollout_md = concat!(
+            "```ycoding-ui\n",
+            r#"{"v":2,"op":"create","id":"beta-rollout","kind":"simulator","title":"Beta invitations","fallback":"Invite 7–8 people per day to reach 50 in 7 days.","inputs":[{"id":"people","type":"slider","label":"People","min":10,"max":500,"step":10,"default":50},{"id":"days","type":"slider","label":"Days","min":1,"max":14,"step":1,"default":7}],"nodes":[{"id":"per-day","label":"Per day","round":1,"expr":{"op":"div","args":[{"ref":"people"},{"ref":"days"}]}}],"views":[{"id":"out","type":"values","items":["per-day"]}]}"#,
+            "\n```",
+        );
+        let rollout = compile(rollout_md).block("beta-rollout").unwrap().clone();
+        assert_eq!(
+            detect_rollout_inputs(&rollout.spec),
+            Some(("people".to_owned(), "days".to_owned()))
+        );
     }
 }

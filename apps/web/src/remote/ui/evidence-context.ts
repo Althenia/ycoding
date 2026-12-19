@@ -98,9 +98,22 @@ export function createEvidenceContext(atelier: AtelierViewStore, state: () => Ev
     const from = key()
     update({ open: false, located: undefined, followed: false })
     atelier.set("board")
-    queueMicrotask(() => {
-      if (key() !== from || atelier.view() !== "board") return
+    let frames = 0
+    let seenBoard = false
+    const restore = () => {
+      if (key() !== from || desk().open) return
+      if (atelier.view() !== "board") {
+        if (!seenBoard && typeof requestAnimationFrame === "function" && frames++ < 30) {
+          requestAnimationFrame(restore)
+        }
+        return
+      }
+      seenBoard = true
       const sheet = document.querySelector<HTMLElement>(`.board-sheet[data-sheet-id="${CSS.escape(origin.sheet)}"]`)
+      if (!sheet && typeof requestAnimationFrame === "function" && frames++ < 30) {
+        requestAnimationFrame(restore)
+        return
+      }
       const target = current(selection.item) && sheet?.querySelector<HTMLElement>(`[data-attempt="${CSS.escape(origin.attempt)}"][data-attempt-message="${CSS.escape(message)}"]`) || sheet || document.querySelector<HTMLElement>('.atelier-tabs [aria-selected="true"]')
       target?.focus({ preventScroll: true })
       target?.scrollIntoView({ block: "nearest", inline: "nearest" })
@@ -112,7 +125,8 @@ export function createEvidenceContext(atelier: AtelierViewStore, state: () => Ev
           sheet.closest(".workspace__scroll")?.scrollBy({ top: box.bottom - map.top + 4, behavior: "instant" })
         }
       })
-    })
+    }
+    queueMicrotask(restore)
     return true
   }
   const attach = (items: readonly EvidenceItem[]) => {

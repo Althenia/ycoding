@@ -2236,7 +2236,6 @@ form .request__actions .button--secondary {
 
 .team-control__panel.team-control--exiting { pointer-events: none; }
 .reader-panel.team-control__panel { overflow: hidden; padding: 0; border-radius: 0; background: var(--yc-plane-sheet); }
-.reader-panel.team-control__panel:has(#companion-activity:not([hidden])) { --yc-companion-w: 380px; }
 .reader-panel.team-control__panel .companion__header > .rl-pane-kicker { display: none; }
 .reader-panel.team-control__panel .companion__header .rl-pane-policy { margin-inline-start: 0; }
 :root[data-motion="on"] .team-control__panel:is(.team-control--entering, .team-control--exiting) { opacity: 0; translate: var(--yc-space-4) 0; }

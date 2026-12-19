@@ -86,7 +86,7 @@ describe("remote team facts", () => {
       await waitFor(() => h.store.state().team?.shellStatus === "ready")
       expect(h.store.state().team?.shells.map((shell) => shell.id)).toEqual(["sh_running"])
       expect(await h.store.killTeamShell("sh_unsupported")).toMatchObject({ status: "failed" })
-      expect(h.relay.requests.filter((request) => request.operation === "session.team.shell.kill")).toHaveLength(0)
+      expect(h.relay.requests.filter((request) => request.operation === "session.team.shell.control")).toHaveLength(0)
     } finally { await h.stop() }
   })
 
@@ -310,7 +310,7 @@ describe("remote team facts", () => {
         if (request.operation === "session.side-chat.list") return { ok: true, value: { data: [{ id: "ses_btw", title: "Side question", updatedAt: 3 }], cursor: {} } }
         if (request.operation === "session.subagent.answer") return { ok: true, value: { data: { ...task("ses_child"), state: "running", revision: 2 } } }
         if (request.operation === "session.subagent.cancel") return { ok: true, value: { data: { ...task("ses_child"), state: "cancelling", revision: 3 } } }
-        if (request.operation === "session.team.shell.kill") return { ok: true, value: null }
+        if (request.operation === "session.team.shell.control" && request.input?.action === "stop") return { ok: true, value: {} }
         if (request.operation === "session.side-chat.create") return { ok: true, value: { data: { id: request.input?.id, parentID: "ses_a", agent: "btw", title: "New side chat", time: { created: 4, updated: 4 } } } }
         return "default"
       })
@@ -335,7 +335,7 @@ describe("remote team facts", () => {
       expect(test.store.state().team?.shells.map((shell) => [shell.id, shell.status])).toEqual([["sh_child", "running"], ["sh_check", "running"]])
       expect(await test.store.killTeamShell("sh_check")).toMatchObject({ status: "ok" })
       expect(test.store.state().team?.shells.map((shell) => [shell.id, shell.status])).toEqual([["sh_child", "running"], ["sh_check", "running"]])
-      expect(test.relay.requests.filter((request) => request.operation === "session.team.shell.kill").map((request) => request.input)).toEqual([{ shellID: "sh_child" }, { shellID: "sh_check" }])
+      expect(test.relay.requests.filter((request) => request.operation === "session.team.shell.control").map((request) => request.input)).toEqual([{ shellID: "sh_child", action: "stop" }, { shellID: "sh_check", action: "stop" }])
       expect(await test.store.createSideChat()).toMatchObject({ status: "ok" })
       expect(test.relay.requests.filter((request) => request.operation === "session.side-chat.create")).toHaveLength(1)
       expect(test.relay.requests.filter((request) => request.operation === "session.family.activity")).toEqual([])

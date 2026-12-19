@@ -5,6 +5,7 @@ import { reviewItemsInScope } from "../projection"
 import { FocusActivity } from "./focus-activity"
 import { FocusChanges } from "./focus-changes"
 import { FocusContext } from "./focus-context"
+import { parseScreenNumber } from "./focus-context-model"
 import { FocusReview } from "./focus-review"
 import type { ReadingRoom } from "./reading-room"
 import { processingGlowActive } from "./status-footer-model"
@@ -26,6 +27,7 @@ export function FocusInspector(props: { readonly room: ReadingRoom }): JSX.Eleme
   const [more, setMore] = createSignal(false)
   const widths = new Map<Tab, number>()
   const [output, showOutput] = createSignal<string>()
+  const [pendingContextScreen, setPendingContextScreen] = createSignal<number>()
   const running = createMemo(() => processingGlowActive(state().view) || state().team?.tasks.some(task => task.state === "running") || state().team?.shells.some(shell => shell.status === "running"))
   const tabs = createMemo(() => labels.filter(label => label !== "Running" || running()))
   const count = createMemo(() => {
@@ -72,12 +74,25 @@ export function FocusInspector(props: { readonly room: ReadingRoom }): JSX.Eleme
   const panel = (tab: Tab) => {
     if (tab === "Changes") return <FocusChanges room={props.room} />
     if (tab === "Review") return <FocusReview onOpenSession={openSession} />
-    if (tab === "Context") return <FocusContext />
+    if (tab === "Context") return <FocusContext initialScreen={pendingContextScreen()} />
     return <FocusActivity onOpenSession={openSession} room={props.room} running={tab === "Running"} output={output()} onOutput={id => {
       showOutput(id)
       if (tab === "Running") activate("Activity")
     }} />
   }
+  onMount(() => {
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return
+    const onScreen = (event: Event) => {
+      const detail = event instanceof CustomEvent ? event.detail : Reflect.get(event, "detail")
+      const screen = parseScreenNumber(detail)
+      if (screen === 14 || screen === 15 || screen === 40 || screen === 41) {
+        setPendingContextScreen(screen)
+        select("Context")
+      }
+    }
+    window.addEventListener("ycoding-screen", onScreen)
+    onCleanup(() => window.removeEventListener("ycoding-screen", onScreen))
+  })
   return <div ref={root} class="focus-inspector">
     <div class="focus-inspector__header">
       <div role="tablist" aria-label="Focus inspector" ref={list => {

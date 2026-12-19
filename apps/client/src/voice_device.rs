@@ -689,7 +689,17 @@ pub struct Audition {
 #[cfg(target_os = "macos")]
 static CURRENT_AUDITION: std::sync::Mutex<Option<Sender<()>>> = std::sync::Mutex::new(None);
 
+pub const SESSIONLESS_PREVIEW_ID: &str = "__preview__";
+
 impl Audition {
+    pub fn start_sessionless(
+        client: &Client,
+        provider: Provider,
+        options: VoiceOptions,
+    ) -> Result<Self, String> {
+        Self::start(client, SESSIONLESS_PREVIEW_ID, provider, options)
+    }
+
     pub fn start(
         client: &Client,
         session_id: &str,

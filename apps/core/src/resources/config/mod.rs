@@ -12,6 +12,7 @@ mod coordination;
 mod live_control;
 mod native_dots;
 mod operations;
+mod provider_usage;
 mod roots;
 pub mod standalone;
 mod validation;
@@ -20,6 +21,10 @@ mod voice;
 pub use operations::{
     Endpoint, EndpointApi, EndpointModel, Mutation, MutationPolicy, ProviderConfiguration, Scope,
     Target, WriteError, native_package_declaration,
+};
+pub use provider_usage::{
+    DEFAULT_REFRESH_INTERVAL_SECONDS, MAX_REFRESH_INTERVAL_SECONDS, MIN_REFRESH_INTERVAL_SECONDS,
+    ProviderUsageRefresh,
 };
 pub use roots::Roots;
 pub use voice::{

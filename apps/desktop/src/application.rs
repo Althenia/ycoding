@@ -255,6 +255,13 @@ impl Application for DesktopApplication {
             }
             Intent::Send(draft) => {
                 let mut state = lock(&self.snapshot);
+                if !crate::view::answer_targets_current(
+                    &state,
+                    &draft.ids.session_id,
+                    &draft.answer_targets,
+                ) {
+                    return Err(crate::view::STALE_ANSWER);
+                }
                 let result = ui::SendResult {
                     revision: draft.revision,
                     attempt: draft.attempt,
@@ -370,6 +377,28 @@ impl Application for DesktopApplication {
             .while_current(&lease, || {
                 lease.client.preview_voice(&scope.session, selection)
             })
+            .map_err(|_| CHANGED)?
+    }
+
+    #[cfg(target_os = "macos")]
+    fn preview_voice_sessionless(
+        &self,
+        revision: u64,
+        selection: &crate::voice::Selection,
+    ) -> Result<ycoding_client::voice_device::Audition, String> {
+        const CHANGED: &str = "The connection changed. Reopen Voice & audio to try again.";
+        {
+            let snapshot = lock(&self.snapshot);
+            if snapshot.connection.revision() != Some(revision) {
+                return Err(CHANGED.into());
+            }
+        }
+        let lease = self
+            .workspace
+            .lease(Some(revision), true)
+            .map_err(|_| CHANGED)?;
+        self.workspace
+            .while_current(&lease, || lease.client.preview_voice_sessionless(selection))
             .map_err(|_| CHANGED)?
     }
 
@@ -560,13 +589,13 @@ fn release(
         let call = flow.next()?;
         let latched = match &call {
             interaction::Call::Mutation(
-                interaction::Command::Steer { generation, .. }
-                | interaction::Command::Pause(generation)
+                interaction::Command::Pause(generation)
                 | interaction::Command::Resume(generation)
                 | interaction::Command::StopAction(generation)
                 | interaction::Command::Inhibit(generation),
             )
             | interaction::Call::Inhibit(generation) => safety.stopped(generation),
+            interaction::Call::Steer(sent) => safety.stopped(&sent.generation),
             _ => false,
         };
         if !latched {
@@ -687,6 +716,7 @@ struct View {
     selected: Option<String>,
     dot_thread: Option<String>,
     dot_thread_request: u64,
+    shell_output_request: u64,
     search: String,
     refresh: Option<AbortHandle>,
     active_reads: Reads,
@@ -723,6 +753,7 @@ struct View {
     editor_watch: Option<AbortHandle>,
     editor_generation: u64,
     interaction: Option<interaction::Flow>,
+    pending_correction: Option<interaction::Correction>,
     interaction_sequence: u64,
     companion_reads: [Option<(u64, AbortHandle)>; 8],
     accounting_due: [Option<Instant>; 3],
@@ -882,6 +913,20 @@ enum Job {
         command: crate::team_control::Command,
         outcome: crate::team_control::Outcome,
     },
+    TeamShellControlled {
+        revision: u64,
+        outcome: Result<Option<String>, WorkspaceError>,
+    },
+    TeamShellOutput {
+        request_id: u64,
+        revision: u64,
+        shell_id: String,
+        outcome: Result<crate::team::ShellOutputPage, WorkspaceError>,
+    },
+    SubagentDispatched {
+        revision: u64,
+        outcome: Result<(), WorkspaceError>,
+    },
     MoreTranscript {
         revision: u64,
         generation: u64,
@@ -971,11 +1016,23 @@ enum Job {
         query: String,
         outcome: Result<AtRevision<Vec<crate::slash::FileEntry>>, WorkspaceError>,
     },
+    FilesActor {
+        token: u64,
+        revision: u64,
+        session_id: String,
+        outcome: crate::files::Outcome,
+    },
     Managed {
         revision: u64,
         session_id: String,
         change: ui::SessionManage,
         outcome: Result<ManagedJobOutcome, WorkspaceError>,
+    },
+    ListedArchive {
+        revision: u64,
+        session_id: String,
+        archived: bool,
+        outcome: Result<(), WorkspaceError>,
     },
     Pinned {
         revision: u64,
@@ -1785,6 +1842,9 @@ async fn window_loop(
                             }
                             state.page = page;
                             state.project_panel = false;
+                            if page != ui::Page::Chat {
+                                state.usage_dock = false;
+                            }
                             state.project_board = None;
                             state.workspace = ui::Read::Unavailable;
                             state.usage_clear_confirm = None;
@@ -1837,7 +1897,10 @@ async fn window_loop(
                         }
                         let active = {
                             let state = lock(&snapshot);
-                            state.page == ui::Page::Usage
+                            (state.page == ui::Page::Usage
+                                || (state.page == ui::Page::Chat
+                                    && state.usage_dock
+                                    && is_usage_dock_control(&control)))
                                 && match &control {
                                     crate::usage::Control::SelectIncident(target) => {
                                         matches!(&state.usage, ui::Read::Ready(report)
@@ -2028,6 +2091,132 @@ async fn window_loop(
                             Job::TeamControlled { command, outcome }
                         });
                     }
+                    Intent::TeamShellControl {
+                        revision,
+                        master_id,
+                        shell_id,
+                        action,
+                        expected_pid,
+                    } => {
+                        if !crate::team::current(&lock(&snapshot)).is_some_and(|(team, current)| {
+                            current == revision
+                                && team.session_id == master_id
+                                && (action == crate::team_control::ShellAction::Restore
+                                    || team.shells.iter().any(|shell| {
+                                        shell.id == shell_id
+                                            && crate::team_control::shell_action_allowed(
+                                                &shell.status,
+                                                action,
+                                                shell.pid,
+                                                expected_pid,
+                                            )
+                                    }))
+                        }) {
+                            continue;
+                        }
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = workspace
+                                .team_shell_control(
+                                    revision,
+                                    &master_id,
+                                    &shell_id,
+                                    action,
+                                    expected_pid,
+                                )
+                                .await;
+                            Job::TeamShellControlled { revision, outcome }
+                        });
+                    }
+                    Intent::LoadTeamShellOutput {
+                        revision,
+                        owner_id,
+                        shell_id,
+                        cursor,
+                        limit,
+                    } => {
+                        if !crate::team::current(&lock(&snapshot)).is_some_and(|(team, current)| {
+                            current == revision
+                                && team.shells.iter().any(|shell| {
+                                    shell.id == shell_id && shell.owner_session_id == owner_id
+                                })
+                        }) {
+                            continue;
+                        }
+                        view.shell_output_request = view.shell_output_request.wrapping_add(1);
+                        let request_id = view.shell_output_request;
+                        update(&snapshot, |state| {
+                            state.team_shell_output = Some((shell_id.clone(), ui::Read::Loading));
+                        });
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = workspace
+                                .team_shell_output(revision, &owner_id, &shell_id, cursor, limit)
+                                .await;
+                            Job::TeamShellOutput {
+                                request_id,
+                                revision,
+                                shell_id,
+                                outcome,
+                            }
+                        });
+                    }
+                    Intent::SubagentMessage {
+                        revision,
+                        master_id,
+                        child_id,
+                        message_id,
+                        text,
+                        delivery,
+                    } => {
+                        if !crate::team::current(&lock(&snapshot)).is_some_and(|(team, current)| {
+                            current == revision
+                                && team.session_id == master_id
+                                && team
+                                    .children
+                                    .iter()
+                                    .any(|child| child.session_id == child_id)
+                        }) {
+                            continue;
+                        }
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = workspace
+                                .subagent_message(
+                                    revision,
+                                    &master_id,
+                                    &child_id,
+                                    &message_id,
+                                    &text,
+                                    &delivery,
+                                )
+                                .await;
+                            Job::SubagentDispatched { revision, outcome }
+                        });
+                    }
+                    Intent::SubagentResume {
+                        revision,
+                        master_id,
+                        child_id,
+                    } => {
+                        if !crate::team::current(&lock(&snapshot)).is_some_and(|(team, current)| {
+                            current == revision
+                                && team.session_id == master_id
+                                && team
+                                    .children
+                                    .iter()
+                                    .any(|child| child.session_id == child_id)
+                        }) {
+                            continue;
+                        }
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = workspace
+                                .subagent_resume(revision, &master_id, &child_id)
+                                .await;
+                            Job::SubagentDispatched { revision, outcome }
+                        });
+                    }
                     Intent::OpenTeamChild {
                         revision,
                         master_id,
@@ -2194,7 +2383,18 @@ async fn window_loop(
                             || !crate::view::visible(&state.backend_settings, Some(revision))
                                 .is_some_and(|settings| {
                                     settings.source == source
-                                        && crate::settings::allows_backend_change(settings, &change)
+                                        && match &change {
+                                            ui::BackendSettingsChange::QuotaRefreshInterval(
+                                                seconds,
+                                            ) => crate::quota_interval::allows_local_change(
+                                                state.connection.mode,
+                                                &settings.quota_refresh,
+                                                *seconds,
+                                            ),
+                                            _ => crate::settings::allows_backend_change(
+                                                settings, &change,
+                                            ),
+                                        }
                                 })
                         {
                             continue;
@@ -2390,6 +2590,20 @@ async fn window_loop(
                         {
                             continue;
                         }
+                        if matches!(&change, ui::SystemChange::ResolveSkillConflict { .. })
+                            && !crate::view::visible(&lock(&snapshot).system, Some(revision))
+                                .filter(|system| system.source == source)
+                                .is_some_and(|system| {
+                                    crate::management::skill_choices(
+                                        system,
+                                        view.selected.as_deref(),
+                                    )
+                                    .iter()
+                                    .any(|item| item.enabled && item.change == change)
+                                })
+                        {
+                            continue;
+                        }
                         if matches!(change, ui::SystemChange::BrowserStart)
                             && !matches!(&source, ui::ModelSource::Session(id) if view.selected.as_ref() == Some(id))
                         {
@@ -2432,6 +2646,9 @@ async fn window_loop(
                         let workspace = workspace.clone();
                         jobs.spawn(async move {
                             let native = match change {
+                                ui::SystemChange::ResolveSkillConflict { winner, loser } => {
+                                    SystemChange::ResolveSkillConflict { winner, loser }
+                                }
                                 ui::SystemChange::BrowserStart => SystemChange::BrowserStart,
                                 ui::SystemChange::BrowserForget => SystemChange::BrowserForget,
                                 ui::SystemChange::IsolatedBrowserStart { url } => {
@@ -2479,9 +2696,31 @@ async fn window_loop(
                         update(&snapshot, |state| {
                             if state.page == ui::Page::Chat {
                                 state.project_panel = open;
+                                if open {
+                                    state.usage_dock = false;
+                                }
                                 pending_reads.page |= open;
                             }
                         });
+                    }
+                    Intent::UsageDock(open) => {
+                        let mut trigger = false;
+                        update(&snapshot, |state| {
+                            if state.page == ui::Page::Chat {
+                                if state.usage_dock != open {
+                                    state.usage_dock = open;
+                                    if open {
+                                        state.project_panel = false;
+                                    }
+                                    trigger = open;
+                                }
+                            } else if !open {
+                                state.usage_dock = false;
+                            }
+                        });
+                        if trigger {
+                            pending_reads.page = true;
+                        }
                     }
                     Intent::SelectProject(group_id) => {
                         update(&snapshot, |state| {
@@ -2550,6 +2789,7 @@ async fn window_loop(
                     }
                     intent @ (Intent::ChangeMember { .. }
                     | Intent::CreateProject { .. }
+                    | Intent::UpdateProject { .. }
                     | Intent::DeleteProject { .. }) => {
                         let (revision, native) = match intent {
                             Intent::CreateProject {
@@ -2563,6 +2803,27 @@ async fn window_loop(
                                     directory,
                                     master_title: None,
                                     members: Vec::new(),
+                                },
+                            ),
+                            Intent::UpdateProject {
+                                revision,
+                                project,
+                                name,
+                                master_session_id,
+                                members,
+                                concurrency,
+                                delegated_decisions,
+                            } => (
+                                revision,
+                                ProjectChange::Update {
+                                    id: project,
+                                    name,
+                                    master_session_id,
+                                    members,
+                                    settings: ProjectSettings {
+                                        concurrency,
+                                        delegated_decisions,
+                                    },
                                 },
                             ),
                             Intent::DeleteProject {
@@ -2935,7 +3196,7 @@ async fn window_loop(
                         pending_reads.directories = true;
                     }
                     Intent::Refresh => {
-                        view.usage_force_refresh |= lock(&snapshot).page == ui::Page::Usage;
+                        view.usage_force_refresh |= usage_active(&lock(&snapshot));
                         invalidate_project_home(&snapshot);
                         pending_reads = Reads::ALL;
                         if let Some(revision) = workspace.revision()
@@ -2985,6 +3246,55 @@ async fn window_loop(
                                 token,
                                 revision,
                                 session_id,
+                                outcome,
+                            }
+                        });
+                    }
+                    Intent::ArchiveListed {
+                        revision,
+                        session_id,
+                        archived,
+                    } => {
+                        if workspace.revision() != Some(revision) {
+                            continue;
+                        }
+                        {
+                            let mut state = lock(&snapshot);
+                            if state.pending_archives.contains(&session_id)
+                                || state.session_action.busy
+                                || state.session_action.uncertain.as_ref() == Some(&session_id)
+                                || !crate::view::visible(&state.sessions, Some(revision))
+                                    .is_some_and(|page| {
+                                        page.items.iter().any(|row| {
+                                            row.id == session_id
+                                                && row.archived != archived
+                                                && row.parent_id.is_none()
+                                                && crate::view::session_listed(row)
+                                        })
+                                    })
+                            {
+                                continue;
+                            }
+                            snapshot
+                                .edit(&mut state)
+                                .pending_archives
+                                .insert(session_id.clone());
+                        }
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let change = if archived {
+                                SessionChange::Archive
+                            } else {
+                                SessionChange::Unarchive
+                            };
+                            let outcome = workspace
+                                .manage_session(revision, &session_id, change)
+                                .await
+                                .map(drop);
+                            Job::ListedArchive {
+                                revision,
+                                session_id,
+                                archived,
                                 outcome,
                             }
                         });
@@ -3266,6 +3576,58 @@ async fn window_loop(
                                 revision,
                                 source,
                                 query,
+                                outcome,
+                            }
+                        });
+                    }
+                    Intent::Files(command) => {
+                        let revision = command.revision();
+                        let session_id = command.session_id().to_owned();
+                        if workspace.revision() != Some(revision)
+                            || view.selected.as_deref() != Some(session_id.as_str())
+                        {
+                            continue;
+                        }
+                        let mut token = 0;
+                        update(&snapshot, |state| {
+                            state.files.reset_for_scope(revision, &session_id);
+                            token = state.files.next_token();
+                            match &command {
+                                crate::files::Command::ListDir { .. }
+                                | crate::files::Command::FindFiles { .. } => {
+                                    state.files.entries = ui::Read::Loading;
+                                }
+                                crate::files::Command::ReadFile { .. } => {
+                                    state.files.preview = ui::Read::Loading;
+                                }
+                                crate::files::Command::LoadVcsDiff {
+                                    mode: crate::files::RevisionMode::Working,
+                                    ..
+                                } => state.files.working_diff = ui::Read::Loading,
+                                crate::files::Command::LoadVcsDiff {
+                                    mode: crate::files::RevisionMode::Branch,
+                                    ..
+                                } => state.files.branch_diff = ui::Read::Loading,
+                                crate::files::Command::StageRevert { .. }
+                                | crate::files::Command::CommitRevert { .. }
+                                | crate::files::Command::ClearRevert { .. } => {
+                                    state.files.restore_busy = true;
+                                    state.files.restore_error = None;
+                                }
+                                crate::files::Command::LoadMcpApp { .. } => {
+                                    state.files.mcp_view = ui::Read::Loading;
+                                }
+                                crate::files::Command::OpenHtml { .. }
+                                | crate::files::Command::LoadVcsDiff { .. } => {}
+                            }
+                        });
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = crate::files::execute(&workspace, command).await;
+                            Job::FilesActor {
+                                token,
+                                revision,
+                                session_id,
                                 outcome,
                             }
                         });
@@ -3661,6 +4023,10 @@ async fn window_loop(
                                         .map(|(origin, epoch)| (origin.clone(), epoch.to_owned()))
                                 });
                         if source.is_none() || view.project_source != source {
+                            view.pending_correction = None;
+                            if let Some(flow) = &mut view.interaction {
+                                flow.steering = None;
+                            }
                             update(&snapshot, |state| {
                                 state.project_home.clear_source();
                                 state.projects = ui::Read::Unavailable;
@@ -3732,14 +4098,15 @@ async fn window_loop(
                         match &event {
                             connection::Event::IndexResync => {
                                 invalidate_project_home(&snapshot);
-                                let (page, panel) = {
+                                let (page, panel, usage_dock) = {
                                     let state = lock(&snapshot);
-                                    (state.page, state.project_panel)
+                                    (state.page, state.project_panel, state.usage_dock)
                                 };
                                 pending_reads.union(Reads {
                                     rail: true,
                                     directories: true,
                                     page: panel
+                                        || (page == ui::Page::Chat && usage_dock)
                                         || matches!(
                                             page,
                                             ui::Page::Usage | ui::Page::Projects | ui::Page::Team
@@ -3895,9 +4262,15 @@ async fn window_loop(
                                 }
                                 let mut reads =
                                     invalidation(value.as_ref(), view.selected.as_deref());
-                                let page = lock(&snapshot).page;
+                                let (page, usage_dock) = {
+                                    let state = lock(&snapshot);
+                                    (state.page, state.usage_dock)
+                                };
                                 match page {
                                     ui::Page::Usage => {
+                                        reads.page = crate::usage::invalidated(value.as_ref());
+                                    }
+                                    ui::Page::Chat if usage_dock => {
                                         reads.page = crate::usage::invalidated(value.as_ref());
                                     }
                                     ui::Page::Projects => {
@@ -4639,6 +5012,26 @@ async fn window_loop(
                         })
                     });
                 }
+                Some(Ok(Job::FilesActor {
+                    token,
+                    revision,
+                    session_id,
+                    outcome,
+                })) => {
+                    let active_revision = workspace.revision();
+                    let active_session = view.selected.clone();
+                    update(&snapshot, |state| {
+                        crate::files::apply_outcome(
+                            &mut state.files,
+                            active_revision,
+                            active_session.as_deref(),
+                            revision,
+                            &session_id,
+                            token,
+                            outcome,
+                        );
+                    });
+                }
                 Some(Ok(Job::Managed {
                     revision,
                     session_id,
@@ -4789,6 +5182,36 @@ async fn window_loop(
                         });
                     }
                 }
+                Some(Ok(Job::ListedArchive {
+                    revision,
+                    session_id,
+                    archived,
+                    outcome,
+                })) => {
+                    if workspace.revision() == Some(revision) {
+                        view.cancel_refresh(&mut pending_reads);
+                        publish(&workspace, &snapshot, revision, |state| {
+                            state.pending_archives.remove(&session_id);
+                            if let Err(error) = outcome {
+                                state.notice = Some(error.to_string());
+                                return;
+                            }
+                            if let ui::Read::Ready(page) = &mut state.sessions
+                                && page.revision == revision
+                                && let Some(row) =
+                                    page.value.items.iter_mut().find(|row| row.id == session_id)
+                            {
+                                row.archived = archived;
+                            }
+                            if let Some(row) = &mut state.chat.session
+                                && row.id == session_id
+                            {
+                                row.archived = archived;
+                            }
+                        });
+                        pending_reads.rail = true;
+                    }
+                }
                 Some(Ok(Job::Pinned {
                     revision,
                     title,
@@ -4838,6 +5261,50 @@ async fn window_loop(
                         state.team_controls.settle(&command, outcome);
                     });
                     if workspace.revision() == Some(revision) {
+                        pending_reads.page = true;
+                    }
+                }
+                Some(Ok(Job::TeamShellControlled { revision, outcome })) => {
+                    if workspace.revision() == Some(revision) {
+                        if let Err(error) = outcome {
+                            update(&snapshot, |state| {
+                                state.notice = Some(error.to_string());
+                            });
+                        }
+                        pending_reads.page = true;
+                    }
+                }
+                Some(Ok(Job::TeamShellOutput {
+                    request_id,
+                    revision,
+                    shell_id,
+                    outcome,
+                })) => {
+                    if view.shell_output_request != request_id {
+                        continue;
+                    }
+                    publish(&workspace, &snapshot, revision, |state| {
+                        if !crate::team::current(state).is_some_and(|(team, _)| {
+                            team.shells.iter().any(|shell| shell.id == shell_id)
+                        }) {
+                            return;
+                        }
+                        state.team_shell_output = Some((
+                            shell_id,
+                            match outcome {
+                                Ok(page) => ui::Read::Ready(page),
+                                Err(error) => ui::Read::Failed(error.to_string()),
+                            },
+                        ));
+                    });
+                }
+                Some(Ok(Job::SubagentDispatched { revision, outcome })) => {
+                    if workspace.revision() == Some(revision) {
+                        if let Err(error) = outcome {
+                            update(&snapshot, |state| {
+                                state.notice = Some(error.to_string());
+                            });
+                        }
                         pending_reads.page = true;
                     }
                 }
@@ -5479,8 +5946,11 @@ async fn window_loop(
                 cursor: cursor.take(),
                 page: lock(&snapshot).page,
             };
-            let usage_force_refresh = request.page == ui::Page::Usage
-                && request.reads.page
+            let usage_force_refresh = {
+                let state = lock(&snapshot);
+                request.page == ui::Page::Usage
+                    || (request.page == ui::Page::Chat && state.usage_dock && !state.project_panel)
+            } && request.reads.page
                 && std::mem::take(&mut view.usage_force_refresh);
             view.active_reads = request.reads;
             let id = read_id;
@@ -5837,12 +6307,18 @@ fn sync_interaction(
     let owner = interaction::Owner::current(&lock(snapshot))
         .filter(|owner| workspace.revision() == Some(owner.revision));
     if view.interaction.as_ref().map(|flow| &flow.view.owner) != owner.as_ref() {
-        if let Some(flow) = view.interaction.take() {
+        if let Some(mut flow) = view.interaction.take() {
+            view.pending_correction = flow.steering.take();
             flow.cancel();
         }
         view.interaction = owner.map(|owner| {
             let local = owner.local(workspace);
-            interaction::Flow::new(owner, local)
+            let mut flow = interaction::Flow::new(owner, local);
+            flow.steering = view
+                .pending_correction
+                .take()
+                .filter(|pending| pending.session == flow.view.owner.session);
+            flow
         });
     }
     if let Some(flow) = &mut view.interaction
@@ -6066,6 +6542,8 @@ fn open_session_with_project(
         state.scenarios.clear();
         state.scenarios_session.clear();
         state.scenarios_epoch = epoch;
+        state.team_shell_output = None;
+        state.team_shell_records = ui::Read::Unavailable;
         state.project_home.conversation = project;
         state.dot_thread = None;
         state.chat.selected_session = view.selected.clone();
@@ -8149,7 +8627,7 @@ fn ui_mode(mode: preferences::Mode) -> ui::Mode {
 
 fn ui_settings(value: &Preferences) -> ui::Settings {
     ui::Settings {
-        mode: value.mode.map_or(ui::Mode::Shared, ui_mode),
+        mode: ui_mode(value.selection().mode()),
         shared_endpoint: value
             .shared_endpoint
             .as_ref()
@@ -8244,6 +8722,7 @@ fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
         state.composer = ui::Read::Unavailable;
         state.composer_files = None;
         state.pin_note = None;
+        state.pending_archives.clear();
         state.opened_directory = None;
         clear_session_action(state);
     });
@@ -8509,6 +8988,22 @@ struct Refresh {
 #[cfg(test)]
 async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) -> Option<String> {
     refresh_with_usage(workspace, snapshot, request, false, None).await
+}
+
+fn usage_active(state: &ui::State) -> bool {
+    state.page == ui::Page::Usage || (state.page == ui::Page::Chat && state.usage_dock)
+}
+
+fn is_usage_dock_control(control: &crate::usage::Control) -> bool {
+    matches!(
+        control,
+        crate::usage::Control::Select(crate::usage::View::Overview)
+            | crate::usage::Control::SetLedgerRange(_)
+            | crate::usage::Control::SetLedgerMetric(_)
+            | crate::usage::Control::SetLedgerQuotasOpen(_)
+            | crate::usage::Control::ToggleLedgerQuotas
+            | crate::usage::Control::Refresh
+    )
 }
 
 fn usage_clear_admission(
@@ -9207,11 +9702,18 @@ async fn refresh_with_overlay(
             }
             return;
         }
+        let read_usage = request.reads.page
+            && (request.page == ui::Page::Usage
+                || (request.page == ui::Page::Chat && {
+                    let state = lock(&snapshot);
+                    state.usage_dock && !state.project_panel
+                }));
         if !request.reads.page
-            || matches!(
-                request.page,
-                ui::Page::Chat | ui::Page::Sessions | ui::Page::DotThreads | ui::Page::Settings
-            )
+            || (!read_usage
+                && matches!(
+                    request.page,
+                    ui::Page::Chat | ui::Page::Sessions | ui::Page::DotThreads | ui::Page::Settings
+                ))
         {
             return;
         }
@@ -9224,11 +9726,39 @@ async fn refresh_with_overlay(
                     && !matches!(&state.team, ui::Read::Ready(team) if team.value.session_id == master)
                 {
                     state.team = ui::Read::Loading;
+                    state.team_shell_records = ui::Read::Loading;
+                    state.team_shell_output = None;
                 }
             });
-            let result = read_team(&workspace, request.revision, master, None).await;
+            let (mut result, records) = futures_util::join!(
+                read_team(&workspace, request.revision, master, None),
+                workspace.team_shell_list(request.revision, master),
+            );
             publish(&workspace, &snapshot, request.revision, |state| {
-                if state.page == ui::Page::Team {
+                if state.page == ui::Page::Team
+                    && state.chat.selected_session.as_deref() == Some(master)
+                {
+                    state.team_shell_records = match records {
+                        Ok(records) => {
+                            if let Ok(team) = &mut result {
+                                team.shells = records
+                                    .iter()
+                                    .map(|record| ui::TeamShell {
+                                        id: record.id.clone(),
+                                        owner_session_id: record.owner_id.clone(),
+                                        status: record.status.clone(),
+                                        directory: record.cwd.clone().unwrap_or_default(),
+                                        pid: record.pid,
+                                    })
+                                    .collect();
+                            }
+                            ui::Read::Ready(ui::AtRevision {
+                                revision: request.revision,
+                                value: records,
+                            })
+                        }
+                        Err(error) => ui::Read::Failed(error.to_string()),
+                    };
                     if let Ok(team) = &result {
                         state.team_controls.observe(team, request.revision);
                     }
@@ -9243,10 +9773,11 @@ async fn refresh_with_overlay(
             });
             return;
         }
-        if request.page == ui::Page::Usage {
+        if read_usage {
             let query = {
                 let mut state = lock(&snapshot);
-                if state.page != ui::Page::Usage
+                if !usage_active(&state)
+                    || (state.page == ui::Page::Chat && state.project_panel)
                     || state.connection.revision() != Some(request.revision)
                 {
                     return;
@@ -9265,7 +9796,7 @@ async fn refresh_with_overlay(
             )
             .await;
             publish(&workspace, &snapshot, request.revision, |state| {
-                if state.page == ui::Page::Usage && state.usage_query == query {
+                if usage_active(state) && state.usage_query == query {
                     match (&mut state.usage, &mut result) {
                         (ui::Read::Ready(prior), Ok(next))
                             if prior.revision == request.revision
@@ -9910,6 +10441,22 @@ fn pump_outbox(
         if entry.retry_at.is_some_and(|deadline| deadline > now) {
             continue;
         }
+        if !entry.draft.answer_targets.is_empty()
+            && !crate::view::answer_targets_current(
+                &lock(snapshot),
+                &entry.draft.ids.session_id,
+                &entry.draft.answer_targets,
+            )
+        {
+            entry.held = true;
+            entry.retry_at = None;
+            set_send(
+                snapshot,
+                &entry.draft,
+                ui::SendOutcome::Unconfirmed(crate::view::STALE_ANSWER.into()),
+            );
+            continue;
+        }
         entry.in_flight = Some(revision);
         entry.retry_at = None;
         entry.attempts = entry.attempts.saturating_add(1);
@@ -9967,6 +10514,7 @@ fn pump_outbox(
             }
         });
     }
+    sync_chat_outbox(view, snapshot);
 }
 
 fn pump_dot_outbox(
@@ -10480,6 +11028,7 @@ pub struct VcsDiffSnapshot {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SystemChange {
+    ResolveSkillConflict { winner: String, loser: String },
     BrowserStart,
     BrowserForget,
     IsolatedBrowserStart { url: String },
@@ -11899,6 +12448,19 @@ impl Workspace {
         let mut pairing = None;
         let mut changed_dots = None;
         match change {
+            SystemChange::ResolveSkillConflict { winner, loser } => {
+                let Source::Session(id) = &source else {
+                    return Err(WorkspaceError::NotSent(
+                        "Select a Session to resolve skill conflicts.",
+                    ));
+                };
+                self.manage_session(
+                    revision,
+                    id,
+                    SessionChange::ResolveSkillConflict { winner, loser },
+                )
+                .await?;
+            }
             SystemChange::PluginActivate
             | SystemChange::PluginDeactivate
             | SystemChange::PluginAdd => {
@@ -12096,6 +12658,21 @@ mod workspace_page_tests {
     use super::*;
     use crate::preferences::Mode;
 
+    #[test]
+    fn settings_show_the_boot_mode_until_a_backend_is_selected() {
+        let mut prefs = Preferences::default();
+        let expected = if cfg!(feature = "local-bundle") {
+            ui::Mode::Own
+        } else {
+            ui::Mode::Shared
+        };
+        assert_eq!(ui_settings(&prefs).mode, expected);
+        prefs.mode = Some(preferences::Mode::Shared);
+        assert_eq!(ui_settings(&prefs).mode, ui::Mode::Shared);
+        prefs.mode = Some(preferences::Mode::Own);
+        assert_eq!(ui_settings(&prefs).mode, ui::Mode::Own);
+    }
+
     #[compio::test]
     async fn command_publication_is_independent_of_unsettled_skills_and_failed_agents() {
         use workspace_support::{operation, success};
@@ -12181,6 +12758,7 @@ mod workspace_page_tests {
             pastes: Arc::default(),
             restored: None,
             editor: None,
+            answer_targets: Vec::new(),
             revert: None,
         };
         let connected = |revision| ui::ConnectionPhase::Ready {
@@ -13983,6 +14561,11 @@ mod workspace_page_tests {
                     .diagnostic_name
                     .as_str();
                 let data = match name {
+                    "providerUsage.refreshInterval.get" => {
+                        assert_eq!(request.scope.target, Some(machine()));
+                        workspace_support::assert_request_data(&request, json!({}));
+                        json!({"refresh_interval_seconds":300,"configured":false})
+                    }
                     "keepAwake.get" => json!({"state":"on","manual":true}),
                     "telemetry.consent.get" => json!({"noticeVersion":1,
                         "consent":{"enabled":true,"noticeVersion":1,"decidedAt":1}}),
@@ -14027,7 +14610,10 @@ mod workspace_page_tests {
         assert!(
             matches!(settings.monitoring, ui::Read::Ready(ref lines) if lines.iter().any(|line| line.contains("state: healthy")))
         );
-        assert_eq!(client.calls().len(), 5);
+        assert!(
+            matches!(settings.quota_refresh, ui::Read::Ready(interval) if !interval.configured && interval.refresh_interval_seconds == 300)
+        );
+        assert_eq!(client.calls().len(), 6);
     }
 
     #[compio::test]
@@ -14052,6 +14638,10 @@ mod workspace_page_tests {
                     location_scoped
                 );
                 let (input, data) = match name {
+                    "providerUsage.refreshInterval.get" => (
+                        json!({}),
+                        json!({"refresh_interval_seconds":600,"configured":true}),
+                    ),
                     "keepAwake.get" => (
                         json!({}),
                         json!({"state":"on","manual":false,"deferHold":true}),
@@ -14119,7 +14709,10 @@ mod workspace_page_tests {
             .value;
         assert!(matches!(initial.samples, ui::Read::Unavailable));
         assert!(matches!(initial.monitoring, ui::Read::Ready(_)));
-        assert_eq!(client.calls().len(), 4);
+        assert_eq!(client.calls().len(), 5);
+        assert!(
+            matches!(initial.quota_refresh, ui::Read::Ready(interval) if interval.configured && interval.refresh_interval_seconds == 600)
+        );
         let awake = ui::BackendSettingsChange::KeepAwake(true);
         assert!(crate::settings::allows_backend_change(&initial, &awake));
         crate::settings::apply_backend_change(&workspace, 2, &source, awake)
@@ -14147,7 +14740,7 @@ mod workspace_page_tests {
         assert_eq!(updated.telemetry, ui::Read::Ready(Some(true)));
         assert_eq!(updated.samples, ui::Read::Ready(Vec::new()));
         assert_eq!(updated.saved_permissions, ui::Read::Ready(Vec::new()));
-        assert_eq!(client.calls().len(), 13);
+        assert_eq!(client.calls().len(), 15);
     }
 
     #[compio::test]
@@ -14671,6 +15264,7 @@ mod workspace_page_tests {
                 restored: None,
                 revert: None,
                 editor: None,
+                answer_targets: Vec::new(),
             };
             shown.editor = report.key(&shown);
             let admission = report.capture(&shown).unwrap();
@@ -15110,6 +15704,112 @@ mod workspace_page_tests {
         let state = lock(&snapshot);
         assert!(matches!(&state.usage, ui::Read::Ready(report)
             if report.value.ledger.as_ref().is_some_and(|ledger| ledger.steps == Some(2))));
+    }
+
+    #[test]
+    fn usage_dock_controls_allow_only_overview_ledger_and_refresh() {
+        use crate::usage::{Control, LedgerMetric, LedgerRange, View};
+        for allowed in [
+            Control::Select(View::Overview),
+            Control::SetLedgerRange(LedgerRange::Weeks4),
+            Control::SetLedgerMetric(LedgerMetric::Cost),
+            Control::SetLedgerQuotasOpen(true),
+            Control::ToggleLedgerQuotas,
+            Control::Refresh,
+        ] {
+            assert!(
+                is_usage_dock_control(&allowed),
+                "expected allowed: {allowed:?}"
+            );
+        }
+        for denied in [
+            Control::Select(View::Incidents),
+            Control::Select(View::Sessions),
+            Control::SetRange(Some(30)),
+            Control::CycleGroup,
+            Control::CycleSort,
+            Control::CancelClear,
+        ] {
+            assert!(
+                !is_usage_dock_control(&denied),
+                "expected denied: {denied:?}"
+            );
+        }
+    }
+
+    #[compio::test]
+    async fn usage_dock_reads_on_chat_only_while_open_and_ignores_closed_dock() {
+        use workspace_support::{operation, success};
+        let client = workspace_support::Script::new(move |request| {
+            Box::pin(async move {
+                assert_eq!(operation(&request).diagnostic_name, "usage.dashboard");
+                let value = dashboard_response(&request);
+                Ok(success(request, json!({"data":value})))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let snapshot = Snapshot::default();
+        connection_ready(
+            &mut View::default(),
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
+        update(&snapshot, |state| {
+            state.page = ui::Page::Chat;
+            state.usage_dock = false;
+        });
+        assert!(!usage_active(&lock(&snapshot)));
+        refresh_with_usage(
+            workspace.clone(),
+            snapshot.clone(),
+            Refresh {
+                revision: 2,
+                reads: Reads {
+                    page: true,
+                    ..Reads::default()
+                },
+                selected: None,
+                search: String::new(),
+                cursor: None,
+                page: ui::Page::Chat,
+            },
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(client.calls().len(), 0, "closed dock must never read usage");
+        assert!(matches!(lock(&snapshot).usage, ui::Read::Unavailable));
+
+        update(&snapshot, |state| state.usage_dock = true);
+        assert!(usage_active(&lock(&snapshot)));
+        refresh_with_usage(
+            workspace,
+            snapshot.clone(),
+            Refresh {
+                revision: 2,
+                reads: Reads {
+                    page: true,
+                    ..Reads::default()
+                },
+                selected: None,
+                search: String::new(),
+                cursor: None,
+                page: ui::Page::Chat,
+            },
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(client.calls().len(), 1, "open dock must fetch usage once");
+        assert!(matches!(
+            &lock(&snapshot).usage,
+            ui::Read::Ready(report) if report.value.ledger.as_ref().is_some_and(|l| l.steps == Some(2))
+        ));
     }
 
     async fn assert_retained_usage_breakdown(
@@ -15723,6 +16423,80 @@ mod workspace_page_tests {
             }
             assert_eq!(client.calls().len(), 3);
         }
+    }
+
+    #[compio::test]
+    async fn team_refresh_loads_retained_processes_only_for_the_selected_family() {
+        use workspace_support::{assert_request_data, operation, success};
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(
+                    request.scope.target,
+                    Some(workspace::session_scope("ses_master"))
+                );
+                let result = match operation(&request).diagnostic_name.as_str() {
+                    "session.get" => {
+                        assert_request_data(&request, json!({"params":{"sessionID":"ses_master"}}));
+                        json!({"data":{"id":"ses_master","projectID":"prj_example","scope":"standalone","cost":0,
+                            "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                            "time":{"created":1,"updated":1},"title":"Master","location":{"directory":"/work"}}})
+                    }
+                    "session.subagent.list" => {
+                        assert_request_data(
+                            &request,
+                            json!({"params":{"parentID":"ses_master"},"query":{"limit":10}}),
+                        );
+                        json!({"data":{"data":[],"summary":{"total":0,"active":0,"running":0,"waiting":0},"cursor":{}}})
+                    }
+                    "session.team.shell.list" => {
+                        assert_request_data(&request, json!({}));
+                        json!({"data":[{"id":"sh_completed","ownerID":"ses_master","command":"printf done","status":"exited","startedAt":7,"completedAt":12,"pid":123,"exit":0,"cwd":"/work"}],"truncated":false})
+                    }
+                    name => panic!("unexpected {name}"),
+                };
+                Ok(success(request, result))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let snapshot = Snapshot::default();
+        connection_ready(
+            &mut View::default(),
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
+        update(&snapshot, |state| {
+            state.page = ui::Page::Team;
+            state.chat.selected_session = Some("ses_master".into());
+        });
+        refresh(
+            workspace,
+            snapshot.clone(),
+            Refresh {
+                revision: 2,
+                reads: Reads {
+                    page: true,
+                    ..Reads::default()
+                },
+                selected: Some("ses_master".into()),
+                search: String::new(),
+                cursor: None,
+                page: ui::Page::Team,
+            },
+        )
+        .await;
+        let state = lock(&snapshot);
+        let team = crate::view::visible(&state.team, Some(2)).unwrap();
+        assert_eq!(team.shells.len(), 1);
+        assert_eq!(team.shells[0].id, "sh_completed");
+        let records = crate::view::visible(&state.team_shell_records, Some(2)).unwrap();
+        assert_eq!(records[0].command, "printf done");
+        assert_eq!(records[0].exit, Some(0.0));
+        assert_eq!(client.calls().len(), 3);
     }
 
     #[compio::test]
@@ -20902,6 +21676,7 @@ mod workspace_page_tests {
             pastes: Default::default(),
             restored: None,
             editor: None,
+            answer_targets: Vec::new(),
             revert: None,
         };
 
@@ -22110,6 +22885,43 @@ mod workspace_page_tests {
         .unwrap();
         wait_live(Vec::new()).await;
 
+        for (source, target) in [
+            (revision + 1, "ses_a"),
+            (revision, "ses_absent"),
+            (revision, "ses_b"),
+        ] {
+            app.submit(Intent::ArchiveListed {
+                revision: source,
+                session_id: target.into(),
+                archived: true,
+            })
+            .unwrap();
+        }
+        let archives = || {
+            script
+                .calls()
+                .into_iter()
+                .filter(|request| {
+                    workspace_support::operation(request).diagnostic_name == "session.archive"
+                })
+                .map(|request| request.scope)
+                .collect::<Vec<_>>()
+        };
+        crate::runtime::timeout(Duration::from_secs(5), async {
+            while archives().is_empty() {
+                crate::runtime::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the listed Session can be archived without selecting it");
+        assert_eq!(
+            archives(),
+            vec![v5::Scope {
+                target: Some(v5::scope::Target::Session("ses_b".into()))
+            }]
+        );
+        assert!(app.snapshot().chat.selected_session.is_none());
+
         let before_notice = list_calls.load(Ordering::SeqCst);
         event_tx
             .try_send(ClientEvent::Event(
@@ -22219,6 +23031,8 @@ mod workspace_page_tests {
                     url: "abc-defg-hij".into(),
                     mode: crate::meeting::Mode::default(),
                     speaking: false,
+                    source: None,
+                    include_mic: None,
                 }),
             ),
         };
@@ -23688,6 +24502,65 @@ mod live_voice_tests {
     }
 
     #[compio::test]
+    async fn same_owner_correction_retry_survives_a_lost_ack_failed_status_and_settings_round_trip()
+    {
+        let (snapshot, owner) = controlled("ses_live");
+        let (workspace, script) = backend();
+        let (safety, _wake) = crate::live_control::Safety::new();
+        let mut jobs = JoinSet::new();
+        let mut view = super::View::default();
+        let mut payloads = Vec::new();
+        for attempt in 0..3 {
+            update(&snapshot, |state| {
+                state.page = ui::Page::Chat;
+                state.chat.tool_session = Some(owner.session.clone());
+            });
+            sync_interaction(&workspace, &snapshot, &mut view, &mut jobs, &safety);
+            let Some(Ok(Job::Interaction(_, status))) = jobs.join_next().await else {
+                panic!()
+            };
+            let flow = view.interaction.as_mut().unwrap();
+            let (_, call, _) = flow.flight.take().unwrap();
+            flow.finish(call, status);
+            flow.command(steer("Use the selected window"));
+            let call = release(flow, &safety).unwrap();
+            let result = interaction::execute(&workspace, &owner, call.clone()).await;
+            assert!(matches!(result, interaction::Output::Mutation(Ok(()))));
+            let calls = script.calls();
+            let request = calls.last().unwrap();
+            assert_eq!(
+                workspace_support::operation(request).diagnostic_name,
+                "session.interaction.control"
+            );
+            payloads.push(workspace_support::request_data(request));
+            if attempt == 0 {
+                flow.finish(
+                    call,
+                    interaction::Output::Mutation(Err("acknowledgement lost")),
+                );
+                let read = flow.next().unwrap();
+                flow.finish(
+                    read,
+                    interaction::Output::Status(Err(WorkspaceError::Read("disconnected"))),
+                );
+            } else {
+                flow.finish(call, result);
+            }
+            update(&snapshot, |state| state.page = ui::Page::Settings);
+            sync_interaction(&workspace, &snapshot, &mut view, &mut jobs, &safety);
+            assert!(view.interaction.is_none());
+        }
+        assert_eq!(
+            payloads[0], payloads[1],
+            "the identical correction must reuse the original request ID"
+        );
+        assert_ne!(
+            payloads[1], payloads[2],
+            "a confirmed command must not suppress a new correction"
+        );
+    }
+
+    #[compio::test]
     async fn spoken_stop_reaches_the_backend_past_a_full_stalled_command_queue() {
         let (snapshot, owner) = controlled("ses_live");
         let scope = crate::voice::Scope::current(&lock(&snapshot)).unwrap();
@@ -23766,6 +24639,7 @@ mod live_voice_tests {
                 ))),
                 interaction::Call::Capabilities => interaction::Output::Capabilities(None),
                 interaction::Call::Preview(_) => interaction::Output::Preview(None),
+                interaction::Call::Steer(_) => panic!("released correction after Stop"),
                 interaction::Call::Mutation(command) => {
                     panic!("released {command:?} after Stop")
                 }
@@ -23900,7 +24774,7 @@ mod live_voice_tests {
         assert!(
             !matches!(
                 release(&mut flow, &safety),
-                Some(interaction::Call::Mutation(Command::Steer { .. }))
+                Some(interaction::Call::Steer(_))
             ),
             "steering never resumes after an unconfirmed Stop"
         );

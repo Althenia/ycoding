@@ -19,6 +19,16 @@ export type AuditionEngine = {
   readonly start: (request: AuditionRequest, events: PlaybackEvents) => { readonly stop: () => void }
 }
 
+export type AuditionErrorKind = "busy" | "profile" | "output" | "other"
+
+export function classifyAuditionError(message: string): AuditionErrorKind {
+  const text = message.toLowerCase()
+  if (/(busy|audio-busy|in use|concurrency|rate limit|429|another call)/.test(text)) return "busy"
+  if (/(profile|api key|api-key|credential|not configured|voice\.google|voice\.openai|unauthorized)/.test(text)) return "profile"
+  if (/(could not play|audio is allowed|audio output|output device|autoplay|notallowederror|blocked)/.test(text)) return "output"
+  return "other"
+}
+
 export type AuditionState =
   | { readonly kind: "idle" }
   | { readonly kind: "loading"; readonly key: string }

@@ -1,7 +1,15 @@
 import { expect, test } from "bun:test"
 import { QueryClient, QueryObserver } from "@tanstack/solid-query"
 import { renderToString } from "solid-js/web"
-import { ProjectPanel, ProjectsPage, projectDirectoryTarget, type ProjectsData } from "./projects"
+import {
+  ProjectPanel,
+  ProjectsPage,
+  applyProjectScreenTarget,
+  projectDirectoryTarget,
+  resolveCreatedProjectTarget,
+  resolveProjectScreenEvent,
+  type ProjectsData,
+} from "./projects"
 import { ProjectHomeView } from "./project-home"
 import { voiceScope } from "../voice-session"
 import type { ProjectDetail } from "../coordination"
@@ -29,7 +37,7 @@ test("voice follows the root Session and only the active Project Master", () => 
   expect(voiceScope({ ...session, archived: true }, master)).toBeUndefined()
 })
 
-function projectData(groups: NonNullable<ReturnType<ProjectsData["query"]>["data"]>["groups"] = [], connected = true, currentSessionID?: string): ProjectsData {
+function projectData(groups: NonNullable<ReturnType<ProjectsData["query"]>["data"]>["groups"] = [], connected = true, currentSessionID?: string, remote?: ProjectsData["remote"]): ProjectsData {
   const query = new QueryObserver<NonNullable<ReturnType<ProjectsData["query"]>["data"]>>(new QueryClient(), {
     queryKey: ["project-panel"], enabled: false,
     initialData: { groups, central: undefined },
@@ -38,7 +46,10 @@ function projectData(groups: NonNullable<ReturnType<ProjectsData["query"]>["data
   return {
     now: () => 1, notice: () => undefined, pending: () => false,
     freshness: () => ({ stale: false, text: "Updated just now", cause: undefined, lastGood: "Updated just now" }),
-    get remote(): never { throw new Error("Initial Project rows do not read the connection") },
+    get remote(): ProjectsData["remote"] {
+      if (remote !== undefined) return remote
+      throw new Error("Initial Project rows do not read the connection")
+    },
     query: () => query.getCurrentResult(),
     connected: () => connected,
     ready: () => query.getCurrentResult().data,
@@ -113,7 +124,7 @@ test("Atelier gap: an empty Projects page has one New project action", () => {
 })
 
 test("the selected Project starts with outcomes, not execution or member management", () => {
-  const html = renderToString(() => <ProjectsPage data={projectData([{
+  const html = renderToString(() => <ProjectsPage projectID={project.id} data={projectData([{
     detail: project,
     summary: { id: project.id, name: project.name, revision: project.revision, active: project.active, created: project.created, updated: project.updated, masterSessionID: project.master.sessionID, memberCount: project.members.length, settings: project.settings },
   }])} />)
@@ -256,4 +267,264 @@ test("Atelier gap: Project coordination uses open rows and serif hierarchy", asy
     expect(row).not.toMatch(/background|box-shadow|border-radius/)
   }
   expect(css).toMatch(/\.project-coordination__list li \+ li \{[^}]*var\(--yc-line-divider\)/)
+})
+
+test("Screen 07 ProjectsPage renders real team and task actions only when backed by handlers", () => {
+  const html = renderToString(() => (
+    <ProjectsPage
+      data={projectData([{
+        detail: project,
+        summary: { id: project.id, name: project.name, revision: project.revision, active: project.active, created: project.created, updated: project.updated, masterSessionID: project.master.sessionID, memberCount: project.members.length, settings: project.settings },
+      }])}
+      onOpenTeam={() => {}}
+      onStopProjectTasks={async () => ({ status: "ok" })}
+      onRestartProjectTasks={async () => ({ status: "ok" })}
+    />
+  ))
+  expect(html).toContain("Project Home")
+  expect(html).toContain("View team")
+  expect(html).toContain("Stop tasks")
+  expect(html).toContain("Restart tasks")
+})
+
+test("Screens 82-86 preserve distinct jump targets and defer tab selection until a project resolves", () => {
+  expect(applyProjectScreenTarget({ surface: "projects", creating: true }, undefined, "cgrp_a")).toEqual({
+    creating: true,
+  })
+  expect(applyProjectScreenTarget({ surface: "projects", creating: false, tab: "home" }, "cgrp_a", "cgrp_a")).toEqual({
+    creating: false,
+    selection: { id: "cgrp_a", tab: "home" },
+  })
+  expect(applyProjectScreenTarget({ surface: "projects", creating: false, tab: "sessions" }, "cgrp_a", "cgrp_a")).toEqual({
+    creating: false,
+    selection: { id: "cgrp_a", tab: "sessions" },
+  })
+  expect(applyProjectScreenTarget({ surface: "projects", creating: false, tab: "settings" }, undefined, "cgrp_a")).toEqual({
+    creating: false,
+    selectProjectID: "cgrp_a",
+    selection: { id: "cgrp_a", tab: "settings" },
+  })
+  expect(applyProjectScreenTarget({ surface: "projects", creating: false, tab: "execution" }, undefined, undefined)).toEqual({
+    creating: false,
+    pendingTab: "execution",
+  })
+})
+
+test("Screen 82 opens the created Project Home when the roster includes the new group", () => {
+  const bundle = {
+    detail: project,
+    summary: {
+      id: project.id,
+      name: project.name,
+      revision: project.revision,
+      active: project.active,
+      created: project.created,
+      updated: project.updated,
+      masterSessionID: project.master.sessionID,
+      memberCount: project.members.length,
+      settings: project.settings,
+    },
+  }
+  expect(resolveCreatedProjectTarget([bundle], project.master.sessionID)).toEqual({
+    kind: "project-home",
+    groupID: project.id,
+  })
+  expect(resolveCreatedProjectTarget([], "ses_new_master")).toEqual({
+    kind: "session",
+    sessionID: "ses_new_master",
+  })
+})
+
+test("Screen 83 ProjectHomeView exposes Members, Settings, and Open board shortcuts when wired", () => {
+  const parsed = readProjectContinuity({ data: publication }, project)
+  expect(parsed).toBeDefined()
+  const html = renderToString(() => (
+    <ProjectHomeView
+      data={projectData()}
+      project={project}
+      publication={parsed}
+      enabled
+      onRefresh={() => {}}
+      onNavigateSection={() => {}}
+    />
+  ))
+  const sectionTitles = [...html.matchAll(/<h3\b[^>]*>([^<]+)<\/h3>/g)].map((match) => match[1]?.replaceAll("&amp;", "&"))
+  expect(sectionTitles).toEqual(["Outcome", "Next", "Inbox", "Priorities & blocks", "Responsibilities", "Verified results", "Recorded decisions", "Context"])
+  expect(html).toContain("Members")
+  expect(html).toContain("Settings")
+  expect(html).toContain("Open board")
+})
+
+test("Screen 07 ProjectsPage renders full-width v3 project-grid cards with sessions, team processes, and remove action", () => {
+  const html = renderToString(() => (
+    <ProjectsPage
+      data={projectData([{
+        detail: project,
+        summary: { id: project.id, name: project.name, revision: project.revision, active: project.active, created: project.created, updated: project.updated, masterSessionID: project.master.sessionID, memberCount: project.members.length, settings: project.settings },
+      }])}
+      team={() => ({
+        rootID: project.master.sessionID,
+        status: "ready",
+        pageLoading: false,
+        shellStatus: "ready",
+        sideChats: [],
+        sideChatStatus: "ready",
+        sideChatLoading: false,
+        tasks: [{
+          sessionID: "ses_sub_1",
+          parentID: project.master.sessionID,
+          description: "Verify release build",
+          agent: "verifier",
+          modelLabel: "gemini-helium",
+          state: "running",
+          revision: 1,
+          updatedAt: 2_000,
+          startedAt: 1_000,
+          projectID: project.id,
+          machineID: "mac_a",
+          machineName: "MacBook Pro",
+          directory: "/workspace/master",
+          branch: "main",
+        }],
+        shells: [{
+          id: "sh_proj_1",
+          ownerID: "ses_sub_1",
+          command: "cargo test --workspace",
+          status: "running",
+          startedAt: 1_500,
+          cwd: "/workspace/master",
+          pid: 7777,
+          projectID: project.id,
+          machineID: "mac_a",
+          machineName: "MacBook Pro",
+        }],
+      })}
+      onOpenTeam={() => {}}
+      onStopProjectTasks={async () => ({ status: "ok" })}
+      onRestartProjectTasks={async () => ({ status: "ok" })}
+    />
+  ))
+  expect(html).toContain("project-grid")
+  expect(html).toContain("project-box")
+  expect(html).toContain("/workspace/master")
+  expect(html).toContain("Verify release build")
+  expect(html).toContain("cargo test --workspace")
+  expect(html).toContain("Remove Sample from list")
+  expect(html).toContain("Project Home")
+  expect(html).toContain("View team")
+  expect(html).toContain("Stop tasks")
+  expect(html).toContain("Restart tasks")
+})
+
+test("ProjectsPage opens the two-pane ProjectDetails view when projectID is selected and offers Back to Projects", () => {
+  const html = renderToString(() => (
+    <ProjectsPage
+      data={projectData([{
+        detail: project,
+        summary: { id: project.id, name: project.name, revision: project.revision, active: project.active, created: project.created, updated: project.updated, masterSessionID: project.master.sessionID, memberCount: project.members.length, settings: project.settings },
+      }])}
+      projectID={project.id}
+      onSelectProject={() => {}}
+      onOpenTeam={() => {}}
+      onStopProjectTasks={async () => ({ status: "ok" })}
+      onRestartProjectTasks={async () => ({ status: "ok" })}
+    />
+  ))
+  expect(html).toContain("projects-shell")
+  expect(html).toContain("All projects")
+  expect(html).toContain("Project Home")
+})
+
+test("Screens 83-86 render distinct headings and empty guidance when no projects exist yet", () => {
+  const expected = [
+    ["home", "Project Home", "Back to Projects"],
+    ["sessions", "Project members", "Back to Projects"],
+    ["settings", "Project settings", "Back to Projects"],
+    ["execution", "Swarm board", "Back to Projects"],
+  ] as const
+  for (const [tab, heading, back] of expected) {
+    const html = renderToString(() => (
+      <ProjectsPage
+        data={projectData([])}
+        initialTab={tab}
+      />
+    ))
+    expect(html).toContain(`<h1>${heading}</h1>`)
+    expect(html).toContain(back)
+    expect(html).not.toContain("<h2>No projects</h2>")
+  }
+})
+
+test("resolveProjectScreenEvent distinguishes 07 overview from 83 Project Home and selects first project when none is open", () => {
+  expect(resolveProjectScreenEvent(7, "cgrp_a", "cgrp_a")).toEqual({ kind: "overview" })
+  expect(resolveProjectScreenEvent(82, "cgrp_a", "cgrp_a")).toEqual({ kind: "create" })
+  expect(resolveProjectScreenEvent(83, undefined, "cgrp_a")).toEqual({
+    kind: "detail",
+    selectProjectID: "cgrp_a",
+    selection: { id: "cgrp_a", tab: "home" },
+  })
+  expect(resolveProjectScreenEvent(84, undefined, "cgrp_a")).toEqual({
+    kind: "detail",
+    selectProjectID: "cgrp_a",
+    selection: { id: "cgrp_a", tab: "sessions" },
+  })
+  expect(resolveProjectScreenEvent(85, "cgrp_b", "cgrp_a")).toEqual({
+    kind: "detail",
+    selection: { id: "cgrp_b", tab: "settings" },
+  })
+  expect(resolveProjectScreenEvent(86, undefined, undefined)).toEqual({
+    kind: "empty",
+    pendingTab: "execution",
+  })
+  expect(resolveProjectScreenEvent(88, undefined, "cgrp_a")).toBeUndefined()
+})
+
+test("Screens 83-86 render distinct page headings when a project is open in ProjectDetails", () => {
+  const bundle = {
+    detail: project,
+    summary: { id: project.id, name: project.name, revision: project.revision, active: project.active, created: project.created, updated: project.updated, masterSessionID: project.master.sessionID, memberCount: project.members.length, settings: project.settings },
+  }
+  const client = new QueryClient()
+  const remoteStub = {
+    scope: () => undefined,
+    state: () => ({ notificationFilter: { scope: "all" as const } }),
+    store: { queryClient: client, setNotificationFilter: () => true },
+    queries: {
+      swarmBoard: () => ({
+        queryKey: ["swarm-board-ssr"],
+        enabled: false,
+        queryFn: async () => { throw new Error("SSR test does not fetch swarm board") },
+      }),
+    },
+  }
+  const dataWithRemote = projectData([bundle], true, undefined, remoteStub as unknown as ProjectsData["remote"])
+  const cases = [
+    ["home", "Project Home"],
+    ["sessions", "Project members"],
+    ["settings", "Project settings"],
+    ["execution", "Swarm board"],
+  ] as const
+  for (const [tab, heading] of cases) {
+    const html = renderToString(() => (
+      <ProjectsPage
+        data={dataWithRemote}
+        projectID={project.id}
+        initialTab={tab}
+      />
+    ))
+    expect(html).toContain(`<h1>${heading}</h1>`)
+    expect(html).toContain("All projects")
+  }
+})
+
+test("projects.css references only defined --yc-* tokens and styles the Outcome banner", async () => {
+  const [css, tokens] = await Promise.all([
+    Bun.file(new URL("projects.css", import.meta.url)).text(),
+    Bun.file(new URL("../../styles/tokens.css", import.meta.url)).text(),
+  ])
+  const defined = new Set([...tokens.matchAll(/(--yc-[a-zA-Z0-9-]+)\s*:/g)].map((m) => m[1]))
+  const used = [...new Set([...css.matchAll(/var\((--yc-[a-zA-Z0-9-]+)/g)].map((m) => m[1]))]
+  const missing = used.filter((token) => !defined.has(token))
+  expect(missing).toEqual([])
+  expect(css).toMatch(/\.project-home__section\[data-section="outcome"\][^}]*border-radius:var\(--yc-radius-sheet\)/)
 })

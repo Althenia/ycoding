@@ -553,3 +553,13 @@ fn voice_device_preview_level_follows_the_played_samples() {
     assert!((full - 1.0).abs() < 1e-3);
     assert!((half - 0.5).abs() < 1e-3);
 }
+
+#[test]
+fn sessionless_preview_id_is_distinct_from_session_ids() {
+    assert!(!super::SESSIONLESS_PREVIEW_ID.is_empty());
+    assert!(!super::SESSIONLESS_PREVIEW_ID.starts_with("ses_"));
+    assert!(
+        ycoding_schema::session::Id::new(super::SESSIONLESS_PREVIEW_ID).is_err(),
+        "sentinel must never collide with a real session ID"
+    );
+}

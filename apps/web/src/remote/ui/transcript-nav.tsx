@@ -19,6 +19,8 @@ import { JumpControls, PromptRail, followState, type FolioDot, jumpBehavior, nav
 import { spineLive, spineMark } from "./focus-spine"
 import { SpineNode } from "./spine-node"
 import { createDocumentVisibility } from "./visibility"
+import { onScreenEvent } from "./intelligent/screen-events"
+import { claimSessionToolJump, resolveTranscriptScreenTarget, sessionToolPrerequisite } from "./session-tool-nav"
 import "./transcript-nav.css"
 
 export function estimateRowHeight(message: RemoteMessageView | undefined): number {
@@ -103,6 +105,10 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   let touchY: number | undefined
   let contentUpdate = false
   const [loadingOlder, setLoadingOlder] = createSignal(false)
+  const [returnAnchor, setReturnAnchor] = createSignal<number>()
+  const [screenNotice, setScreenNotice] = createSignal<string>()
+  let noticeTimer: ReturnType<typeof setTimeout> | undefined
+  onCleanup(() => clearTimeout(noticeTimer))
   let sessionID: string | undefined
   let pendingFocus: string | undefined
   let mounted = false
@@ -327,6 +333,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   const selectPrompt = (id: string) => {
     const index = virtual.indexByKey().get(id)
     if (!scrollRoot || index === undefined) return
+    if (returnAnchor() === undefined) setReturnAnchor(scrollRoot.scrollTop)
     jumping = false
     jumpingTop = false
     selecting = true
@@ -336,6 +343,16 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     if (!row) virtual.reveal(id)
     row?.focus({ preventScroll: true })
     virtual.virtualizer.scrollToIndex(index, { align: "start", behavior: jumpBehavior() })
+  }
+  const returnToAnchor = () => {
+    const top = returnAnchor()
+    setReturnAnchor(undefined)
+    if (!scrollRoot || top === undefined) return
+    jumping = false
+    jumpingTop = false
+    selecting = true
+    setFollowing(false)
+    scrollRoot.scrollTo({ top, behavior: jumpBehavior() })
   }
   const measureRows = () => {
     if (!list) return
@@ -422,6 +439,17 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       event.preventDefault()
       event.clipboardData.setData("text/plain", text)
     }
+    const onDisclosureClick = (event: MouseEvent) => {
+      if (!active() || !following()) return
+      const target = event.target instanceof HTMLElement ? event.target : undefined
+      const toggle = target?.closest<HTMLElement>("button[aria-expanded]")
+      if (!toggle || !content.contains(toggle) || toggle.getAttribute("aria-expanded") !== "false") return
+      jumping = false
+      jumpingTop = false
+      selecting = false
+      pinnedTop = undefined
+      setIntent("reading")
+    }
     const onSelectionChange = () => {
       if (hasActiveSelection() && following()) setIntent("reading")
     }
@@ -436,6 +464,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       observer.disconnect()
       layout.disconnect()
       root.removeEventListener("scroll", onScroll, { capture: true })
+      root.removeEventListener("click", onDisclosureClick, { capture: true })
       root.removeEventListener("wheel", onUserScroll)
       root.removeEventListener("touchstart", onUserScroll)
       root.removeEventListener("touchmove", onTouchMove)
@@ -461,6 +490,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       observer.observe(root)
       observer.observe(container)
       root.addEventListener("scroll", onScroll, { passive: true, capture: true })
+      root.addEventListener("click", onDisclosureClick, { capture: true })
       root.addEventListener("wheel", onUserScroll, { passive: true })
       root.addEventListener("touchstart", onUserScroll, { passive: true })
       root.addEventListener("touchmove", onTouchMove, { passive: true })
@@ -485,7 +515,24 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     }
     start()
     createEffect(() => { if (active()) start(); else stop() })
-    onCleanup(() => { mounted = false; stop(); if (settling !== undefined) cancelAnimationFrame(settling) })
+    const stopScreen = onScreenEvent((screen, event) => {
+      if (!active() || (screen !== 78 && screen !== 79 && screen !== 80)) return
+      if (!claimSessionToolJump(event)) return
+      clearTimeout(noticeTimer)
+      const target = wrapper ? resolveTranscriptScreenTarget<HTMLElement>(wrapper, screen) : undefined
+      if (!target) {
+        setScreenNotice(sessionToolPrerequisite(screen))
+        noticeTimer = setTimeout(() => setScreenNotice(undefined), 6_000)
+        return
+      }
+      setScreenNotice(undefined)
+      if (target.shouldClick) target.element.click()
+      queueMicrotask(() => {
+        target.element.scrollIntoView?.({ block: "nearest" })
+        target.element.focus({ preventScroll: true })
+      })
+    })
+    onCleanup(() => { stopScreen(); mounted = false; stop(); if (settling !== undefined) cancelAnimationFrame(settling) })
   })
 
   createComputed(() => {
@@ -508,6 +555,8 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     const current = activeSession()
     if (current !== sessionID) {
       sessionID = current
+      setReturnAnchor(undefined)
+      setScreenNotice(undefined)
       setFollowing(placed() === undefined)
       jumping = false
       jumpingTop = false
@@ -526,6 +575,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   }
   return <div class="transcript-navigation" classList={{ "transcript-navigation--empty": ids().length === 0 }} ref={wrapper} data-running={status() === "running" ? "" : undefined} data-waiting={props.waiting ? "" : undefined} data-live={live() ? "" : undefined} onFocusIn={readComponent} onPointerDown={readComponent}>
     <PromptRail prompts={ticks()} visible={visible()} onSelect={selectPrompt} />
+    <Show when={screenNotice()}>{(message) => <p class="transcript-navigation__history-error" role="status">{message()}</p>}</Show>
     <Show when={historyHeader() === "loading"}><div class="transcript-navigation__history-loading"><LoadingPlaceholder kind="history" label="Loading older messages…" /></div></Show>
     <Show when={historyHeader() === "beginning"}><p class="transcript-navigation__beginning">Beginning of conversation</p></Show>
     <Show when={historyHeader() === "error"}><p class="transcript-navigation__history-error" role="alert">{remote.state().history?.error} <button type="button" onClick={() => void loadOlder()}>Retry older history</button></p></Show>
@@ -572,6 +622,6 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     </ol>
     <Show when={preview()} keyed>{target => <ArtifactPreview target={target} close={() => setPreview(undefined)} />}</Show>
     <div class="transcript-navigation__activity" ref={activitySlot} style={{ "--activity-reserve": heldActivityHeight() !== undefined ? `${heldActivityHeight()}px` : undefined }}><TranscriptActivityRow /></div>
-    <Show when={jumpSlot()}>{(slot) => <Portal mount={slot()}><JumpControls hidden={!active()} clearance={clearance()} onTop={targets().top ? jumpToTop : undefined} onBottom={targets().bottom ? jumpToBottom : undefined} /></Portal>}</Show>
+    <Show when={jumpSlot()}>{(slot) => <Portal mount={slot()}><JumpControls hidden={!active()} clearance={clearance()} onReturn={returnAnchor() !== undefined ? returnToAnchor : undefined} onTop={targets().top ? jumpToTop : undefined} onBottom={targets().bottom ? jumpToBottom : undefined} /></Portal>}</Show>
   </div>
 }

@@ -1,5 +1,6 @@
 import { batch, createSignal } from "solid-js"
-import { decodeLossless, isSessionID, type LosslessString } from "@ycoding-ai/remote"
+import { decodeLossless, encodeLossless, isSessionID, type LosslessString } from "@ycoding-ai/remote"
+import { browserStorage, readStored, writeStored } from "../lib/storage"
 import {
   MeetingCapabilitiesSchema, MeetingIntelligenceSchema, MeetingSnapshotSchema,
   type MeetingCapabilities, type MeetingIntelligence, type MeetingSnapshot,
@@ -57,8 +58,8 @@ export function readVoiceReadiness(capabilities: MeetingCapabilities): VoiceRead
   const provider = rawProvider === "openai" || rawProvider === "google" ? rawProvider : undefined
   const choice = provider === "openai" ? "openaiRealtime" : provider === "google" ? "geminiLive" : undefined
   const setupIssue = nonBlank(capabilities.voiceSetupIssue)
-  const enabled = capabilities.voiceEnabled === true
-  const configured = capabilities.voiceConfigured === true
+  const enabled = capabilities.voiceEnabled
+  const configured = capabilities.voiceConfigured
   return {
     ready: enabled && configured && choice !== undefined && !setupIssue,
     enabled,
@@ -83,19 +84,317 @@ export const inCall = (phase: string) => ["joining", "waiting", "listening", "re
 export const canSpeak = (snapshot: MeetingSnapshot) => phaseOf(snapshot) === "listening" && snapshot.speakingEnabled && !snapshot.muted && !snapshot.speaking &&
   ["active", "when-addressed"].includes(textOf(snapshot.mode) ?? "")
 
-export type Join = { meet: string; mode: string; speaking_enabled: boolean }
+export type Join = { meet: string; mode: string; speaking_enabled: boolean; source?: MeetingSource; include_mic?: boolean }
 export const validMeet = (value: string) => /^(?:https:\/\/meet\.google\.com\/)?[a-z]{3}-[a-z]{4}-[a-z]{3}$/.test(value)
 const validMode = (mode: string) => participation.some(entry => entry.value === mode)
+const validSource = (source?: string): source is MeetingSource => source === "meet-tab" || source === "system-audio"
 export function validJoin(join: Join) {
-  return validMeet(join.meet) && validMode(join.mode)
+  return validMeet(join.meet) && validMode(join.mode) && (join.source === undefined || validSource(join.source))
+}
+
+function isLosslessLike(value: object): value is LosslessString {
+  return "value" in value || "raw" in value
+}
+
+export function snapshotCaptureSource(snapshot: MeetingSnapshot): MeetingSource | undefined {
+  const field: unknown = Reflect.get(snapshot, "source")
+  if (!field || typeof field !== "object" || !isLosslessLike(field)) return undefined
+  const raw = textOf(field)
+  return validSource(raw) ? raw : undefined
+}
+
+export function snapshotIncludeMic(snapshot: MeetingSnapshot): boolean | undefined {
+  const raw: unknown = Reflect.get(snapshot, "includeMic")
+  return typeof raw === "boolean" ? raw : undefined
 }
 
 export type MeetingSetup = { title?: string; live_provider?: string; live_model?: string; live_profile?: string; voice?: string; engineering_model?: ModelRefView }
 export const validLabel = (value: string) => !/[@/:=\r\n]|(?:^|\s)(?:sk-|AIza)|\b(?:bearer|basic)[ \t]+\S/i.test(value)
+export type MeetingControlAction = "mute" | "unmute" | "interrupt" | "enable-speaking" | "disable-speaking" | "pause" | "resume" | "retry"
+export type MeetingScreen = "home" | "live" | "paused" | "ask" | "recap" | "sources" | "disconnected" | "settings" | "translation" | "empty"
+export type MeetingSource = "meet-tab" | "system-audio"
+export type MeetingLanguage = "en" | "th"
+export type MeetingTranslationMode = "original" | "translation" | "both"
+export type MeetingPreferences = {
+  readonly source: MeetingSource
+  readonly includeMic: boolean
+  readonly language: MeetingLanguage
+  readonly followLive: boolean
+}
+export const DEFAULT_MEETING_PREFERENCES: MeetingPreferences = {
+  source: "meet-tab",
+  includeMic: false,
+  language: "en",
+  followLive: true,
+}
+export type MeetingRecentItem = {
+  readonly id: string
+  readonly sessionID?: string
+  readonly title: string
+  readonly status: string
+  readonly createdAt: string
+  readonly updatedAt: string
+  readonly elapsedMs?: number
+}
+
+export type ReopenedMeeting = {
+  readonly scope: QueryScope
+  readonly workspaceID: string
+  readonly item: MeetingRecentItem
+  readonly notes: MeetingIntelligence
+}
+
+function readWireText(value: unknown): string | undefined {
+  if (typeof value === "string") return value
+  if (value && typeof value === "object") {
+    const raw = Reflect.get(value, "value")
+    if (typeof raw === "string") return raw
+    return isLosslessLike(value) ? textOf(value) : undefined
+  }
+  return undefined
+}
+
+function readWireNumber(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value
+  if (typeof value === "bigint" && value >= 0n) return Number(value)
+  if (typeof value === "string" && /^\d+$/.test(value)) return Number(value)
+  return undefined
+}
+
+export function parseMeetingSummaryResponse(value: unknown): MeetingRecentItem | undefined {
+  if (!value || typeof value !== "object") return undefined
+  const id = readWireText(Reflect.get(value, "meeting_id") ?? Reflect.get(value, "meetingId"))
+  const title = readWireText(Reflect.get(value, "title"))
+  const status = readWireText(Reflect.get(value, "status"))
+  const createdAt = readWireText(Reflect.get(value, "created_at") ?? Reflect.get(value, "createdAt"))
+  const updatedAt = readWireText(Reflect.get(value, "updated_at") ?? Reflect.get(value, "updatedAt"))
+  if (!id || !title || !status || !createdAt || !updatedAt) return undefined
+  const sessionID = readWireText(Reflect.get(value, "session_id") ?? Reflect.get(value, "sessionId"))
+  const elapsedMs = readWireNumber(Reflect.get(value, "elapsed_ms") ?? Reflect.get(value, "elapsedMs"))
+  return {
+    id,
+    ...(sessionID ? { sessionID } : {}),
+    title,
+    status,
+    createdAt,
+    updatedAt,
+    ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+  }
+}
+
+export function parseMeetingListResponse(value: unknown): MeetingRecentItem[] {
+  if (!Array.isArray(value)) return []
+  const items: MeetingRecentItem[] = []
+  for (const entry of value) {
+    const parsed = parseMeetingSummaryResponse(entry)
+    if (parsed) items.push(parsed)
+  }
+  return items
+}
+
+export const MEETING_PREFERENCES_KEY = "ycoding.meeting.preferences"
+export type MeetingSegmentView = MeetingIntelligence["segments"][number]
+
+export function isMeetingJumpScreen(detail: number): boolean {
+  return detail >= 23 && detail <= 27 || detail === 42 || detail === 47 || detail === 113 || detail === 114
+}
+
+export function isLiveTranslateSnapshot(snapshot: MeetingSnapshot): boolean {
+  return textOf(snapshot.liveProvider) === "google" && textOf(snapshot.liveModel) === "gemini-4-live-translate"
+}
+
+export function readMeetingScreen(detail: number): MeetingScreen | undefined {
+  switch (detail) {
+    case 23: return "home"
+    case 24: return "live"
+    case 25: return "paused"
+    case 26: return "ask"
+    case 27: return "recap"
+    case 42: return "sources"
+    case 47: return "disconnected"
+    case 57: return "settings"
+    case 113: return "translation"
+    case 114: return "empty"
+    default: return undefined
+  }
+}
+
+export function normalizeMeetingPreferences(raw: unknown): MeetingPreferences {
+  if (!raw || typeof raw !== "object") return DEFAULT_MEETING_PREFERENCES
+  const sourceVal: unknown = Reflect.get(raw, "source")
+  const micVal: unknown = Reflect.get(raw, "includeMic")
+  const langVal: unknown = Reflect.get(raw, "language")
+  const followVal: unknown = Reflect.get(raw, "followLive")
+  const source: MeetingSource = sourceVal === "system-audio" ? "system-audio" : "meet-tab"
+  const includeMic = typeof micVal === "boolean" ? micVal : DEFAULT_MEETING_PREFERENCES.includeMic
+  const language: MeetingLanguage = langVal === "th" ? "th" : "en"
+  const followLive = typeof followVal === "boolean" ? followVal : DEFAULT_MEETING_PREFERENCES.followLive
+  return { source, includeMic, language, followLive }
+}
+
+function parseJson(raw: string): unknown {
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return undefined
+  }
+}
+
+export function readMeetingPreferences(key: string = MEETING_PREFERENCES_KEY): MeetingPreferences {
+  return readStored(browserStorage(), key, raw => normalizeMeetingPreferences(parseJson(raw))) ?? DEFAULT_MEETING_PREFERENCES
+}
+
+const [meetingPreferences, setMeetingPreferencesSignal] = createSignal(
+  readMeetingPreferences(MEETING_PREFERENCES_KEY),
+)
+
+export { meetingPreferences }
+
+export function refreshMeetingPreferences(): MeetingPreferences {
+  const loaded = readMeetingPreferences(MEETING_PREFERENCES_KEY)
+  setMeetingPreferencesSignal(loaded)
+  return loaded
+}
+
+export function chooseMeetingPreferences(prefs: MeetingPreferences): boolean {
+  const normalized = normalizeMeetingPreferences(prefs)
+  setMeetingPreferencesSignal(normalized)
+  return writeStored(browserStorage(), MEETING_PREFERENCES_KEY, JSON.stringify(normalized))
+}
+
+export function resetStoredMeetingPreferences(): boolean {
+  return chooseMeetingPreferences(DEFAULT_MEETING_PREFERENCES)
+}
+
+export function writeMeetingPreferences(key: string, prefs: MeetingPreferences): void {
+  const normalized = normalizeMeetingPreferences(prefs)
+  if (key === MEETING_PREFERENCES_KEY) setMeetingPreferencesSignal(normalized)
+  writeStored(browserStorage(), key, JSON.stringify(normalized))
+}
+
+export function resetMeetingPreferences(key: string = MEETING_PREFERENCES_KEY): MeetingPreferences {
+  writeMeetingPreferences(key, DEFAULT_MEETING_PREFERENCES)
+  return DEFAULT_MEETING_PREFERENCES
+}
+
+export function isPausedSnapshot(snapshot: MeetingSnapshot): boolean {
+  const reason = textOf(snapshot.reason)?.trim().toLowerCase()
+  return reason === "paused"
+}
+
+export function isDisconnectedSnapshot(snapshot: MeetingSnapshot): boolean {
+  const phase = phaseOf(snapshot)
+  if (phase === "reconnecting") return true
+  const reason = textOf(snapshot.reason)?.toLowerCase() ?? ""
+  return reason.includes("disconnect") || reason.includes("interrupted") || reason.includes("track lost")
+}
+
+export function meetingPhaseKind(snapshot: MeetingSnapshot): "home" | "live" | "paused" | "lost" | "recap" {
+  const phase = phaseOf(snapshot)
+  if (phase === "idle" || phase === "ready") return "home"
+  if (phase === "left" || phase === "denied" || phase === "failed") return "recap"
+  if (isDisconnectedSnapshot(snapshot)) return "lost"
+  if (isPausedSnapshot(snapshot)) return "paused"
+  return "live"
+}
+
+export function formatElapsedClock(ms?: bigint | number): string {
+  if (ms === undefined) return "00:00"
+  const totalSeconds = Math.max(0, Math.floor(Number(ms) / 1000))
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`
+}
+
+export const formatSegmentStamp = (ms?: bigint | number) => formatElapsedClock(ms)
+
+export function describeSegmentSource(source?: string): string {
+  switch (source) {
+    case "remote": return "Remote / Meet tab"
+    case "microphone": return "You / microphone"
+    case "chat": return "Google Meet chat"
+    case "system": return "System audio"
+    case "gap": return "Connection"
+    default: return "Audio source not recorded"
+  }
+}
+
+export function filterMeetingSegments(
+  segments: readonly MeetingSegmentView[],
+  query: string,
+  bookmarks: ReadonlySet<string>,
+  onlyBookmarks: boolean,
+): MeetingSegmentView[] {
+  const needle = query.trim().toLowerCase()
+  return segments.filter(segment => {
+    const id = textOf(segment.id) ?? ""
+    if (onlyBookmarks && !bookmarks.has(id)) return false
+    if (!needle) return true
+    const text = textOf(segment.text) ?? ""
+    const source = describeSegmentSource(textOf(segment.source))
+    const stamp = formatSegmentStamp(segment.startMs)
+    return `${text} ${source} ${stamp} ${id}`.toLowerCase().includes(needle)
+  })
+}
+
+export function buildMeetingExport(
+  title: string,
+  notes: MeetingIntelligence | undefined,
+  kind: "summary" | "transcript",
+): string {
+  const heading = title.trim() || "Meeting"
+  if (!notes) return `${heading}\n\nNo meeting notes captured.`
+  if (kind === "transcript") {
+    const lines = notes.segments.map(segment => {
+      const stamp = segment.startMs !== undefined ? formatSegmentStamp(segment.startMs) : "--:--"
+      const source = describeSegmentSource(textOf(segment.source))
+      const text = textOf(segment.text) ?? ""
+      return `${stamp}  ${source}  ${text}`
+    })
+    return `${heading}\n\n${lines.length ? lines.join("\n\n") : "No speech captured."}`
+  }
+  const sections: string[] = [heading]
+  const summary = textOf(notes.summary)?.trim()
+  sections.push(summary || "No summary reported.")
+  if (notes.findings.length) {
+    sections.push(`Decisions & findings\n${notes.findings.map(item => `- [${textOf(item.status) ?? "note"}] ${textOf(item.text) ?? ""}`).join("\n")}`)
+  }
+  if (notes.proposals.length) {
+    sections.push(`Next steps\n${notes.proposals.map(item => `- [${textOf(item.status) ?? "pending"}] ${textOf(item.text) ?? ""}`).join("\n")}`)
+  }
+  const plan = textOf(notes.plan)?.trim()
+  if (plan) sections.push(`Plan\n${plan}`)
+  return sections.join("\n\n")
+}
+
+export function readStoredBookmarks(key: string): Set<string> {
+  if (typeof window === "undefined" || !window.localStorage) return new Set()
+  const raw = window.localStorage.getItem(key)
+  if (!raw) return new Set()
+  const parsed: unknown = (() => {
+    try {
+      return JSON.parse(raw)
+    } catch {
+      return undefined
+    }
+  })()
+  if (!Array.isArray(parsed)) return new Set()
+  return new Set(parsed.filter((entry): entry is string => typeof entry === "string"))
+}
+
+export function writeStoredBookmarks(key: string, bookmarks: ReadonlySet<string>): void {
+  if (typeof window === "undefined" || !window.localStorage) return
+  try {
+    window.localStorage.setItem(key, JSON.stringify([...bookmarks]))
+  } catch {
+    return
+  }
+}
+
 export const labelIssue = "Use only a saved profile name, live model name and voice. Keys and URLs aren't accepted."
 type Work = { text: string; include_transcript: boolean }
 type Action = { operation: "meeting.prompt"; input: Work } | { operation: "meeting.join"; input: Join } |
-  { operation: "meeting.control"; input: { action: "mute" | "unmute" | "interrupt" | "enable-speaking" | "disable-speaking" } | { action: "mode"; mode: string } } |
+  { operation: "meeting.control"; input: { action: MeetingControlAction } | { action: "mode"; mode: string } } |
   { operation: "meeting.speak"; input: { text: string; reviewed: true } } | { operation: "meeting.leave"; input?: undefined }
 
 type Room = {
@@ -121,6 +420,9 @@ type RoomRead = { scope: QueryScope; revision: number; notes: boolean; abort: Ab
 
 export function createMeetingWorkspace(link: Pick<RemoteLink, "request">, connection: () => QueryScope | undefined) {
   const [room, setRoom] = createSignal<Room>()
+  const [recent, setRecent] = createSignal<readonly MeetingRecentItem[]>([])
+  const [recentError, setRecentError] = createSignal("")
+  const [reopened, setReopened] = createSignal<ReopenedMeeting>()
   const [pending, setPending] = createSignal(false)
   const [error, setError] = createSignal("")
   const [readError, setReadError] = createSignal("")
@@ -291,12 +593,66 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request">, connec
     }).catch(cause => { if (ownsRead()) setReadError(message(cause)) }).finally(() => { if (reading === read) reading = undefined })
     return read.result
   }
+  const listRecent = async (scope: QueryScope, workspaceID: string, search = "", limit = 50): Promise<MeetingRecentItem[]> => {
+    try {
+      const value = await request(scope, workspaceID, "meeting.list", {
+        ...(search.trim() ? { search: search.trim() } : {}),
+        limit: Math.max(1, Math.min(100, Math.floor(limit))),
+      })
+      const items = parseMeetingListResponse(value)
+      setRecent(items)
+      setRecentError("")
+      return items
+    } catch (cause) {
+      setRecentError(message(cause))
+      return []
+    }
+  }
+  const openRecent = async (scope: QueryScope, workspaceID: string, item: MeetingRecentItem): Promise<boolean> => {
+    try {
+      const value = await request(scope, workspaceID, "meeting.intelligence", { meeting_id: item.id })
+      const intelligence = writeWireMessage(MeetingIntelligenceSchema, value)
+      if (textOf(intelligence.meetingId) !== item.id) throw new Error("The notes belong to another meeting.")
+      setReopened({ scope, workspaceID, item, notes: intelligence })
+      setRecentError("")
+      return true
+    } catch (cause) {
+      setRecentError(message(cause))
+      return false
+    }
+  }
+  const rename = async (scope: QueryScope, workspaceID: string, meetingID: string, title: string): Promise<MeetingRecentItem | undefined> => {
+    const trimmed = title.trim()
+    if (!trimmed) {
+      setError("Meeting title must not be empty.")
+      return undefined
+    }
+    try {
+      const value = await request(scope, workspaceID, "meeting.rename", {
+        meeting_id: meetingID,
+        request_id: crypto.randomUUID(),
+        title: trimmed,
+      })
+      const summary = parseMeetingSummaryResponse(value)
+      if (!summary || summary.id !== meetingID) throw new Error("Unexpected meeting rename response.")
+      setError("")
+      setRecent(items => items.map(item => item.id === summary.id ? summary : item))
+      setReopened(prev => prev && prev.item.id === summary.id ? { ...prev, item: summary } : prev)
+      setRoom(prev => prev && prev.meetingID === summary.id ? { ...prev, snapshot: { ...prev.snapshot, title: encodeLossless(summary.title) } } : prev)
+      return summary
+    } catch (cause) {
+      setError(message(cause))
+      return undefined
+    }
+  }
   return {
-    room, heldWork, discardWork, capabilities, inspect, start, pending, error, readError, refresh, heldAgent, retryAgent,
+    room, recent, recentError, reopened, listRecent, openRecent, rename,
+    clearReopened: () => setReopened(undefined),
+    heldWork, discardWork, capabilities, inspect, start, pending, error, readError, refresh, heldAgent, retryAgent,
     resume: (scope: QueryScope, workspaceID: string, snapshot: MeetingSnapshot, open: (id: string) => void) => busy(async () => { open(bind(identify(scope, workspaceID, snapshot))) }),
     act: (action: Action) => busy(() => perform(action)),
     verified: () => !!room() && same(room()!.scope, connection()) && !readError(),
-    clear: () => { revision++; cancelRead(); uncertain.clear(); setHeldWork(undefined); setRoom(undefined); setHolds([]); setError(""); setReadError("") },
+    clear: () => { revision++; cancelRead(); uncertain.clear(); setHeldWork(undefined); setRoom(undefined); setRecent([]); setRecentError(""); setReopened(undefined); setHolds([]); setError(""); setReadError("") },
   }
 }
 

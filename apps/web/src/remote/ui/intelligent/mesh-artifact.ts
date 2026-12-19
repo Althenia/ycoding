@@ -1,5 +1,6 @@
 import { createSignal } from "solid-js"
 import { createStore } from "solid-js/store"
+import { onAnswerPurge } from "../../answer-purge"
 import type { RemoteStore } from "../../store"
 import type { Vec3 } from "./geometry"
 
@@ -99,6 +100,14 @@ export function setMeshSource(next: MeshSource | undefined) {
   new Set([...loads.keys(), ...sizes.keys(), ...Object.keys(states)]).forEach(drop)
   setSource(next)
 }
+
+onAnswerPurge((deviceID, sessionID) => {
+  const purgedPrefix = `${deviceID}/${sessionID}/`
+  new Set([...loads.keys(), ...sizes.keys(), ...Object.keys(states)])
+    .forEach(key => { if (key.startsWith(purgedPrefix)) drop(key) })
+  const current = source()
+  if (current && prefix(current) === purgedPrefix) holders.clear()
+})
 
 export function holdMeshes(holder: object, artifacts: Iterable<string>) {
   const next = new Set(artifacts)

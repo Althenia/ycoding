@@ -51,6 +51,8 @@ export type RemoteScenario = {
   readonly capturedChanges?: readonly WireCapturedChange[]
   readonly autonomy: Readonly<Record<string, unknown>>
   readonly openControl?: "device" | "enrollment"
+  readonly hash?: string
+  readonly subpages?: readonly { readonly hash: string; readonly expectedText: readonly string[] }[]
   readonly expectedText: readonly string[]
 }
 
@@ -455,7 +457,7 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
     ...common,
     view: "chat",
     noSelection: true,
-    expectedText: ["What shall we build?", viewport === 390 ? "Controls" : "Default agent"],
+    expectedText: ["Ready for a new session", viewport === 390 ? "Controls" : "Default agent"],
   }
   if (name === "conversation-tool-terminal-output") return {
     ...common,
@@ -497,7 +499,7 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
       noSelection: true,
       emptyBackend: true,
       sessions: [],
-      expectedText: ["What shall we build?", "Default agent"],
+      expectedText: ["No active tasks", "Default agent"],
     }
   if (name === "selected-machine-offline") return {
       ...common,
@@ -514,11 +516,12 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
       account: "signedout",
       devices: [],
       sessions: [],
-      expectedText: ["Sign in to your workspace", "Continue with Google"],
+      expectedText: ["Sign in to YCoding", "Continue with Google"],
     }
   if (name === "devices-enrollment") return {
     ...common,
     view: "settings",
+    hash: "#settings/account",
     accountID: "account_fixture",
     devices: [studio(), workstation, legacy],
     openControl: "enrollment",
@@ -538,6 +541,7 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
     ],
     expectedText: ["Projects", "Release train", "Docs sweep", ...(viewport < 768 ? [] : ["Open Master conversation"])],
   }
+  const goalText = viewport === 1440 ? "Refactor remote settings pane for responsive review board" : viewport === 768 ? "Refactor telemetry UI" : "Mobile refactor"
   return {
     ...common,
     view: "settings",
@@ -547,19 +551,17 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
       guardrails: viewport === 768 ? "manual" : "auto",
       answers: "manual",
       goal: {
-        text: viewport === 1440 ? "Refactor remote settings pane for responsive review board" : viewport === 768 ? "Refactor telemetry UI" : "Mobile refactor",
+        text: goalText,
         status: "active",
         iteration: 1,
         noProgress: 0,
         maxNoProgress: 5,
       },
     },
-    expectedText: [
-      "Appearance",
-      "Notifications",
-      "Work finished",
-      "Needs your attention",
-      "Machine offline",
+    expectedText: ["Appearance"],
+    subpages: [
+      { hash: "#settings/workspace", expectedText: ["Workspace", "Permissions", "Guardrails", "Answers", "Session goal", goalText] },
+      { hash: "#settings/notice", expectedText: ["Notifications", "Work finished", "Needs your attention", "Machine offline"] },
     ],
   }
 }

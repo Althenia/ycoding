@@ -8,6 +8,28 @@ import { createVoiceSession, type VoiceSessionState } from "../voice-session"
 import { checkRemoteVoice, openRemoteVoice, remoteVoiceError } from "../voice-remote"
 import "./voice-control.css"
 
+export type ConnectedVoiceAction = {
+  readonly available: () => boolean
+  readonly busy: () => boolean
+  readonly toggle: () => VoiceStatus | undefined
+}
+
+const [connectedVoice, setConnectedVoice] = createSignal<ConnectedVoiceAction | undefined>()
+
+export function connectedVoiceAvailable() {
+  return connectedVoice()?.available() ?? false
+}
+
+export function connectedVoiceBusy() {
+  return connectedVoice()?.busy() ?? false
+}
+
+export function invokeConnectedVoice(): VoiceStatus | undefined {
+  const current = connectedVoice()
+  if (!current) return { text: disconnectedReason, error: true }
+  return current.toggle()
+}
+
 export function VoiceControl(props: { readonly sessionID?: string; readonly owner?: string; readonly suspended?: boolean; readonly readiness?: VoiceReadiness; readonly start: (input: VoiceOptions) => Promise<VoiceStream>; readonly onStatus?: (status: VoiceStatus | undefined) => void }) {
   const [state, setState] = createSignal<VoiceSessionState>({ kind: "idle" })
   const [notice, setNotice] = createSignal<VoiceStatus>()
@@ -17,15 +39,23 @@ export function VoiceControl(props: { readonly sessionID?: string; readonly owne
   const voice = createVoiceSession({
     onState: setState,
     openAudio: (events, signal) => openVoiceAudio(events.frame, events.lost, events.playback, signal),
-    openStream: (input, receive, signal) => openRemoteVoice(props.start, input, receive, signal),
+    openStream: (input, receive, signal) => {
+      const connection = voiceConnection()
+      if (!connection || serverReadiness()?.profile !== input.profile)
+        return Promise.reject(new Error("The active voice profile or connection changed before voice started. Press the microphone again to confirm the new account."))
+      return openRemoteVoice(props.start, input, receive, signal)
+    },
     streamError: remoteVoiceError,
     refuse: async (provider, selection, sessionID, signal) => {
       const gateIssue = voiceGate(serverReadiness())
       if (gateIssue) return gateIssue
       const connection = voiceConnection()
       if (!connection) return "This browser is not connected to a machine. Reconnect, then press the microphone again."
+      const expectedProfile = selection.profile
+      if (serverReadiness()?.profile !== expectedProfile) return "The active voice profile changed before the microphone opened. Press the microphone again to confirm the new account."
       const verdict = await checkRemoteVoice(props.start, { sessionID, provider, clientEpoch: crypto.randomUUID(), ...selection, signal })
       if (voiceConnection()?.key !== connection.key) return "The connection changed while the voice route was being checked. Press the microphone to try again."
+      if (serverReadiness()?.profile !== expectedProfile) return "The active voice profile changed while the voice route was being checked. Press the microphone again to confirm the new account."
       return verdict
     },
   })
@@ -39,32 +69,46 @@ export function VoiceControl(props: { readonly sessionID?: string; readonly owne
     return current.kind === "cloud" ? `Cloud voice chat through ${current.provider === "geminiLive" ? "Gemini Live" : "OpenAI Realtime"} on ${voiceConnection()?.machine ?? "the connected machine"}` : "Voice chat is local only and will not start"
   }
   const live = () => { const current = state(); return current.kind === "live" ? current : undefined }
-  const toggle = () => {
-    if (busy()) return voice.stop()
+  const toggle = (): VoiceStatus | undefined => {
+    if (busy()) {
+      voice.stop()
+      return undefined
+    }
     if (!connected() || !props.sessionID) {
-      setNotice({ text: disconnectedReason, error: true })
-      return
+      const next: VoiceStatus = { text: disconnectedReason, error: true }
+      setNotice(next)
+      return next
     }
     const current = plan()
     if (current.kind === "disabled") {
-      setNotice({ text: current.message, error: false })
-      return
+      const next: VoiceStatus = { text: current.message, error: false }
+      setNotice(next)
+      return next
     }
     if (current.kind === "local") {
-      setNotice({ text: current.message, error: true })
+      const next: VoiceStatus = { text: current.message, error: true }
+      setNotice(next)
       setVoiceSettingsOpen(true)
-      return
+      return next
     }
     if (gate.press(current.key) === "disclose") {
-      setNotice({ text: current.disclosure, error: false })
-      return
+      const next: VoiceStatus = { text: current.disclosure, error: false }
+      setNotice(next)
+      return next
     }
     setNotice(undefined)
-    void voice.start(props.sessionID, current.provider, voiceSelection(voicePreferences(), current.provider))
+    const selection = voiceSelection(voicePreferences(), current.provider)
+    void voice.start(props.sessionID, current.provider, current.profile ? { ...selection, profile: current.profile } : selection)
+    return undefined
   }
+  const bridge: ConnectedVoiceAction = { available: connected, busy, toggle }
+  createEffect(() => {
+    setConnectedVoice(bridge)
+    onCleanup(() => setConnectedVoice((current) => current === bridge ? undefined : current))
+  })
   createEffect(() => props.onStatus?.(notice() ?? voiceStatus(state())))
   createEffect(on(() => { const current = plan(); return current.kind === "cloud" ? current.key : current.kind }, () => setNotice(undefined), { defer: true }))
-  createEffect(on(() => voiceConnection()?.key, () => voice.stop(), { defer: true }))
+  createEffect(on(() => voiceConnection()?.key, () => { gate.reset(); voice.stop() }, { defer: true }))
   createEffect(() => setVoiceBusy(busy()))
   onCleanup(() => setVoiceBusy(false))
   createEffect(() => {
@@ -83,7 +127,7 @@ export function VoiceControl(props: { readonly sessionID?: string; readonly owne
     if (muted === true && previous === false) playCue(voicePreferences().cue, "pause")
   }, { defer: true }))
   createEffect(on(identity, () => voice.stop(), { defer: true }))
-  const selected = createMemo(() => { const current = plan(); return current.kind === "cloud" ? JSON.stringify([current.provider, voiceSelection(voicePreferences(), current.provider)]) : "local" })
+  const selected = createMemo(() => { const current = plan(); return current.kind === "cloud" ? JSON.stringify([current.key, voiceSelection(voicePreferences(), current.provider)]) : "local" })
   createEffect(on(selected, () => { const kind = state().kind; if (kind === "permission" || kind === "connecting") voice.stop() }, { defer: true }))
   onMount(() => {
     window.addEventListener("pagehide", voice.stop)

@@ -99,7 +99,7 @@ test("an accepted Team shell kill stays pending until the shell reports an exit"
     expect(await page.evaluate(`({ text: document.querySelector('.team-view__shell')?.textContent ?? '', kill: document.querySelector('.team-view__shell [data-action="kill"]') !== null })`, decodeRecord)).toMatchObject({ kill: false })
     expect(await page.evaluate(`document.querySelector('.team-view__shell').textContent`, decodeString)).toMatch(/kill requested · exit not confirmed/)
     expect(await page.evaluate(`document.querySelector('.team-view__shell').textContent.includes('exited') || document.querySelector('.team-view__shell').textContent.includes('killed')`)).toBe(false)
-    expect(await page.evaluate(`window.remoteMutationReport().filter((item) => item.operation === 'session.team.shell.kill').length`)).toBe(1)
+    expect(await page.evaluate(`window.remoteMutationReport().filter((item) => item.operation === 'session.team.shell.control').length`)).toBe(1)
   } finally { await page.close() }
 }, 15_000)
 

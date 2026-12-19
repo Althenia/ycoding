@@ -186,3 +186,61 @@ test("when voice readiness is ready the mic follows the server-configured provid
   expect(html).toContain("Cloud voice chat through OpenAI Realtime")
   expect(html).not.toContain('aria-disabled="true"')
 })
+
+test("connected voice bridge stays unmounted after SSR render and refuses invocation safely", async () => {
+  const { renderToString } = await import("solid-js/web")
+  const module = await import("./voice-control")
+  renderToString(() => module.VoiceControl({
+    sessionID: "ses_ssr",
+    owner: "machine/1",
+    readiness: ready,
+    start: () => Promise.reject(new Error("unexpected start")),
+  }))
+  expect(module.connectedVoiceAvailable()).toBe(false)
+  expect(module.connectedVoiceBusy()).toBe(false)
+  const unmounted = module.invokeConnectedVoice()
+  expect(unmounted?.error).toBe(true)
+  expect(unmounted?.text).toContain("Voice chat needs this Session open")
+})
+
+test("R04: same-provider profile change updates disclosure key and pins the disclosed profile on preflight and start", async () => {
+  const { createVoiceDisclosureGate, defaultVoicePreferences, voiceChatPlan, voiceSelection } = await import("../voice-preference")
+  const { checkRemoteVoice } = await import("../voice-remote")
+  const gate = createVoiceDisclosureGate()
+  const first = voiceChatPlan(defaultVoicePreferences, "Studio Mac", { ready: true, enabled: true, configured: true, provider: "google", choice: "geminiLive", profile: "personal" })
+  const second = voiceChatPlan(defaultVoicePreferences, "Studio Mac", { ready: true, enabled: true, configured: true, provider: "google", choice: "geminiLive", profile: "work" })
+  expect(first.kind).toBe("cloud")
+  expect(second.kind).toBe("cloud")
+  if (first.kind !== "cloud" || second.kind !== "cloud") return
+  expect(first.profile).toBe("personal")
+  expect(second.profile).toBe("work")
+  expect(first.key).not.toBe(second.key)
+  expect(gate.press(first.key)).toBe("disclose")
+  expect(gate.press(first.key)).toBe("start")
+  expect(gate.press(second.key)).toBe("disclose")
+  const profiles: (string | undefined)[] = []
+  await checkRemoteVoice(async (input) => {
+    profiles.push(input.profile)
+    return {
+      conversationID: "voice_r04",
+      sendAudio: () => undefined,
+      mute: () => undefined,
+      interrupt: () => undefined,
+      stop: () => undefined,
+      [Symbol.asyncIterator]: async function* () { yield { type: "end" as const } },
+    }
+  }, { sessionID: "ses_r04", provider: second.provider, clientEpoch: "e_r04", ...voiceSelection(defaultVoicePreferences, second.provider), profile: second.profile })
+  expect(profiles).toEqual(["work"])
+})
+
+test("R04: disclosure gate resets on reconnect so the next press re-discloses even for the same provider and profile", async () => {
+  const { createVoiceDisclosureGate, defaultVoicePreferences, voiceChatPlan } = await import("../voice-preference")
+  const gate = createVoiceDisclosureGate()
+  const plan = voiceChatPlan(defaultVoicePreferences, "Studio Mac", { ready: true, enabled: true, configured: true, provider: "google", choice: "geminiLive", profile: "studio-a" })
+  expect(plan.kind).toBe("cloud")
+  if (plan.kind !== "cloud") return
+  expect(gate.press(plan.key)).toBe("disclose")
+  expect(gate.press(plan.key)).toBe("start")
+  gate.reset()
+  expect(gate.press(plan.key)).toBe("disclose")
+})

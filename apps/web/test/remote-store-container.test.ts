@@ -1,3 +1,5 @@
+import { QueryObserver } from "@tanstack/solid-query"
+import { createRemoteQueries } from "../src/remote/queries"
 import { expect, test } from "bun:test"
 import type { RemoteWorkspaceInfo } from "@ycoding-ai/remote"
 import { createRemoteHttp } from "../src/remote/http"
@@ -48,6 +50,27 @@ function connectedStore(
 }
 
 const todo = (content: string) => ({ type: "todo.updated", data: { sessionID: "ses_a", todos: [{ content, status: "pending", priority: "high" }] } })
+
+test("a connected workspace coalesces project reads with inventory bursts and retains the trailing refresh", async () => {
+  const clock = createRemoteStoreClock()
+  const { store, handlers, requests } = connectedStore(undefined, { schedule: clock.schedule }, { groups: async () => [] })
+  store.connect("dev_1")
+  const queries = createRemoteQueries(store.link, store.queryClient)
+  const observer = new QueryObserver(store.queryClient, queries.coordination({ deviceID: "dev_1", generation: store.state().generation }, true))
+  const close = observer.subscribe(() => {})
+  const reads = () => requests.filter(request => request === "coordination.list").length
+  try {
+    await observer.refetch()
+    expect(reads()).toBe(1)
+    for (let n = 0; n < 64; n++) handlers.get("dev_1")?.onSessions?.()
+    await Bun.sleep(0)
+    expect(reads()).toBe(2)
+    await clock.advanceBy(750)
+    await Bun.sleep(0)
+    expect(reads()).toBe(3)
+    expect(observer.getCurrentResult().isSuccess).toBe(true)
+  } finally { close(); store.dispose() }
+})
 
 test("ongoing inventory invalidations publish each current workspace read and queue just one successor", async () => {
   const clock = createRemoteStoreClock()

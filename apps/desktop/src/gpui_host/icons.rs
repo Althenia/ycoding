@@ -28,6 +28,13 @@ pub(crate) enum Icon {
     Edit,
     ArrowUp,
     Stop,
+    Check,
+    Grid,
+    Bot,
+    Terminal,
+    PieChart,
+    Chart,
+    Activity,
 }
 
 fn circle(path: &mut gpui::PathBuilder, origin: gpui::Point<Pixels>, x: f32, y: f32, radius: f32) {
@@ -242,6 +249,69 @@ pub(crate) fn icon(icon: Icon, dimension: f32, color: u32) -> impl IntoElement {
                     path.line_to(p(4., 12.));
                     path.close();
                 }
+                Icon::Check => {
+                    path.move_to(p(3., 8.5));
+                    path.line_to(p(6.5, 12.));
+                    path.line_to(p(13., 4.5));
+                }
+                Icon::Grid => {
+                    for (x, y) in [(2.5, 2.5), (9., 2.5), (2.5, 9.), (9., 9.)] {
+                        path.move_to(p(x, y));
+                        path.line_to(p(x + 4.5, y));
+                        path.line_to(p(x + 4.5, y + 4.5));
+                        path.line_to(p(x, y + 4.5));
+                        path.close();
+                    }
+                }
+                Icon::Bot => {
+                    path.move_to(p(8., 2.));
+                    path.line_to(p(8., 4.8));
+                    path.move_to(p(3.2, 4.8));
+                    path.line_to(p(12.8, 4.8));
+                    path.line_to(p(12.8, 12.6));
+                    path.line_to(p(3.2, 12.6));
+                    path.close();
+                    path.move_to(p(1.5, 8.7));
+                    path.line_to(p(3.2, 8.7));
+                    path.move_to(p(12.8, 8.7));
+                    path.line_to(p(14.5, 8.7));
+                    path.move_to(p(6., 8.4));
+                    path.line_to(p(6., 9.6));
+                    path.move_to(p(10., 8.4));
+                    path.line_to(p(10., 9.6));
+                }
+                Icon::Terminal => {
+                    path.move_to(p(2.5, 4.5));
+                    path.line_to(p(6.8, 8.2));
+                    path.line_to(p(2.5, 11.9));
+                    path.move_to(p(8.2, 12.));
+                    path.line_to(p(13.5, 12.));
+                }
+                Icon::PieChart => {
+                    circle(&mut path, origin, 8. * scale, 8. * scale, 5.8 * scale);
+                    path.move_to(p(8., 2.2));
+                    path.line_to(p(8., 8.));
+                    path.line_to(p(13.8, 8.));
+                }
+                Icon::Chart => {
+                    path.move_to(p(2.5, 2.5));
+                    path.line_to(p(2.5, 13.5));
+                    path.line_to(p(13.8, 13.5));
+                    path.move_to(p(5.8, 13.5));
+                    path.line_to(p(5.8, 9.2));
+                    path.move_to(p(9.2, 13.5));
+                    path.line_to(p(9.2, 6.2));
+                    path.move_to(p(12.6, 13.5));
+                    path.line_to(p(12.6, 4.2));
+                }
+                Icon::Activity => {
+                    path.move_to(p(1.5, 8.));
+                    path.line_to(p(4.4, 8.));
+                    path.line_to(p(6.4, 3.));
+                    path.line_to(p(9.4, 13.));
+                    path.line_to(p(11.4, 8.));
+                    path.line_to(p(14.5, 8.));
+                }
                 Icon::Clip => {
                     path.move_to(p(11.5, 6.));
                     path.line_to(p(7., 10.5));
@@ -312,4 +382,28 @@ pub(crate) fn hint(
 ) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + use<> {
     let label = label.to_owned();
     move |_, cx| cx.new(|_| Hint(label.clone(), palette)).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Icon;
+
+    #[test]
+    fn ops_nav_and_scenery_icons_are_distinct_variants() {
+        let icons = [
+            Icon::Folder,
+            Icon::People,
+            Icon::Bot,
+            Icon::Terminal,
+            Icon::PieChart,
+            Icon::Chart,
+            Icon::Grid,
+            Icon::Activity,
+        ];
+        for (i, left) in icons.iter().enumerate() {
+            for right in &icons[i + 1..] {
+                assert_ne!(left, right);
+            }
+        }
+    }
 }

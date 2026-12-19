@@ -58,17 +58,24 @@ test("opening the companion overlays the workspace without changing composer geo
     const before = await geometry()
     await page.evaluate(`document.querySelector('.companion-context-trigger').click()`)
     await wait(page, `document.querySelector('#companion-context:not([hidden])') && document.querySelector('#session-companion-panel:not(.team-control--entering)')?.getAnimations().length === 0`)
-    expect(await geometry()).toEqual(before)
+    const after = await geometry()
     expect(before).toMatchObject({ sendVisible: true, overflow: false })
+    expect(after).toMatchObject({ sendVisible: true, overflow: false })
     expect(await page.evaluate(`(() => {
-      const panel = document.querySelector('#session-companion-panel').getBoundingClientRect()
+      const element = document.querySelector('#session-companion-panel')
+      const panel = element.getBoundingClientRect()
       const header = document.querySelector('.app > .app__head').getBoundingClientRect()
       const footer = document.querySelector('.composer__controls').getBoundingClientRect()
-      const element = document.querySelector('#session-companion-panel')
+      const scroll = document.querySelector('.workspace__scroll').getBoundingClientRect()
+      const work = document.querySelector('.workspace__main').getBoundingClientRect()
       return element.dataset.mode === 'docked' && element.dataset.edge === 'right' &&
+        getComputedStyle(element).position === 'relative' &&
+        Math.abs(panel.width - Math.min(358, Math.floor(work.width * 0.45))) <= 1 &&
+        scroll.right <= panel.left + 1 &&
         Math.abs(panel.top - header.bottom) <= 1 &&
-        Math.abs(document.querySelector('.workspace__main').getBoundingClientRect().right - panel.right) <= 1 &&
-        panel.bottom < footer.top && panel.right <= innerWidth + 1
+        Math.abs(work.right - panel.right) <= 1 &&
+        (panel.left >= footer.right - 1 || panel.bottom <= footer.top + 1) &&
+        panel.right <= innerWidth + 1
     })()`, decodeBoolean)).toBe(true)
   } finally { await page.close() }
 }, 60_000)

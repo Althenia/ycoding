@@ -1,4 +1,5 @@
 use super::*;
+mod usage_dock;
 use crate::companion::patch::{self, Cell, Kind, Row};
 use crate::{
     companion::{
@@ -47,6 +48,12 @@ pub(super) enum Action {
     StageAutonomy(Owner, usize, ui::Autonomy),
     ResetAutonomyDraft,
     SaveAutonomyDefault(Owner, ui::AutonomyCategory, bool),
+    SelectContextSource(Option<String>),
+    ToggleContextCategory(&'static str),
+    SelectContextTurn(Option<usize>),
+    OpenContextScreen(usize),
+    OpenUsageScreen(usize),
+    UsageDock(usage_dock::DockAction),
 }
 
 pub(super) struct Panel {
@@ -66,6 +73,9 @@ pub(super) struct Panel {
     pub(super) path: Option<String>,
     pub(super) turn: Option<String>,
     pub(super) expanded_child: Option<String>,
+    pub(super) selected_source: Option<String>,
+    pub(super) expanded_category: Option<&'static str>,
+    pub(super) selected_turn: Option<usize>,
     full: bool,
     tab_menu: bool,
     pub(super) expanded: Vec<&'static str>,
@@ -74,6 +84,8 @@ pub(super) struct Panel {
     goal_revision: Option<u64>,
     pub(super) pending_goal: Option<(Owner, String)>,
     context_scroll: ScrollHandle,
+    pub(super) usage_dock: Option<usage_dock::State>,
+    usage_dock_synced: bool,
     autonomy_draft: Option<(ui::AutonomyModes, ui::AutonomyModes)>,
     pub preview: Option<(crate::interaction::Owner, crate::interaction::Generation)>,
 }
@@ -102,6 +114,9 @@ impl Panel {
             path: None,
             turn: None,
             expanded_child: None,
+            selected_source: None,
+            expanded_category: None,
+            selected_turn: None,
             full: false,
             tab_menu: false,
             expanded: Vec::new(),
@@ -110,6 +125,8 @@ impl Panel {
             goal_revision: None,
             pending_goal: None,
             context_scroll: ScrollHandle::new(),
+            usage_dock: None,
+            usage_dock_synced: false,
             autonomy_draft: None,
             preview: None,
         }
@@ -167,9 +184,19 @@ impl Desktop {
     }
 
     pub(super) fn companion_full_changes(&self) -> bool {
-        self.companion.state.open
+        self.companion.usage_dock.is_none()
+            && self.companion.state.open
             && self.visible_companion_tab() == Tab::Changes
             && self.companion.full
+    }
+
+    fn close_usage_dock(&mut self) {
+        if self.companion.usage_dock.take().is_some()
+            || std::mem::take(&mut self.companion.usage_dock_synced)
+            || self.state.usage_dock
+        {
+            self.write(Intent::UsageDock(false));
+        }
     }
 
     fn reset_goal_draft(&mut self) {
@@ -406,6 +433,12 @@ impl Desktop {
     }
 
     pub(super) fn sync_companion(&mut self, window: &mut Window, cx: &mut App) {
+        if self.state.page != Page::Chat || self.companion.usage_dock.is_none() {
+            self.companion.usage_dock_synced = false;
+        } else if !self.companion.usage_dock_synced {
+            self.companion.usage_dock_synced = true;
+            self.write(Intent::UsageDock(true));
+        }
         let docked = self.companion_docked(window);
         if self.companion.docked != docked {
             self.companion.docked = docked;
@@ -481,6 +514,9 @@ impl Desktop {
                 self.companion.running_children = false;
                 self.companion.children.clear();
                 self.companion.expanded_child = None;
+                self.companion.selected_source = None;
+                self.companion.expanded_category = None;
+                self.companion.selected_turn = None;
                 self.companion.shell = None;
                 self.companion.path = None;
                 self.companion.turn = None;
@@ -554,12 +590,32 @@ impl Desktop {
             return;
         }
         if self.state.project_panel
-            && matches!(action, Action::Toggle | Action::Show(_) | Action::Context)
+            && matches!(
+                action,
+                Action::Toggle
+                    | Action::Show(_)
+                    | Action::Context
+                    | Action::OpenContextScreen(_)
+                    | Action::OpenUsageScreen(_)
+            )
         {
             self.write(Intent::ProjectPanel(false));
         }
+        if matches!(
+            action,
+            Action::Toggle
+                | Action::Show(_)
+                | Action::Context
+                | Action::OpenContextScreen(_)
+                | Action::OpenUsageScreen(_)
+        ) {
+            self.quick_panel = None;
+        }
         let was_open = self.inspector_open();
         let previous = self.visible_companion_tab();
+        let is_context_screen = matches!(action, Action::OpenContextScreen(_));
+        let is_usage_screen = matches!(action, Action::OpenUsageScreen(_));
+        let was_usage_dock = self.companion.usage_dock.is_some();
         let action = if self.companion.reading && !self.companion.state.open {
             match action {
                 Action::Toggle | Action::Close => {
@@ -568,19 +624,194 @@ impl Desktop {
                 }
                 Action::Show(tab) => Action::Tab(tab),
                 Action::Context => Action::Tab(Tab::Context),
+                Action::OpenContextScreen(id) => {
+                    let first_child = self.companion_data().and_then(|data| match &data.activity {
+                        Read::Ready(activity) => activity
+                            .children
+                            .first()
+                            .map(|child| child.session_id.clone()),
+                        _ => None,
+                    });
+                    let first_compaction =
+                        view::displayable(&self.state.chat.context, &self.state.connection)
+                            .and_then(Option::as_ref)
+                            .and_then(|report| {
+                                report
+                                    .history
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, point)| point.marker.is_some())
+                                    .map(|(index, _)| index)
+                            });
+                    apply_context_screen(
+                        &mut self.companion.selected_source,
+                        &mut self.companion.expanded_category,
+                        &mut self.companion.selected_turn,
+                        id,
+                        first_child,
+                        first_compaction,
+                    );
+                    Action::Tab(Tab::Context)
+                }
                 other => other,
             }
         } else {
             action
         };
         let change = match action {
-            Action::Toggle => Some(self.companion.state.toggle()),
-            Action::Close => Some(self.companion.state.set_open(false)),
+            Action::Toggle => {
+                let next = self.companion.state.toggle();
+                if !self.companion.state.open {
+                    self.close_usage_dock();
+                }
+                Some(next)
+            }
+            Action::Close => {
+                self.close_usage_dock();
+                Some(self.companion.state.set_open(false))
+            }
             Action::Context if self.companion.owner.is_none() => {
+                self.close_usage_dock();
                 Some(self.companion.state.show(Tab::Context))
             }
-            Action::Context => Some(self.companion.state.context()),
-            Action::Show(tab) => Some(self.companion.state.show(tab)),
+            Action::Context => {
+                self.close_usage_dock();
+                Some(self.companion.state.context())
+            }
+            Action::Show(tab) => {
+                self.close_usage_dock();
+                Some(self.companion.state.show(tab))
+            }
+            Action::OpenContextScreen(id) => {
+                self.close_usage_dock();
+                let first_child = self.companion_data().and_then(|data| match &data.activity {
+                    Read::Ready(activity) => activity
+                        .children
+                        .first()
+                        .map(|child| child.session_id.clone()),
+                    _ => None,
+                });
+                let first_compaction =
+                    view::displayable(&self.state.chat.context, &self.state.connection)
+                        .and_then(Option::as_ref)
+                        .and_then(|report| {
+                            report
+                                .history
+                                .iter()
+                                .enumerate()
+                                .find(|(_, point)| point.marker.is_some())
+                                .map(|(index, _)| index)
+                        });
+                apply_context_screen(
+                    &mut self.companion.selected_source,
+                    &mut self.companion.expanded_category,
+                    &mut self.companion.selected_turn,
+                    id,
+                    first_child,
+                    first_compaction,
+                );
+                Some(self.companion.state.show(Tab::Context))
+            }
+            Action::OpenUsageScreen(id) => {
+                if let Some(dock) = &mut self.companion.usage_dock {
+                    if !dock.apply_screen(id) {
+                        return;
+                    }
+                } else if let Some(dock) = usage_dock::State::for_screen(id) {
+                    self.companion.usage_dock = Some(dock);
+                } else {
+                    return;
+                }
+                if let Some((range, metric, quotas_open)) = self
+                    .companion
+                    .usage_dock
+                    .as_ref()
+                    .map(|dock| (dock.range, dock.metric, dock.quotas_open))
+                {
+                    self.companion.usage_dock_synced = true;
+                    self.write(Intent::UsageDock(true));
+                    self.write(Intent::Usage(crate::usage::Control::Select(
+                        crate::usage::View::Overview,
+                    )));
+                    self.write(Intent::Usage(crate::usage::Control::SetLedgerRange(range)));
+                    self.write(Intent::Usage(crate::usage::Control::SetLedgerMetric(
+                        metric,
+                    )));
+                    self.write(Intent::Usage(crate::usage::Control::SetLedgerQuotasOpen(
+                        quotas_open,
+                    )));
+                }
+                Some(self.companion.state.set_open(true))
+            }
+            Action::UsageDock(dock_action) => {
+                use usage_dock::DockAction;
+                match dock_action {
+                    DockAction::Range(range) => {
+                        if let Some(dock) = &mut self.companion.usage_dock {
+                            dock.set_range(range);
+                        }
+                        self.write(Intent::Usage(crate::usage::Control::SetLedgerRange(range)));
+                        None
+                    }
+                    DockAction::Metric(metric) => {
+                        if let Some(dock) = &mut self.companion.usage_dock {
+                            dock.set_metric(metric);
+                        }
+                        self.write(Intent::Usage(crate::usage::Control::SetLedgerMetric(
+                            metric,
+                        )));
+                        None
+                    }
+                    DockAction::ToggleQuotas => {
+                        if let Some(dock) = &mut self.companion.usage_dock {
+                            dock.toggle_quotas();
+                        }
+                        self.write(Intent::Usage(crate::usage::Control::ToggleLedgerQuotas));
+                        None
+                    }
+                    DockAction::ToggleQuotaProvider(key) => {
+                        if let Some(dock) = &mut self.companion.usage_dock {
+                            dock.toggle_quota_provider(key);
+                        }
+                        None
+                    }
+                    DockAction::SelectBar(index) => {
+                        if let Some(dock) = &mut self.companion.usage_dock {
+                            dock.select_bar(index);
+                        }
+                        None
+                    }
+                    DockAction::Refresh => {
+                        self.write(Intent::Usage(crate::usage::Control::Refresh));
+                        None
+                    }
+                    DockAction::AllReports => {
+                        if let Some((range, metric, quotas_open)) = self
+                            .companion
+                            .usage_dock
+                            .as_ref()
+                            .map(|dock| (dock.range, dock.metric, dock.quotas_open))
+                        {
+                            self.write(Intent::Usage(crate::usage::Control::Select(
+                                crate::usage::View::Overview,
+                            )));
+                            self.write(Intent::Usage(crate::usage::Control::SetLedgerRange(range)));
+                            self.write(Intent::Usage(crate::usage::Control::SetLedgerMetric(
+                                metric,
+                            )));
+                            self.write(Intent::Usage(crate::usage::Control::SetLedgerQuotasOpen(
+                                quotas_open,
+                            )));
+                        }
+                        self.dispatch(Intent::Show(Page::Usage));
+                        None
+                    }
+                    DockAction::OpenContext => {
+                        self.close_usage_dock();
+                        Some(self.companion.state.show(Tab::Context))
+                    }
+                }
+            }
             Action::InspectGoal => {
                 self.goal_command(String::new(), window, cx);
                 return;
@@ -594,6 +825,7 @@ impl Desktop {
                 return;
             }
             Action::Tab(tab) => {
+                self.close_usage_dock();
                 self.companion.tab_menu = false;
                 self.companion.state.select(tab, self.companion_running());
                 None
@@ -641,6 +873,21 @@ impl Desktop {
             Action::ChildDetails(id) => {
                 self.companion.expanded_child =
                     (self.companion.expanded_child.as_ref() != Some(&id)).then_some(id);
+                None
+            }
+            Action::SelectContextSource(source) => {
+                self.companion.selected_source = source;
+                self.companion.expanded_category = None;
+                self.companion.selected_turn = None;
+                None
+            }
+            Action::ToggleContextCategory(id) => {
+                self.companion.expanded_category =
+                    (self.companion.expanded_category != Some(id)).then_some(id);
+                None
+            }
+            Action::SelectContextTurn(turn) => {
+                self.companion.selected_turn = turn;
                 None
             }
             Action::Shell(shell) => {
@@ -814,11 +1061,19 @@ impl Desktop {
             self.companion.autonomy_draft = None;
             self.hide_companion_preview();
         }
-        if open && (!was_open || tab != previous) {
+        if open
+            && (!was_open
+                || tab != previous
+                || is_context_screen
+                || is_usage_screen
+                || (was_usage_dock && self.companion.usage_dock.is_none()))
+        {
             if !was_open {
                 self.companion.focus_open(window, cx);
             }
-            self.read_companion_tab(false);
+            if self.companion.usage_dock.is_none() {
+                self.read_companion_tab(false);
+            }
         } else if was_open && !open {
             self.companion.full = false;
             if !self.atelier_workspace()
@@ -827,6 +1082,12 @@ impl Desktop {
                 self.write(Intent::CloseCompanion(owner));
             }
             self.companion.focus_closed(window, cx);
+        }
+        if tab != previous
+            || was_open != open
+            || was_usage_dock != self.companion.usage_dock.is_some()
+        {
+            self.sync_workbench();
         }
     }
 
@@ -919,8 +1180,41 @@ impl Desktop {
             None
         };
         let data = self.companion_data();
-        let content = if self.state.chat.session.is_none() && self.opening_session.is_none() {
-            column().child(tab.new_chat_text())
+        let usage_scroll = self
+            .companion
+            .usage_dock
+            .as_ref()
+            .map(|dock| dock.scroll.clone());
+        let usage_mode = usage_scroll.is_some();
+        let content = if let Some(dock) = &self.companion.usage_dock {
+            let sender = self.sender.clone();
+            column().child(usage_dock::render(
+                dock,
+                &self.state.usage,
+                self.state.connection.revision(),
+                palette,
+                Rc::new(move |dock_action| {
+                    let _ =
+                        sender.try_send(super::Action::Companion(Action::UsageDock(dock_action)));
+                }),
+                window,
+                cx,
+            ))
+        } else if self.state.chat.session.is_none() && self.opening_session.is_none() {
+            if let (Tab::Changes, Some(screen)) = (tab, self.files_panel.active) {
+                column()
+                    .gap_2()
+                    .child(super::panels::caps(screen.label(), palette))
+                    .child("Select a Session to inspect its files and results.")
+                    .child(self.button(
+                        "files-select-session",
+                        format!("Choose Session for {}", screen.label()),
+                        None,
+                        super::Action::Intent(Intent::Show(Page::Sessions)),
+                    ))
+            } else {
+                column().child(tab.new_chat_text())
+            }
         } else if self.companion.owner.is_none() && data.is_none() {
             column().child(status(
                 "Session details are unavailable until the Session is connected.",
@@ -930,6 +1224,9 @@ impl Desktop {
             match tab {
                 Tab::Activity | Tab::Running => self.companion_activity(data, tab, palette),
                 Tab::Review => self.companion_review(window, cx),
+                Tab::Changes if self.files_panel.active.is_some() => {
+                    column().child(self.files_panel_view(palette, available, window, cx))
+                }
                 Tab::Changes => {
                     let changes = self.companion_changes(data, palette, available);
                     if self.companion.reading && !full {
@@ -961,8 +1258,10 @@ impl Desktop {
             &self.companion.focus,
             Surface {
                 context_scroll: self.companion.context_scroll.clone(),
+                usage_scroll,
                 measure,
                 selected: tab,
+                usage_mode,
                 narrow: !full && available < 400.,
                 width: available,
                 tab_menu: self.companion.tab_menu,
@@ -2124,39 +2423,178 @@ impl Desktop {
             .line_height(px(20.))
             .child(header(
                 "Current context",
-                self.icon_button(
-                    "refresh-context",
-                    "Refresh insights",
-                    super::icons::Icon::Refresh,
-                    palette,
-                    super::Action::Companion(Action::Refresh),
-                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .child(
+                        self.icon_button(
+                            "companion-usage",
+                            "Open usage",
+                            super::icons::Icon::Gauge,
+                            palette,
+                            super::Action::Intent(Intent::Show(Page::Usage)),
+                        )
+                        .bg(rgb(palette.sheet)),
+                    )
+                    .child(self.icon_button(
+                        "refresh-context",
+                        "Refresh insights",
+                        super::icons::Icon::Refresh,
+                        palette,
+                        super::Action::Companion(Action::Refresh),
+                    )),
                 chat.transcript_refresh_error
                     .as_ref()
                     .map(|_| "Refresh failed. Showing the last confirmed values."),
             ));
+        let children = data
+            .and_then(|data| match &data.activity {
+                Read::Ready(activity) => Some(activity.children.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&[]);
+        let active_child = self
+            .companion
+            .selected_source
+            .as_deref()
+            .and_then(|id| children.iter().find(|child| child.session_id == id));
+        if !children.is_empty() {
+            let mut switcher = div()
+                .id("companion-context-source-row")
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .pb_2()
+                .child(
+                    self.companion_button(
+                        "companion-context-source-parent",
+                        "Session",
+                        None,
+                        Action::SelectContextSource(None),
+                    )
+                    .px_2()
+                    .bg(rgb(if active_child.is_none() {
+                        palette.selected
+                    } else {
+                        palette.sheet
+                    })),
+                );
+            for child in children {
+                let selected =
+                    active_child.is_some_and(|current| current.session_id == child.session_id);
+                let label = view::safe_text(&child.title);
+                switcher = switcher.child(
+                    self.companion_button(
+                        format!("companion-context-source-{}", child.session_id),
+                        label,
+                        None,
+                        Action::SelectContextSource(Some(child.session_id.clone())),
+                    )
+                    .px_2()
+                    .bg(rgb(if selected {
+                        palette.selected
+                    } else {
+                        palette.sheet
+                    })),
+                );
+            }
+            body = body.child(switcher);
+        }
+        if let Some(child) = active_child {
+            body = body.child(
+                column()
+                    .id("companion-context-child-card")
+                    .gap_1()
+                    .pb_2()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(view::safe_text(&child.title)),
+                    )
+                    .children([&child.agent, &child.model].into_iter().flatten().map(|value| {
+                        shell::mono()
+                            .text_size(px(12.))
+                            .text_color(rgb(palette.secondary_ink))
+                            .child(view::safe_text(value))
+                    }))
+                    .child(status(
+                        "Agent context window is loaded when you open this child session. Parent metrics are not shown here.",
+                        false,
+                    ))
+                    .child(
+                        shell::text_action(
+                            self.companion_button(
+                                "companion-context-back-to-session",
+                                "Back to session",
+                                None,
+                                Action::SelectContextSource(None),
+                            ),
+                            palette,
+                        )
+                        .px_0(),
+                    )
+                    .when_some(data.map(|data| &data.owner), |card, owner| {
+                        card.child(
+                            shell::text_action(
+                                self.companion_button(
+                                    format!("companion-context-open-child-{}", child.session_id),
+                                    "Open child session",
+                                    None,
+                                    Action::Navigate(
+                                        owner.clone(),
+                                        SessionNavigation::ActivityChild(child.session_id.clone()),
+                                    ),
+                                ),
+                                palette,
+                            )
+                            .px_0(),
+                        )
+                    }),
+            );
+            return body;
+        }
+        let sender = self.sender.clone();
+        let on_toggle_category: Rc<dyn Fn(&'static str)> = Rc::new(move |id| {
+            let _ = sender.try_send(super::Action::Companion(Action::ToggleContextCategory(id)));
+        });
+        let sender = self.sender.clone();
+        let on_select_turn: Rc<dyn Fn(Option<usize>)> = Rc::new(move |turn| {
+            let _ = sender.try_send(super::Action::Companion(Action::SelectContextTurn(turn)));
+        });
         match view::displayable(&chat.context, &self.state.connection) {
-            Some(Some(report)) => body = body.child(context_overview(report, palette)),
+            Some(Some(report)) => {
+                body = body.child(context_overview(
+                    report,
+                    self.companion.expanded_category,
+                    self.companion.selected_turn,
+                    on_toggle_category,
+                    on_select_turn,
+                    palette,
+                ));
+            }
             Some(None) => {
-                body = body.child(
+                body = body.child(unreported_context_overview(
                     status(
                         crate::companion::ContextReport::empty_history_caption(),
                         false,
                     )
-                    .pb_2(),
-                )
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.secondary_ink)),
+                    None,
+                    crate::companion::ContextReport::empty_history_caption(),
+                    self.companion.expanded_category,
+                    on_toggle_category,
+                    palette,
+                ));
             }
             None => {
                 if let Read::Failed(error) = &chat.context {
-                    body = body.child(
-                        status(&format!("Could not read Context: {error}"), true)
-                            .text_color(rgb(palette.danger_ink)),
-                    );
-                    if let Some(owner) = &self.companion.owner
+                    let retry = if let Some(owner) = &self.companion.owner
                         && self.opening_session.is_none()
                         && owner.can_retry_context_report(&self.state)
                     {
-                        body = body.child(
+                        Some(
                             shell::text_action(
                                 self.companion_button(
                                     "retry-context-report",
@@ -2166,15 +2604,46 @@ impl Desktop {
                                 ),
                                 palette,
                             )
-                            .px_0(),
-                        );
-                    }
+                            .px_0()
+                            .into_any_element(),
+                        )
+                    } else {
+                        None
+                    };
+                    body = body.child(unreported_context_overview(
+                        status(&format!("Could not read Context: {error}"), true)
+                            .text_size(px(12.))
+                            .text_color(rgb(palette.danger_ink)),
+                        retry,
+                        "Context measurements could not be read.",
+                        self.companion.expanded_category,
+                        on_toggle_category,
+                        palette,
+                    ));
                 } else if matches!(chat.context, Read::Loading) {
-                    body = body.child(status("Reading context measurements", false));
+                    body = body.child(unreported_context_overview(
+                        status("Reading context measurements", false)
+                            .text_size(px(12.))
+                            .text_color(rgb(palette.secondary_ink)),
+                        None,
+                        "Reading context measurements…",
+                        self.companion.expanded_category,
+                        on_toggle_category,
+                        palette,
+                    ));
                 } else {
-                    body = body.child(status(
-                        "Context is not loaded. Use Refresh insights to read it.",
-                        false,
+                    body = body.child(unreported_context_overview(
+                        status(
+                            "Context is not loaded. Use Refresh insights to read it.",
+                            false,
+                        )
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.secondary_ink)),
+                        None,
+                        crate::companion::ContextReport::empty_history_caption(),
+                        self.companion.expanded_category,
+                        on_toggle_category,
+                        palette,
                     ));
                 }
             }
@@ -2185,12 +2654,14 @@ impl Desktop {
         let own = data.map(|data| &data.accounting[Account::Session as usize]);
         let mut notices: Vec<AnyElement> = Vec::new();
         let failed = |label: &str| {
-            status(
-                &format!("The latest {label} read failed. Showing the last confirmed values."),
-                true,
+            div().id(format!("usage-notice-{label}")).child(
+                status(
+                    &format!("The latest {label} read failed. Showing the last confirmed values."),
+                    true,
+                )
+                .text_color(rgb(palette.danger_ink))
+                .pt_2(),
             )
-            .text_color(rgb(palette.danger_ink))
-            .pt_2()
         };
         if retained(own) {
             notices.push(failed("Session usage").into_any_element());
@@ -2202,14 +2673,7 @@ impl Desktop {
                 } else {
                     "Session usage"
                 },
-                self.icon_button(
-                    "companion-usage",
-                    "Open usage",
-                    super::icons::Icon::Gauge,
-                    palette,
-                    super::Action::Intent(Intent::Show(Page::Usage)),
-                )
-                .bg(rgb(palette.sheet)),
+                div(),
                 None,
             )
             .border_t_1()
@@ -2912,8 +3376,8 @@ fn usage_rows(
     label: &str,
     connected: bool,
     palette: presentation::ShellPalette,
-) -> Div {
-    let mut body = column().gap_0().pb_2();
+) -> gpui::Stateful<Div> {
+    let mut body = column().id(format!("usage-rows-{label}")).gap_0().pb_2();
     let value = metric.and_then(|metric| metric.value.as_ref());
     let Some(section) = value else {
         if metric.is_some_and(|metric| metric.error.is_some()) {
@@ -2965,8 +3429,470 @@ fn compaction_lines(
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct V2Child {
+    label: &'static str,
+    tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct V2Category {
+    id: &'static str,
+    label: &'static str,
+    tokens: Option<u64>,
+    gap_note: Option<&'static str>,
+    children: Vec<V2Child>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CompactionDetail {
+    turn_step: usize,
+    before: Option<u64>,
+    after: Option<u64>,
+    delta: Option<i128>,
+}
+
+fn v2_context_categories(breakdown: &[(&'static str, u64)]) -> (u64, Vec<V2Category>) {
+    let pick = |name: &str| {
+        breakdown
+            .iter()
+            .filter(|(label, _)| *label == name)
+            .map(|(_, value)| *value)
+            .sum::<u64>()
+    };
+    let system = pick("System");
+    let tools = pick("Tools");
+    let user = pick("User");
+    let assistant = pick("Assistant");
+    let reasoning = pick("Reasoning");
+    let tool_calls = pick("Tool calls");
+    let other = pick("Other");
+    let conversation = user + assistant + reasoning;
+    let instructions = system + tools;
+    let total = conversation + tool_calls + other + instructions;
+    let categories = vec![
+        V2Category {
+            id: "conversation",
+            label: "Conversation",
+            tokens: Some(conversation),
+            gap_note: None,
+            children: vec![
+                V2Child {
+                    label: "Your messages",
+                    tokens: Some(user),
+                },
+                V2Child {
+                    label: "Assistant replies",
+                    tokens: Some(assistant + reasoning),
+                },
+            ],
+        },
+        V2Category {
+            id: "tools",
+            label: "Tool results",
+            tokens: Some(tool_calls),
+            gap_note: (tool_calls > 0).then_some(
+                "Backend diagnostics do not split Shell output vs. Search results separately.",
+            ),
+            children: vec![
+                V2Child {
+                    label: "Shell output",
+                    tokens: None,
+                },
+                V2Child {
+                    label: "Search results",
+                    tokens: None,
+                },
+            ],
+        },
+        V2Category {
+            id: "files",
+            label: "Source files",
+            tokens: Some(other),
+            gap_note: Some(
+                "Read tool output is counted in Tool results; this reflects non-text residual parts only.",
+            ),
+            children: vec![
+                V2Child {
+                    label: "Workspace files",
+                    tokens: None,
+                },
+                V2Child {
+                    label: "Attached files",
+                    tokens: (other > 0).then_some(other),
+                },
+            ],
+        },
+        V2Category {
+            id: "memory",
+            label: "Memory",
+            tokens: None,
+            gap_note: Some(
+                "Backend diagnostics do not isolate Memory/Recall tokens from system and conversation.",
+            ),
+            children: vec![
+                V2Child {
+                    label: "Project notes",
+                    tokens: None,
+                },
+                V2Child {
+                    label: "Retrieved references",
+                    tokens: None,
+                },
+            ],
+        },
+        V2Category {
+            id: "instructions",
+            label: "Instructions",
+            tokens: Some(instructions),
+            gap_note: None,
+            children: vec![
+                V2Child {
+                    label: "Workspace rules",
+                    tokens: Some(system),
+                },
+                V2Child {
+                    label: "Tool definitions",
+                    tokens: Some(tools),
+                },
+            ],
+        },
+    ];
+    (total, categories)
+}
+
+fn v2_empty_context_categories(gap_note: &'static str) -> Vec<V2Category> {
+    let (_, categories) = v2_context_categories(&[]);
+    categories
+        .into_iter()
+        .map(|category| V2Category {
+            tokens: None,
+            gap_note: Some(gap_note),
+            children: category
+                .children
+                .into_iter()
+                .map(|child| V2Child {
+                    label: child.label,
+                    tokens: None,
+                })
+                .collect(),
+            ..category
+        })
+        .collect()
+}
+
+fn v2_breakdown_list(
+    categories: Vec<V2Category>,
+    expanded_category: Option<&'static str>,
+    on_toggle_category: Rc<dyn Fn(&'static str)>,
+    palette: presentation::ShellPalette,
+) -> gpui::Stateful<Div> {
+    let peak = categories
+        .iter()
+        .filter_map(|cat| cat.tokens)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let mut list = column()
+        .id("companion-v2-breakdown")
+        .debug_selector(|| "companion-v2-breakdown".into())
+        .role(Role::List)
+        .aria_label("Context breakdown")
+        .gap_0()
+        .pb_2();
+    for cat in categories {
+        let expanded = expanded_category == Some(cat.id);
+        let color = v2_category_color(cat.id, palette);
+        let ratio = cat
+            .tokens
+            .map_or(0.0_f32, |tokens| (tokens as f32 / peak as f32).min(1.0));
+        let on_toggle = on_toggle_category.clone();
+        let cat_id = cat.id;
+        let value_text = cat
+            .tokens
+            .map_or_else(|| "—".to_owned(), crate::usage::compact_tokens);
+        let row = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .min_h(px(28.))
+            .child(
+                div()
+                    .size(px(8.))
+                    .rounded(px(3.))
+                    .flex_none()
+                    .bg(rgb(color)),
+            )
+            .child(div().w(px(96.)).flex_none().child(cat.label))
+            .child(
+                div()
+                    .flex_1()
+                    .h(px(5.))
+                    .rounded(px(3.))
+                    .bg(rgb(palette.hover))
+                    .overflow_hidden()
+                    .when(ratio > 0.0, |track| {
+                        track.child(div().h_full().w(gpui::relative(ratio)).bg(rgb(color)))
+                    }),
+            )
+            .child(
+                shell::mono()
+                    .text_size(px(12.))
+                    .w(px(44.))
+                    .text_right()
+                    .child(value_text),
+            )
+            .child(if expanded { "⌄" } else { "›" });
+        let button_id = format!("companion-v2-cat-{cat_id}");
+        let detail_id = format!("companion-v2-cat-{cat_id}-detail");
+        list = list.child(
+            div()
+                .id(format!("companion-v2-cat-item-{cat_id}"))
+                .role(Role::ListItem)
+                .flex()
+                .flex_col()
+                .gap_0()
+                .child(
+                    gpui_view::action_button_with_body(
+                        button_id.clone(),
+                        row,
+                        format!("{} breakdown", cat.label),
+                        None,
+                        Rc::new(move || on_toggle(cat_id)),
+                    )
+                    .debug_selector(move || button_id.clone())
+                    .w_full()
+                    .px_0()
+                    .aria_expanded(expanded)
+                    .bg(rgb(if expanded {
+                        palette.selected
+                    } else {
+                        palette.sheet
+                    })),
+                )
+                .when(expanded, |item| {
+                    let mut parts = column()
+                        .id(gpui::SharedString::from(detail_id.clone()))
+                        .debug_selector(move || detail_id.clone())
+                        .gap_1()
+                        .pl_4()
+                        .pb_1();
+                    if let Some(note) = cat.gap_note {
+                        parts = parts.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(palette.tertiary_ink))
+                                .child(note),
+                        );
+                    }
+                    for child in cat.children {
+                        parts =
+                            parts.child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(palette.secondary_ink))
+                                    .child(child.label)
+                                    .child(shell::mono().child(child.tokens.map_or_else(
+                                        || "—".to_owned(),
+                                        crate::usage::compact_tokens,
+                                    ))),
+                            );
+                    }
+                    item.child(parts)
+                }),
+        );
+    }
+    list
+}
+
+fn empty_context_ring_row(
+    detail: gpui::Stateful<Div>,
+    retry: Option<AnyElement>,
+    palette: presentation::ShellPalette,
+) -> Div {
+    let track = palette.subtle;
+    let tick = palette.secondary_ink;
+    let ring = div()
+        .id("companion-context-ring-frame")
+        .debug_selector(|| "companion-context-ring-frame".into())
+        .role(Role::Image)
+        .aria_label("Context window usage unavailable")
+        .relative()
+        .size(px(104.))
+        .flex_none()
+        .child(
+            gpui::canvas(
+                |bounds, _, _| gpui::point(bounds.origin.x + px(52.), bounds.origin.y + px(52.)),
+                move |_, center, window, _| {
+                    paint_context_ring_arc(center, 44., 8., 0., 1., track, window);
+                    for index in 0..50 {
+                        let start = f64::from(index) / 50.0;
+                        paint_context_ring_arc(center, 34., 2.5, start, 0.004, tick, window);
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(
+                    shell::mono()
+                        .text_size(px(16.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.tertiary_ink))
+                        .child("—"),
+                )
+                .child(div().text_size(px(10.)).text_color(rgb(tick)).child("used")),
+        );
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .pb_2()
+        .child(ring)
+        .child(
+            column()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(palette.secondary_ink))
+                        .child("Context window"),
+                )
+                .child(
+                    shell::mono()
+                        .text_size(px(16.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.ink))
+                        .child("— / —"),
+                )
+                .child(detail)
+                .children(retry),
+        )
+}
+
+fn context_history_grid(palette: presentation::ShellPalette) -> impl IntoElement {
+    let color = palette.divider;
+    gpui::canvas(
+        |bounds, _, _| bounds,
+        move |_, bounds, window, _| {
+            for y in [6.0_f32, 24.0_f32, 42.0_f32] {
+                let mut x = 0.0_f32;
+                let width = f32::from(bounds.size.width);
+                while x < width {
+                    let dash = 3.0_f32.min(width - x);
+                    window.paint_quad(gpui::fill(
+                        gpui::Bounds::new(
+                            gpui::point(bounds.origin.x + px(x), bounds.origin.y + px(y)),
+                            gpui::size(px(dash), px(1.)),
+                        ),
+                        rgb(color),
+                    ));
+                    x += 7.0;
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
+
+fn empty_context_history(palette: presentation::ShellPalette) -> gpui::Stateful<Div> {
+    column()
+        .id("companion-context-history-region")
+        .gap_1()
+        .child(
+            div()
+                .id("companion-context-history")
+                .debug_selector(|| "companion-context-history".into())
+                .role(Role::Image)
+                .aria_label("Context history by completed step")
+                .relative()
+                .h(px(48.))
+                .w_full()
+                .child(context_history_grid(palette)),
+        )
+        .child(
+            div().id("companion-context-empty-history-caption").child(
+                status(
+                    crate::companion::ContextReport::empty_history_caption(),
+                    false,
+                )
+                .text_size(px(12.))
+                .text_color(rgb(palette.secondary_ink)),
+            ),
+        )
+}
+
+fn unreported_context_overview(
+    detail: gpui::Stateful<Div>,
+    retry: Option<AnyElement>,
+    gap_note: &'static str,
+    expanded_category: Option<&'static str>,
+    on_toggle_category: Rc<dyn Fn(&'static str)>,
+    palette: presentation::ShellPalette,
+) -> Div {
+    column()
+        .gap_1()
+        .child(empty_context_ring_row(detail, retry, palette))
+        .child(context_heading("Estimated input by category", palette).pt_2())
+        .child(v2_breakdown_list(
+            v2_empty_context_categories(gap_note),
+            expanded_category,
+            on_toggle_category,
+            palette,
+        ))
+        .child(context_heading("Context history", palette).pt_2())
+        .child(empty_context_history(palette))
+}
+
+fn compaction_detail(
+    history: &[crate::companion::ContextPoint],
+    index: usize,
+) -> Option<CompactionDetail> {
+    let point = history.get(index)?;
+    point.marker?;
+    let before = history[..index].iter().rev().find_map(|item| item.used);
+    let after = history[index + 1..].iter().find_map(|item| item.used);
+    let delta = before
+        .zip(after)
+        .map(|(b, a)| i128::from(a) - i128::from(b));
+    Some(CompactionDetail {
+        turn_step: point.step,
+        before,
+        after,
+        delta,
+    })
+}
+
+fn v2_category_color(id: &str, palette: presentation::ShellPalette) -> u32 {
+    match id {
+        "conversation" => palette.accent_graphic,
+        "tools" => palette.note_graphic,
+        "files" => palette.warning_graphic,
+        "memory" => palette.info_graphic,
+        _ => palette.danger_graphic,
+    }
+}
+
 fn context_overview(
     report: &crate::companion::ContextReport,
+    expanded_category: Option<&'static str>,
+    selected_turn: Option<usize>,
+    on_toggle_category: Rc<dyn Fn(&'static str)>,
+    on_select_turn: Rc<dyn Fn(Option<usize>)>,
     palette: presentation::ShellPalette,
 ) -> Div {
     let mut body = column().gap_1().child(active_window(report, palette));
@@ -2981,21 +3907,57 @@ fn context_overview(
     }
     body = body.child(context_heading("Estimated input by category", palette).pt_2());
     body = match (report.estimated_line(), report.stale) {
-        (Some(line), _) => body
-            .child(shell::mono().text_size(px(12.)).child(line))
-            .child(estimated_context_section(report, palette)),
-        (None, Some(_)) => body.child(status(
-            "Categories are shown again after the next measured response.",
-            false,
-        )),
-        (None, None) if report.breakdown.is_empty() => body.child(status(
-            "This response did not include input categories.",
-            false,
-        )),
-        (None, None) => body.child(status("0 estimated input tokens", false)),
+        (Some(line), _) => {
+            let (_, v2_cats) = v2_context_categories(&report.breakdown);
+            body.child(shell::mono().text_size(px(12.)).child(line))
+                .child(v2_breakdown_list(
+                    v2_cats,
+                    expanded_category,
+                    on_toggle_category,
+                    palette,
+                ))
+                .child(estimated_context_section(
+                    report,
+                    expanded_category,
+                    palette,
+                ))
+        }
+        (None, Some(_)) => {
+            const NOTE: &str = "Categories are shown again after the next measured response.";
+            body.child(status(NOTE, false)).child(v2_breakdown_list(
+                v2_empty_context_categories(NOTE),
+                expanded_category,
+                on_toggle_category,
+                palette,
+            ))
+        }
+        (None, None) if report.breakdown.is_empty() => {
+            const NOTE: &str = "This response did not include input categories.";
+            body.child(status(NOTE, false)).child(v2_breakdown_list(
+                v2_empty_context_categories(NOTE),
+                expanded_category,
+                on_toggle_category,
+                palette,
+            ))
+        }
+        (None, None) => {
+            const NOTE: &str = "The latest response estimated no input tokens.";
+            body.child(status("0 estimated input tokens", false))
+                .child(v2_breakdown_list(
+                    v2_empty_context_categories(NOTE),
+                    expanded_category,
+                    on_toggle_category,
+                    palette,
+                ))
+        }
     };
     body.child(context_heading("Context history", palette).pt_2())
-        .child(context_history_chart(report, palette))
+        .child(context_history_chart(
+            report,
+            selected_turn,
+            on_select_turn,
+            palette,
+        ))
 }
 
 fn active_window(
@@ -3005,10 +3967,13 @@ fn active_window(
     use crate::companion::ContextLevel;
     let Some((fraction, _, level)) = crate::companion::context_meter(report.used, report.limit)
     else {
-        return column().child(status(
-            "This response did not include a context limit.",
-            false,
-        ));
+        return empty_context_ring_row(
+            status("This response did not include a context limit.", false)
+                .text_size(px(12.))
+                .text_color(rgb(palette.secondary_ink)),
+            None,
+            palette,
+        );
     };
     let [used, remaining, percent] = report.window_lines();
     let fill = match level {
@@ -3063,6 +4028,8 @@ fn active_window(
 
 fn context_history_chart(
     report: &crate::companion::ContextReport,
+    selected_turn: Option<usize>,
+    on_select_turn: Rc<dyn Fn(Option<usize>)>,
     palette: presentation::ShellPalette,
 ) -> gpui::Stateful<Div> {
     const HEIGHT: f32 = 48.;
@@ -3072,12 +4039,14 @@ fn context_history_chart(
         .scene_probe("companion-context-history")
         .role(Role::List)
         .aria_label("Context history by completed step")
+        .relative()
         .flex()
         .items_end()
         .gap(px(1.))
         .h(px(HEIGHT))
         .w_full()
-        .overflow_hidden();
+        .overflow_hidden()
+        .child(context_history_grid(palette));
     let peak = report
         .history
         .iter()
@@ -3085,11 +4054,22 @@ fn context_history_chart(
         .max()
         .unwrap_or(report.limit)
         .max(1);
-    for point in &report.history {
+    let first_compaction = report
+        .history
+        .iter()
+        .enumerate()
+        .find(|(_, point)| point.marker.is_some())
+        .map(|(index, _)| index);
+    let history_len = report.history.len();
+    let current_turn_index = selected_turn.or_else(|| history_len.checked_sub(1));
+    for (index, point) in report.history.iter().enumerate() {
         let height = point
             .used
             .map(|used| (used as f32 / peak as f32).min(1.) * HEIGHT);
         let detail = point.detail();
+        let selected = selected_turn == Some(index);
+        let select = on_select_turn.clone();
+        let key_select = on_select_turn.clone();
         chart = chart.child(
             div()
                 .id(format!("companion-context-point-{}", point.step))
@@ -3104,20 +4084,131 @@ fn context_history_chart(
                 .flex_col()
                 .justify_end()
                 .when(point.marker.is_some(), |slot| {
-                    slot.border_l_1().border_color(rgb(palette.warning_graphic))
+                    slot.border_l_1().border_color(rgb(palette.note_graphic))
                 })
                 .when_some(height, |slot, height| {
-                    slot.child(
-                        div()
-                            .w_full()
-                            .h(px(height.max(1.)))
-                            .bg(rgb(palette.accent_graphic)),
-                    )
+                    slot.child(div().w_full().h(px(height.max(1.))).bg(rgb(if selected {
+                        palette.note_graphic
+                    } else {
+                        palette.accent_graphic
+                    })))
+                })
+                .on_click(move |_, _, _| select(Some(index)))
+                .on_key_down(move |event, _, cx| {
+                    let next = match event.keystroke.key.as_str() {
+                        "left" => index.saturating_sub(1),
+                        "right" => (index + 1).min(history_len.saturating_sub(1)),
+                        "home" => 0,
+                        "end" => history_len.saturating_sub(1),
+                        _ => return,
+                    };
+                    key_select(Some(next));
+                    cx.stop_propagation();
                 }),
         );
     }
     let measured = report.history.iter().any(|point| point.used.is_some());
-    let mut body = column().gap_1().when(measured, |body| body.child(chart));
+    let mut body = column().gap_1().child(if measured {
+        chart
+    } else {
+        chart
+            .role(Role::Image)
+            .aria_label("Context history by completed step")
+    });
+    if let Some(compaction_index) = first_compaction {
+        let detail = compaction_detail(&report.history, compaction_index);
+        let jump_label = match &detail {
+            Some(CompactionDetail {
+                turn_step,
+                delta: Some(delta),
+                ..
+            }) => {
+                let sign = if *delta < 0 { "−" } else { "+" };
+                format!(
+                    "Compacted at turn {} · {sign}{}",
+                    turn_step + 1,
+                    crate::usage::compact_tokens(delta.unsigned_abs() as u64)
+                )
+            }
+            Some(CompactionDetail { turn_step, .. }) => {
+                format!("Compacted at turn {}", turn_step + 1)
+            }
+            None => "Compacted".to_owned(),
+        };
+        let jump_select = on_select_turn.clone();
+        body = body.child(
+            gpui_view::action_button(
+                "companion-compaction-jump".to_owned(),
+                jump_label.clone(),
+                jump_label,
+                None,
+                Rc::new(move || jump_select(Some(compaction_index))),
+            )
+            .px_2()
+            .bg(rgb(palette.hover)),
+        );
+    }
+    if let Some(index) = selected_turn
+        && let Some(detail) = compaction_detail(&report.history, index)
+    {
+        let summary = match (detail.before, detail.after, detail.delta) {
+            (Some(before), Some(after), Some(delta)) => {
+                let sign = if delta < 0 { "−" } else { "+" };
+                format!(
+                    "Compaction · {} → {} ({sign}{}) · from adjacent turns",
+                    crate::usage::compact_tokens(before),
+                    crate::usage::compact_tokens(after),
+                    crate::usage::compact_tokens(delta.unsigned_abs() as u64),
+                )
+            }
+            _ => "Compaction · token counts unavailable".to_owned(),
+        };
+        body = body.child(
+            div()
+                .id("companion-compaction-detail")
+                .role(Role::Status)
+                .text_size(px(12.))
+                .text_color(rgb(palette.secondary_ink))
+                .child(summary),
+        );
+    }
+    if history_len > 1
+        && let Some(active) = current_turn_index
+    {
+        let prev_select = on_select_turn.clone();
+        let next_select = on_select_turn.clone();
+        let prev_index = active.saturating_sub(1);
+        let next_index = (active + 1).min(history_len - 1);
+        body = body.child(
+            div()
+                .id("companion-context-turn-nav")
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    gpui_view::action_button(
+                        "companion-context-turn-prev".to_owned(),
+                        "Previous turn".to_owned(),
+                        "Previous turn".to_owned(),
+                        None,
+                        Rc::new(move || prev_select(Some(prev_index))),
+                    )
+                    .px_2()
+                    .bg(rgb(palette.hover)),
+                )
+                .child(
+                    gpui_view::action_button(
+                        "companion-context-turn-next".to_owned(),
+                        "Next turn".to_owned(),
+                        "Next turn".to_owned(),
+                        None,
+                        Rc::new(move || next_select(Some(next_index))),
+                    )
+                    .px_2()
+                    .bg(rgb(palette.hover)),
+                ),
+        );
+    }
     if let Some(caption) = report.history_caption() {
         body = body.child(status(&caption, false).text_size(px(12.)));
     }
@@ -3243,8 +4334,23 @@ fn guardrail_field(label: &str, value: &str, missing: &str) -> String {
 
 fn estimated_context_section(
     report: &crate::companion::ContextReport,
+    expanded_category: Option<&'static str>,
     palette: presentation::ShellPalette,
 ) -> Div {
+    let dim_arc = |color: u32, track: u32| -> u32 {
+        let blend = |shift: u32| -> u32 {
+            let fg = (color >> shift) & 0xff;
+            let bg = (track >> shift) & 0xff;
+            ((fg * 36 + bg * 64) / 100) << shift
+        };
+        blend(16) | blend(8) | blend(0)
+    };
+    let group_for_label = |label: &str| match label {
+        "User" | "Assistant" | "Reasoning" => "conversation",
+        "Tool calls" => "tools",
+        "Other" => "files",
+        _ => "instructions",
+    };
     let total = report.estimated_tokens().unwrap_or(1);
     let mut offset = 0.;
     let mut arcs = Vec::with_capacity(report.breakdown.len());
@@ -3261,7 +4367,11 @@ fn estimated_context_section(
         let share = *count as f64 / total as f64;
         let color = context_category_color(label, palette);
         if *count > 0 {
-            arcs.push((offset, share, color));
+            let arc_color = match expanded_category {
+                Some(active) if active != group_for_label(label) => dim_arc(color, palette.subtle),
+                _ => color,
+            };
+            arcs.push((offset, share, arc_color));
             offset += share;
         }
         let selector = format!("companion-context-legend-{label}");
@@ -3314,7 +4424,14 @@ fn estimated_context_section(
         .items_start()
         .gap_3()
         .pb_2()
-        .child(context_category_ring(total, palette.subtle, arcs))
+        .child(context_category_ring(
+            total,
+            report.used,
+            report.limit,
+            palette.subtle,
+            palette.secondary_ink,
+            arcs,
+        ))
         .child(legend)
 }
 
@@ -3332,7 +4449,19 @@ fn context_category_color(label: &str, palette: presentation::ShellPalette) -> u
     }
 }
 
-fn context_category_ring(total: u128, track: u32, arcs: Vec<(f64, f64, u32)>) -> impl IntoElement {
+fn context_category_ring(
+    total: u128,
+    used: u64,
+    limit: u64,
+    track: u32,
+    tick: u32,
+    arcs: Vec<(f64, f64, u32)>,
+) -> impl IntoElement {
+    let pct = if limit > 0 {
+        ((used as f64 / limit as f64) * 100.0).round() as u64
+    } else {
+        0
+    };
     div()
         .id("companion-context-category-chart")
         .debug_selector(|| "companion-context-category-chart".into())
@@ -3348,13 +4477,33 @@ fn context_category_ring(total: u128, track: u32, arcs: Vec<(f64, f64, u32)>) ->
             gpui::canvas(
                 |bounds, _, _| gpui::point(bounds.origin.x + px(52.), bounds.origin.y + px(52.)),
                 move |_, center, window, _| {
-                    paint_context_ring_arc(center, 40., 8., 0., 1., track, window);
+                    paint_context_ring_arc(center, 44., 8., 0., 1., track, window);
+                    for index in 0..50 {
+                        let start = f64::from(index) / 50.0;
+                        paint_context_ring_arc(center, 34., 2.5, start, 0.004, tick, window);
+                    }
                     for &(offset, share, color) in &arcs {
-                        paint_context_ring_arc(center, 40., 8., offset, share, color, window);
+                        paint_context_ring_arc(center, 44., 8., offset, share, color, window);
                     }
                 },
             )
             .size_full(),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(
+                    shell::mono()
+                        .text_size(px(16.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(format!("{pct}%")),
+                )
+                .child(div().text_size(px(10.)).text_color(rgb(tick)).child("used")),
         )
 }
 
@@ -3391,8 +4540,10 @@ fn paint_context_ring_arc(
 
 struct Surface {
     context_scroll: ScrollHandle,
+    usage_scroll: Option<ScrollHandle>,
     measure: Rc<dyn Fn(&str) -> f32>,
     selected: Tab,
+    usage_mode: bool,
     running: bool,
     review_count: Option<usize>,
     narrow: bool,
@@ -3499,7 +4650,7 @@ fn surface(
     let palette = surface.palette;
     let tab_button = |tab: Tab, label: String, id: String| {
         let action = action.clone();
-        let selected = tab == surface.selected;
+        let selected = !surface.usage_mode && tab == surface.selected;
         gpui_view::action_button_with_body(
             id.clone(),
             label.clone(),
@@ -3537,7 +4688,7 @@ fn surface(
             hidden.push((tab, label));
             continue;
         }
-        let selected = tab == surface.selected;
+        let selected = !surface.usage_mode && tab == surface.selected;
         first = first.child(
             tab_button(tab, label, id)
                 .w(px(width))
@@ -3646,15 +4797,23 @@ fn surface(
             "companion-tab-content",
             motion::enter(
                 content.min_w_0().when(
-                    !matches!(surface.selected, Tab::Activity | Tab::Running),
+                    surface.usage_mode || !matches!(surface.selected, Tab::Activity | Tab::Running),
                     |body| body.p_3(),
                 ),
-                format!("companion-in-{}", surface.selected.label()),
+                if surface.usage_mode {
+                    "companion-in-usage".into()
+                } else {
+                    format!("companion-in-{}", surface.selected.label())
+                },
             ),
         )
-        .when(surface.selected == Tab::Context, |panel| {
-            panel.track_scroll(&surface.context_scroll)
+        .when_some(surface.usage_scroll.clone(), |panel, scroll| {
+            panel.track_scroll(&scroll)
         })
+        .when(
+            !surface.usage_mode && surface.selected == Tab::Context,
+            |panel| panel.track_scroll(&surface.context_scroll),
+        )
         .into_any_element()
     };
     column()
@@ -3673,8 +4832,6 @@ fn surface(
         .bg(rgb(surface.palette.sheet))
         .text_size(px(13.))
         .line_height(px(20.))
-        .border_l_1()
-        .border_color(rgb(surface.palette.subtle))
         .child(tabs)
         .child(body)
 }
@@ -3822,7 +4979,7 @@ pub(super) fn reading_patch(
     column()
         .id(format!("reading-partial-{path}"))
         .gap_0()
-        .font_family("Menlo")
+        .font_family(crate::fonts::MONO_FAMILY)
         .text_size(px(12.))
         .children(
             safe.lines()
@@ -3879,7 +5036,7 @@ fn formatted_patch(
     let rows = if split { patch.split } else { patch.unified };
     let mut body = column()
         .gap_0()
-        .font_family("Menlo")
+        .font_family(crate::fonts::MONO_FAMILY)
         .text_size(px(12.))
         .scene_probe(if split {
             "captured-split"
@@ -4041,7 +5198,7 @@ fn captured_patch(path: &str, patch: &str, wrap: bool) -> gpui::Stateful<Div> {
         .id(format!("captured-patch-{path}"))
         .w_full()
         .min_w_0()
-        .font_family("Menlo")
+        .font_family(crate::fonts::MONO_FAMILY)
         .when(!wrap, |region| region.flex().overflow_x_scroll())
         .child(
             div()
@@ -4052,9 +5209,10 @@ fn captured_patch(path: &str, patch: &str, wrap: bool) -> gpui::Stateful<Div> {
         )
 }
 
+#[track_caller]
 fn status(value: &str, error: bool) -> gpui::Stateful<Div> {
     div()
-        .id("companion-status")
+        .id(std::panic::Location::caller())
         .role(if error { Role::Alert } else { Role::Status })
         .child(view::safe_text(value))
 }
@@ -4083,6 +5241,37 @@ fn snapshot_value(value: &DisplayValue) -> Div {
         DisplayValue::Empty => column().child("No value recorded."),
         DisplayValue::Fields(_) | DisplayValue::List(_) => column().child("No records."),
         value => column().min_w_0().child(view::display(value)),
+    }
+}
+
+fn apply_context_screen(
+    selected_source: &mut Option<String>,
+    expanded_category: &mut Option<&'static str>,
+    selected_turn: &mut Option<usize>,
+    id: usize,
+    first_child: Option<String>,
+    first_compaction: Option<usize>,
+) {
+    match id {
+        14 => {
+            *selected_source = None;
+            *expanded_category = None;
+            *selected_turn = None;
+        }
+        15 => {
+            *selected_source = None;
+            *expanded_category = Some("tools");
+        }
+        40 => {
+            *selected_source = first_child;
+            *expanded_category = None;
+            *selected_turn = None;
+        }
+        41 => {
+            *selected_source = None;
+            *selected_turn = first_compaction;
+        }
+        _ => {}
     }
 }
 
@@ -4271,8 +5460,10 @@ mod tests {
                         &cx.focus_handle(),
                         Surface {
                             context_scroll: ScrollHandle::new(),
+                            usage_scroll: None,
                             measure: Rc::new(|label: &str| label.chars().count() as f32 * 7.),
                             selected: Tab::Context,
+                            usage_mode: false,
                             running: true,
                             review_count: Some(123),
                             narrow: true,
@@ -4386,8 +5577,10 @@ mod tests {
                             &self.panel.focus,
                             Surface {
                                 context_scroll: ScrollHandle::new(),
+                                usage_scroll: None,
                                 measure: Rc::new(|label: &str| label.chars().count() as f32 * 6.),
                                 selected: Tab::Context,
+                                usage_mode: false,
                                 running: self.running,
                                 review_count: Some(2),
                                 narrow: true,
@@ -4488,5 +5681,341 @@ mod tests {
                 })
             });
         }
+    }
+
+    #[test]
+    fn v2_context_categories_reconcile_without_fabricating_memory_or_tool_splits() {
+        let breakdown = [
+            ("System", 12_000),
+            ("Tools", 7_000),
+            ("User", 41_000),
+            ("Assistant", 58_000),
+            ("Reasoning", 12_000),
+            ("Tool calls", 74_000),
+            ("Other", 18_500),
+        ];
+        let (total, categories) = v2_context_categories(&breakdown);
+        assert_eq!(total, 222_500);
+        assert_eq!(
+            categories.iter().map(|cat| cat.label).collect::<Vec<_>>(),
+            vec![
+                "Conversation",
+                "Tool results",
+                "Source files",
+                "Memory",
+                "Instructions"
+            ]
+        );
+        assert_eq!(
+            categories.iter().filter_map(|cat| cat.tokens).sum::<u64>(),
+            222_500
+        );
+        assert_eq!(categories[3].tokens, None);
+        assert!(categories[3].gap_note.is_some());
+        assert!(categories[1].children.iter().all(|c| c.tokens.is_none()));
+    }
+
+    #[test]
+    fn compaction_detail_never_infers_compaction_from_lower_count_alone() {
+        let history = vec![
+            crate::companion::ContextPoint {
+                step: 0,
+                used: Some(240_000),
+                limit: Some(500_000),
+                time: Some(1_000),
+                marker: None,
+            },
+            crate::companion::ContextPoint {
+                step: 1,
+                used: Some(90_000),
+                limit: Some(500_000),
+                time: Some(2_000),
+                marker: None,
+            },
+            crate::companion::ContextPoint {
+                step: 2,
+                used: None,
+                limit: Some(500_000),
+                time: Some(3_000),
+                marker: Some("compaction"),
+            },
+            crate::companion::ContextPoint {
+                step: 3,
+                used: Some(60_000),
+                limit: Some(500_000),
+                time: Some(4_000),
+                marker: None,
+            },
+        ];
+        assert_eq!(compaction_detail(&history, 1), None);
+        let detail = compaction_detail(&history, 2).expect("marker point produces detail");
+        assert_eq!(detail.before, Some(90_000));
+        assert_eq!(detail.after, Some(60_000));
+        assert_eq!(detail.delta, Some(-30_000));
+    }
+
+    #[test]
+    fn context_screen_action_maps_14_15_40_41_without_fabricating_missing_targets() {
+        let mut source = Some("old".to_owned());
+        let mut expanded = Some("memory");
+        let mut turn = Some(4);
+        apply_context_screen(&mut source, &mut expanded, &mut turn, 14, None, None);
+        assert_eq!(source, None);
+        assert_eq!(expanded, None);
+        assert_eq!(turn, None);
+
+        apply_context_screen(&mut source, &mut expanded, &mut turn, 15, None, None);
+        assert_eq!(expanded, Some("tools"));
+
+        apply_context_screen(&mut source, &mut expanded, &mut turn, 40, None, None);
+        assert_eq!(source, None);
+        assert_eq!(expanded, None);
+        assert_eq!(turn, None);
+
+        apply_context_screen(
+            &mut source,
+            &mut expanded,
+            &mut turn,
+            40,
+            Some("ses_child_1".to_owned()),
+            None,
+        );
+        assert_eq!(source.as_deref(), Some("ses_child_1"));
+
+        apply_context_screen(&mut source, &mut expanded, &mut turn, 41, None, None);
+        assert_eq!(turn, None);
+
+        apply_context_screen(&mut source, &mut expanded, &mut turn, 41, None, Some(2));
+        assert_eq!(turn, Some(2));
+
+        source = Some("ses_child_1".to_owned());
+        expanded = None;
+        apply_context_screen(&mut source, &mut expanded, &mut turn, 15, None, None);
+        assert_eq!(source, None);
+        assert_eq!(expanded, Some("tools"));
+
+        source = Some("ses_child_1".to_owned());
+        turn = None;
+        apply_context_screen(&mut source, &mut expanded, &mut turn, 41, None, Some(1));
+        assert_eq!(source, None);
+        assert_eq!(turn, Some(1));
+    }
+
+    #[gpui::test]
+    fn unmeasured_context_history_keeps_plot_grid_visible(cx: &mut gpui::TestAppContext) {
+        struct TestHistory;
+        impl Render for TestHistory {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let palette = presentation::shell_palette("dark", true);
+                let report = crate::companion::ContextReport {
+                    used: 0,
+                    estimated_window: false,
+                    limit: 0,
+                    breakdown: Vec::new(),
+                    retained_messages: 0,
+                    model: String::new(),
+                    provider: String::new(),
+                    variant: None,
+                    stale: None,
+                    history: Vec::new(),
+                };
+                div().w(px(334.)).p_3().child(context_history_chart(
+                    &report,
+                    None,
+                    Rc::new(|_| {}),
+                    palette,
+                ))
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| TestHistory);
+        let grid = cx
+            .debug_bounds("companion-context-history")
+            .expect("empty timeline grid must stay visible");
+        assert_eq!(f32::from(grid.size.height), 48.);
+    }
+
+    #[gpui::test]
+    fn empty_breakdown_context_overview_keeps_expandable_tools_and_ring_frame(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct TestEmptyBreakdown;
+        impl Render for TestEmptyBreakdown {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let palette = presentation::shell_palette("dark", true);
+                let report = crate::companion::ContextReport {
+                    used: 0,
+                    estimated_window: false,
+                    limit: 0,
+                    breakdown: Vec::new(),
+                    retained_messages: 0,
+                    model: String::new(),
+                    provider: String::new(),
+                    variant: None,
+                    stale: None,
+                    history: Vec::new(),
+                };
+                div().w(px(334.)).p_3().child(context_overview(
+                    &report,
+                    Some("tools"),
+                    None,
+                    Rc::new(|_| {}),
+                    Rc::new(|_| {}),
+                    palette,
+                ))
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| TestEmptyBreakdown);
+        assert!(
+            cx.debug_bounds("companion-context-ring-frame").is_some(),
+            "missing ring frame on unreported context"
+        );
+        assert!(
+            cx.debug_bounds("companion-context-category-chart")
+                .is_none()
+        );
+        assert!(
+            cx.debug_bounds("companion-v2-cat-tools").is_some(),
+            "missing expandable tools row"
+        );
+        assert!(
+            cx.debug_bounds("companion-v2-cat-tools-detail").is_some(),
+            "missing expanded tools detail"
+        );
+        assert!(cx.debug_bounds("companion-context-history").is_some());
+    }
+
+    #[test]
+    fn v2_empty_context_categories_keeps_all_five_groups_unreported_with_gap_notes() {
+        let categories = v2_empty_context_categories("No context measurements yet.");
+        assert_eq!(
+            categories
+                .iter()
+                .map(|cat| (cat.id, cat.label))
+                .collect::<Vec<_>>(),
+            vec![
+                ("conversation", "Conversation"),
+                ("tools", "Tool results"),
+                ("files", "Source files"),
+                ("memory", "Memory"),
+                ("instructions", "Instructions"),
+            ]
+        );
+        for category in categories {
+            assert_eq!(category.tokens, None);
+            assert_eq!(category.gap_note, Some("No context measurements yet."));
+            assert!(!category.children.is_empty());
+            assert!(category.children.iter().all(|child| child.tokens.is_none()));
+        }
+    }
+
+    #[gpui::test]
+    fn unreported_context_renders_ring_frame_expandable_tools_and_timeline_without_chart_probe(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct TestUnreported {
+            expanded: Option<&'static str>,
+        }
+        impl Render for TestUnreported {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let palette = presentation::shell_palette("dark", true);
+                div().w(px(334.)).p_3().child(unreported_context_overview(
+                    status(
+                        crate::companion::ContextReport::empty_history_caption(),
+                        false,
+                    ),
+                    None,
+                    crate::companion::ContextReport::empty_history_caption(),
+                    self.expanded,
+                    Rc::new(|_| {}),
+                    palette,
+                ))
+            }
+        }
+        let (view, cx) = cx.add_window_view(|_, _| TestUnreported {
+            expanded: Some("tools"),
+        });
+        let ring = cx
+            .debug_bounds("companion-context-ring-frame")
+            .expect("empty ring frame must render");
+        assert_eq!(
+            (f32::from(ring.size.width), f32::from(ring.size.height)),
+            (104., 104.)
+        );
+        assert!(
+            cx.debug_bounds("companion-context-category-chart")
+                .is_none()
+        );
+        assert!(cx.debug_bounds("companion-v2-breakdown").is_some());
+        assert!(cx.debug_bounds("companion-v2-cat-tools").is_some());
+        assert!(cx.debug_bounds("companion-v2-cat-tools-detail").is_some());
+        assert!(cx.debug_bounds("companion-context-history").is_some());
+        let expanded_h = cx
+            .debug_bounds("companion-v2-breakdown")
+            .unwrap()
+            .size
+            .height;
+        view.update(cx, |state, cx| {
+            state.expanded = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("companion-v2-cat-tools-detail").is_none());
+        let collapsed_h = cx
+            .debug_bounds("companion-v2-breakdown")
+            .unwrap()
+            .size
+            .height;
+        assert!(expanded_h > collapsed_h);
+    }
+
+    #[gpui::test]
+    fn surface_in_usage_dock_mode_routes_tab_and_close_returns(cx: &mut gpui::TestAppContext) {
+        struct TestUsageSurface {
+            seen: Rc<RefCell<Vec<&'static str>>>,
+        }
+        impl Render for TestUsageSurface {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let seen = self.seen.clone();
+                div().size_full().child(
+                    surface(
+                        &cx.focus_handle(),
+                        Surface {
+                            context_scroll: ScrollHandle::new(),
+                            usage_scroll: Some(ScrollHandle::new()),
+                            measure: Rc::new(|label: &str| label.chars().count() as f32 * 7.),
+                            selected: Tab::Context,
+                            usage_mode: true,
+                            running: false,
+                            review_count: None,
+                            narrow: false,
+                            width: 358.,
+                            tab_menu: false,
+                            full: false,
+                            palette: presentation::shell_palette("dark", true),
+                        },
+                        column().child(
+                            div()
+                                .id("usage-dock-marker")
+                                .debug_selector(|| "usage-dock-marker".into()),
+                        ),
+                        Rc::new(move |action| match action {
+                            Action::Tab(Tab::Context) => seen.borrow_mut().push("context"),
+                            Action::Close => seen.borrow_mut().push("close"),
+                            _ => {}
+                        }),
+                    )
+                    .w(px(358.)),
+                )
+            }
+        }
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let trace = seen.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| TestUsageSurface { seen: trace });
+        assert!(cx.debug_bounds("usage-dock-marker").is_some());
+        let context_tab = cx.debug_bounds("companion-tab-Context").unwrap();
+        cx.simulate_click(context_tab.center(), Default::default());
+        let close = cx.debug_bounds("companion-close").unwrap();
+        cx.simulate_click(close.center(), Default::default());
+        assert_eq!(*seen.borrow(), vec!["context", "close"]);
     }
 }

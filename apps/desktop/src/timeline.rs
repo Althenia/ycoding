@@ -94,8 +94,10 @@ fn state_of(status: Status) -> State {
 
 fn child_state(status: &str) -> State {
     match status {
-        "running" | "streaming" | "active" | "busy" | "pending" | "queued" => State::Running,
-        "failed" | "error" | "errored" => State::Failed,
+        "waiting" => State::Waiting,
+        "streaming" | "active" | "busy" | "pending" | "queued" => State::Running,
+        status if team::is_child_active(status) => State::Running,
+        "failed" | "error" | "errored" | "lost" => State::Failed,
         "interrupted" | "cancelled" | "canceled" | "stopped" => State::Interrupted,
         _ => State::Done,
     }
@@ -375,7 +377,7 @@ pub fn timeline(canvas: &Canvas) -> Timeline {
     }
     let mut merges = forks
         .iter()
-        .filter(|(_, child)| child_state(&child.status) != State::Running)
+        .filter(|(_, child)| !matches!(child_state(&child.status), State::Running | State::Waiting))
         .collect::<Vec<_>>();
     merges.sort_by_key(|(_, child)| child.updated.unwrap_or(u64::MAX));
     for (lane, child) in merges {
@@ -394,15 +396,15 @@ pub fn timeline(canvas: &Canvas) -> Timeline {
                 ..base(
                     format!("child:{}", child.session_id),
                     lane + 1,
-                    if state == State::Failed {
-                        Event::Cap
-                    } else {
+                    if state == State::Done {
                         Event::Merge
-                    },
-                    if state == State::Failed {
-                        "Subagent failed"
                     } else {
-                        "Merged"
+                        Event::Cap
+                    },
+                    match state {
+                        State::Failed => "Subagent failed",
+                        State::Interrupted => "Subagent interrupted",
+                        _ => "Merged",
                     },
                     child_title(child),
                 )
@@ -763,6 +765,31 @@ mod tests {
             .find(|lane| lane.title.contains("done"))
             .unwrap();
         assert_eq!(line.rows[failed.end.unwrap()].event, Event::Cap);
+    }
+
+    #[test]
+    fn incomplete_children_never_report_a_successful_merge() {
+        for (status, expected, end) in [
+            ("starting", State::Running, None),
+            ("supervising", State::Running, None),
+            ("waiting", State::Waiting, None),
+            ("cancelling", State::Running, None),
+            ("lost", State::Failed, Some(Event::Cap)),
+            ("cancelled", State::Interrupted, Some(Event::Cap)),
+        ] {
+            let (line, _) = compose(Vec::new(), None, &[child("live", status, 120_000, 150_000)]);
+            let lane = line
+                .lanes
+                .iter()
+                .find(|lane| lane.title.contains("live"))
+                .unwrap();
+            assert_eq!(lane.state, expected, "{status}");
+            assert_eq!(
+                lane.end.map(|index| line.rows[index].event),
+                end,
+                "{status}"
+            );
+        }
     }
 
     #[test]

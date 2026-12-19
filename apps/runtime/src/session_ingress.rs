@@ -29,6 +29,7 @@ pub fn register(dispatcher: &mut Dispatcher) -> Result<(), RegistrationError> {
     dispatcher.handle("session.compact", compact)?;
     dispatcher.handle("session.generate", generate)?;
     dispatcher.handle("session.move", move_session)?;
+    dispatcher.handle("session.relocate", relocate_session)?;
     dispatcher.handle("session.switchAgent", switch_agent)?;
     dispatcher.handle("session.switchModel", switch_model)?;
     dispatcher.handle("session.subagent.launch", launch)?;
@@ -682,6 +683,43 @@ fn switch_failure(id: &session::Id, error: IngressError) -> Failure {
     }
 }
 
+async fn relocate_session(
+    invocation: Invocation,
+    request: v5::SessionRelocateRequest,
+) -> Result<v5::SessionRelocateResult, Failure> {
+    use crate::remote_derived::target;
+    let core = invocation.core()?;
+    let id = invocation.session(&request.params.session_id)?;
+    let current = target::root_async(&invocation).await?;
+    if current.scope == session::Scope::Standalone || core.execution.is_active(&id) {
+        return Err(target::error(7, "Choose an idle workspace Session to move"));
+    }
+    let workspace = convert::domain(&request.payload.workspace_id)?;
+    let destination = target::activate_workspace_async(core, &workspace).await?;
+    let info = &destination.info;
+    if info.directory != current.location.directory
+        || info.workspace_id != current.location.workspace_id
+    {
+        move_session(
+            invocation,
+            v5::SessionMoveRequest {
+                params: v5::SessionMoveRequestParams {
+                    session_id: request.params.session_id,
+                },
+                payload: v5::LocationRef {
+                    directory: convert::wire(info.directory.as_lossless()),
+                    workspace_id: info
+                        .workspace_id
+                        .as_ref()
+                        .map(|id| convert::wire(id.as_lossless())),
+                },
+            },
+        )
+        .await?;
+    }
+    Ok(v5::SessionRelocateResult { data: v5::Empty {} })
+}
+
 async fn move_session(
     invocation: Invocation,
     request: v5::SessionMoveRequest,
@@ -761,6 +799,12 @@ async fn move_session(
         ));
     }
     if core.execution.is_active(&id) {
+        if invocation.remote {
+            return Err(crate::remote_derived::target::error(
+                7,
+                "The Session started work before it could be moved",
+            ));
+        }
         core.execution
             .interrupt(&id)
             .await

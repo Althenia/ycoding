@@ -440,7 +440,8 @@ impl Render for Inspector {
         });
         div()
             .size_full()
-            .font_family("Geist Pixel")
+            .font_family(crate::fonts::SANS_FAMILY)
+            .font_weight(crate::fonts::body_weight())
             .text_color(rgb(palette.ink))
             .bg(rgb(palette.canvas))
             .text_size(px(13.))

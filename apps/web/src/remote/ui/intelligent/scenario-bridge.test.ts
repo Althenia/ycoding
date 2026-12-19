@@ -51,3 +51,10 @@ test("a late reply after the Session or connection changed adopts nothing, and n
     expect(state.blockState(scope).history).toEqual([])
   }
 })
+
+test("restoreInto returns failed and leaves live state intact when scene snapshot is malformed", async () => {
+  state.updateBlock(scope, { values: { stop: 4 }, selected: "iris", hidden: ["rim"], isolated: true, explode: 0.6, history: [] })
+  const malformed = { id: "scn_bad", label: "Bad", revision: 1, values: { stop: 11 }, explode: 2, inputs: [] }
+  expect(await saved.restoreInto(scope, malformed, async () => "saved")).toBe("failed")
+  expect(state.blockState(scope)).toMatchObject({ values: { stop: 4 }, selected: "iris", hidden: ["rim"], isolated: true, explode: 0.6, history: [] })
+})

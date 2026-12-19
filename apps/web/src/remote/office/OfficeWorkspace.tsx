@@ -1,11 +1,19 @@
-import { For, Show, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
 import { OfficeCanvas } from "./OfficeCanvas"
 import { LoadingPlaceholder } from "../ui/loading"
+import { createProjectScreenListener } from "../ui/team-ops"
 import { appearanceFor, characterColumnCount, characterFrame } from "./sprites"
 import type { OfficeActor, OfficePreferences, OfficeRoomID, OfficeSnapshot } from "./types"
 import { entityCatalog, entityState, entityUsers, type OfficeEntity } from "./entities"
 
 const characterSheetURL = new URL("./assets/characters.png?no-inline", import.meta.url).href
+const officeRooms: readonly OfficeRoomID[] = ["block", "lounge", "hall"]
+
+export function officeRoomLabel(room: OfficeRoomID): string {
+  if (room === "block") return "Work pods"
+  if (room === "lounge") return "Lounge"
+  return "Hall"
+}
 
 export function OfficeWorkspace(props: {
   readonly snapshot: OfficeSnapshot
@@ -18,7 +26,15 @@ export function OfficeWorkspace(props: {
   readonly onLoadMoreTeam: () => void
 }): JSX.Element {
   const [locations, setLocations] = createSignal<Readonly<Record<string, OfficeRoomID | undefined>>>({})
+  const [selectedRoom, setSelectedRoom] = createSignal<OfficeRoomID | undefined>()
+  const [rosterExpanded, setRosterExpanded] = createSignal(false)
   const [focusRequest, setFocusRequest] = createSignal<{ readonly actorID: string; readonly revision: number }>()
+  createEffect(() => {
+    const stop = createProjectScreenListener((target) => {
+      if (target.surface === "office") setRosterExpanded(true)
+    })
+    onCleanup(stop)
+  })
   const [inspected, setInspected] = createSignal<OfficeEntity>()
   const [entityClaims, setEntityClaims] = createSignal<ReadonlyMap<string, readonly string[]>>(new Map())
   let inspectFocus: HTMLElement | undefined
@@ -27,13 +43,17 @@ export function OfficeWorkspace(props: {
     setInspected(entityCatalog.find((entity) => entity.id === id))
   }
   const closeInspect = () => { setInspected(undefined); inspectFocus?.focus(); inspectFocus = undefined }
-  const keydown = (event: KeyboardEvent) => { if (event.key === "Escape") closeInspect() }
-  document.addEventListener("keydown", keydown)
-  onCleanup(() => document.removeEventListener("keydown", keydown))
+  const keydown = (event: KeyboardEvent) => { if (event.key === "Escape") { closeInspect(); setSelectedRoom(undefined) } }
+  if (typeof document !== "undefined") {
+    document.addEventListener("keydown", keydown)
+    onCleanup(() => document.removeEventListener("keydown", keydown))
+  }
   const focusActor = (actor: OfficeActor) => {
     props.onSelectSession(actor.sessionID)
     setFocusRequest({ actorID: actor.id, revision: (focusRequest()?.revision ?? 0) + 1 })
   }
+  const actorsInRoom = (room: OfficeRoomID) =>
+    props.snapshot.actors.filter((actor) => locations()[actor.id] === room)
   return (
     <div class="office-workspace">
       <section class="office-workspace__stage" aria-labelledby="office-stage-title">
@@ -44,7 +64,38 @@ export function OfficeWorkspace(props: {
           </button>
         </Show>
         <div class="office-workspace__canvas">
-          <div class="office-workspace__station"><span>Office</span><span>Remote studio</span></div>
+          <div class="office-workspace__toolbar">
+            <div class="office-workspace__station"><span>Office</span><span>Remote studio</span></div>
+            <nav class="office-rooms" aria-label="Office rooms">
+              <For each={officeRooms}>{(room) => {
+                const count = () => actorsInRoom(room).length
+                const active = () => selectedRoom() === room
+                return <button
+                  type="button"
+                  class="office-rooms__chip"
+                  data-room={room}
+                  aria-pressed={active()}
+                  onClick={() => setSelectedRoom((cur) => cur === room ? undefined : room)}
+                >
+                  <span>{officeRoomLabel(room)}</span>
+                  <span class="office-rooms__count">{count()}</span>
+                </button>
+              }}</For>
+            </nav>
+          </div>
+          <Show when={selectedRoom()}>{(room) => (
+            <section class="office-entity-card office-room-card" role="region" aria-label={`${officeRoomLabel(room())} occupants`}>
+              <header>
+                <h3>{officeRoomLabel(room())}</h3>
+                <button type="button" class="button button--secondary button--small" onClick={() => setSelectedRoom(undefined)}>Close</button>
+              </header>
+              <Show when={actorsInRoom(room()).length > 0} fallback={<p class="office-roster__empty">No agents reported in this room right now.</p>}>
+                <ul class="office-roster__list">
+                  <For each={actorsInRoom(room())}>{(actor) => <OfficeRosterRow actor={actor} onFocusActor={focusActor} />}</For>
+                </ul>
+              </Show>
+            </section>
+          )}</Show>
           <For each={[props.renderKey]}>
             {() => (
               <OfficeCanvas
@@ -60,7 +111,7 @@ export function OfficeWorkspace(props: {
             )}
           </For>
         </div>
-        <OfficeRoster snapshot={props.snapshot} locations={locations()} onFocusActor={focusActor} onLoadMoreTeam={props.onLoadMoreTeam} />
+        <OfficeRoster snapshot={props.snapshot} locations={locations()} expanded={rosterExpanded()} onExpandedChange={setRosterExpanded} onFocusActor={focusActor} onLoadMoreTeam={props.onLoadMoreTeam} />
         <Show when={inspected()}>{(entity) => <OfficeEntityCard entity={entity()} snapshot={props.snapshot} claims={entityClaims()} onClose={closeInspect} />}</Show>
       </section>
     </div>
@@ -81,17 +132,19 @@ function OfficeEntityCard(props: { readonly entity: OfficeEntity; readonly snaps
 function OfficeRoster(props: {
   readonly snapshot: OfficeSnapshot
   readonly locations: Readonly<Record<string, OfficeRoomID | undefined>>
+  readonly expanded: boolean
+  readonly onExpandedChange: (expanded: boolean) => void
   readonly onFocusActor: (actor: OfficeActor) => void
   readonly onLoadMoreTeam: () => void
 }): JSX.Element {
-  const [collapsed, setCollapsed] = createSignal(true)
+  const collapsed = () => !props.expanded
   const actors = createMemo(() => props.snapshot.actors.filter((actor) => actor.kind !== "task" || !["completed", "cancelled", "failed", "lost"].includes(actor.taskState ?? "") || Object.hasOwn(props.locations, actor.id)))
   const actorIDs = createMemo(() => actors().map((actor) => actor.id))
   return (
     <aside class="office-roster" classList={{ "office-roster--collapsed": collapsed() }} aria-label="Office agents">
       <div class="office-roster__head">
         <h3 class="office-roster__title">Agents <span>{actors().length}</span></h3>
-        <button type="button" class="office-roster__toggle" aria-label={collapsed() ? "Show agent list" : "Hide agent list"} aria-expanded={!collapsed()} aria-controls="office-roster-list" onClick={() => setCollapsed(!collapsed())}>{collapsed() ? "Show agents" : "Hide agents"}</button>
+        <button type="button" class="office-roster__toggle" aria-label={collapsed() ? "Show agent list" : "Hide agent list"} aria-expanded={!collapsed()} aria-controls="office-roster-list" onClick={() => props.onExpandedChange(collapsed())}>{collapsed() ? "Show agents" : "Hide agents"}</button>
       </div>
       <Show when={props.snapshot.activityStatus === "unsupported"}><p class="office-roster__note" role="status">Update YCoding on this machine to show agent activity.</p></Show>
       <Show when={actors().length > 0} fallback={<Show when={props.snapshot.team.status !== "loading"}><p class="office-roster__empty">No agents on this one yet.</p></Show>}>

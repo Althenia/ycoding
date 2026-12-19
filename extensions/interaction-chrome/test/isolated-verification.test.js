@@ -16,12 +16,19 @@ function isolatedPage() {
     isConnected = true
     ownerDocument = document
     visible = true
-    constructor(label, { kind = "button", value = "4", autocomplete = null } = {}) {
-      Object.assign(this, { label, kind, value, autocomplete })
+    constructor(label, { kind = "button", value = "4", autocomplete = null, id = null, testId = null, name = null } = {}) {
+      Object.assign(this, { label, kind, value, autocomplete, id, testId, name })
       nodes.push(this)
     }
     get tagName() { return this.kind.toUpperCase() }
-    getAttribute(name) { return name === "aria-label" ? this.label : name === "autocomplete" ? this.autocomplete : null }
+    getAttribute(attr) {
+      if (attr === "aria-label") return this.label
+      if (attr === "autocomplete") return this.autocomplete
+      if (attr === "id") return this.id
+      if (attr === "data-testid") return this.testId
+      if (attr === "name") return this.name
+      return null
+    }
     closest() { return null }
     matches(selector) { return selector === "textarea,input,[contenteditable]" && this.kind === "input" }
     checkVisibility() { return this.visible }
@@ -81,4 +88,21 @@ test("an isolated observation anchors no protected field and so can never check 
   expect(rows.map((row) => row.label)).toEqual(["Parallel jobs"])
   visible.isConnected = false
   expect(page.observe({ anchor: stranger, value: "4" }).check).toEqual({ verified: false })
+})
+
+test("R02: isolated removal stays unverified when replaced under the same id/data-testid or relabeled and swapped", () => {
+  const page = isolatedPage()
+  const byId = new page.Node("Delete A", { id: "delete-a" })
+  const [anchoredId] = page.observe().elements
+  byId.isConnected = false
+  new page.Node("Undo delete", { id: "delete-a" })
+  expect(page.observe({ anchor: anchoredId.anchor, absent: true }).check).toEqual({ verified: false })
+
+  const relabelPage = isolatedPage()
+  const byLabel = new relabelPage.Node("Remove row", { testId: "row-del" })
+  const [anchoredLabel] = relabelPage.observe().elements
+  byLabel.label = "Removed"
+  byLabel.isConnected = false
+  new relabelPage.Node("Restore", { testId: "row-del" })
+  expect(relabelPage.observe({ anchor: anchoredLabel.anchor, absent: true }).check).toEqual({ verified: false })
 })

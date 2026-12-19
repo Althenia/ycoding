@@ -48,6 +48,7 @@ struct Active {
 pub(super) struct Voice {
     scope: Option<Scope>,
     preview_scope: Option<Scope>,
+    preview_revision: Option<u64>,
     pub(super) cue: Option<crate::appkit::audition::Player>,
     pub(super) cued: Vec<crate::voice_audio::CueKind>,
     silent: bool,
@@ -56,7 +57,7 @@ pub(super) struct Voice {
     pub(super) tryout: Option<super::voice_lab::Tryout>,
     pub(super) saved: Option<(String, gpui::Task<()>)>,
     pub(super) gate: Option<(Scope, Disclosure)>,
-    confirmed: Option<Destination>,
+    confirmed: Option<(u64, Destination)>,
     state: Option<VoiceState>,
     generation: u64,
     active: Option<Active>,
@@ -71,6 +72,7 @@ impl Voice {
         Self {
             scope: None,
             preview_scope: None,
+            preview_revision: None,
             cue: None,
             cued: Vec::new(),
             silent: offscreen_fixture(cx),
@@ -116,7 +118,7 @@ impl Voice {
         self.active.is_some() && self.generation == generation
     }
 
-    fn can_mute(&self) -> bool {
+    pub(super) fn can_mute(&self) -> bool {
         self.active.is_some()
             && !self.stopping
             && self.mute_pending.is_none()
@@ -126,8 +128,24 @@ impl Voice {
             )
     }
 
-    fn muted(&self) -> bool {
+    pub(super) fn muted(&self) -> bool {
         matches!(self.state, Some(VoiceState::Muted))
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub(super) fn stopping(&self) -> bool {
+        self.stopping
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(super) fn state(&self) -> Option<&VoiceState> {
+        self.state.as_ref()
     }
 
     pub(super) fn report(&self) -> String {
@@ -135,9 +153,15 @@ impl Voice {
             (Some(VoiceState::Connecting), false) if self.confirmed.is_some() => self
                 .confirmed
                 .as_ref()
-                .map_or_else(String::new, Destination::disclosure),
+                .map_or_else(String::new, |(_, dest)| dest.disclosure()),
             _ => self.status().to_owned(),
         }
+    }
+
+    fn confirmed_destination(&self, revision: u64) -> Option<&Destination> {
+        self.confirmed
+            .as_ref()
+            .and_then(|(rev, dest)| (*rev == revision).then_some(dest))
     }
 
     pub(super) fn status(&self) -> &str {
@@ -155,7 +179,7 @@ impl Voice {
         }
     }
 
-    fn failed(&self) -> bool {
+    pub(super) fn failed(&self) -> bool {
         matches!(self.state, Some(VoiceState::Failed(_)))
     }
 }
@@ -277,6 +301,19 @@ impl Desktop {
 
     pub(super) fn sync_voice_scope(&mut self) {
         self.sync_meeting_capabilities();
+        let revision = self.state.connection.revision();
+        if self.voice.preview_revision != revision {
+            self.stop_auditions();
+            self.voice.preview_revision = revision;
+        }
+        if self
+            .voice
+            .confirmed
+            .as_ref()
+            .is_some_and(|(rev, _)| Some(*rev) != revision)
+        {
+            self.voice.confirmed = None;
+        }
         let scope = self.voice_scope();
         if self.voice.preview_scope != scope {
             self.stop_auditions();
@@ -293,6 +330,17 @@ impl Desktop {
         } else if matches!(disclosure, Disclosure::Checking) {
             let gate_scope = gate_scope.clone();
             self.show_gate(gate_scope, self.gate_for(false));
+        } else if let Disclosure::Confirm(shown) = disclosure {
+            let gate_scope = gate_scope.clone();
+            let current = self.gate_for(false);
+            let stale = match &current {
+                Gate::Confirm(destination) | Gate::Start(destination) => destination != shown,
+                Gate::Blocked(_) | Gate::Local => true,
+                Gate::Wait => false,
+            };
+            if stale {
+                self.show_gate(gate_scope, current);
+            }
         }
     }
 
@@ -304,6 +352,19 @@ impl Desktop {
     }
 
     pub(super) fn gate_for(&self, confirmed: bool) -> Gate {
+        if self.voice.prefs.source.cloud().is_none() {
+            return Gate::Local;
+        }
+        let Some(revision) = self.state.connection.revision() else {
+            return Gate::Blocked(self.voice_setup_issue().to_owned());
+        };
+        let Some((server_cloud, profile)) = self
+            .voice_capabilities()
+            .filter(|c| c.voice_ready())
+            .and_then(|c| Some((c.voice_cloud()?, c.voice_profile.as_deref())))
+        else {
+            return Gate::Blocked(self.voice_setup_issue().to_owned());
+        };
         let failed = match &self.state.voice_integrations {
             ui::Read::Failed(message) => Some(view::safe_text(message)),
             _ => None,
@@ -313,10 +374,14 @@ impl Desktop {
             (None, Some(message)) => Lookup::Failed(message),
             (None, None) => Lookup::Pending,
         };
-        self.voice.prefs.chat_gate(
+        self.voice.prefs.chat_gate_for_server(
             self.voice_machine(),
             lookup,
-            confirmed.then_some(self.voice.confirmed.as_ref()).flatten(),
+            confirmed
+                .then(|| self.voice.confirmed_destination(revision))
+                .flatten(),
+            server_cloud,
+            profile,
         )
     }
 
@@ -379,7 +444,7 @@ impl Desktop {
                     && self.voice_scope().as_ref() == Some(&scope)
                     && !self.live_holds_voice()
                 {
-                    self.voice.confirmed = Some(destination);
+                    self.voice.confirmed = Some((scope.revision, destination));
                     window.focus(&self.voice.entry_focus, cx);
                     self.begin_voice(scope, window, cx);
                 }
@@ -460,14 +525,21 @@ impl Desktop {
         }) else {
             return;
         };
+        let effective = self.voice.prefs.server_prefs(cloud);
+        let expected = effective.destination_with_profile(self.voice_machine(), profile.as_deref());
+        if self.voice.confirmed_destination(scope.revision) != Some(&expected) {
+            self.voice.confirmed = None;
+            self.voice.scope = None;
+            let gate = self.gate_for(false);
+            self.show_gate(scope, gate);
+            return;
+        }
         self.voice.saved = None;
         self.stop_auditions();
-        let mut selection = self.voice.prefs.selection();
+        let mut selection = effective.selection();
         selection.provider = cloud.provider();
         selection.profile = profile;
-        if !cloud.offers(&selection.voice) {
-            selection.voice = cloud.default_voice().to_owned();
-        }
+        selection.voice = expected.voice;
         self.voice.generation = self.voice.generation.wrapping_add(1);
         let generation = self.voice.generation;
         let conversation = match self.application.start_voice(&scope, &selection) {

@@ -83,9 +83,9 @@ describe("icon-led Settings sections", () => {
     expect(declared(css, ".settings__section")["counter-increment"]).toBeUndefined()
     expect(declared(css, ".settings__ordinal::before")).toEqual({})
     const tsx = await read("settings.tsx")
-    expect(tsx.match(/<Section\b/g)?.length).toBe(11)
-    const shell = await Bun.file(new URL("./shell.tsx", import.meta.url)).text()
-    expect(shell).toContain("<Show when={!props.phoneLayout}><OfficeSettings office={props.office} /></Show>")
+    expect(tsx.match(/<Section\b/g)?.length).toBe(10)
+    const shell = await read("settings-page.tsx")
+    expect(shell).toContain("<OfficeSettings office={props.office} />")
     expect(shell).not.toMatch(/settings-accordion|aria-expanded[^\n]*settings__section/)
   })
 })
@@ -137,12 +137,14 @@ describe("open Settings surfaces", () => {
 })
 
 describe("Ledger Settings composition", () => {
-  test("renders Machine, Appearance, Notifications, Permissions and App first in document order", async () => {
-    const shell = await Bun.file(new URL("./shell.tsx", import.meta.url)).text()
-    const page = shell.slice(shell.indexOf("function SettingsPage"))
-    const positions = ["<MachineSettings phoneLayout={props.phoneLayout} />", "<AppearanceSettings />", "<NotificationSettings />", "<PermissionSettings />", "<AppSettings />", "<LatencySettings />", "<AccountSettings />", "<DeviceSettings />", "<OfficeSettings office={props.office} />", "<ExternalNotificationSettings />"].map((element) => page.indexOf(element))
-    expect(positions.every((position, index) => position > -1 && (index === 0 || position > positions[index - 1]!))).toBe(true)
-    expect(await read("settings.css")).not.toMatch(/(^|[\s;{])order\s*:/m)
+  test("shows the searchable settings categories in reading order without CSS reordering", async () => {
+    const navigation = await import("./settings-navigation")
+    expect(navigation.settingsPages.map((page) => page.title)).toEqual([
+      "Appearance", "Workspace", "Notifications", "Keyboard shortcuts", "Office",
+      "Models & providers", "Agents & skills", "Voice & audio", "Meetings", "Live Control",
+      "Machine & pairing", "Integrations", "Privacy & permissions", "App & diagnostics", "Account & devices",
+    ])
+    expect(await read("settings-page.css")).not.toMatch(/(^|[\s;{])order\s*:/m)
   })
 
   test("names the selected machine with its connection status and keeps its label for assistive technology", async () => {
@@ -191,5 +193,35 @@ describe("Web latency report", () => {
     expect(tsx).toContain("`Connection trace: ${report().trace.length} events (up to 40), kept in this tab only.`")
     expect(tsx).toContain("disabled={report().samples.length === 0 && report().trace.length === 0}")
     expect(tsx).toContain("remote.store.latency.clear(); remote.store.latency.clearTrace(); setReport(remote.store.latency.snapshot())")
+  })
+})
+
+describe("v3 Settings page W102, W25, and presentation contracts", () => {
+  test("settings-page.css follows W102 reduced motion without blanket !important kills or cursor rules", async () => {
+    const css = await read("settings-page.css")
+    expect(css).not.toContain("@media (prefers-reduced-motion: reduce)")
+    expect(css).not.toMatch(/(?:animation|transition)\s*:\s*none\s*!important/)
+    expect(css).toContain("@media (prefers-reduced-motion: no-preference)")
+    expect(css).not.toMatch(/(^|[\s;{])cursor\s*:/m)
+    expect(css).toMatch(/\.preferences__back\s*\{[^}]*inline-size:\s*auto/)
+    expect(css).toMatch(/\.preferences\s+\.meeting-settings__head\s+h1\s*\{\s*display:\s*none/)
+  })
+
+  test("renders v3 account footer, pill Sandbox switch, header Reset on 52, no redundant 51/53 h2s, v3 notification/office controls, and compact density", async () => {
+    const [pageTsx, pageCss] = await Promise.all([read("settings-page.tsx"), read("settings-page.css")])
+    expect(pageTsx).toContain('class="preferences__person"')
+    expect(pageTsx).toContain('class="preferences__person-avatar"')
+    expect(pageTsx).toContain("<small>Account & devices</small>")
+    expect(pageTsx).toContain('<SwitchControl')
+    expect(pageTsx).toMatch(/label="Sandbox"[\s\S]{0,180}disabled=\{!enabled\(\)\}/)
+    expect(pageTsx).toContain("current().id === 49 || current().id === 52")
+    expect(pageTsx).not.toContain(">Reset shortcuts</button>")
+    expect(pageCss).toContain(".preferences__person-avatar")
+    expect(pageCss).toContain("#notification-settings")
+    expect(pageCss).toContain("#office-settings")
+    expect(pageCss).toContain(".preferences .notification-table .switch input")
+    expect(pageCss).toContain(".preferences .office-settings .filters")
+    expect(pageCss).toMatch(/:root\[data-density="Compact"\][\s\S]{0,240}\.preferences \.settings \.list__row/)
+    expect(pageCss).toMatch(/:root\[data-density="Compact"\][\s\S]{0,240}\.preferences \.defs__row/)
   })
 })

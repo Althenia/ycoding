@@ -371,7 +371,7 @@ describe("quiet workspace", () => {
       expect(await page.evaluate(`document.querySelector('[aria-label="Session companion"] [role="tab"][aria-selected="true"]').textContent.trim()`)).toBe("Changes")
       expect(await page.evaluate(`document.activeElement === document.querySelector('[aria-label="Session companion"] [role="tab"][aria-selected="true"]')`)).toBe(true)
       await until(page, `document.querySelector('#session-companion-panel').getAnimations().length === 0`)
-      if (width === 1440) expect(await page.evaluate(`document.querySelector('#session-companion-panel').getBoundingClientRect().width`)).toBe(448)
+      if (width === 1440) expect(await page.evaluate(`document.querySelector('#session-companion-panel').getBoundingClientRect().width`)).toBe(Math.min(358, Math.floor(width * 0.45)))
       await page.pressEscape()
       await until(page, `document.querySelector('[aria-label="Open Team"]').getAttribute('aria-expanded') === 'false'`)
       await until(page, `document.activeElement === document.querySelector('[aria-label="Open Team"]')`)
@@ -531,12 +531,20 @@ describe("quiet workspace", () => {
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&team=two`)
         await until(page, `document.querySelector('[aria-label="Open Team"]:not([disabled])') !== null`)
         await until(page, `document.querySelector('.composer__input') !== null`)
+        if (width >= 780) {
+          await until(page, `document.querySelector('[aria-label="Close Session companion"]') !== null`)
+          await page.evaluate(`document.querySelector('[aria-label="Close Session companion"]').click()`)
+          await until(page, `document.querySelector('.team-control__panel') === null`)
+        }
         await page.evaluate(`window.companionGeometry = () => ['.app__head', '.workspace__scroll', '.composer'].map(selector => document.querySelector(selector).getBoundingClientRect().toJSON()); window.beforeCompanion = window.companionGeometry(); document.querySelector('[aria-label="Open Team"]').click()`)
         await until(page, `document.querySelector('.team-control__panel:not(.team-control--entering)') !== null && document.querySelector('.team-control__panel').getAnimations().length === 0`)
-        const geometry = `(() => { const panel = document.querySelector('.team-control__panel'), box = panel.getBoundingClientRect(), [header, scroll] = window.companionGeometry(); return { stable: JSON.stringify(window.companionGeometry()) === JSON.stringify(window.beforeCompanion), top: Math.abs(box.top - header.bottom) <= 0.5, right: panel.dataset.mode === 'docked' && panel.dataset.edge === 'right' && Math.abs(box.right - document.querySelector('.workspace__main').getBoundingClientRect().right) <= 0.5, overlap: box.left < scroll.right && box.top < scroll.bottom && panel.contains(document.elementFromPoint(box.left + 8, box.top + 8)), width: box.width, noOverflow: document.documentElement.scrollWidth <= innerWidth }; })()`
-        expect(await page.evaluate(geometry)).toEqual({ stable: true, top: true, right: true, overlap: true, width: 380, noOverflow: true })
+        const geometry = `(() => { const panel = document.querySelector('.team-control__panel'), box = panel.getBoundingClientRect(), [header, scroll] = window.companionGeometry(), before = window.beforeCompanion; return { stable: JSON.stringify(window.companionGeometry()) === JSON.stringify(before), headerStable: Math.abs(header.top - before[0].top) <= 0.5 && Math.abs(header.height - before[0].height) <= 0.5, reserved: getComputedStyle(panel).position === 'relative' && scroll.right <= box.left + 0.5, top: Math.abs(box.top - header.bottom) <= 0.5, right: panel.dataset.mode === 'docked' && panel.dataset.edge === 'right' && Math.abs(box.right - document.querySelector('.workspace__main').getBoundingClientRect().right) <= 0.5, overlap: box.left < scroll.right && box.top < scroll.bottom && panel.contains(document.elementFromPoint(box.left + 8, box.top + 8)), width: Math.round(box.width), noOverflow: document.documentElement.scrollWidth <= innerWidth }; })()`
+        const expected = width < 780
+          ? { stable: true, headerStable: true, reserved: false, top: true, right: true, overlap: true, width: Math.min(394, width), noOverflow: true }
+          : { stable: false, headerStable: true, reserved: true, top: true, right: true, overlap: false, width: Math.min(358, Math.floor(width * 0.45)), noOverflow: true }
+        expect(await page.evaluate(geometry)).toEqual(expected)
         await page.evaluate(`document.querySelector('.companion__tabs [aria-controls="companion-context"]').click()`)
-        expect(await page.evaluate(geometry)).toEqual({ stable: true, top: true, right: true, overlap: true, width: Math.min(width / 2, 448), noOverflow: true })
+        expect(await page.evaluate(geometry)).toEqual(expected)
       } finally { await page.close() }
     }
   }, 30_000)

@@ -9,6 +9,8 @@ import { createRemoteHttp, type SignInProvider } from "./http"
 import { createRemoteQueries, createRemoteQueryClient, type QueryScope, type RemoteQueries } from "./queries"
 import { createRemoteStore, type RemoteStore, type RemoteStoreState } from "./store"
 import { createRemoteTransport } from "./transport"
+import { parseScreenHash } from "./ui/screen-index-model"
+import { settingsPages } from "./ui/settings-navigation"
 import { heldSend } from "./view-model"
 
 export type RemoteContextValue = {
@@ -80,7 +82,12 @@ export function RemoteProvider(props: { readonly children: JSX.Element; readonly
     deviceName: displayDeviceName,
     queries: session.queries,
     // Return to the route the reader opened, so signing in from Settings lands on Settings.
-    signIn: (provider) => window.location.assign(store.signInURL(provider, window.location.pathname + window.location.search)),
+    signIn: (provider) => {
+      const target = new URL(window.location.href)
+      if (target.searchParams.get("auth") === "error") target.searchParams.delete("auth")
+      const known = parseScreenHash(target.hash) !== undefined || settingsPages.some((page) => target.hash === `#settings/${page.slug}`)
+      window.location.assign(store.signInURL(provider, target.pathname + target.search + (known ? target.hash : "")))
+    },
     authError,
   }
   return (

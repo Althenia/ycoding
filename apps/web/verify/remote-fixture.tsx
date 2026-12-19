@@ -1215,7 +1215,7 @@ function createFixtureStore(): Fixture {
         findings: [{ id: "f1", text: "Keep retries bounded.", status: "recorded", segment_ids: ["line-2"] }],
         proposals: [{ id: "p1", text: "Add coverage.", status: "proposed", segment_ids: ["line-3"] }],
       } }
-      if (operation !== "meeting.snapshot") {
+      if (operation !== "meeting.snapshot" && operation !== "meeting.list") {
         mutationRequests.push({ operation, input })
         meetingRevision++
         if (operation === "meeting.start") meetingPhase = "ready"
@@ -1626,12 +1626,12 @@ function createFixtureStore(): Fixture {
       createdSessions.delete(targetSessionID)
       return { status: "ok", value: undefined }
     }
-    if (accountParams.get("teamControls") === "unsupported" && ["session.taskCosts", "session.team.economics", "session.team.shell.list", "session.team.shell.kill", "session.side-chat.list", "session.side-chat.create", "session.subagent.cancel", "session.subagent.answer"].includes(operation))
+    if (accountParams.get("teamControls") === "unsupported" && ["session.taskCosts", "session.team.economics", "session.team.shell.list", "session.team.shell.control", "session.side-chat.list", "session.side-chat.create", "session.subagent.cancel", "session.subagent.answer"].includes(operation))
       return { status: "failed", error: { code: "unknown_operation", message: "Update YCoding on this machine" } }
     if ([
-      "session.prompt", "session.autonomy.set", "session.guardrail.reply", "session.permission.reply", "session.create", "keepAwake.set", "session.review.decide",
+      "session.prompt", "session.autonomy.set", "session.guardrail.request.reply", "session.permission.reply", "session.create", "keepAwake.set", "session.review.decide",
       "session.command", "session.skill", "session.switchModel", "session.switchAgent",
-      "session.subagent.cancel", "session.subagent.answer", "session.team.shell.kill", "session.side-chat.create", "workspace.open",
+      "session.subagent.cancel", "session.subagent.answer", "session.team.shell.control", "session.side-chat.create", "workspace.open",
     ].includes(operation)) {
       mutationRequests.push({
         operation,
@@ -1930,9 +1930,9 @@ function createFixtureStore(): Fixture {
       { id: "sh_two", ownerID: sessionID, command: "finished-check", status: "exited", startedAt: ago(20), completedAt: ago(19) },
     ] } }
     if (operation === "session.team.shell.list") return { status: "ok", value: { data: teamShellKilled || remoteScenarioData?.name === "reading-room" || remoteScenarioData?.name === "connected-evidence" ? [] : [{ id: "sh_team", ownerID: "ses_child", command: "bun test", status: "running", startedAt: ago(10) }] } }
-    if (operation === "session.team.shell.kill") {
-      if (targetSessionID !== sessionID || input?.shellID !== "sh_team") return { status: "failed", error: { code: "forbidden", message: "Shell is outside this family" } }
-      return { status: "ok", value: null }
+    if (operation === "session.team.shell.control") {
+      if (targetSessionID !== sessionID || input?.shellID !== "sh_team" || input.action !== "stop") return { status: "failed", error: { code: "forbidden", message: "Shell is outside this family" } }
+      return { status: "ok", value: {} }
     }
     if (operation === "session.side-chat.list") return { status: "ok", value: { data: [{ id: "ses_btw", title: "Side question", updatedAt: ago(2) },
       ...(createdSideChatID ? [{ id: createdSideChatID, title: "New side chat", updatedAt: Date.now() }] : [])], cursor: {} } }
@@ -2033,7 +2033,7 @@ function createFixtureStore(): Fixture {
     }
     if (
       operation === "session.permission.reply" ||
-      operation === "session.guardrail.reply" ||
+      operation === "session.guardrail.request.reply" ||
       operation === "session.form.reply" ||
       operation === "session.form.cancel"
     ) {
@@ -2266,7 +2266,7 @@ function createFixtureStore(): Fixture {
               if (operation === "session.list") inventoryInputs.push(request?.input ?? {})
               return wire.request(operation, request)
             }
-            if (operation !== "session.guardrail.reply" && operation !== "shell.output") return outcome(operation, request?.input, request?.sessionID, request?.workspaceID)
+            if (operation !== "session.guardrail.request.reply" && operation !== "shell.output") return outcome(operation, request?.input, request?.sessionID, request?.workspaceID)
             const result = await wire.request(operation, request)
             if (result.status === "ok" && typeof request?.input?.requestID === "string") answered.add(request.input.requestID)
             return result
@@ -2679,7 +2679,8 @@ if (fixtureSelection) {
   if (!fixtureSearch.has("session_id")) fixtureSearch.set("session_id", sessionID)
   if (!fixtureSearch.has("device_id")) fixtureSearch.set("device_id", "dev_studio")
 }
-window.history.replaceState(null, "", `${fixturePath}?${fixtureSearch}${window.location.hash}`)
+const fixtureHash = window.location.hash || remoteScenarioData?.hash || ""
+window.history.replaceState(null, "", `${fixturePath}?${fixtureSearch}${fixtureHash}`)
 
 function FixturePage() {
   onMount(() => {

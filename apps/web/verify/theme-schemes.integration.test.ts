@@ -48,7 +48,7 @@ describe("web color schemes", () => {
             return hit && fits ? button.getAttribute('aria-label') ?? button.textContent.trim() : [box.left, box.right, track.right, hit];
           });
         })()`)
-        expect(choices, `${width}px`).toEqual(["System", "Light", "Dark", "Color scheme"])
+        expect(choices, `${width}px`).toEqual(["Dark", "Light", "System", "Color scheme"])
       }
     } finally { await page.close() }
   }, 20_000)

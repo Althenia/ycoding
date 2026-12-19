@@ -1,0 +1,2575 @@
+use std::rc::Rc;
+
+use gpui::{
+    ClipboardItem, Context, Div, FontWeight, Role, SharedString, Window, div, prelude::*, px, rgb,
+};
+
+use super::{Desktop, Pane, Root};
+use crate::artifact::{self, SelectedFileState, ViewerContent};
+use crate::companion::patch;
+use crate::files::{
+    self, Command, DiffFile, DiffLayout, DiffSnapshot, McpAppMode, McpAppTarget, RevisionMode,
+    Screen,
+};
+use crate::presentation::{ShellPalette, tokens};
+use crate::ui::{self, Intent, Page, Read};
+use crate::view;
+
+const FILE_SEARCH: &str = "workspace-file-search";
+const MONO: &str = crate::fonts::MONO_FAMILY;
+const CODE_RADIUS: f32 = 13.;
+const ARTIFACT_FILTER_KINDS: [(&str, &str); 6] = [
+    ("", "All"),
+    ("report", "Reports"),
+    ("image", "Images"),
+    ("video", "Videos"),
+    ("trace", "Traces"),
+    ("file", "Files"),
+];
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct Panel {
+    pub active: Option<Screen>,
+    pub diff_mode: RevisionMode,
+    pub diff_layout: DiffLayout,
+    pub selected_diff: Option<String>,
+    pub selected_boundary: Option<String>,
+    pub mcp_mode: McpAppMode,
+    pub copy_status: Option<String>,
+    pub restore_confirming: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum Action {
+    SelectScreen(Option<Screen>),
+    ListDir(String),
+    Search,
+    ClearSearch,
+    OpenContainingFolder(String),
+    ReadFile(String),
+    OpenHtml(String),
+    SetDiffMode(RevisionMode),
+    SetDiffLayout(DiffLayout),
+    SelectDiffFile(String),
+    RefreshVcs,
+    SelectBoundary(String),
+    StageRevert(String),
+    SetRestoreConfirming(bool),
+    CommitRevert(String),
+    ClearRevert(String),
+    SelectMcpTarget(McpAppTarget),
+    SetMcpMode(McpAppMode),
+    SetCopyStatus(Option<String>),
+}
+
+pub(super) fn jump_commands(
+    screen: Screen,
+    revision: u64,
+    session_id: &str,
+    state: &ui::State,
+) -> Vec<Command> {
+    if session_id.trim().is_empty() {
+        return Vec::new();
+    }
+    match screen {
+        Screen::WorkspaceFiles => {
+            if matches!(state.files.entries, Read::Ready(_))
+                && state.files.session_id.as_deref() == Some(session_id)
+                && state.files.revision == Some(revision)
+            {
+                Vec::new()
+            } else {
+                vec![Command::ListDir {
+                    revision,
+                    session_id: session_id.to_owned(),
+                    subpath: String::new(),
+                }]
+            }
+        }
+        Screen::CompareRevisions => {
+            let same_scope = state.files.session_id.as_deref() == Some(session_id)
+                && state.files.revision == Some(revision);
+            if !same_scope || !matches!(state.files.working_diff, Read::Ready(_)) {
+                vec![Command::LoadVcsDiff {
+                    revision,
+                    session_id: session_id.to_owned(),
+                    mode: RevisionMode::Working,
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+        Screen::RestoreChanges | Screen::ArtifactViewer => Vec::new(),
+        Screen::McpApp => {
+            let same_scope = state.files.session_id.as_deref() == Some(session_id)
+                && state.files.revision == Some(revision);
+            if same_scope && matches!(state.files.mcp_view, Read::Ready(_)) {
+                return Vec::new();
+            }
+            let Some(messages) = view::visible(&state.chat.transcript, Some(revision)) else {
+                return Vec::new();
+            };
+            let Some(target) = files::completed_mcp_targets(session_id, messages)
+                .into_iter()
+                .next()
+            else {
+                return Vec::new();
+            };
+            vec![Command::LoadMcpApp { revision, target }]
+        }
+    }
+}
+
+impl Desktop {
+    pub(super) fn open_files_screen(
+        &mut self,
+        id: u16,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
+        let Some(screen) = Screen::from_id(id) else {
+            return;
+        };
+        self.files_panel.active = Some(screen);
+        self.files_panel.copy_status = None;
+        self.files_panel.restore_confirming = false;
+        self.dispatch(Intent::Show(Page::Chat));
+        self.set_atelier_view(crate::atelier::View::Focus);
+        self.sync_evidence_tab();
+        self.pane = Pane::Transcript;
+        if self.state.page == Page::Chat {
+            self.handle_companion(
+                super::companion::Action::Show(crate::companion::Tab::Changes),
+                window,
+                cx,
+            );
+        } else {
+            if self.state.project_panel {
+                self.write(Intent::ProjectPanel(false));
+            }
+            let _ = self.companion.state.show(crate::companion::Tab::Changes);
+        }
+        if let (Some(revision), Some(session_id)) = (
+            self.state.connection.revision(),
+            self.state.chat.selected_session.clone(),
+        ) {
+            for command in jump_commands(screen, revision, &session_id, &self.state) {
+                self.dispatch(Intent::Files(command));
+            }
+        }
+    }
+
+    pub(super) fn files_action(&mut self, action: Action) {
+        let revision = self.state.connection.revision();
+        let session_id = self.state.chat.selected_session.clone();
+        if matches!(
+            action,
+            Action::ListDir(_) | Action::ClearSearch | Action::OpenContainingFolder(_)
+        ) {
+            self.inputs.remove(FILE_SEARCH);
+        }
+        match action {
+            Action::SelectScreen(screen) => {
+                self.files_panel.active = screen;
+                self.files_panel.copy_status = None;
+                self.files_panel.restore_confirming = false;
+                if let (Some(screen), Some(revision), Some(session_id)) =
+                    (screen, revision, session_id)
+                {
+                    for command in jump_commands(screen, revision, &session_id, &self.state) {
+                        self.dispatch(Intent::Files(command));
+                    }
+                }
+            }
+            Action::Search => {
+                if self.files_panel.active != Some(Screen::WorkspaceFiles) {
+                    return;
+                }
+                let query = self.field_text(FILE_SEARCH).trim().to_owned();
+                if query.is_empty() {
+                    self.files_action(Action::ClearSearch);
+                } else if let (Some(revision), Some(session_id)) = (revision, session_id) {
+                    self.dispatch(Intent::Files(Command::FindFiles {
+                        revision,
+                        session_id,
+                        query,
+                    }));
+                }
+            }
+            Action::ListDir(subpath) => {
+                self.files_panel.copy_status = None;
+                if let (Some(revision), Some(session_id)) = (revision, session_id) {
+                    self.dispatch(Intent::Files(Command::ListDir {
+                        revision,
+                        session_id,
+                        subpath,
+                    }));
+                }
+            }
+            Action::ClearSearch => {
+                self.files_panel.copy_status = None;
+                if let (Some(revision), Some(session_id)) = (revision, session_id) {
+                    self.dispatch(Intent::Files(Command::ListDir {
+                        revision,
+                        session_id,
+                        subpath: String::new(),
+                    }));
+                }
+            }
+            Action::OpenContainingFolder(path) => {
+                self.files_panel.copy_status = None;
+                if let (Some(folder), Some(revision), Some(session_id)) =
+                    (files::parent_folder(&path), revision, session_id)
+                {
+                    self.dispatch(Intent::Files(Command::ListDir {
+                        revision,
+                        session_id,
+                        subpath: folder,
+                    }));
+                }
+            }
+            Action::ReadFile(path) => {
+                self.files_panel.copy_status = None;
+                if let (Some(revision), Some(session_id)) = (revision, session_id) {
+                    self.dispatch(Intent::Files(Command::ReadFile {
+                        revision,
+                        session_id,
+                        path,
+                    }));
+                }
+            }
+            Action::OpenHtml(path) => {
+                if let (Some(revision), Some(session_id)) = (revision, session_id)
+                    && files::can_open_html_path(&path)
+                {
+                    self.dispatch(Intent::Files(Command::OpenHtml {
+                        revision,
+                        session_id,
+                        path,
+                    }));
+                }
+            }
+            Action::SetDiffMode(mode) => {
+                self.files_panel.diff_mode = mode;
+                self.files_panel.selected_diff = None;
+                self.files_panel.copy_status = None;
+                if let (Some(revision), Some(session_id)) = (revision, session_id)
+                    && mode != RevisionMode::Captured
+                {
+                    self.dispatch(Intent::Files(Command::LoadVcsDiff {
+                        revision,
+                        session_id,
+                        mode,
+                    }));
+                }
+            }
+            Action::SetDiffLayout(layout) => {
+                self.files_panel.diff_layout = layout;
+            }
+            Action::SelectDiffFile(path) => {
+                self.files_panel.selected_diff = Some(path);
+            }
+            Action::RefreshVcs => {
+                self.files_panel.copy_status = None;
+                if let (Some(revision), Some(session_id)) = (revision, session_id)
+                    && self.files_panel.diff_mode != RevisionMode::Captured
+                {
+                    self.dispatch(Intent::Files(Command::LoadVcsDiff {
+                        revision,
+                        session_id,
+                        mode: self.files_panel.diff_mode,
+                    }));
+                }
+            }
+            Action::SelectBoundary(message_id) => {
+                self.files_panel.selected_boundary = Some(message_id);
+                self.files_panel.restore_confirming = false;
+            }
+            Action::StageRevert(message_id) => {
+                self.files_panel.restore_confirming = false;
+                if let (Some(revision), Some(session_id)) = (revision, session_id) {
+                    let expected_revert = view::visible(&self.state.chat.revert, Some(revision))
+                        .and_then(Clone::clone);
+                    self.dispatch(Intent::Files(Command::StageRevert {
+                        revision,
+                        session_id,
+                        message_id,
+                        expected_revert,
+                    }));
+                }
+            }
+            Action::SetRestoreConfirming(confirming) => {
+                self.files_panel.restore_confirming = confirming;
+            }
+            Action::CommitRevert(expected_revert) => {
+                self.files_panel.restore_confirming = false;
+                if let (Some(revision), Some(session_id)) = (revision, session_id) {
+                    self.dispatch(Intent::Files(Command::CommitRevert {
+                        revision,
+                        session_id,
+                        expected_revert,
+                    }));
+                }
+            }
+            Action::ClearRevert(expected_revert) => {
+                self.files_panel.restore_confirming = false;
+                if let (Some(revision), Some(session_id)) = (revision, session_id) {
+                    self.dispatch(Intent::Files(Command::ClearRevert {
+                        revision,
+                        session_id,
+                        expected_revert,
+                    }));
+                }
+            }
+            Action::SelectMcpTarget(target) => {
+                self.files_panel.copy_status = None;
+                if let Some(revision) = revision {
+                    self.dispatch(Intent::Files(Command::LoadMcpApp { revision, target }));
+                }
+            }
+            Action::SetMcpMode(mode) => {
+                self.files_panel.mcp_mode = mode;
+                self.files_panel.copy_status = None;
+            }
+            Action::SetCopyStatus(status) => {
+                self.files_panel.copy_status = status;
+            }
+        }
+    }
+
+    pub(super) fn files_panel_view(
+        &mut self,
+        palette: ShellPalette,
+        available: f32,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> gpui::Stateful<Div> {
+        let active = self.files_panel.active.unwrap_or(Screen::WorkspaceFiles);
+        let sender = self.sender.clone();
+        let tabs = render_screen_tabs(
+            active,
+            palette,
+            Rc::new(move |screen| {
+                let _ = sender.try_send(super::Action::Files(Action::SelectScreen(Some(screen))));
+            }),
+        );
+
+        let body = match active {
+            Screen::WorkspaceFiles => {
+                let query = self.state.files.query.clone();
+                let search = self.field(
+                    FILE_SEARCH,
+                    "Search workspace files",
+                    &query,
+                    Some(super::Action::Files(Action::Search)),
+                    window,
+                    cx,
+                );
+                let field = div()
+                    .id(FILE_SEARCH)
+                    .role(Role::TextInput)
+                    .aria_label("Search workspace files")
+                    .w_full()
+                    .min_w_0()
+                    .child(search);
+                self.render_workspace_files(palette, field.into_any_element())
+            }
+            Screen::CompareRevisions => self.render_compare_revisions(palette, available),
+            Screen::RestoreChanges => self.render_restore_changes(palette),
+            Screen::ArtifactViewer => self.render_artifact_status(palette),
+            Screen::McpApp => self.render_mcp_app(palette),
+        };
+
+        let close_sender = self.sender.clone();
+        div()
+            .id("native-files-panel")
+            .debug_selector(|| "native-files-panel".into())
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .pt(px(10.))
+            .border_t_1()
+            .border_color(rgb(palette.divider))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .font_family(MONO)
+                                    .text_size(px(11.))
+                                    .text_color(rgb(palette.tertiary_ink))
+                                    .child("FILES & RESULTS"),
+                            )
+                            .child(
+                                div()
+                                    .id("files-panel-heading")
+                                    .role(Role::Heading)
+                                    .aria_label(active.label())
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.ink))
+                                    .child(active.label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("files-panel-close")
+                            .debug_selector(|| "files-panel-close".into())
+                            .role(Role::Button)
+                            .aria_label("Hide files and results")
+                            .cursor_pointer()
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(tokens::RADIUS_DETAIL))
+                            .text_xs()
+                            .text_color(rgb(palette.secondary_ink))
+                            .on_click(move |_, _, _| {
+                                let _ = close_sender
+                                    .try_send(super::Action::Files(Action::SelectScreen(None)));
+                            })
+                            .child("Hide"),
+                    ),
+            )
+            .child(tabs)
+            .child(body)
+    }
+
+    fn render_workspace_files(
+        &self,
+        palette: ShellPalette,
+        search: gpui::AnyElement,
+    ) -> gpui::Stateful<Div> {
+        let state = &self.state.files;
+        let current_folder = state.folder.clone();
+        let directory = self
+            .state
+            .chat
+            .session
+            .as_ref()
+            .and_then(|row| row.directory.as_deref())
+            .filter(|dir| !dir.trim().is_empty())
+            .map(view::safe_text);
+        let crumbs = files::folder_breadcrumbs(&state.folder);
+        let mut crumb_row = div().flex().flex_wrap().items_center().gap(px(4.));
+        if let Some(dir) = directory {
+            crumb_row = crumb_row.child(
+                div()
+                    .id("files-current-directory")
+                    .font_family(MONO)
+                    .text_xs()
+                    .text_color(rgb(palette.tertiary_ink))
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
+                    .tooltip(super::icons::hint(&dir, palette))
+                    .child(format!("{dir} /")),
+            );
+        }
+        for (index, (label, path)) in crumbs.iter().enumerate() {
+            if index > 0 {
+                crumb_row = crumb_row.child(
+                    div()
+                        .font_family(MONO)
+                        .text_xs()
+                        .text_color(rgb(palette.tertiary_ink))
+                        .child("/"),
+                );
+            }
+            let target = path.clone();
+            let sender = self.sender.clone();
+            let is_current = index + 1 == crumbs.len();
+            crumb_row = crumb_row.child(
+                div()
+                    .id(("files-crumb", index))
+                    .role(Role::Button)
+                    .aria_label(format!("Open folder {label}"))
+                    .cursor_pointer()
+                    .font_family(MONO)
+                    .text_xs()
+                    .font_weight(if is_current {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(rgb(if is_current {
+                        palette.ink
+                    } else {
+                        palette.secondary_ink
+                    }))
+                    .on_click(move |_, _, _| {
+                        let _ =
+                            sender.try_send(super::Action::Files(Action::ListDir(target.clone())));
+                    })
+                    .child(label.clone()),
+            );
+        }
+
+        let mut toolbar = div().flex().flex_wrap().items_center().gap(px(6.));
+        let find = self.sender.clone();
+        toolbar = toolbar.child(small_button("files-find", "Search", palette, move || {
+            let _ = find.try_send(super::Action::Files(Action::Search));
+        }));
+        let refresh_sender = self.sender.clone();
+        toolbar = toolbar.child(small_button(
+            "files-refresh",
+            "Refresh",
+            palette,
+            move || {
+                let _ = refresh_sender.try_send(super::Action::Files(Action::ListDir(
+                    current_folder.clone(),
+                )));
+            },
+        ));
+        if let Some(parent) = files::parent_folder(&state.folder) {
+            let sender = self.sender.clone();
+            toolbar = toolbar.child(small_button("files-up", "Up", palette, move || {
+                let _ = sender.try_send(super::Action::Files(Action::ListDir(parent.clone())));
+            }));
+        }
+        if !state.query.is_empty() {
+            let sender = self.sender.clone();
+            toolbar = toolbar.child(small_button(
+                "files-clear-search",
+                "Clear search",
+                palette,
+                move || {
+                    let _ = sender.try_send(super::Action::Files(Action::ClearSearch));
+                },
+            ));
+        }
+
+        let location_box = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(CODE_RADIUS))
+            .bg(rgb(palette.recess))
+            .border_1()
+            .border_color(rgb(palette.divider))
+            .child(crumb_row)
+            .child(search)
+            .child(toolbar);
+
+        let mut panel = div()
+            .id("screen-96-workspace-files")
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(location_box);
+
+        match &state.entries {
+            Read::Loading => {
+                panel = panel.child(note("Loading authorized workspace files…", palette));
+            }
+            Read::Failed(error) => {
+                panel = panel.child(alert(error, palette));
+            }
+            Read::Unavailable => {
+                panel = panel.child(note("No file listing loaded for this Session.", palette));
+            }
+            Read::Ready(items) if items.is_empty() => {
+                panel = panel.child(note(
+                    if state.query.is_empty() {
+                        "Directory is empty."
+                    } else {
+                        "No matching files."
+                    },
+                    palette,
+                ));
+            }
+            Read::Ready(items) => {
+                let mut list = div().flex().flex_col().gap(px(3.));
+                for (index, item) in items.iter().enumerate() {
+                    let selected = state.selected_path.as_deref() == Some(item.path.as_str());
+                    let path = item.path.clone();
+                    let is_dir = item.directory;
+                    let kind = files::file_kind_label(&item.path, is_dir);
+                    let display_name = if is_dir {
+                        format!("{}/", view::safe_text(&item.path))
+                    } else {
+                        view::safe_text(&item.path)
+                    };
+                    let sender = self.sender.clone();
+                    list = list.child(
+                        div()
+                            .id(("workspace-file-row", index))
+                            .role(Role::Button)
+                            .aria_label(format!("{display_name}, {kind}"))
+                            .aria_selected(selected)
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(px(tokens::RADIUS_DETAIL))
+                            .bg(rgb(if selected {
+                                palette.selected
+                            } else {
+                                palette.recess
+                            }))
+                            .border_1()
+                            .border_color(rgb(if selected {
+                                palette.accent_line
+                            } else {
+                                palette.divider
+                            }))
+                            .on_click(move |_, _, _| {
+                                let action = if is_dir {
+                                    Action::ListDir(path.clone())
+                                } else {
+                                    Action::ReadFile(path.clone())
+                                };
+                                let _ = sender.try_send(super::Action::Files(action));
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .font_family(MONO)
+                                    .text_xs()
+                                    .text_color(rgb(palette.ink))
+                                    .child(display_name),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(rgb(palette.tertiary_ink))
+                                    .child(kind),
+                            ),
+                    );
+                }
+                panel = panel.child(list);
+            }
+        }
+
+        if let Some(status) = &state.open_status {
+            panel = panel.child(note(status, palette));
+        }
+        if let Some(status) = &self.files_panel.copy_status {
+            panel = panel.child(note(status, palette));
+        }
+
+        match &state.preview {
+            Read::Loading => {
+                panel = panel.child(note("Reading file content…", palette));
+            }
+            Read::Failed(error) => {
+                panel = panel.child(alert(error, palette));
+            }
+            Read::Unavailable => {}
+            Read::Ready(preview) => {
+                let mut actions = div().flex().flex_row().flex_wrap().gap(px(6.));
+                if let Some(text) = &preview.text {
+                    let copy_text = text.clone();
+                    let sender_copy = self.sender.clone();
+                    actions = actions.child(clipboard_button(
+                        "files-copy-code",
+                        "Copy code",
+                        palette,
+                        move |cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                            let _ = sender_copy.try_send(super::Action::Files(
+                                Action::SetCopyStatus(Some("Copied code.".to_owned())),
+                            ));
+                        },
+                    ));
+                }
+                let copy_path = preview.path.clone();
+                let sender_path = self.sender.clone();
+                actions = actions.child(clipboard_button(
+                    "files-copy-path",
+                    "Copy path",
+                    palette,
+                    move |cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                        let _ = sender_path.try_send(super::Action::Files(Action::SetCopyStatus(
+                            Some("Copied path.".to_owned()),
+                        )));
+                    },
+                ));
+                let folder_path = preview.path.clone();
+                let sender_folder = self.sender.clone();
+                actions = actions.child(small_button(
+                    "files-containing-folder",
+                    "Containing folder",
+                    palette,
+                    move || {
+                        let _ = sender_folder.try_send(super::Action::Files(
+                            Action::OpenContainingFolder(folder_path.clone()),
+                        ));
+                    },
+                ));
+                if files::can_open_html_path(&preview.path) {
+                    let html_path = preview.path.clone();
+                    let sender_html = self.sender.clone();
+                    actions = actions.child(small_button(
+                        "files-open-html",
+                        "Open HTML",
+                        palette,
+                        move || {
+                            let _ = sender_html.try_send(super::Action::Files(Action::OpenHtml(
+                                html_path.clone(),
+                            )));
+                        },
+                    ));
+                }
+                let sender_diff = self.sender.clone();
+                actions = actions.child(small_button(
+                    "files-view-changes",
+                    "View changes",
+                    palette,
+                    move || {
+                        let _ = sender_diff.try_send(super::Action::Files(Action::SelectScreen(
+                            Some(Screen::CompareRevisions),
+                        )));
+                    },
+                ));
+                let kind = files::file_kind_label(&preview.path, false);
+                let mut card = div()
+                    .id("workspace-file-preview")
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(10.))
+                    .rounded(px(tokens::RADIUS_CARD))
+                    .bg(rgb(palette.sheet))
+                    .border_1()
+                    .border_color(rgb(palette.divider))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .font_family(MONO)
+                                    .text_xs()
+                                    .text_color(rgb(palette.ink))
+                                    .child(format!(
+                                        "{} · {} · {} B",
+                                        view::safe_text(&preview.path),
+                                        preview.origin.label(),
+                                        preview.byte_count
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(palette.tertiary_ink))
+                                    .child(kind),
+                            ),
+                    )
+                    .child(actions);
+                if preview.binary {
+                    card = card.child(note("Binary file preview is omitted.", palette));
+                } else if let Some(text) = &preview.text {
+                    card = card.child(code_box("workspace-file-code", text.clone(), palette));
+                }
+                if preview.truncated {
+                    card = card.child(note("Preview truncated at 512 KiB.", palette));
+                }
+                panel = panel.child(card);
+            }
+        }
+        panel
+    }
+
+    fn render_compare_revisions(
+        &self,
+        palette: ShellPalette,
+        _available: f32,
+    ) -> gpui::Stateful<Div> {
+        let mode = self.files_panel.diff_mode;
+        let layout = self.files_panel.diff_layout;
+        let mode_sender = self.sender.clone();
+        let mode_bar = render_mode_tabs(
+            mode,
+            palette,
+            Rc::new(move |candidate| {
+                let _ = mode_sender.try_send(super::Action::Files(Action::SetDiffMode(candidate)));
+            }),
+        );
+        let layout_sender = self.sender.clone();
+        let layout_bar = render_layout_tabs(
+            layout,
+            palette,
+            Rc::new(move |candidate| {
+                let _ =
+                    layout_sender.try_send(super::Action::Files(Action::SetDiffLayout(candidate)));
+            }),
+        );
+
+        let mut actions = div().flex().flex_wrap().items_center().gap(px(6.));
+        if mode != RevisionMode::Captured {
+            let sender = self.sender.clone();
+            actions = actions.child(small_button(
+                "compare-refresh-vcs",
+                "Refresh diff",
+                palette,
+                move || {
+                    let _ = sender.try_send(super::Action::Files(Action::RefreshVcs));
+                },
+            ));
+        }
+        let restore_sender = self.sender.clone();
+        actions = actions.child(small_button(
+            "compare-restore-changes",
+            "Restore changes",
+            palette,
+            move || {
+                let _ = restore_sender.try_send(super::Action::Files(Action::SelectScreen(Some(
+                    Screen::RestoreChanges,
+                ))));
+            },
+        ));
+        let review_sender = self.sender.clone();
+        actions = actions.child(small_button(
+            "compare-open-review",
+            "Open review",
+            palette,
+            move || {
+                let _ = review_sender.try_send(super::Action::Companion(
+                    super::companion::Action::Show(crate::companion::Tab::Review),
+                ));
+            },
+        ));
+
+        let mut panel = div()
+            .id("screen-97-compare-revisions")
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(mode_bar)
+                    .child(layout_bar),
+            )
+            .child(actions);
+
+        if let Some(status) = &self.files_panel.copy_status {
+            panel = panel.child(note(status, palette));
+        }
+
+        let split = layout == DiffLayout::Split;
+        match mode {
+            RevisionMode::Captured => {
+                let revision = self.state.connection.revision();
+                match &self.state.chat.files {
+                    Read::Loading => {
+                        panel = panel.child(note("Reading captured changes…", palette));
+                    }
+                    Read::Failed(error) => {
+                        panel = panel.child(alert(error, palette));
+                    }
+                    Read::Unavailable => {
+                        panel = panel.child(note(
+                            "Captured changes are unavailable for this revision.",
+                            palette,
+                        ));
+                    }
+                    Read::Ready(at) if revision != Some(at.revision) => {
+                        panel = panel.child(note(
+                            "Captured changes are unavailable for this revision.",
+                            palette,
+                        ));
+                    }
+                    Read::Ready(at) if at.value.is_empty() => {
+                        panel = panel.child(note(
+                            "No captured changes reported for this Session.",
+                            palette,
+                        ));
+                    }
+                    Read::Ready(at) => {
+                        let converted = captured_diff_snapshot(&at.value);
+                        panel = panel.child(self.render_diff_snapshot(&converted, split, palette));
+                    }
+                }
+            }
+            RevisionMode::Working => match &self.state.files.working_diff {
+                Read::Loading => panel = panel.child(note("Reading working tree diff…", palette)),
+                Read::Failed(error) => panel = panel.child(alert(error, palette)),
+                Read::Unavailable => {
+                    panel = panel.child(note("Working tree diff not loaded.", palette))
+                }
+                Read::Ready(snapshot) => {
+                    panel = panel.child(self.render_diff_snapshot(snapshot, split, palette));
+                }
+            },
+            RevisionMode::Branch => match &self.state.files.branch_diff {
+                Read::Loading => panel = panel.child(note("Reading branch diff…", palette)),
+                Read::Failed(error) => panel = panel.child(alert(error, palette)),
+                Read::Unavailable => panel = panel.child(note("Branch diff not loaded.", palette)),
+                Read::Ready(snapshot) => {
+                    panel = panel.child(self.render_diff_snapshot(snapshot, split, palette));
+                }
+            },
+        }
+        panel
+    }
+
+    fn render_diff_snapshot(
+        &self,
+        snapshot: &DiffSnapshot,
+        split: bool,
+        palette: ShellPalette,
+    ) -> Div {
+        let mut body = div().flex().flex_col().gap(px(6.));
+        let branch_meta = match (&snapshot.branch_current, &snapshot.branch_default) {
+            (Some(current), Some(default)) => {
+                format!("{} · {current} vs {default}", snapshot.origin.label())
+            }
+            (Some(current), None) => format!("{} · {current}", snapshot.origin.label()),
+            _ => snapshot.origin.label().to_owned(),
+        };
+        let (total_add, total_del) = files::diff_totals(&snapshot.files);
+        let mut summary = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(6.))
+            .child(note(
+                &format!(
+                    "{branch_meta} · {} file{}",
+                    snapshot.files.len(),
+                    if snapshot.files.len() == 1 { "" } else { "s" }
+                ),
+                palette,
+            ));
+        if total_add.is_some() || total_del.is_some() {
+            let mut counts = div()
+                .flex()
+                .flex_row()
+                .gap(px(6.))
+                .font_family(MONO)
+                .text_xs();
+            if let Some(add) = total_add {
+                counts = counts.child(
+                    div()
+                        .text_color(rgb(palette.success_ink))
+                        .child(format!("+{add}")),
+                );
+            }
+            if let Some(del) = total_del {
+                counts = counts.child(
+                    div()
+                        .text_color(rgb(palette.danger_ink))
+                        .child(format!("−{del}")),
+                );
+            }
+            summary = summary.child(counts);
+        }
+        if let Some(combined) = files::combined_diff_patch(&snapshot.files) {
+            let sender = self.sender.clone();
+            summary = summary.child(clipboard_button(
+                "compare-copy-diff",
+                "Copy diff",
+                palette,
+                move |cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(combined.clone()));
+                    let _ = sender.try_send(super::Action::Files(Action::SetCopyStatus(Some(
+                        "Copied diff.".to_owned(),
+                    ))));
+                },
+            ));
+        }
+        body = body.child(summary);
+        if snapshot.files.is_empty() {
+            return body.child(note("No file differences reported.", palette));
+        }
+        let selected_path = self
+            .files_panel
+            .selected_diff
+            .as_deref()
+            .or_else(|| snapshot.files.first().map(|file| file.path.as_str()));
+        for (index, file) in snapshot.files.iter().enumerate() {
+            let selected = selected_path == Some(file.path.as_str());
+            let counts = match (file.additions, file.deletions) {
+                (Some(add), Some(del)) => format!("+{add} −{del}"),
+                (Some(add), None) => format!("+{add}"),
+                (None, Some(del)) => format!("−{del}"),
+                (None, None) => file
+                    .status
+                    .clone()
+                    .unwrap_or_else(|| "unreported".to_owned()),
+            };
+            let path = file.path.clone();
+            let safe_path = view::safe_text(&file.path);
+            let sender = self.sender.clone();
+            let mut row = div()
+                .flex()
+                .flex_col()
+                .rounded(px(tokens::RADIUS_DETAIL))
+                .border_1()
+                .border_color(rgb(if selected {
+                    palette.accent_line
+                } else {
+                    palette.divider
+                }))
+                .child(
+                    div()
+                        .id(("compare-diff-row", index))
+                        .role(Role::Button)
+                        .aria_label(format!("{safe_path}, {counts}"))
+                        .aria_selected(selected)
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .bg(rgb(if selected {
+                            palette.selected
+                        } else {
+                            palette.recess
+                        }))
+                        .on_click(move |_, _, _| {
+                            let _ = sender.try_send(super::Action::Files(Action::SelectDiffFile(
+                                path.clone(),
+                            )));
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .font_family(MONO)
+                                .text_xs()
+                                .text_color(rgb(palette.ink))
+                                .child(safe_path),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family(MONO)
+                                .text_xs()
+                                .text_color(rgb(palette.secondary_ink))
+                                .child(counts),
+                        ),
+                );
+            if selected {
+                if let Some(patch_text) = &file.patch {
+                    row = row.child(render_patch_preview(
+                        ("compare-patch-scroll", index),
+                        patch_text,
+                        split,
+                        palette,
+                    ));
+                } else {
+                    row = row.child(note("No text patch reported for this file.", palette));
+                }
+            }
+            body = body.child(row);
+        }
+        body
+    }
+
+    fn render_restore_changes(&self, palette: ShellPalette) -> gpui::Stateful<Div> {
+        let revision = self.state.connection.revision();
+        let running = self
+            .state
+            .chat
+            .session
+            .as_ref()
+            .is_some_and(|session| session.running);
+        let staged = view::visible(&self.state.chat.revert, revision).and_then(Clone::clone);
+        let affected = view::visible(&self.state.chat.files, revision);
+        let boundaries: Vec<(String, String)> =
+            view::visible(&self.state.chat.transcript, revision)
+                .map(|messages| {
+                    messages
+                        .iter()
+                        .filter(|msg| msg.from_user && !msg.id.trim().is_empty())
+                        .rev()
+                        .take(10)
+                        .map(|msg| (msg.id.clone(), view::safe_text(&msg.text)))
+                        .collect()
+                })
+                .unwrap_or_default();
+        let selected_boundary = self
+            .files_panel
+            .selected_boundary
+            .clone()
+            .or_else(|| boundaries.first().map(|(id, _)| id.clone()));
+        let busy = self.state.files.restore_busy;
+
+        let mut panel = div()
+            .id("screen-98-restore-changes")
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(note(
+                "Inspect affected files and revision before restoring. Jumping here never mutates the Session.",
+                palette,
+            ));
+
+        if running {
+            panel = panel.child(alert(
+                "Session is running. Restore controls are disabled until idle.",
+                palette,
+            ));
+        }
+
+        let mut actions = div().flex().flex_wrap().items_center().gap(px(6.));
+        if let Some(files) = affected
+            && let Some(combined) = files::combined_diff_patch(&captured_diff_snapshot(files).files)
+        {
+            let sender = self.sender.clone();
+            actions = actions.child(clipboard_button(
+                "restore-copy-diff",
+                "Copy diff",
+                palette,
+                move |cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(combined.clone()));
+                    let _ = sender.try_send(super::Action::Files(Action::SetCopyStatus(Some(
+                        "Copied diff.".to_owned(),
+                    ))));
+                },
+            ));
+        }
+        let back_sender = self.sender.clone();
+        actions = actions.child(small_button(
+            "restore-back-to-changes",
+            "Back to changes",
+            palette,
+            move || {
+                let _ = back_sender.try_send(super::Action::Files(Action::SelectScreen(Some(
+                    Screen::CompareRevisions,
+                ))));
+            },
+        ));
+        panel = panel.child(actions);
+
+        if let Some(staged_id) = &staged {
+            let commit_id = staged_id.clone();
+            let clear_id = staged_id.clone();
+            let sender_review = self.sender.clone();
+            let sender_cancel = self.sender.clone();
+            let sender_commit = self.sender.clone();
+            let sender_clear = self.sender.clone();
+            let enabled = !running && !busy;
+            let mut card = div()
+                .id("restore-staged-card")
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .p(px(10.))
+                .rounded(px(tokens::RADIUS_CARD))
+                .bg(rgb(palette.recess))
+                .border_1()
+                .border_color(rgb(palette.warning_graphic))
+                .child(note(
+                    &format!("Staged restore boundary · {staged_id}"),
+                    palette,
+                ));
+            if self.files_panel.restore_confirming {
+                card = card
+                    .child(
+                        div()
+                            .id("restore-confirm-title")
+                            .role(Role::Alert)
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.danger_ink))
+                            .child("Restore these files?"),
+                    )
+                    .child(note(
+                        "The affected files will return to the staged boundary.",
+                        palette,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .child(small_button(
+                                "restore-cancel",
+                                "Cancel",
+                                palette,
+                                move || {
+                                    let _ = sender_cancel.try_send(super::Action::Files(
+                                        Action::SetRestoreConfirming(false),
+                                    ));
+                                },
+                            ))
+                            .child(danger_button(
+                                "restore-commit",
+                                "Commit restore",
+                                enabled,
+                                palette,
+                                move || {
+                                    let _ = sender_commit.try_send(super::Action::Files(
+                                        Action::CommitRevert(commit_id.clone()),
+                                    ));
+                                },
+                            )),
+                    );
+            } else {
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .child(danger_button(
+                            "restore-review",
+                            "Review restore",
+                            enabled,
+                            palette,
+                            move || {
+                                let _ = sender_review.try_send(super::Action::Files(
+                                    Action::SetRestoreConfirming(true),
+                                ));
+                            },
+                        ))
+                        .child(gated_button(
+                            "restore-clear",
+                            "Redo / clear restore",
+                            enabled,
+                            palette,
+                            move || {
+                                let _ = sender_clear.try_send(super::Action::Files(
+                                    Action::ClearRevert(clear_id.clone()),
+                                ));
+                            },
+                        )),
+                );
+            }
+            panel = panel.child(card);
+        } else if let Some(boundary_id) = &selected_boundary {
+            let mut picker = div().flex().flex_col().gap(px(4.));
+            for (index, (id, summary)) in boundaries.iter().enumerate() {
+                let selected = id == boundary_id;
+                let pick = id.clone();
+                let sender = self.sender.clone();
+                let title = if summary.trim().is_empty() {
+                    id.clone()
+                } else {
+                    format!("{id} · {summary}")
+                };
+                picker = picker.child(
+                    div()
+                        .id(("restore-boundary", index))
+                        .role(Role::Button)
+                        .aria_label(title.clone())
+                        .aria_selected(selected)
+                        .cursor_pointer()
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(tokens::RADIUS_DETAIL))
+                        .bg(rgb(if selected {
+                            palette.selected
+                        } else {
+                            palette.recess
+                        }))
+                        .border_1()
+                        .border_color(rgb(if selected {
+                            palette.accent_line
+                        } else {
+                            palette.divider
+                        }))
+                        .text_xs()
+                        .text_color(rgb(palette.ink))
+                        .on_click(move |_, _, _| {
+                            let _ = sender.try_send(super::Action::Files(Action::SelectBoundary(
+                                pick.clone(),
+                            )));
+                        })
+                        .child(title),
+                );
+            }
+            let stage_id = boundary_id.clone();
+            let sender_stage = self.sender.clone();
+            panel = panel.child(picker).child(gated_button(
+                "restore-stage",
+                "Undo / stage restore",
+                !running && !busy,
+                palette,
+                move || {
+                    let _ = sender_stage
+                        .try_send(super::Action::Files(Action::StageRevert(stage_id.clone())));
+                },
+            ));
+        } else {
+            panel = panel.child(note(
+                "No real turn boundary is available to restore.",
+                palette,
+            ));
+        }
+
+        match affected {
+            Some(files) if !files.is_empty() => {
+                let mut list = div().flex().flex_col().gap(px(6.));
+                for (index, file) in files.iter().enumerate() {
+                    let mut card = div()
+                        .flex()
+                        .flex_col()
+                        .rounded(px(tokens::RADIUS_DETAIL))
+                        .bg(rgb(palette.recess))
+                        .border_1()
+                        .border_color(rgb(palette.divider))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .px(px(8.))
+                                .py(px(5.))
+                                .font_family(MONO)
+                                .text_xs()
+                                .text_color(rgb(palette.ink))
+                                .child(view::safe_text(&file.path))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(rgb(palette.secondary_ink))
+                                        .child(format!("+{} −{}", file.additions, file.deletions)),
+                                ),
+                        );
+                    if !file.patch.trim().is_empty() {
+                        card = card.child(render_patch_preview(
+                            ("restore-patch-scroll", index),
+                            &file.patch,
+                            false,
+                            palette,
+                        ));
+                    }
+                    list = list.child(card);
+                }
+                panel = panel.child(list);
+            }
+            Some(_) => {
+                panel = panel.child(note(
+                    "No captured files reported for this Session.",
+                    palette,
+                ));
+            }
+            None => panel = panel.child(note("Captured file list unavailable.", palette)),
+        }
+
+        if let Some(status) = &self.files_panel.copy_status {
+            panel = panel.child(note(status, palette));
+        }
+        if let Some(status) = &self.state.files.restore_status {
+            panel = panel.child(note(status, palette));
+        }
+        if let Some(error) = &self.state.files.restore_error {
+            panel = panel.child(alert(error, palette));
+        }
+        panel
+    }
+
+    fn render_artifact_status(&self, palette: ShellPalette) -> gpui::Stateful<Div> {
+        let mut panel = div()
+            .id("screen-99-artifact-viewer")
+            .flex()
+            .flex_col()
+            .gap(px(8.));
+        match &self.state.chat.artifact {
+            Some(viewer) => {
+                let mut actions = div().flex().flex_wrap().items_center().gap(px(6.));
+                let can_back = matches!(
+                    &viewer.content,
+                    ViewerContent::Folder {
+                        subpath, selected, ..
+                    } if selected.is_some() || !subpath.is_empty()
+                );
+                if can_back {
+                    let sender = self.sender.clone();
+                    actions = actions.child(small_button(
+                        "artifact-panel-back",
+                        "Back",
+                        palette,
+                        move || {
+                            let _ = sender.try_send(super::Action::Intent(Intent::Artifact(
+                                artifact::Command::StepBack,
+                            )));
+                        },
+                    ));
+                }
+                if let ViewerContent::Folder {
+                    report_entry: Some(report_entry),
+                    selected: None,
+                    ..
+                } = &viewer.content
+                {
+                    let report = report_entry.clone();
+                    let session_id = viewer.session_id.clone();
+                    let revision = viewer.revision;
+                    let sender = self.sender.clone();
+                    actions = actions.child(small_button(
+                        "artifact-panel-report",
+                        "Open report",
+                        palette,
+                        move || {
+                            let _ = sender.try_send(super::Action::Intent(Intent::Artifact(
+                                artifact::Command::OpenReport {
+                                    revision,
+                                    session_id: session_id.clone(),
+                                    report_entry: report.clone(),
+                                },
+                            )));
+                        },
+                    ));
+                }
+                if let Some(source) = viewer.media_source() {
+                    let sender = self.sender.clone();
+                    actions = actions.child(small_button(
+                        "artifact-panel-play",
+                        "Play media",
+                        palette,
+                        move || {
+                            let _ = sender.try_send(super::Action::Intent(Intent::Artifact(
+                                artifact::Command::Play(source.clone()),
+                            )));
+                        },
+                    ));
+                }
+                if let Some(target) = viewer.active_save_target() {
+                    let session_id = viewer.session_id.clone();
+                    let revision = viewer.revision;
+                    let sender = self.sender.clone();
+                    actions = actions.child(small_button(
+                        "artifact-panel-save",
+                        "Save original",
+                        palette,
+                        move || {
+                            let _ = sender.try_send(super::Action::Intent(Intent::Artifact(
+                                artifact::Command::PromptSaveOriginal {
+                                    revision,
+                                    session_id: session_id.clone(),
+                                    target: target.clone(),
+                                },
+                            )));
+                        },
+                    ));
+                }
+                let close_sender = self.sender.clone();
+                actions = actions.child(small_button(
+                    "artifact-panel-close",
+                    "Close artifact",
+                    palette,
+                    move || {
+                        let _ = close_sender.try_send(super::Action::Intent(Intent::Artifact(
+                            artifact::Command::Close,
+                        )));
+                    },
+                ));
+
+                let mut card = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(10.))
+                    .rounded(px(tokens::RADIUS_CARD))
+                    .bg(rgb(palette.recess))
+                    .border_1()
+                    .border_color(rgb(palette.divider))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.ink))
+                                    .child(view::safe_text(&viewer.title)),
+                            )
+                            .child(note(
+                                &format!(
+                                    "Task artifact · {}",
+                                    view::safe_text(viewer.display_target())
+                                ),
+                                palette,
+                            )),
+                    )
+                    .child(actions);
+
+                match &viewer.content {
+                    ViewerContent::Loading => {
+                        card = card.child(note("Loading task artifact…", palette));
+                    }
+                    ViewerContent::Error(error) => {
+                        card = card.child(alert(&error.message, palette));
+                    }
+                    ViewerContent::File(file) => {
+                        card = card.child(note(
+                            &format!("{} · {} B", view::safe_text(&file.mime), file.size),
+                            palette,
+                        ));
+                    }
+                    ViewerContent::Folder {
+                        subpath,
+                        entries,
+                        kind_filter,
+                        query,
+                        selected,
+                        ..
+                    } => {
+                        let mut filter_bar = div()
+                            .id("files-artifact-filters")
+                            .role(Role::TabList)
+                            .aria_label("Artifact filters")
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.));
+                        for (kind_key, label) in ARTIFACT_FILTER_KINDS {
+                            let active = kind_filter == kind_key;
+                            let owned_kind = kind_key.to_owned();
+                            let owned_subpath = subpath.clone();
+                            let owned_query = query.clone();
+                            let session_id = viewer.session_id.clone();
+                            let revision = viewer.revision;
+                            let sender = self.sender.clone();
+                            filter_bar = filter_bar.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "files-artifact-filter-{}",
+                                        if kind_key.is_empty() { "all" } else { kind_key }
+                                    )))
+                                    .role(Role::Tab)
+                                    .aria_label(label)
+                                    .aria_selected(active)
+                                    .cursor_pointer()
+                                    .px(px(7.))
+                                    .py(px(3.))
+                                    .rounded(px(tokens::RADIUS_DETAIL))
+                                    .bg(rgb(if active {
+                                        palette.selected
+                                    } else {
+                                        palette.sheet
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(if active {
+                                        palette.accent_line
+                                    } else {
+                                        palette.divider
+                                    }))
+                                    .text_xs()
+                                    .text_color(rgb(if active {
+                                        palette.ink
+                                    } else {
+                                        palette.secondary_ink
+                                    }))
+                                    .on_click(move |_, _, _| {
+                                        let _ = sender.try_send(super::Action::Intent(
+                                            Intent::Artifact(artifact::Command::Browse {
+                                                revision,
+                                                session_id: session_id.clone(),
+                                                subpath: owned_subpath.clone(),
+                                                kind_filter: owned_kind.clone(),
+                                                query: owned_query.clone(),
+                                            }),
+                                        ));
+                                    })
+                                    .child(label),
+                            );
+                        }
+                        card = card.child(filter_bar);
+                        if !subpath.is_empty() {
+                            card = card.child(note(&format!("Folder · {subpath}"), palette));
+                        }
+                        if entries.is_empty() {
+                            card = card.child(note("No matching artifact entries.", palette));
+                        } else {
+                            let mut list = div().flex().flex_col().gap(px(3.));
+                            for (index, entry) in entries.iter().enumerate() {
+                                let is_selected =
+                                    selected.as_ref().is_some_and(|item| match item {
+                                        SelectedFileState::Loading { entry: current }
+                                        | SelectedFileState::Error { entry: current, .. } => {
+                                            current.path == entry.path
+                                        }
+                                        SelectedFileState::Ready(file) => {
+                                            file.rel_path == entry.path
+                                        }
+                                    });
+                                let owned_entry = entry.clone();
+                                let session_id = viewer.session_id.clone();
+                                let revision = viewer.revision;
+                                let sender = self.sender.clone();
+                                let name = view::safe_text(&entry.name);
+                                list = list.child(
+                                    div()
+                                        .id(("files-artifact-entry", index))
+                                        .role(Role::Button)
+                                        .aria_label(format!("{name}, {}", entry.kind))
+                                        .aria_selected(is_selected)
+                                        .cursor_pointer()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .px(px(8.))
+                                        .py(px(5.))
+                                        .rounded(px(tokens::RADIUS_DETAIL))
+                                        .bg(rgb(if is_selected {
+                                            palette.selected
+                                        } else {
+                                            palette.sheet
+                                        }))
+                                        .border_1()
+                                        .border_color(rgb(if is_selected {
+                                            palette.accent_line
+                                        } else {
+                                            palette.divider
+                                        }))
+                                        .on_click(move |_, _, _| {
+                                            let _ = sender.try_send(super::Action::Intent(
+                                                Intent::Artifact(artifact::Command::SelectEntry {
+                                                    revision,
+                                                    session_id: session_id.clone(),
+                                                    entry: owned_entry.clone(),
+                                                }),
+                                            ));
+                                        })
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .font_family(MONO)
+                                                .text_xs()
+                                                .text_color(rgb(palette.ink))
+                                                .child(name),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_xs()
+                                                .text_color(rgb(palette.tertiary_ink))
+                                                .child(entry.kind.clone()),
+                                        ),
+                                );
+                            }
+                            card = card.child(list);
+                        }
+                    }
+                }
+                panel = panel.child(card);
+            }
+            None => {
+                let revision = self.state.connection.revision();
+                let session_id = self.state.chat.selected_session.clone();
+                let directory = self
+                    .state
+                    .chat
+                    .session
+                    .as_ref()
+                    .and_then(|row| row.directory.as_deref());
+                let links = view::visible(&self.state.chat.transcript, revision)
+                    .map(|messages| files::managed_artifact_links(messages, directory))
+                    .unwrap_or_default();
+                if links.is_empty() {
+                    panel = panel.child(note(
+                        "No task artifact is open in this Session. Open an artifact link from the transcript to browse its folder.",
+                        palette,
+                    ));
+                } else {
+                    panel = panel.child(note(
+                        "Managed task artifacts reported in this Session:",
+                        palette,
+                    ));
+                    let mut list = div().flex().flex_col().gap(px(4.));
+                    for (index, path) in links.into_iter().enumerate() {
+                        let safe_path = view::safe_text(&path);
+                        let sender = self.sender.clone();
+                        let open_session = session_id.clone();
+                        let enabled = revision.is_some() && open_session.is_some();
+                        let label = format!("Open artifact {safe_path}");
+                        let mut row = div()
+                            .id(("files-artifact-link", index))
+                            .role(Role::Button)
+                            .aria_label(if enabled {
+                                label
+                            } else {
+                                format!("{label}, unavailable")
+                            })
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(px(tokens::RADIUS_DETAIL))
+                            .bg(rgb(palette.recess))
+                            .border_1()
+                            .border_color(rgb(palette.divider))
+                            .font_family(MONO)
+                            .text_xs()
+                            .text_color(rgb(if enabled {
+                                palette.ink
+                            } else {
+                                palette.tertiary_ink
+                            }))
+                            .child(safe_path);
+                        if enabled && let (Some(rev), Some(sid)) = (revision, open_session) {
+                            row = row.cursor_pointer().on_click(move |_, _, _| {
+                                let _ = sender.try_send(super::Action::Intent(Intent::Artifact(
+                                    artifact::Command::Open {
+                                        revision: rev,
+                                        session_id: sid.clone(),
+                                        path: path.clone(),
+                                    },
+                                )));
+                            });
+                        }
+                        list = list.child(row);
+                    }
+                    panel = panel.child(list);
+                }
+            }
+        }
+        let browse_sender = self.sender.clone();
+        panel.child(small_button(
+            "artifact-open-files",
+            "Open workspace files",
+            palette,
+            move || {
+                let _ = browse_sender.try_send(super::Action::Files(Action::SelectScreen(Some(
+                    Screen::WorkspaceFiles,
+                ))));
+            },
+        ))
+    }
+
+    fn render_mcp_app(&self, palette: ShellPalette) -> gpui::Stateful<Div> {
+        let revision = self.state.connection.revision();
+        let session_id = self.state.chat.selected_session.as_deref().unwrap_or("");
+        let targets = view::visible(&self.state.chat.transcript, revision)
+            .map(|messages| files::completed_mcp_targets(session_id, messages))
+            .unwrap_or_default();
+        let mut panel = div()
+            .id("screen-100-mcp-app")
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(note("MCP app · Completed tool result", palette));
+        if targets.is_empty() {
+            return panel
+                .child(note(
+                    "No completed MCP tool result is reported for this Session.",
+                    palette,
+                ))
+                .child(small_button(
+                    "mcp-open-files",
+                    "Open workspace files",
+                    palette,
+                    {
+                        let sender = self.sender.clone();
+                        move || {
+                            let _ = sender.try_send(super::Action::Files(Action::SelectScreen(
+                                Some(Screen::WorkspaceFiles),
+                            )));
+                        }
+                    },
+                ));
+        }
+        let mut target_list = div().flex().flex_col().gap(px(4.));
+        for (index, target) in targets.iter().enumerate() {
+            let selected = self.state.files.mcp_target.as_ref() == Some(target);
+            let picked = target.clone();
+            let sender = self.sender.clone();
+            let label = format!(
+                "{} · {} ({})",
+                view::safe_text(&target.tool_name),
+                target.call_id,
+                target.message_id
+            );
+            target_list = target_list.child(
+                div()
+                    .id(("mcp-app-target", index))
+                    .role(Role::Button)
+                    .aria_label(label.clone())
+                    .aria_selected(selected)
+                    .cursor_pointer()
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(tokens::RADIUS_DETAIL))
+                    .bg(rgb(if selected {
+                        palette.selected
+                    } else {
+                        palette.recess
+                    }))
+                    .border_1()
+                    .border_color(rgb(if selected {
+                        palette.accent_line
+                    } else {
+                        palette.divider
+                    }))
+                    .text_xs()
+                    .text_color(rgb(palette.ink))
+                    .on_click(move |_, _, _| {
+                        let _ = sender.try_send(super::Action::Files(Action::SelectMcpTarget(
+                            picked.clone(),
+                        )));
+                    })
+                    .child(label),
+            );
+        }
+        panel = panel.child(target_list);
+
+        let mode_sender = self.sender.clone();
+        let mode_bar = render_mcp_mode_tabs(
+            self.files_panel.mcp_mode,
+            palette,
+            Rc::new(move |mode| {
+                let _ = mode_sender.try_send(super::Action::Files(Action::SetMcpMode(mode)));
+            }),
+        );
+        panel = panel.child(mode_bar);
+
+        if let Some(status) = &self.files_panel.copy_status {
+            panel = panel.child(note(status, palette));
+        }
+
+        match &self.state.files.mcp_view {
+            Read::Loading => panel = panel.child(note("Loading scoped MCP app view…", palette)),
+            Read::Failed(error) => panel = panel.child(alert(error, palette)),
+            Read::Unavailable => {
+                panel = panel.child(note(
+                    "Select a completed MCP tool result to inspect.",
+                    palette,
+                ));
+            }
+            Read::Ready(None) => {
+                panel = panel.child(note(
+                    "This completed tool result has no MCP app view.",
+                    palette,
+                ));
+            }
+            Read::Ready(Some(app)) => {
+                let perms = [
+                    app.permissions.camera.then_some("camera"),
+                    app.permissions.microphone.then_some("microphone"),
+                    app.permissions.geolocation.then_some("geolocation"),
+                    app.permissions.clipboard_write.then_some("clipboard-write"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+                let perms_label = if perms.is_empty() {
+                    "none".to_owned()
+                } else {
+                    perms.join(", ")
+                };
+                let mut csp_parts = Vec::new();
+                if !app.csp.connect_domains.is_empty() {
+                    csp_parts.push(format!("connect: {}", app.csp.connect_domains.join(", ")));
+                }
+                if !app.csp.resource_domains.is_empty() {
+                    csp_parts.push(format!("resource: {}", app.csp.resource_domains.join(", ")));
+                }
+                if !app.csp.frame_domains.is_empty() {
+                    csp_parts.push(format!("frame: {}", app.csp.frame_domains.join(", ")));
+                }
+                if !app.csp.base_uri_domains.is_empty() {
+                    csp_parts.push(format!("base-uri: {}", app.csp.base_uri_domains.join(", ")));
+                }
+                let mut card = div()
+                    .id("mcp-app-isolated-card")
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .p(px(10.))
+                    .rounded(px(tokens::RADIUS_CARD))
+                    .bg(rgb(palette.recess))
+                    .border_1()
+                    .border_color(rgb(palette.divider))
+                    .child(note(
+                        &format!(
+                            "{} · {} · permissions: {perms_label}",
+                            app.origin.label(),
+                            view::safe_text(&app.resource_uri)
+                        ),
+                        palette,
+                    ));
+                if !csp_parts.is_empty() {
+                    card = card.child(note(&format!("CSP · {}", csp_parts.join(" · ")), palette));
+                }
+                let mut footer = div().flex().flex_wrap().items_center().gap(px(6.));
+                match self.files_panel.mcp_mode {
+                    McpAppMode::Interactive => {
+                        card = card.child(note(
+                            "Isolated read-only view: untrusted HTML/scripts are not executed inside the native GPUI window.",
+                            palette,
+                        ));
+                        card = card.child(code_box("mcp-app-html", app.html.clone(), palette));
+                        let html_copy = app.html.clone();
+                        let sender_copy = self.sender.clone();
+                        footer = footer.child(clipboard_button(
+                            "mcp-copy-html",
+                            "Copy HTML",
+                            palette,
+                            move |cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(html_copy.clone()));
+                                let _ = sender_copy.try_send(super::Action::Files(
+                                    Action::SetCopyStatus(Some("Copied HTML.".to_owned())),
+                                ));
+                            },
+                        ));
+                    }
+                    McpAppMode::Text => {
+                        let text_summary = format!(
+                            "Tool: {}\nInput: {}\nOutput: {}",
+                            app.tool,
+                            if app.input_text.is_empty() {
+                                "none"
+                            } else {
+                                &app.input_text
+                            },
+                            if app.output_text.is_empty() {
+                                "none"
+                            } else {
+                                &app.output_text
+                            }
+                        );
+                        card = card.child(code_box("mcp-app-text", text_summary.clone(), palette));
+                        let sender_copy = self.sender.clone();
+                        footer = footer.child(clipboard_button(
+                            "mcp-copy-output",
+                            "Copy output",
+                            palette,
+                            move |cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    text_summary.clone(),
+                                ));
+                                let _ = sender_copy.try_send(super::Action::Files(
+                                    Action::SetCopyStatus(Some("Copied output.".to_owned())),
+                                ));
+                            },
+                        ));
+                    }
+                }
+                if let Some(target) = self.state.files.mcp_target.as_ref() {
+                    let source_ref = files::mcp_reference_text(target);
+                    let sender_ref = self.sender.clone();
+                    footer = footer.child(clipboard_button(
+                        "mcp-tool-source",
+                        "Copy tool source",
+                        palette,
+                        move |cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(source_ref.clone()));
+                            let _ =
+                                sender_ref.try_send(super::Action::Files(Action::SetCopyStatus(
+                                    Some("Copied tool source reference.".to_owned()),
+                                )));
+                        },
+                    ));
+                }
+                panel = panel.child(card).child(footer);
+            }
+        }
+        panel
+    }
+}
+
+fn captured_diff_snapshot(files: &[crate::workspace::FileChange]) -> DiffSnapshot {
+    DiffSnapshot {
+        mode: RevisionMode::Captured,
+        branch_current: None,
+        branch_default: None,
+        origin: files::DataOrigin::CapturedTurn,
+        files: files
+            .iter()
+            .map(|file| DiffFile {
+                path: file.path.clone(),
+                status: None,
+                additions: Some(file.additions),
+                deletions: Some(file.deletions),
+                patch: (!file.patch.is_empty()).then(|| file.patch.clone()),
+                origin: files::DataOrigin::CapturedTurn,
+            })
+            .collect(),
+    }
+}
+
+fn render_screen_tabs(
+    active: Screen,
+    palette: ShellPalette,
+    on_select: Rc<dyn Fn(Screen)>,
+) -> gpui::Stateful<Div> {
+    let mut tabs = div()
+        .id("files-screen-tabs")
+        .role(Role::TabList)
+        .aria_label("Files and results")
+        .flex()
+        .flex_wrap()
+        .gap(px(4.))
+        .p(px(4.))
+        .rounded(px(tokens::RADIUS_CONTROL))
+        .bg(rgb(palette.recess))
+        .border_1()
+        .border_color(rgb(palette.divider));
+    for screen in Screen::ALL {
+        let selected = screen == active;
+        let selector = format!("files-screen-tab-{}", screen.id());
+        let on_select = on_select.clone();
+        tabs = tabs.child(
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .role(Role::Tab)
+                .aria_label(screen.label())
+                .aria_selected(selected)
+                .cursor_pointer()
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(tokens::RADIUS_DETAIL))
+                .bg(rgb(if selected {
+                    palette.sheet
+                } else {
+                    palette.recess
+                }))
+                .border_1()
+                .border_color(rgb(if selected {
+                    palette.accent_line
+                } else {
+                    palette.recess
+                }))
+                .text_xs()
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(rgb(if selected {
+                    palette.ink
+                } else {
+                    palette.secondary_ink
+                }))
+                .on_click(move |_, _, _| on_select(screen))
+                .child(screen.label()),
+        );
+    }
+    tabs
+}
+
+fn render_mode_tabs(
+    active: RevisionMode,
+    palette: ShellPalette,
+    on_select: Rc<dyn Fn(RevisionMode)>,
+) -> gpui::Stateful<Div> {
+    let mut bar = div()
+        .id("compare-mode-tabs")
+        .role(Role::TabList)
+        .aria_label("Revision source")
+        .flex()
+        .flex_row()
+        .gap(px(4.));
+    for candidate in RevisionMode::ALL {
+        let selected = candidate == active;
+        let selector = format!("compare-mode-{}", candidate.label());
+        let on_select = on_select.clone();
+        bar = bar.child(
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .role(Role::Tab)
+                .aria_label(candidate.label())
+                .aria_selected(selected)
+                .cursor_pointer()
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(tokens::RADIUS_DETAIL))
+                .bg(rgb(if selected {
+                    palette.selected
+                } else {
+                    palette.recess
+                }))
+                .border_1()
+                .border_color(rgb(if selected {
+                    palette.accent_line
+                } else {
+                    palette.divider
+                }))
+                .text_xs()
+                .text_color(rgb(if selected {
+                    palette.ink
+                } else {
+                    palette.secondary_ink
+                }))
+                .on_click(move |_, _, _| on_select(candidate))
+                .child(candidate.label()),
+        );
+    }
+    bar
+}
+
+fn render_layout_tabs(
+    active: DiffLayout,
+    palette: ShellPalette,
+    on_select: Rc<dyn Fn(DiffLayout)>,
+) -> gpui::Stateful<Div> {
+    let mut bar = div()
+        .id("compare-layout-tabs")
+        .role(Role::TabList)
+        .aria_label("Diff layout")
+        .flex()
+        .flex_row()
+        .gap(px(4.));
+    for candidate in [DiffLayout::Split, DiffLayout::Unified] {
+        let selected = candidate == active;
+        let selector = format!("compare-layout-{}", candidate.label());
+        let on_select = on_select.clone();
+        bar = bar.child(
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .role(Role::Tab)
+                .aria_label(candidate.label())
+                .aria_selected(selected)
+                .cursor_pointer()
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(tokens::RADIUS_DETAIL))
+                .bg(rgb(if selected {
+                    palette.selected
+                } else {
+                    palette.recess
+                }))
+                .border_1()
+                .border_color(rgb(if selected {
+                    palette.accent_line
+                } else {
+                    palette.divider
+                }))
+                .text_xs()
+                .text_color(rgb(if selected {
+                    palette.ink
+                } else {
+                    palette.secondary_ink
+                }))
+                .on_click(move |_, _, _| on_select(candidate))
+                .child(candidate.label()),
+        );
+    }
+    bar
+}
+
+fn render_mcp_mode_tabs(
+    active: McpAppMode,
+    palette: ShellPalette,
+    on_select: Rc<dyn Fn(McpAppMode)>,
+) -> gpui::Stateful<Div> {
+    let mut bar = div()
+        .id("mcp-mode-tabs")
+        .role(Role::TabList)
+        .aria_label("MCP app view mode")
+        .flex()
+        .flex_row()
+        .gap(px(4.));
+    for mode in [McpAppMode::Interactive, McpAppMode::Text] {
+        let selected = mode == active;
+        let selector = format!("mcp-mode-{}", mode.label());
+        let on_select = on_select.clone();
+        bar = bar.child(
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .role(Role::Tab)
+                .aria_label(mode.label())
+                .aria_selected(selected)
+                .cursor_pointer()
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(tokens::RADIUS_DETAIL))
+                .bg(rgb(if selected {
+                    palette.selected
+                } else {
+                    palette.recess
+                }))
+                .border_1()
+                .border_color(rgb(if selected {
+                    palette.accent_line
+                } else {
+                    palette.divider
+                }))
+                .text_xs()
+                .text_color(rgb(if selected {
+                    palette.ink
+                } else {
+                    palette.secondary_ink
+                }))
+                .on_click(move |_, _, _| on_select(mode))
+                .child(mode.label()),
+        );
+    }
+    bar
+}
+
+fn render_patch_preview(
+    id: (&'static str, usize),
+    patch_text: &str,
+    split: bool,
+    palette: ShellPalette,
+) -> gpui::Stateful<Div> {
+    let mut container = div().id(id).w_full().min_w_0().overflow_x_scroll();
+    if let Some(parsed) = patch::parse(patch_text) {
+        let rows = if split { parsed.split } else { parsed.unified };
+        let mut diff_box = div()
+            .flex()
+            .flex_col()
+            .font_family(MONO)
+            .text_size(px(12.))
+            .child(super::companion::diff_heading(split, true, palette));
+        for line in rows {
+            diff_box = diff_box.child(super::companion::diff_row(line, split, true, palette));
+        }
+        container = container.child(diff_box);
+    } else {
+        container = container.child(
+            div()
+                .p(px(8.))
+                .font_family(MONO)
+                .text_xs()
+                .text_color(rgb(palette.ink))
+                .child(patch_text.to_owned()),
+        );
+    }
+    container
+}
+
+fn code_box(id: &'static str, text: String, palette: ShellPalette) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .overflow_x_scroll()
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(px(CODE_RADIUS))
+        .bg(rgb(palette.recess))
+        .border_1()
+        .border_color(rgb(palette.divider))
+        .font_family(MONO)
+        .text_xs()
+        .text_color(rgb(palette.ink))
+        .child(text)
+}
+
+fn note(text: &str, palette: ShellPalette) -> Div {
+    div()
+        .text_xs()
+        .text_color(rgb(palette.secondary_ink))
+        .child(text.to_owned())
+}
+
+fn alert(text: &str, palette: ShellPalette) -> gpui::Stateful<Div> {
+    div()
+        .id("files-alert")
+        .role(Role::Alert)
+        .text_xs()
+        .text_color(rgb(palette.danger_ink))
+        .child(text.to_owned())
+}
+
+fn small_button(
+    id: &'static str,
+    label: &'static str,
+    palette: ShellPalette,
+    on_click: impl Fn() + 'static,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(Role::Button)
+        .aria_label(label)
+        .cursor_pointer()
+        .px(px(8.))
+        .py(px(3.))
+        .rounded(px(tokens::RADIUS_DETAIL))
+        .bg(rgb(palette.sheet))
+        .border_1()
+        .border_color(rgb(palette.divider))
+        .text_xs()
+        .text_color(rgb(palette.ink))
+        .on_click(move |_, _, _| on_click())
+        .child(label)
+}
+
+fn clipboard_button(
+    id: &'static str,
+    label: &'static str,
+    palette: ShellPalette,
+    on_click: impl Fn(&mut gpui::App) + 'static,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(Role::Button)
+        .aria_label(label)
+        .cursor_pointer()
+        .px(px(8.))
+        .py(px(3.))
+        .rounded(px(tokens::RADIUS_DETAIL))
+        .bg(rgb(palette.sheet))
+        .border_1()
+        .border_color(rgb(palette.divider))
+        .text_xs()
+        .text_color(rgb(palette.ink))
+        .on_click(move |_, _, cx| on_click(cx))
+        .child(label)
+}
+
+fn gated_button(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    palette: ShellPalette,
+    on_click: impl Fn() + 'static,
+) -> gpui::Stateful<Div> {
+    let mut button = div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(Role::Button)
+        .aria_label(if enabled {
+            label.to_owned()
+        } else {
+            format!("{label}, unavailable")
+        })
+        .px(px(8.))
+        .py(px(4.))
+        .rounded(px(tokens::RADIUS_DETAIL))
+        .bg(rgb(palette.sheet))
+        .border_1()
+        .border_color(rgb(palette.divider))
+        .text_xs()
+        .text_color(rgb(if enabled {
+            palette.ink
+        } else {
+            palette.tertiary_ink
+        }))
+        .child(label);
+    if enabled {
+        button = button.cursor_pointer().on_click(move |_, _, _| on_click());
+    }
+    button
+}
+
+fn danger_button(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    palette: ShellPalette,
+    on_click: impl Fn() + 'static,
+) -> gpui::Stateful<Div> {
+    let mut button = div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(Role::Button)
+        .aria_label(if enabled {
+            label.to_owned()
+        } else {
+            format!("{label}, unavailable")
+        })
+        .px(px(8.))
+        .py(px(4.))
+        .rounded(px(tokens::RADIUS_DETAIL))
+        .bg(rgb(palette.sheet))
+        .border_1()
+        .border_color(rgb(if enabled {
+            palette.danger_ink
+        } else {
+            palette.divider
+        }))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(if enabled {
+            palette.danger_ink
+        } else {
+            palette.tertiary_ink
+        }))
+        .child(label);
+    if enabled {
+        button = button.cursor_pointer().on_click(move |_, _, _| on_click());
+    }
+    button
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::presentation::shell_palette;
+
+    #[test]
+    fn jump_commands_never_mutate_for_any_files_screen() {
+        let mut state = ui::State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 7,
+            version: "test".into(),
+            pid: 1,
+        };
+        for screen in Screen::ALL {
+            let commands = jump_commands(screen, 7, "ses_owner", &state);
+            assert!(
+                commands.iter().all(|cmd| !cmd.is_mutation()),
+                "screen {:?} emitted a mutation on jump: {commands:?}",
+                screen
+            );
+        }
+        assert!(jump_commands(Screen::RestoreChanges, 7, "ses_owner", &state).is_empty());
+        assert!(jump_commands(Screen::ArtifactViewer, 7, "ses_owner", &state).is_empty());
+    }
+
+    #[test]
+    fn jump_commands_skip_when_session_is_empty() {
+        let state = ui::State::default();
+        for screen in Screen::ALL {
+            assert!(jump_commands(screen, 1, "", &state).is_empty());
+        }
+    }
+
+    #[gpui::test]
+    fn screen_tabs_route_clicks_across_all_five_screens(cx: &mut gpui::TestAppContext) {
+        struct Tabs {
+            active: Screen,
+            picked: Rc<RefCell<Vec<Screen>>>,
+        }
+        impl gpui::Render for Tabs {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let picked = self.picked.clone();
+                render_screen_tabs(
+                    self.active,
+                    shell_palette("light", false),
+                    Rc::new(move |screen| picked.borrow_mut().push(screen)),
+                )
+            }
+        }
+        let picked = Rc::new(RefCell::new(Vec::new()));
+        let observed = picked.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Tabs {
+            active: Screen::WorkspaceFiles,
+            picked: observed,
+        });
+        for selector in [
+            "files-screen-tab-96",
+            "files-screen-tab-97",
+            "files-screen-tab-98",
+            "files-screen-tab-99",
+            "files-screen-tab-100",
+        ] {
+            let bounds = cx.debug_bounds(selector).unwrap();
+            cx.simulate_click(bounds.center(), Default::default());
+        }
+        assert_eq!(*picked.borrow(), Screen::ALL);
+    }
+
+    #[gpui::test]
+    fn compare_and_mcp_segmented_controls_route_clicks(cx: &mut gpui::TestAppContext) {
+        struct Controls {
+            modes: Rc<RefCell<Vec<RevisionMode>>>,
+            layouts: Rc<RefCell<Vec<DiffLayout>>>,
+            mcp: Rc<RefCell<Vec<McpAppMode>>>,
+        }
+        impl gpui::Render for Controls {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let palette = shell_palette("dark", true);
+                let modes = self.modes.clone();
+                let layouts = self.layouts.clone();
+                let mcp = self.mcp.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(render_mode_tabs(
+                        RevisionMode::Captured,
+                        palette,
+                        Rc::new(move |mode| modes.borrow_mut().push(mode)),
+                    ))
+                    .child(render_layout_tabs(
+                        DiffLayout::Split,
+                        palette,
+                        Rc::new(move |layout| layouts.borrow_mut().push(layout)),
+                    ))
+                    .child(render_mcp_mode_tabs(
+                        McpAppMode::Interactive,
+                        palette,
+                        Rc::new(move |mode| mcp.borrow_mut().push(mode)),
+                    ))
+            }
+        }
+        let modes = Rc::new(RefCell::new(Vec::new()));
+        let layouts = Rc::new(RefCell::new(Vec::new()));
+        let mcp = Rc::new(RefCell::new(Vec::new()));
+        let (m, l, a) = (modes.clone(), layouts.clone(), mcp.clone());
+        let (_, cx) = cx.add_window_view(move |_, _| Controls {
+            modes: m,
+            layouts: l,
+            mcp: a,
+        });
+        for selector in [
+            "compare-mode-Captured",
+            "compare-mode-Working",
+            "compare-mode-Branch",
+        ] {
+            let bounds = cx.debug_bounds(selector).unwrap();
+            cx.simulate_click(bounds.center(), Default::default());
+        }
+        for selector in ["compare-layout-Split", "compare-layout-Unified"] {
+            let bounds = cx.debug_bounds(selector).unwrap();
+            cx.simulate_click(bounds.center(), Default::default());
+        }
+        for selector in ["mcp-mode-Interactive", "mcp-mode-Text"] {
+            let bounds = cx.debug_bounds(selector).unwrap();
+            cx.simulate_click(bounds.center(), Default::default());
+        }
+        assert_eq!(*modes.borrow(), RevisionMode::ALL);
+        assert_eq!(
+            *layouts.borrow(),
+            vec![DiffLayout::Split, DiffLayout::Unified]
+        );
+        assert_eq!(
+            *mcp.borrow(),
+            vec![McpAppMode::Interactive, McpAppMode::Text]
+        );
+    }
+
+    #[test]
+    fn files_screen_tabs_and_controls_declare_explicit_accessible_labels() {
+        let source = include_str!("files.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let missing: Vec<_> = production
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| {
+                line.contains(".role(Role::Tab)") || line.contains(".role(Role::Button)")
+            })
+            .filter(|(idx, _)| {
+                let window = production
+                    .lines()
+                    .skip(*idx)
+                    .take(5)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                !window.contains(".aria_label(")
+            })
+            .map(|(idx, line)| format!("{}: {}", idx + 1, line.trim()))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "interactive tabs/buttons missing .aria_label: {missing:?}"
+        );
+    }
+}

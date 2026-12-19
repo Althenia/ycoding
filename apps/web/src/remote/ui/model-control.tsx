@@ -154,11 +154,18 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
       if (compact()) return
       if (open() && event.target instanceof Node && !surface?.contains(event.target) && !trigger?.contains(event.target)) close()
     }
+    const screen = (event: Event) => {
+      if (!(event instanceof CustomEvent) || !trigger?.closest(".composer__actions") || trigger.closest("[inert]") || !trigger.getClientRects().length) return
+      if (event.detail === 35 && !props.disabled) openModels()
+      else if (open()) close()
+    }
+    window.addEventListener("ycoding-screen", screen)
     media.addEventListener("change", resize)
     document.addEventListener("pointerdown", outside)
     window.addEventListener("resize", reposition)
     window.addEventListener("scroll", reposition, true)
     onCleanup(() => {
+      window.removeEventListener("ycoding-screen", screen)
       media.removeEventListener("change", resize)
       document.removeEventListener("pointerdown", outside)
       window.removeEventListener("resize", reposition)

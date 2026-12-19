@@ -785,6 +785,10 @@ impl MeetingRuntime {
         }
     }
 
+    pub(super) fn set_microphone_enabled(&self, enabled: bool) {
+        self.state().microphone = enabled;
+    }
+
     fn owner_of(&self, capture_id: &str) -> Result<Option<String>, RuntimeError> {
         let Some(id) = self.state().active.clone() else {
             return Ok(None);

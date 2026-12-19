@@ -145,17 +145,17 @@ for (const width of [390, 1024, 1280, 1440]) {
 }
 
 for (const sessionView of ["board", "focus", "timeline"]) {
-  test(`the ${sessionView} composer is one opaque text card above the status footer, with content scrolling down to it`, async () => {
+  test(`the ${sessionView} composer is one opaque v3 card above the status footer, with content scrolling down to it`, async () => {
     const page = await open(`scenario=atelier-showcase-1440&sessionView=${sessionView}&details=folded`, 1440, 900)
     try {
       await until(page, `document.querySelector('.composer .composer__row') !== null`, "the composer")
       const card = await page.evaluate(`(() => {
         const body = document.querySelector('.composer .composer__body'), style = getComputedStyle(body), box = body.getBoundingClientRect(), footer = document.querySelector('.composer .composer__controls').getBoundingClientRect(), scroll = document.querySelector('.workspace__scroll').getBoundingClientRect()
         const opaque = !/rgba\\(.*, 0\\)|transparent/.test(style.backgroundColor) && style.backdropFilter === 'none'
-        const textOnly = !body.querySelector('.mini-picker, .model-control, .session-status, svg:not(.composer-glow svg):not(.composer__actions svg)')
-        return { opaque, textOnly, aboveFooter: box.bottom <= footer.top + 0.5, footerAtFloor: Math.abs(footer.bottom - innerHeight) <= 1, scrollsToCard: scroll.bottom >= box.top }
+        const v3CardControls = !body.querySelector('.mini-picker, .session-status, .model-control:not(.composer__actions .model-control), svg:not(.composer-glow svg):not(.composer__actions svg)')
+        return { opaque, v3CardControls, aboveFooter: box.bottom <= footer.top + 0.5, footerAtFloor: Math.abs(footer.bottom - innerHeight) <= 1, scrollsToCard: scroll.bottom >= box.top }
       })()`, decodeRecord)
-      expect(card).toEqual({ opaque: true, textOnly: true, aboveFooter: true, footerAtFloor: true, scrollsToCard: true })
+      expect(card).toEqual({ opaque: true, v3CardControls: true, aboveFooter: true, footerAtFloor: true, scrollsToCard: true })
     } finally { await page.close() }
   }, 60_000)
 }

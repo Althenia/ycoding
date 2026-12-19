@@ -51,6 +51,8 @@ fn meeting_direct_join_only_requires_the_speaking_choice_and_preserves_review() 
         meet: text("abc-defg-hij"),
         speaking_enabled: false,
         mode: None,
+        source: None,
+        include_mic: None,
     };
     let bytes = round_trip(join.clone());
     assert_eq!(

@@ -30,8 +30,9 @@ describe("remote responsive state behavior", () => {
   test("Office settings follow Office availability, not heading-only CSS", async () => {
     const reports: { readonly width: number; readonly section: boolean; readonly controls: number; readonly text: string }[] = []
     for (const width of [390, 768, 1440] as const) {
-      const page = await fixture(`scenario=autonomy-goal-notification-settings-${width}`, width, "Settings")
+      const page = await fixture(`scenario=autonomy-goal-notification-settings-${width}#settings/office`, width, "Office")
       try {
+        for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.preferences__heading h1')?.textContent?.trim() === 'Office'`); attempt += 1) await Bun.sleep(50)
         const state = await page.evaluate(`(() => { const section = document.querySelector('.settings__section[aria-labelledby="office-settings"]'); return {
           section: section !== null, controls: [...(section?.querySelectorAll('button') ?? [])].filter(button => button.getClientRects().length && getComputedStyle(button).visibility !== 'hidden').length,
           text: section?.innerText ?? '' }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, section: (decodeBoolean)(record["section"]), controls: (decodeNumber)(record["controls"]), text: (decodeString)(record["text"]) } })
@@ -49,7 +50,7 @@ describe("remote responsive state behavior", () => {
 
   test("notification headers stay on one line with toggles centered below both channel labels", async () => {
     for (const width of [390, 1440] as const) {
-      const page = await fixture(`scenario=autonomy-goal-notification-settings-${width}`, width, "Notifications")
+      const page = await fixture(`scenario=autonomy-goal-notification-settings-${width}#settings/notice`, width, "Machine offline")
       try {
         await page.evaluate(`document.querySelector('.notification-table')?.scrollIntoView({ block: 'center' })`)
         const layout = await page.evaluate(`(() => {
@@ -91,7 +92,7 @@ describe("remote responsive state behavior", () => {
           static permission = ${JSON.stringify(permission)};
           static async requestPermission() { this.permission = 'granted'; return this.permission; }
         } })`)
-        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=autonomy-goal-notification-settings-390`)
+        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=autonomy-goal-notification-settings-390#settings/notice`)
         for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('#notification-settings') !== null`); attempt += 1) await Bun.sleep(50)
         const row = `(() => { const row = [...(document.querySelector('#notification-settings')?.closest('section')?.querySelectorAll('.defs__row') ?? [])].find(item => item.querySelector('.defs__key')?.textContent === 'System alerts');
           return { button: row?.querySelector('button') !== null, status: row?.querySelector('.field__hint')?.textContent?.trim() ?? '' }; })()`
@@ -109,13 +110,20 @@ describe("remote responsive state behavior", () => {
     }
   }, 30_000)
 
-  test("renders System, Light, and Dark Appearance icons in both themes at every viewport", async () => {
+  test("renders Dark, Light and System Appearance illustrations in both themes at every viewport", async () => {
     for (const [width, height] of [[1440, 900], [820, 1180], [390, 844]] as const) for (const theme of ["light", "dark"] as const) {
       const page = await fixture(`scenario=autonomy-goal-notification-settings-${width === 820 ? 768 : width}`, width, "Appearance", theme, height)
       try {
-        const icons = await page.evaluate(`[...document.querySelectorAll('.appearance-segments [role="radio"]')].map(button => ({ name: button.textContent.trim(), paths: button.querySelectorAll('svg path[d]').length, width: button.querySelector('svg')?.getBoundingClientRect().width ?? 0, height: button.querySelector('svg')?.getBoundingClientRect().height ?? 0 }))`, decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, name: (decodeString)(record["name"]), paths: (decodeNumber)(record["paths"]), width: (decodeNumber)(record["width"]), height: (decodeNumber)(record["height"]) } }))
-        expect(icons.map((icon) => icon.name)).toEqual(["System", "Light", "Dark"])
-        expect(icons.every((icon) => icon.paths > 0 && icon.width >= 16 && icon.height >= 16), JSON.stringify({ width, theme, icons })).toBe(true)
+        const cards = await page.evaluate(`(async () => {
+          const buttons = [...document.querySelectorAll('.appearance-segments [role="radio"]')];
+          return Promise.all(buttons.map(async button => {
+            const art = button.querySelector('img');
+            await art.decode();
+            const box = art.getBoundingClientRect();
+            return [button.textContent.trim(), art.naturalWidth, art.naturalHeight, box.width >= 44 && box.height >= 44];
+          }));
+        })()`)
+        expect(cards, JSON.stringify({ width, theme })).toEqual([["Dark", 792, 450, true], ["Light", 792, 450, true], ["System", 792, 450, true]])
         await page.evaluate(`document.querySelector('.appearance-segments')?.scrollIntoView({ block: 'center' })`)
         await Bun.write(new URL(`../../../.cache/tmp/shell-settings-appearance-${width}x${height}-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
       } finally { await page.close() }
@@ -182,7 +190,7 @@ describe("remote responsive state behavior", () => {
   test("spaces device removal copy and actions while Cancel retains keyboard clearance", async () => {
     const observations = []
     for (const [width, height] of [[1440, 900], [390, 844]] as const) for (const theme of ["light", "dark"] as const) {
-      const page = await fixture("view=settings&deviceCleanup=two", width, "Remove all revoked devices", theme, height)
+      const page = await fixture("view=settings&deviceCleanup=two#settings/account", width, "Remove all revoked devices", theme, height)
       try {
         await page.setCoarsePointer(width === 390)
         await page.setReducedMotion(true)
@@ -487,7 +495,7 @@ describe("remote responsive state behavior", () => {
     const page = await scenario("permission-guardrail-form-requests", 1440, "Permission · Write File Request · 1 of 6")
     const layout = await page.evaluate(`(() => {
       const transcript = document.querySelector('.transcript')
-      const requests = document.querySelector('.requests')
+      const requests = document.querySelector('#pending-requests')
       if (!(transcript instanceof HTMLElement) || !(requests instanceof HTMLElement)) throw new Error('Conversation transcript or pending decisions missing')
       const bounds = transcript.getBoundingClientRect()
       return {
@@ -502,7 +510,7 @@ describe("remote responsive state behavior", () => {
     await page.close()
   }, 30_000)
 
-  test("marks selected question options with highlight fill only without losing native answers or touch targets", async () => {
+  test("marks selected question options with an inset accent bar without losing native answers or touch targets", async () => {
     for (const [width, initialMarker, settleCount, optionCount] of [
       [390, "Permission · Network Socket Access · 1 of 3", 2, 2],
       [768, "Guardrail · destructive-git · 1 of 2", 1, 3],
@@ -511,19 +519,31 @@ describe("remote responsive state behavior", () => {
       for (const theme of ["light", "dark"] as const) {
         const page = await scenario("permission-guardrail-form-requests", width, initialMarker, theme)
         for (let step = 0; step < settleCount; step += 1) {
-          await page.evaluate(`[...document.querySelectorAll('#pending-requests .request__actions button')].find(button => button.textContent.trim() === 'Allow once')?.click()`)
-          for (let attempt = 0; attempt < 30; attempt += 1) {
-            if (step === settleCount - 1 ? await page.evaluate(`document.querySelector('#pending-requests form .question__option') !== null`) : await page.evaluate(`document.querySelector('#pending-requests .request__header')?.textContent?.includes(${JSON.stringify(`1 of ${settleCount - step + (width === 1440 ? 2 : 0)}`)})`)) break
-            await Bun.sleep(50)
-          }
+          const selector = step === 0 && width !== 768 ? ".request--permission" : ".request--guardrail"
+          const ready = `document.querySelectorAll('#pending-requests .request').length === 1 && document.querySelector('#pending-requests .collapsible[data-open] ${selector} .request__actions button:enabled') !== null`
+          for (let attempt = 0; attempt < 60 && !await page.evaluate(ready); attempt++) await Bun.sleep(25)
+          expect(await page.evaluate(ready), `${width} step ${step}`).toBe(true)
+          await page.evaluate(`[...document.querySelectorAll('#pending-requests .collapsible[data-open] ${selector} .request__actions button:enabled')].find(button => button.textContent.trim() === 'Allow once').click()`)
         }
-        for (let attempt = 0; attempt < 30 && !await page.evaluate(`document.querySelector('#pending-requests form .question__option') !== null`); attempt += 1) await Bun.sleep(50)
+        for (let attempt = 0; attempt < 60 && !await page.evaluate(`document.querySelector('#pending-requests .collapsible[data-open] form .question__option') !== null`); attempt++) await Bun.sleep(25)
+        expect(await page.evaluate(`window.remoteMutationReport().map(item => item.operation)`)).toEqual([
+          ...(width === 768 ? [] : ["session.permission.reply"]),
+          "session.guardrail.request.reply",
+          ...(width === 1440 ? ["session.guardrail.request.reply"] : []),
+        ])
         const state = await page.evaluate(`(() => {
-          const options = [...document.querySelectorAll('.request .question__option')]
+          const options = [...document.querySelectorAll('#pending-requests .collapsible[data-open] .question__option')]
           const selected = options.find(option => option.querySelector('input:checked'))
           const other = options.find(option => option.querySelector('input:not(:checked)'))
-          if (!(selected instanceof HTMLElement) || !(other instanceof HTMLElement)) throw new Error('permission and guardrail reviews choice states missing')
+          if (!(selected instanceof HTMLElement) || !(other instanceof HTMLElement)) throw new Error(JSON.stringify({ width: innerWidth, header: document.querySelector('#pending-requests .request__header')?.textContent, actions: [...document.querySelectorAll('#pending-requests button')].map(b => b.textContent), options: options.length, checked: !!selected, sent: window.remoteMutationReport().map(item => item.operation) }))
+          const probe = document.createElement('i')
+          probe.style.color = 'var(--yc-accent-graphic)'
+          selected.append(probe)
+          const accent = getComputedStyle(probe).color
+          probe.remove()
           return {
+            selectedBar: getComputedStyle(selected).boxShadow === accent + ' 2px 0px 0px 0px inset',
+            otherBar: getComputedStyle(other).boxShadow,
             options: options.length,
             minHeight: Math.min(...options.map(option => option.getBoundingClientRect().height)),
             selectedClipPath: getComputedStyle(selected.querySelector('input')).clipPath,
@@ -534,12 +554,14 @@ describe("remote responsive state behavior", () => {
             actions: document.querySelectorAll('.request button').length,
             overflowing: document.documentElement.scrollWidth > innerWidth,
           }
-        })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, options: (decodeNumber)(record["options"]), minHeight: (decodeNumber)(record["minHeight"]), selectedClipPath: (decodeString)(record["selectedClipPath"]), otherClipPath: (decodeString)(record["otherClipPath"]), selectedFill: (decodeString)(record["selectedFill"]), otherFill: (decodeString)(record["otherFill"]), checked: (decodeNumber)(record["checked"]), actions: (decodeNumber)(record["actions"]), overflowing: (decodeBoolean)(record["overflowing"]) } })
+        })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, selectedBar: decodeBoolean(record["selectedBar"]), otherBar: decodeString(record["otherBar"]), options: (decodeNumber)(record["options"]), minHeight: (decodeNumber)(record["minHeight"]), selectedClipPath: (decodeString)(record["selectedClipPath"]), otherClipPath: (decodeString)(record["otherClipPath"]), selectedFill: (decodeString)(record["selectedFill"]), otherFill: (decodeString)(record["otherFill"]), checked: (decodeNumber)(record["checked"]), actions: (decodeNumber)(record["actions"]), overflowing: (decodeBoolean)(record["overflowing"]) } })
         expect(state.options).toBe(optionCount)
         expect(state.minHeight).toBeGreaterThanOrEqual(44)
         expect(state.selectedClipPath).toBe("inset(50%)")
         expect(state.otherClipPath).toBe("inset(50%)")
-        expect(state.selectedFill).not.toBe(state.otherFill)
+        expect(state.selectedBar).toBe(true)
+        expect(state.otherBar).toBe("none")
+        expect(state.selectedFill).toBe("rgba(0, 0, 0, 0)")
         expect(state.otherFill).toBe("rgba(0, 0, 0, 0)")
         expect(state.checked).toBeGreaterThan(0)
         expect(state.actions).toBeGreaterThanOrEqual(2)
@@ -561,7 +583,7 @@ describe("remote responsive state behavior", () => {
     await mobile.close()
   }, 30_000)
 
-  test("replaces every remote route with one centered sign-in panel for a signed-out browser", async () => {
+  test("signed-out routes center the sign-in panel beside access navigation and preserve both methods", async () => {
     for (const view of ["chat", "sessions", "settings"] as const) {
       const page = await fixture(`view=${view}&account=signedout`, 390, "Continue with Google")
       for (const width of [320, 390, 768, 1440] as const) {
@@ -569,21 +591,26 @@ describe("remote responsive state behavior", () => {
         const state = await page.evaluate(`(() => {
           const panel = document.querySelector('.sign-in__panel')
           if (!(panel instanceof HTMLElement)) throw new Error('sign-in panel missing')
+          const content = document.querySelector('.sign-in__content')
+          if (!(content instanceof HTMLElement)) throw new Error('Access navigation content is missing')
+          const frame = content.getBoundingClientRect()
+          const alternative = content.querySelector('.access-alternative')
+          if (alternative) alternative.open = true
           const inner = panel.clientWidth - parseFloat(getComputedStyle(panel).paddingLeft) - parseFloat(getComputedStyle(panel).paddingRight)
           const box = panel.getBoundingClientRect()
           return {
             workspace: document.querySelector('.app') !== null,
             heading: document.querySelector('h1')?.textContent?.trim() ?? '',
-            providers: [...panel.querySelectorAll('.sign-in__provider')].map(button => ({ label: button.textContent.trim(), height: button.getBoundingClientRect().height, width: button.getBoundingClientRect().width })),
+            providers: [...content.querySelectorAll('.sign-in__provider')].map(button => ({ label: button.textContent.trim(), height: button.getBoundingClientRect().height, width: button.getBoundingClientRect().width })),
             panelWidth: inner,
-            centered: Math.abs(box.left + box.width / 2 - innerWidth / 2) <= 2,
+            centered: Math.abs(box.left + box.width / 2 - frame.left - frame.width / 2) <= 2 && (innerWidth <= 760 || Math.abs(box.width - Math.min(475, frame.width - 2 * Math.min(100, Math.max(22, innerWidth * 0.051)))) < 2),
             overflowing: document.documentElement.scrollWidth > innerWidth,
           }
         })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, workspace: (decodeBoolean)(record["workspace"]), heading: (decodeString)(record["heading"]), providers: (decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, label: (decodeString)(record["label"]), height: (decodeNumber)(record["height"]), width: (decodeNumber)(record["width"]) } }))(record["providers"]), panelWidth: (decodeNumber)(record["panelWidth"]), centered: (decodeBoolean)(record["centered"]), overflowing: (decodeBoolean)(record["overflowing"]) } })
         expect(state.workspace).toBe(false)
-        expect(state.heading).toBe("Sign in to your workspace")
+        expect(state.heading).toBe("Sign in")
         expect(state.providers.map((provider) => provider.label)).toEqual(["Continue with Google", "Sign in"])
-        expect(state.providers.every((provider) => provider.height >= 44 && Math.abs(provider.width - state.panelWidth) <= 1)).toBe(true)
+        expect(state.providers.every((provider) => provider.height >= 44 && provider.width >= 44 && provider.width <= state.panelWidth + 1)).toBe(true)
         expect(state.centered).toBe(true)
         expect(state.overflowing).toBe(false)
       }
@@ -678,7 +705,7 @@ describe("remote responsive state behavior", () => {
           if (JSON.stringify(window.accountSamples.at(-1)) !== JSON.stringify(next)) window.accountSamples.push(next);
         }).observe(document, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['aria-label'] });
       })()`)
-      await page.navigate(url("/verify/remote.html?view=settings&accountDelay=900"))
+      await page.navigate(url("/verify/remote.html?view=settings&accountDelay=900#settings/account"))
       for (let attempt = 0; attempt < 30 && !await page.evaluate(`document.querySelector('.remote-connection')?.getAttribute('aria-label')?.includes('Checking account') === true`); attempt += 1) await Bun.sleep(20)
       const read = () => page.evaluate(`({
         status: document.querySelector('.remote-connection')?.getAttribute('aria-label') ?? '',
@@ -733,7 +760,7 @@ describe("remote responsive state behavior", () => {
             if (JSON.stringify(window.accountSamples.at(-1)) !== JSON.stringify(next)) window.accountSamples.push(next);
           }).observe(document, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['aria-label'] });
         })()`)
-        await page.navigate(url(`/verify/remote.html?view=settings&account=${mode}&accountDelay=900`))
+        await page.navigate(url(`/verify/remote.html?view=settings&account=${mode}&accountDelay=900#settings/account`))
         const read = () => page.evaluate(`({
           status: document.querySelector('.remote-connection')?.getAttribute('aria-label') ?? '',
           account: document.querySelector('#account-settings')?.closest('section')?.textContent?.trim() ?? '',
@@ -792,10 +819,10 @@ describe("remote responsive state behavior", () => {
           await Bun.sleep(50)
         }
         expect(await page.evaluate(`({
-          requests: window.remoteMutationReport().filter(request => request.operation === 'session.guardrail.reply'),
+          requests: window.remoteMutationReport().filter(request => request.operation === 'session.guardrail.request.reply'),
           pending: document.querySelectorAll('.request--guardrail').length,
         })`)).toEqual({
-          requests: [{ operation: "session.guardrail.reply", input: { requestID: "grq_force", reply } }],
+          requests: [{ operation: "session.guardrail.request.reply", input: { requestID: "grq_force", reply } }],
           pending: 0,
         })
       } finally {
@@ -807,6 +834,7 @@ describe("remote responsive state behavior", () => {
   test("supports keyboard and coarse-pointer operation for device, delivery, appearance, and overlays", async () => {
     const workspace = await scenario("conversation-workspace", 768, "Run test suite against auth services.")
     await goToDestination(workspace, "settings")
+    await workspace.evaluate(`location.hash = '#settings/machine'`)
     for (let attempt = 0; attempt < 40 && !await workspace.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] .machine-row__edit') !== null`); attempt += 1) await Bun.sleep(50)
     await workspace.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] .machine-row__edit')?.focus()`)
     await workspace.pressKey("Enter", "Enter", 13, "\r")
@@ -840,15 +868,32 @@ describe("remote responsive state behavior", () => {
   }, 30_000)
 
   test("keeps Settings controls in product order and density", async () => {
-    const mobile = await scenario("autonomy-goal-notification-settings", 390, "Machine offline")
-    const state = await mobile.evaluate(`(() => ({
-      categoriesHidden:[...document.querySelectorAll('#appearance-settings,#notification-settings')].every(heading=>{const section=heading.closest('section');const category=section?.querySelector('.settings__category');return category instanceof HTMLElement&&getComputedStyle(category).display==='none'}),
-      themes:[...document.querySelectorAll('.appearance-segments [role="radio"]')].map(button=>button.textContent.trim()).slice(0,3),
-      headingSizes:[...document.querySelectorAll('#appearance-settings,#notification-settings')].map(heading=>parseFloat(getComputedStyle(heading).fontSize))
-    }))()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, categoriesHidden: (decodeBoolean)(record["categoriesHidden"]), themes: (decodeArray(decodeString))(record["themes"]), headingSizes: (decodeArray(decodeNumber))(record["headingSizes"]) } })
-    expect(state.categoriesHidden).toBe(true)
-    expect(state.themes).toEqual(["System", "Light", "Dark"])
-    expect(state.headingSizes.every((size) => size <= 16)).toBe(true)
+    const mobile = await scenario("autonomy-goal-notification-settings", 390, "Appearance")
+    for (let attempt = 0; attempt < 40 && !await mobile.evaluate(`document.querySelector('#appearance-settings') !== null`); attempt += 1) await Bun.sleep(50)
+    const appearance = await mobile.evaluate(`(() => {
+      const heading = document.querySelector('#appearance-settings');
+      const category = heading?.closest('section')?.querySelector('.settings__category');
+      return {
+        categoryHidden: !(category instanceof HTMLElement) || getComputedStyle(category).display === 'none',
+        themes: [...document.querySelectorAll('.appearance-segments [role="radio"]')].map(button => button.textContent.trim()).slice(0, 3),
+        headingSize: parseFloat(getComputedStyle(heading).fontSize),
+      };
+    })()`, (value: unknown) => { const record = decodeRecord(value); return { categoryHidden: decodeBoolean(record["categoryHidden"]), themes: decodeArray(decodeString)(record["themes"]), headingSize: decodeNumber(record["headingSize"]) } })
+    expect(appearance.categoryHidden).toBe(true)
+    expect(appearance.themes).toEqual(["Dark", "Light", "System"])
+    expect(appearance.headingSize).toBeLessThanOrEqual(16)
+    await mobile.evaluate(`location.hash = '#settings/notice'`)
+    for (let attempt = 0; attempt < 40 && !await mobile.evaluate(`document.querySelector('#notification-settings') !== null && document.body.innerText.includes('Machine offline')`); attempt += 1) await Bun.sleep(50)
+    const notifications = await mobile.evaluate(`(() => {
+      const heading = document.querySelector('#notification-settings');
+      const category = heading?.closest('section')?.querySelector('.settings__category');
+      return {
+        categoryHidden: !(category instanceof HTMLElement) || getComputedStyle(category).display === 'none',
+        headingSize: parseFloat(getComputedStyle(heading).fontSize),
+      };
+    })()`, (value: unknown) => { const record = decodeRecord(value); return { categoryHidden: decodeBoolean(record["categoryHidden"]), headingSize: decodeNumber(record["headingSize"]) } })
+    expect(notifications.categoryHidden).toBe(true)
+    expect(notifications.headingSize).toBeLessThanOrEqual(16)
     await mobile.close()
   }, 30_000)
 })

@@ -27,8 +27,13 @@ export function independentSessionDecision(operation: string): boolean {
     case "session.interrupt":
     case "session.turn.interrupt":
     case "session.remove":
+    case "session.archive":
+    case "session.unarchive":
     case "session.subagent.cancel":
     case "session.team.shell.kill":
+    case "session.subagent.message":
+    case "session.subagent.resume":
+    case "session.team.shell.control":
     case "shell.remove":
     case "coordination.detach":
     case "coordination.delete":
@@ -58,8 +63,13 @@ export function requestPriority(operation: string): RequestPriority {
     case "session.turn.interrupt":
     case "session.interrupt":
     case "session.remove":
+    case "session.archive":
+    case "session.unarchive":
     case "session.subagent.cancel":
     case "session.team.shell.kill":
+    case "session.subagent.message":
+    case "session.subagent.resume":
+    case "session.team.shell.control":
     case "shell.remove":
     case "coordination.detach":
     case "coordination.delete":

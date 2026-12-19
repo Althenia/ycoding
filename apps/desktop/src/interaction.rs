@@ -5,9 +5,8 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
     net::{Ipv4Addr, Ipv6Addr},
-    sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
+    sync::Arc,
     time::Duration,
 };
 use url::{Host, Url};
@@ -21,16 +20,13 @@ pub(crate) const STEER_UNSENT: &str = "The correction was not sent. Check the re
 const STEER_UNCONFIRMED: &str =
     "The correction was not confirmed. Sending it again reuses the same request.";
 
-type SteerKey = (String, String, String);
-
-fn generation_id(generation: &Generation) -> String {
-    generation.0.as_str().unwrap_or_default().to_owned()
-}
-
-static STEER_IDS: LazyLock<Mutex<HashMap<SteerKey, String>>> = LazyLock::new(Mutex::default);
-
-fn steer_ids() -> MutexGuard<'static, HashMap<SteerKey, String>> {
-    STEER_IDS.lock().unwrap_or_else(PoisonError::into_inner)
+#[derive(Clone, PartialEq)]
+pub(crate) struct Correction {
+    pub session: Session,
+    pub generation: Generation,
+    text: String,
+    spoken: bool,
+    request_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,6 +162,7 @@ pub(crate) enum Call {
     Capabilities,
     Preview(Generation),
     Mutation(Command),
+    Steer(Correction),
     Inhibit(Generation),
 }
 
@@ -184,7 +181,8 @@ pub(crate) struct Flow {
     mutation: Option<Command>,
     audio: Option<Command>,
     inhibit: Option<Generation>,
-    steering: Option<SteerKey>,
+    pub steering: Option<Correction>,
+    last_engaged: Option<Generation>,
 }
 
 impl Flow {
@@ -209,20 +207,7 @@ impl Flow {
             audio: None,
             inhibit: None,
             steering: None,
-        }
-    }
-
-    fn steer_key(&self, generation: &Generation, text: &str) -> SteerKey {
-        (
-            self.view.owner.session.id.clone(),
-            generation_id(generation),
-            text.to_owned(),
-        )
-    }
-
-    fn retire_steer(&mut self) {
-        if let Some(key) = self.steering.take() {
-            steer_ids().remove(&key);
+            last_engaged: None,
         }
     }
 
@@ -242,6 +227,7 @@ impl Flow {
         }
         if generation.is_none() || self.view.generation() != generation {
             self.view.status = Read::Loading;
+            self.last_engaged = None;
         }
         self.refresh = true;
     }
@@ -287,7 +273,9 @@ impl Flow {
             }
             Command::Stop(generation)
                 if self.view.busy != Some(Mutation::Stop)
-                    && matches!(&self.view.status, Read::Ready(Status::Pending { generation: current, .. } | Status::Active { generation: current, .. } | Status::Paused { generation: current, .. }) if current == generation) =>
+                    && (self.view.engaged() == Some(generation)
+                        || (matches!(self.view.status, Read::Loading)
+                            && self.last_engaged.as_ref() == Some(generation))) =>
             {
                 self.mutate(command, Mutation::Stop)
             }
@@ -330,16 +318,6 @@ impl Flow {
                 && !text.trim().is_empty()
                 && self.view.controlled() == Some(generation) =>
             {
-                let key = self.steer_key(generation, text);
-                if self.steering.as_ref() != Some(&key) {
-                    let Ok(id) = crate::application::new_id("steer_") else {
-                        self.view.notice = Some(STEER_UNSENT);
-                        return;
-                    };
-                    self.retire_steer();
-                    steer_ids().insert(key.clone(), id);
-                    self.steering = Some(key);
-                }
                 self.view.notice = None;
                 self.view.busy = Some(Mutation::Steer);
                 self.mutation = Some(command);
@@ -378,7 +356,7 @@ impl Flow {
             mutation,
             Mutation::Stop | Mutation::Pause | Mutation::StopAction
         ) && let Some((_, call, job)) = self.flight.take()
-            && !matches!(call, Call::Mutation(_))
+            && !matches!(call, Call::Mutation(_) | Call::Steer(_))
         {
             job.abort();
         }
@@ -393,7 +371,35 @@ impl Flow {
             return None;
         }
         if let Some(command) = self.mutation.take() {
-            return Some(Call::Mutation(command));
+            let Command::Steer {
+                generation,
+                text,
+                spoken,
+            } = command
+            else {
+                return Some(Call::Mutation(command));
+            };
+            if let Some(pending) = &self.steering
+                && pending.generation == generation
+                && pending.text == text
+                && pending.spoken == spoken
+            {
+                return Some(Call::Steer(pending.clone()));
+            }
+            let Ok(request_id) = crate::application::new_id("steer_") else {
+                self.view.busy = None;
+                self.view.notice = Some(STEER_UNSENT);
+                return None;
+            };
+            let pending = Correction {
+                session: self.view.owner.session.clone(),
+                generation,
+                text,
+                spoken,
+                request_id,
+            };
+            self.steering = Some(pending.clone());
+            return Some(Call::Steer(pending));
         }
         if let Some(generation) = self.inhibit.take() {
             return Some(Call::Inhibit(generation));
@@ -422,16 +428,10 @@ impl Flow {
     }
 
     pub fn finish(&mut self, call: Call, result: Output) {
-        if let (
-            Call::Mutation(Command::Steer {
-                generation, text, ..
-            }),
-            Output::Mutation(outcome),
-        ) = (&call, &result)
-            && matches!(outcome, Ok(()) | Err(STEER_UNSENT))
-            && self.steering.as_ref() == Some(&self.steer_key(generation, text))
+        if let (Call::Steer(sent), Output::Mutation(Ok(()) | Err(STEER_UNSENT))) = (&call, &result)
+            && self.steering.as_ref() == Some(sent)
         {
-            self.retire_steer();
+            self.steering = None;
         }
         match (call, result) {
             (Call::Status, Output::Status(result)) if !self.refresh && self.mutation.is_none() => {
@@ -453,10 +453,14 @@ impl Flow {
                 }
                 self.view.status = status;
                 self.view.live = live;
-                if self.steering.as_ref().is_some_and(|(_, generation, _)| {
-                    self.view.controlled().map(generation_id).as_ref() != Some(generation)
-                }) {
-                    self.retire_steer();
+                self.last_engaged = self.view.engaged().cloned();
+                if matches!(self.view.status, Read::Ready(_))
+                    && self
+                        .steering
+                        .as_ref()
+                        .is_some_and(|pending| self.view.controlled() != Some(&pending.generation))
+                {
+                    self.steering = None;
                 }
                 if self.view.revealed.as_ref() != self.view.active() {
                     self.view.revealed = None;
@@ -466,8 +470,13 @@ impl Flow {
                 Call::Mutation(Command::PillAudio { .. } | Command::ActiveAudio(..)),
                 Output::Mutation(_),
             ) => {}
-            (Call::Mutation(_), Output::Mutation(result)) if self.mutation.is_none() => {
+            (Call::Mutation(_) | Call::Steer(_), Output::Mutation(result))
+                if self.mutation.is_none() =>
+            {
                 self.view.busy = None;
+                if let Some(engaged) = self.view.engaged() {
+                    self.last_engaged = Some(engaged.clone());
+                }
                 self.view.status = Read::Loading;
                 self.view.notice = result.err();
                 self.refresh = true;
@@ -489,16 +498,10 @@ impl Flow {
 
     pub fn cancel(mut self) {
         if let Some((_, call, job)) = self.flight.take()
-            && !matches!(call, Call::Mutation(_))
+            && !matches!(call, Call::Mutation(_) | Call::Steer(_))
         {
             job.abort();
         }
-    }
-}
-
-impl Drop for Flow {
-    fn drop(&mut self) {
-        self.retire_steer();
     }
 }
 
@@ -634,6 +637,31 @@ pub(crate) async fn execute(workspace: &Workspace, owner: &Owner, call: Call) ->
                     });
             Output::Preview(frame)
         }
+        Call::Steer(sent) => {
+            if sent.session != owner.session {
+                return Output::Mutation(Err(STEER_UNSENT));
+            }
+            let payload = json!({
+                "generation": sent.generation.0.as_str(), "action": "steer", "text": sent.text,
+                "source": if sent.spoken { "spoken" } else { "typed" }, "requestID": sent.request_id
+            });
+            let result = response(
+                "session.interaction.control",
+                json!({"payload":payload}),
+                true,
+            )
+            .await
+            .and_then(|value| decode::<Status>(field(&value, "data")?));
+            Output::Mutation(match result {
+                Ok(Status::Active { generation, .. } | Status::Paused { generation, .. })
+                    if sent.generation == generation =>
+                {
+                    Ok(())
+                }
+                Err(WorkspaceError::NotSent(_)) => Err(STEER_UNSENT),
+                _ => Err(STEER_UNCONFIRMED),
+            })
+        }
         Call::Mutation(command) => {
             if matches!(
                 command,
@@ -702,27 +730,6 @@ pub(crate) async fn execute(workspace: &Workspace, owner: &Owner, call: Call) ->
                         },
                     )
                 }
-                Command::Steer {
-                    generation,
-                    text,
-                    spoken,
-                } => {
-                    let key = steer_ids()
-                        .get(&(
-                            owner.session.id.clone(),
-                            generation_id(generation),
-                            text.clone(),
-                        ))
-                        .cloned();
-                    let Some(key) = key.or_else(|| crate::application::new_id("steer_").ok())
-                    else {
-                        return Output::Mutation(Err(STEER_UNSENT));
-                    };
-                    (
-                        "session.interaction.control",
-                        json!({"generation":generation.0.as_str(),"action":"steer","text":text,"source":if *spoken { "spoken" } else { "typed" },"requestID":key}),
-                    )
-                }
                 Command::Pause(generation) => (
                     "session.interaction.control",
                     json!({"generation":generation.0.as_str(),"action":"pause"}),
@@ -750,16 +757,9 @@ pub(crate) async fn execute(workspace: &Workspace, owner: &Owner, call: Call) ->
                 }
                 (Command::Request(_) | Command::Live(..), Ok(_)) => Ok(()),
                 (
-                    Command::Steer {
-                        generation: expected,
-                        ..
-                    }
-                    | Command::Pause(expected)
-                    | Command::StopAction(expected),
+                    Command::Pause(expected) | Command::StopAction(expected),
                     Ok(Status::Active { generation, .. } | Status::Paused { generation, .. }),
                 ) if expected == generation => Ok(()),
-                (Command::Steer { .. }, Err(WorkspaceError::NotSent(_))) => Err(STEER_UNSENT),
-                (Command::Steer { .. }, _) => Err(STEER_UNCONFIRMED),
                 (Command::Pause(_), _) => {
                     Err("Pause was not confirmed. Check the reported status.")
                 }

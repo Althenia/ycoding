@@ -86,7 +86,7 @@ describe("New project form", () => {
     }
   }, 60_000)
 
-  test("shows a selected fill on the Master source and the Settings Theme segmented controls", async () => {
+  test("shows a selected fill on the Master source and an accent outline on the selected Settings theme", async () => {
     for (const theme of themes) {
       const project = await newProject(1440, 900, theme)
       try {
@@ -98,16 +98,21 @@ describe("New project form", () => {
         expect(fills["active"], JSON.stringify({ theme, fills })).toBe(fills["tonal"])
         expect(fills["inactive"], JSON.stringify({ theme, fills })).not.toBe(fills["tonal"])
       } finally { await project.close() }
-      const settings = await open("view=settings", 1440, 900, theme, "Keep machine awake")
+      const settings = await open("view=settings", 1440, 900, theme, "Appearance")
       try {
-        const fills = await settings.evaluate(`(() => {
-          const options = [...document.querySelectorAll('[aria-labelledby="theme-label"] .filters__option')].map(option => getComputedStyle(option).backgroundColor);
-          const probe = document.createElement('span'); probe.style.backgroundColor = 'var(--yc-accent-tonal)'; document.body.append(probe); const tonal = getComputedStyle(probe).backgroundColor; probe.remove();
-          const active = [...document.querySelectorAll('[aria-labelledby="theme-label"] .filters__option--active')].map(option => getComputedStyle(option).backgroundColor);
-          return { active: active[0], inactive: options.filter(fill => fill !== active[0])[0], tonal };
-        })()`, decodeRecord)
-        expect(fills["active"], JSON.stringify({ theme, fills })).toBe(fills["tonal"])
-        expect(fills["inactive"], JSON.stringify({ theme, fills })).not.toBe(fills["tonal"])
+        await until(settings, `document.querySelectorAll('.preferences__theme').length === 3`)
+        const cards = await settings.evaluate(`(() => {
+          const probe = document.createElement('span');
+          probe.style.color = 'var(--yc-accent-ink)';
+          document.querySelector('.preferences__themes').append(probe);
+          const accent = getComputedStyle(probe).color;
+          probe.remove();
+          return [...document.querySelectorAll('.preferences__theme')].map(button => {
+            const picture = getComputedStyle(button.querySelector('.preferences__theme-pic'));
+            return [button.getAttribute('aria-checked'), picture.outlineWidth, picture.outlineColor === accent];
+          }).sort();
+        })()`)
+        expect(cards, theme).toEqual([["false", "2px", false], ["false", "2px", false], ["true", "2px", true]])
       } finally { await settings.close() }
     }
   }, 60_000)
@@ -235,11 +240,22 @@ describe("Sessions page", () => {
 describe("Settings and offline states", () => {
   test("shows Settings sections as hairline-divided open groups on the page plane", async () => {
     for (const theme of themes) for (const [width, height] of [[2560, 1440], [1440, 900], [768, 1024], [390, 844]] as const) {
-      const page = await open("view=settings", width, height, theme, "Keep machine awake")
+      const page = await open("view=settings", width, height, theme, "Appearance")
       try {
-        const sections = await page.evaluate(`[...document.querySelectorAll('.settings > .settings__section')].filter(section => section.getClientRects().length).map(section => { const style = getComputedStyle(section); const inner = section.firstElementChild.getBoundingClientRect(), box = section.getBoundingClientRect(); return { border: style.borderTopWidth, radius: style.borderTopLeftRadius, background: style.backgroundColor, inset: inner.left - box.left } })`, decodeArray(decodeRecord))
-        expect(sections.length).toBeGreaterThan(3)
-        for (const section of sections) {
+        const collected: Record<string, unknown>[] = []
+        for (const [slug, selector] of [
+          ["appearance", "#appearance-settings"],
+          ["notice", "#notification-settings"],
+          ["machine", "#machine-settings"],
+          ["account", "#account-settings"],
+        ] as const) {
+          await page.evaluate(`location.hash = ${JSON.stringify(`#settings/${slug}`)}`)
+          await until(page, `document.querySelector(${JSON.stringify(selector)}) !== null`)
+          const sections = await page.evaluate(`[...document.querySelectorAll('.settings > .settings__section')].filter(section => section.getClientRects().length).map(section => { const style = getComputedStyle(section); const inner = section.firstElementChild.getBoundingClientRect(), box = section.getBoundingClientRect(); return { border: style.borderTopWidth, radius: style.borderTopLeftRadius, background: style.backgroundColor, inset: inner.left - box.left } })`, decodeArray(decodeRecord))
+          collected.push(...sections)
+        }
+        expect(collected.length).toBeGreaterThan(3)
+        for (const section of collected) {
           const detail = JSON.stringify({ theme, width, section })
           expect(["0px", "1px"], detail).toContain(decodeString(section["border"]))
           expect(section["radius"], detail).toBe("0px")
@@ -341,13 +357,14 @@ describe("Conversation Sessions sheet and header fit", () => {
     for (const theme of themes) for (const [width, height] of [[2560, 1440], [1440, 900], [768, 1024], [390, 844]] as const) {
       const page = await open("view=chat", width, height, theme, "Stream remote output safely")
       try {
-        const state = await page.evaluate(`(() => { const title = [...document.querySelectorAll('.top-bar__title')].find(node => node.getClientRects().length), switcher = title.closest('.top-bar__switcher'); return { text: title.textContent.trim(), label: switcher.getAttribute('aria-label'), ellipsis: getComputedStyle(title).textOverflow === 'ellipsis', nowrap: getComputedStyle(title).whiteSpace === 'nowrap', tall: title.scrollHeight > title.clientHeight + 1 } })()`, decodeRecord)
+        const state = await page.evaluate(`(() => { const title = [...document.querySelectorAll('.top-bar__title')].find(node => node.getClientRects().length), switcher = title.closest('.top-bar__switcher'); return { text: title.textContent.trim(), label: switcher.getAttribute('aria-label'), ellipsis: getComputedStyle(title).textOverflow === 'ellipsis', nowrap: getComputedStyle(title).whiteSpace === 'nowrap', tall: title.scrollHeight > title.clientHeight + 1, hiddenTitle: title.clientWidth === 1 && title.clientHeight === 1 && getComputedStyle(title).clipPath === 'inset(50%)'  } })()`, decodeRecord)
         const detail = JSON.stringify({ theme, width, state })
         expect(state["text"], detail).toBe("Stream remote output safely")
         expect(decodeString(state["label"]), detail).toContain("Stream remote output safely")
         expect(decodeBoolean(state["ellipsis"]), detail).toBe(true)
         expect(decodeBoolean(state["nowrap"]), detail).toBe(true)
-        expect(decodeBoolean(state["tall"]), detail).toBe(false)
+        expect(decodeBoolean(state["hiddenTitle"]), detail).toBe(width === 390)
+        if (width !== 390) expect(decodeBoolean(state["tall"]), detail).toBe(false)
       } finally { await page.close() }
     }
   }, 120_000)

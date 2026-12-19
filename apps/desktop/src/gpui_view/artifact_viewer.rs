@@ -42,6 +42,32 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
+fn content_kind_label(preview: &FilePreview) -> &'static str {
+    match &preview.body {
+        FileBody::Image { .. } => "Image",
+        FileBody::Text { .. } => {
+            let lower = preview.mime.to_ascii_lowercase();
+            if lower == "text/html" || lower == "application/xhtml+xml" {
+                "Web / report"
+            } else {
+                "Text"
+            }
+        }
+        FileBody::Metadata { .. } => {
+            let lower = preview.mime.to_ascii_lowercase();
+            if lower.starts_with("audio/") {
+                "Audio"
+            } else if lower.starts_with("video/") {
+                "Video"
+            } else if lower == "text/html" || lower == "application/xhtml+xml" {
+                "Web / report"
+            } else {
+                "Metadata only"
+            }
+        }
+    }
+}
+
 pub(crate) fn artifact_drawer_view(
     state: &ui::State,
     submit: Rc<dyn Fn(Intent)>,
@@ -186,7 +212,33 @@ fn render_drawer(
     }
 
     {
+        let expanded = drawer_expanded(&session_id, revision);
+        let toggle_session = session_id.clone();
+        header_actions = header_actions.child(
+            div()
+                .id("artifact-drawer-expand")
+                .debug_selector(|| "artifact-drawer-expand".into())
+                .cursor_pointer()
+                .px_2()
+                .py_1()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(rgb(palette.subtle))
+                .text_xs()
+                .text_color(rgb(palette.ink))
+                .hover(|s| s.bg(rgb(palette.hover)))
+                .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+                    toggle_drawer_expanded(&toggle_session, revision);
+                    cx.refresh_windows();
+                    cx.stop_propagation();
+                })
+                .child(if expanded { "Collapse" } else { "Expand" }),
+        );
+    }
+
+    {
         let submit = submit.clone();
+        let close_session = session_id.clone();
         header_actions = header_actions.child(
             div()
                 .id("artifact-drawer-close")
@@ -200,6 +252,7 @@ fn render_drawer(
                 .text_color(rgb(palette.ink))
                 .hover(|s| s.bg(rgb(palette.hover)))
                 .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+                    clear_drawer_expanded(&close_session, revision);
                     submit(Intent::Artifact(Command::Close));
                     cx.stop_propagation();
                 })
@@ -295,12 +348,19 @@ fn render_drawer(
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&folder_scroll(drawer, subpath))
                     .gap_1();
+                let last_selected = last_selected_entry(drawer, subpath);
 
                 for (index, entry) in entries.iter().enumerate() {
                     let submit = submit.clone();
                     let session_id = session_id.clone();
                     let owned_entry = entry.clone();
+                    let remember_session = session_id.clone();
+                    let remember_resolved = drawer.resolved.clone();
+                    let remember_subpath = subpath.to_owned();
+                    let remember_path = entry.path.clone();
+                    let is_last_selected = last_selected.as_deref() == Some(entry.path.as_str());
                     let row_label = if entry.kind == "directory" {
                         format!("{}/", entry.path)
                     } else {
@@ -314,18 +374,39 @@ fn render_drawer(
                     rows = rows.child(
                         div()
                             .id(("artifact-row", index))
+                            .when(is_last_selected, |row| {
+                                row.debug_selector(|| "artifact-row-last-selected".into())
+                            })
                             .cursor_pointer()
                             .px_2()
                             .py_1()
                             .rounded(px(4.))
                             .border_1()
-                            .border_color(rgb(palette.divider))
+                            .border_color(rgb(if is_last_selected {
+                                palette.accent_line
+                            } else {
+                                palette.divider
+                            }))
+                            .bg(rgb(if is_last_selected {
+                                palette.selected
+                            } else {
+                                palette.sheet
+                            }))
                             .hover(|s| s.bg(rgb(palette.hover)))
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_2()
                             .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+                                if let Some(resolved) = remember_resolved.as_ref() {
+                                    remember_selected_entry(
+                                        &remember_session,
+                                        resolved,
+                                        &remember_subpath,
+                                        revision,
+                                        &remember_path,
+                                    );
+                                }
                                 submit(Intent::Artifact(Command::SelectEntry {
                                     revision,
                                     session_id: session_id.clone(),
@@ -409,6 +490,7 @@ fn render_drawer(
         },
     };
 
+    let expanded = drawer_expanded(&session_id, revision);
     div()
         .id("transcript-artifact-drawer")
         .debug_selector(|| "transcript-artifact-drawer".into())
@@ -418,7 +500,7 @@ fn render_drawer(
         .top_3()
         .right_3()
         .bottom_3()
-        .w(px(460.))
+        .w(px(if expanded { 860. } else { 460. }))
         .max_w_full()
         .rounded(px(8.))
         .bg(rgb(palette.sheet))
@@ -465,6 +547,28 @@ fn render_drawer(
 
 thread_local! {
     static TEXT_SCROLL: RefCell<PositionBook<ScrollHandle>> = RefCell::new(PositionBook::new(16));
+    static FOLDER_SCROLL: RefCell<PositionBook<ScrollHandle>> = RefCell::new(PositionBook::new(16));
+    static FOLDER_LAST_SELECTED: RefCell<PositionBook<String>> = RefCell::new(PositionBook::new(16));
+    static DRAWER_EXPANDED: RefCell<std::collections::HashSet<(String, u64)>> = RefCell::new(std::collections::HashSet::new());
+}
+
+fn drawer_expanded(session_id: &str, revision: u64) -> bool {
+    DRAWER_EXPANDED.with_borrow(|set| set.contains(&(session_id.to_owned(), revision)))
+}
+
+fn toggle_drawer_expanded(session_id: &str, revision: u64) {
+    DRAWER_EXPANDED.with_borrow_mut(|set| {
+        let key = (session_id.to_owned(), revision);
+        if !set.remove(&key) {
+            set.insert(key);
+        }
+    });
+}
+
+fn clear_drawer_expanded(session_id: &str, revision: u64) {
+    DRAWER_EXPANDED.with_borrow_mut(|set| {
+        set.remove(&(session_id.to_owned(), revision));
+    });
 }
 
 fn text_scroll(drawer: &ViewerState, preview: &FilePreview) -> ScrollHandle {
@@ -480,6 +584,43 @@ fn text_scroll(drawer: &ViewerState, preview: &FilePreview) -> ScrollHandle {
             handle
         }
     })
+}
+
+fn folder_scroll(drawer: &ViewerState, subpath: &str) -> ScrollHandle {
+    let Some(resolved) = drawer.resolved.as_ref() else {
+        return ScrollHandle::new();
+    };
+    let scope = position_scope(&drawer.session_id, resolved, subpath);
+    let revision = drawer.revision.to_string();
+    FOLDER_SCROLL.with_borrow_mut(|book| match book.recall(&scope, &revision) {
+        Some(handle) => handle,
+        None => {
+            let handle = ScrollHandle::new();
+            book.remember(&scope, &revision, handle.clone());
+            handle
+        }
+    })
+}
+
+fn remember_selected_entry(
+    session_id: &str,
+    resolved: &crate::artifact::ResolvedArtifact,
+    subpath: &str,
+    revision: u64,
+    entry_path: &str,
+) {
+    let scope = position_scope(session_id, resolved, subpath);
+    let revision = revision.to_string();
+    FOLDER_LAST_SELECTED.with_borrow_mut(|book| {
+        book.remember(&scope, &revision, entry_path.to_owned());
+    });
+}
+
+fn last_selected_entry(drawer: &ViewerState, subpath: &str) -> Option<String> {
+    let resolved = drawer.resolved.as_ref()?;
+    let scope = position_scope(&drawer.session_id, resolved, subpath);
+    let revision = drawer.revision.to_string();
+    FOLDER_LAST_SELECTED.with_borrow_mut(|book| book.recall(&scope, &revision))
 }
 
 fn render_error_card(error: &ArtifactError, palette: ShellPalette) -> AnyElement {
@@ -526,8 +667,9 @@ fn render_file_preview(
                 .text_xs()
                 .text_color(rgb(palette.secondary_ink))
                 .child(format!(
-                    "{} · {} · {} · {}",
+                    "{} · {} · {} · {} · {}",
                     preview.rel_path,
+                    content_kind_label(preview),
                     preview.kind,
                     preview.mime,
                     format_size(preview.size)
@@ -1021,5 +1163,148 @@ mod tests {
             .expect("Save original button remains visible while saving");
         window.simulate_click(busy_btn.center(), Default::default());
         assert!(actions.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn artifact_drawer_toggles_expanded_width_and_resets_on_close(cx: &mut gpui::TestAppContext) {
+        let palette = crate::presentation::shell_palette("dark", true);
+        let submit: Rc<dyn Fn(Intent)> = Rc::new(|_| {});
+
+        let mut state = ui::State::default();
+        state.chat.selected_session = Some("ses_owner".into());
+        let (viewer, _) = task_file("ses_owner", "ses_owner", "v1:16:1");
+        state.chat.artifact = Some(viewer);
+
+        let (_, window) = cx.add_window_view(move |_, _| DrawerTestView {
+            state,
+            submit: submit.clone(),
+            palette,
+        });
+        window.run_until_parked();
+
+        let initial_width = f32::from(
+            window
+                .debug_bounds("transcript-artifact-drawer")
+                .expect("drawer must render")
+                .size
+                .width,
+        );
+        let expand = window
+            .debug_bounds("artifact-drawer-expand")
+            .expect("drawer expand button must render");
+        window.simulate_click(expand.center(), Default::default());
+        window.run_until_parked();
+
+        let expanded_width = f32::from(
+            window
+                .debug_bounds("transcript-artifact-drawer")
+                .expect("drawer must stay mounted after expand")
+                .size
+                .width,
+        );
+        assert!(
+            expanded_width > initial_width,
+            "expected expanded drawer width {expanded_width} > initial {initial_width}"
+        );
+
+        let collapse = window
+            .debug_bounds("artifact-drawer-expand")
+            .expect("drawer collapse button must remain accessible");
+        window.simulate_click(collapse.center(), Default::default());
+        window.run_until_parked();
+
+        let restored_width = f32::from(
+            window
+                .debug_bounds("transcript-artifact-drawer")
+                .expect("drawer must remain mounted after collapse")
+                .size
+                .width,
+        );
+        assert!((restored_width - initial_width).abs() < 1.);
+    }
+
+    #[test]
+    fn content_kind_label_distinguishes_text_image_web_audio_video_and_metadata() {
+        let make = |mime: &str, body: FileBody| FilePreview {
+            rel_path: "sample".into(),
+            name: "sample".into(),
+            kind: "file".into(),
+            mime: mime.into(),
+            size: 42,
+            revision: "v1".into(),
+            body,
+        };
+        assert_eq!(
+            content_kind_label(&make(
+                "text/plain",
+                FileBody::Text {
+                    text: "hi".into(),
+                    truncated: false
+                }
+            )),
+            "Text"
+        );
+        assert_eq!(
+            content_kind_label(&make(
+                "text/html",
+                FileBody::Text {
+                    text: "<p>ok</p>".into(),
+                    truncated: false
+                }
+            )),
+            "Web / report"
+        );
+        assert_eq!(
+            content_kind_label(&make(
+                "image/png",
+                FileBody::Image {
+                    mime: "image/png".into(),
+                    bytes: vec![1]
+                }
+            )),
+            "Image"
+        );
+        assert_eq!(
+            content_kind_label(&make(
+                "audio/mpeg",
+                FileBody::Metadata {
+                    note: "Playable audio".into()
+                }
+            )),
+            "Audio"
+        );
+        assert_eq!(
+            content_kind_label(&make(
+                "video/mp4",
+                FileBody::Metadata {
+                    note: "Playable video".into()
+                }
+            )),
+            "Video"
+        );
+        assert_eq!(
+            content_kind_label(&make(
+                "application/octet-stream",
+                FileBody::Metadata {
+                    note: "Binary".into()
+                }
+            )),
+            "Metadata only"
+        );
+    }
+
+    #[test]
+    fn folder_last_selected_persists_per_scope_and_revision_only() {
+        let (viewer, _) = task_file("ses_sel", "ses_owner", "v1:16:1");
+        let resolved = viewer.resolved.as_ref().unwrap();
+        remember_selected_entry("ses_sel", resolved, "reports", 3, "reports/index.html");
+        assert_eq!(
+            last_selected_entry(&viewer, "reports").as_deref(),
+            Some("reports/index.html")
+        );
+        assert_eq!(last_selected_entry(&viewer, "other"), None);
+
+        let (other_session, _) = task_file("ses_other", "ses_owner", "v1:16:1");
+        assert_eq!(last_selected_entry(&other_session, "reports"), None);
     }
 }

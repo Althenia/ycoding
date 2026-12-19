@@ -907,7 +907,7 @@ impl Desktop {
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
-        let palette = presentation::shell_palette(self.appearance.theme, dark);
+        let palette = self.appearance.palette(dark);
         let mut panel = column().border_b_1().border_color(rgb(palette.divider));
         let (multiple, custom) = modes;
         let selected = self
@@ -1005,7 +1005,7 @@ impl Desktop {
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
-        let palette = presentation::shell_palette(self.appearance.theme, dark);
+        let palette = self.appearance.palette(dark);
         let position = self.decision_position(&key);
         let header_text = view::request_header(&item, Some(field_index), position);
         let eyebrow = {
@@ -1041,7 +1041,7 @@ impl Desktop {
                 gpui_view::action_button_with_body(
                     "close-request".into(),
                     div()
-                        .font_family("Menlo")
+                        .font_family(crate::fonts::MONO_FAMILY)
                         .text_size(px(12.))
                         .text_color(rgb(palette.tertiary_ink))
                         .child("esc"),
@@ -1414,7 +1414,7 @@ impl Desktop {
 fn headline(text: &str, palette: presentation::ShellPalette) -> Div {
     div()
         .pt_2()
-        .font_family("Geist Pixel")
+        .font_family(crate::fonts::SANS_FAMILY)
         .text_size(px(22.))
         .line_height(px(30.))
         .text_color(rgb(palette.ink))
@@ -1511,6 +1511,58 @@ pub(super) fn next_dockable_key(
             !matches!(item.kind, RequestKind::ChildQuestion { .. })
                 || !view::child_answer_blocked(state)
         })
+}
+
+fn request_matches_screen(kind: &RequestKind, id: usize) -> bool {
+    match id {
+        89 => matches!(
+            kind,
+            RequestKind::Question(_)
+                | RequestKind::ChildQuestion { .. }
+                | RequestKind::Review(ReviewKind::Question(_) | ReviewKind::SubagentQuestion)
+        ),
+        90 => matches!(
+            kind,
+            RequestKind::Form(_) | RequestKind::Review(ReviewKind::Form(_))
+        ),
+        91 => matches!(
+            kind,
+            RequestKind::Guardrail | RequestKind::Review(ReviewKind::Guardrail)
+        ),
+        92 => matches!(
+            kind,
+            RequestKind::Permission { .. } | RequestKind::Review(ReviewKind::Permission { .. })
+        ),
+        93 => matches!(kind, RequestKind::Review(ReviewKind::Recovery)),
+        _ => false,
+    }
+}
+
+pub(super) fn request_key_for_screen(
+    state: &State,
+    sent_requests: &[RequestKey],
+    sent_child_answers: &[RequestKey],
+    id: usize,
+) -> Option<(RequestKey, bool)> {
+    let revision = state.connection.revision()?;
+    let items = view::visible(&state.chat.requests, Some(revision))?;
+    let child_blocked = view::child_answer_blocked(state);
+    let mut rows: Vec<&ui::PendingRequest> = items
+        .iter()
+        .filter(|item| {
+            !view::is_suppressed_recovery_question(item, items)
+                && request_matches_screen(&item.kind, id)
+                && (!matches!(item.kind, RequestKind::ChildQuestion { .. }) || !child_blocked)
+        })
+        .collect();
+    rows.sort_by_key(|item| item.created.unwrap_or(u64::MAX));
+    rows.into_iter().find_map(|item| {
+        let key = RequestKey::new(revision, item);
+        if sent_requests.contains(&key) || sent_child_answers.contains(&key) {
+            return None;
+        }
+        Some((key, matches!(item.kind, RequestKind::Review(_))))
+    })
 }
 
 fn decision_fact_rows(item: &ui::PendingRequest, secondary: u32, compact: bool) -> Option<Div> {
@@ -2111,5 +2163,103 @@ mod tests {
         });
         let next = next_dockable_key(&state, &[], &[]).expect("recovery review docks");
         assert_eq!(next, RequestKey::new(3, &recovery_review));
+    }
+
+    #[test]
+    fn request_key_for_screen_routes_89_through_93_and_respects_suppression_and_sent() {
+        let mut state = State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 7,
+            version: "test".into(),
+            pid: 1,
+        };
+        let req = |id: &str, owner: &str, title: &str, kind: RequestKind, created: u64| {
+            ui::PendingRequest {
+                id: id.into(),
+                owner_session_id: owner.into(),
+                title: title.into(),
+                details: ui::DisplayValue::Text(String::new()),
+                kind,
+                created: Some(created),
+            }
+        };
+        let question = req(
+            "q_1",
+            "ses_a",
+            "Pick one",
+            RequestKind::Question(Vec::new()),
+            10,
+        );
+        let form = req(
+            "f_1",
+            "ses_a",
+            "Fill details",
+            RequestKind::Review(ReviewKind::Form(Vec::new())),
+            20,
+        );
+        let guardrail = req("g_1", "ses_a", "Guardrail", RequestKind::Guardrail, 30);
+        let permission = req(
+            "p_1",
+            "ses_a",
+            "Access",
+            RequestKind::Review(ReviewKind::Permission { allow_always: true }),
+            40,
+        );
+        let recovery_child = ui::PendingRequest {
+            id: "cq_rec".into(),
+            owner_session_id: "ses_child".into(),
+            title: "Interrupted tool".into(),
+            details: ui::DisplayValue::Text(
+                "The service restarted while these tool calls were running: shell. Their effects are unknown and they were not retried. Await a Continue or Stop decision through the review box."
+                    .into(),
+            ),
+            kind: RequestKind::ChildQuestion {
+                parent_id: "ses_a".into(),
+            },
+            created: Some(5),
+        };
+        let recovery = req(
+            "r_1",
+            "ses_child",
+            "Interrupted work",
+            RequestKind::Review(ReviewKind::Recovery),
+            50,
+        );
+        state.chat.requests = Read::Ready(ui::AtRevision {
+            revision: 7,
+            value: vec![
+                recovery_child,
+                question.clone(),
+                form.clone(),
+                guardrail.clone(),
+                permission.clone(),
+                recovery.clone(),
+            ],
+        });
+
+        assert_eq!(
+            request_key_for_screen(&state, &[], &[], 89),
+            Some((RequestKey::new(7, &question), false))
+        );
+        assert_eq!(
+            request_key_for_screen(&state, &[], &[], 90),
+            Some((RequestKey::new(7, &form), true))
+        );
+        assert_eq!(
+            request_key_for_screen(&state, &[], &[], 91),
+            Some((RequestKey::new(7, &guardrail), false))
+        );
+        assert_eq!(
+            request_key_for_screen(&state, &[], &[], 92),
+            Some((RequestKey::new(7, &permission), true))
+        );
+        assert_eq!(
+            request_key_for_screen(&state, &[], &[], 93),
+            Some((RequestKey::new(7, &recovery), true))
+        );
+        assert_eq!(request_key_for_screen(&state, &[], &[], 94), None);
+
+        let sent_q = RequestKey::new(7, &question);
+        assert_eq!(request_key_for_screen(&state, &[sent_q], &[], 89), None);
     }
 }

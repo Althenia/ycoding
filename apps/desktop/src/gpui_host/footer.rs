@@ -3,9 +3,42 @@ use gpui::{ElementId, FontWeight, Stateful};
 use super::*;
 use crate::{companion::SessionPolicy, presentation::ShellPalette, ui::SpeedTier};
 
-const GAP: f32 = 18.;
+const GAP: f32 = 20.;
+const GAP_COMPACT: f32 = 12.;
 const CHAR: f32 = 7.3;
 const INSET: f32 = 20.;
+const INSET_COMPACT: f32 = 12.;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct FooterMetrics {
+    pub gap: f32,
+    pub inset: f32,
+}
+
+pub(super) fn footer_metrics(width: f32) -> FooterMetrics {
+    if width < 768. {
+        FooterMetrics {
+            gap: GAP_COMPACT,
+            inset: INSET_COMPACT,
+        }
+    } else {
+        FooterMetrics {
+            gap: GAP,
+            inset: INSET,
+        }
+    }
+}
+
+pub(super) fn visible_for_width(id: &str, width: f32) -> bool {
+    match id {
+        "footer-subagents" | "footer-shells" => width > 1100.,
+        "footer-defer" | "composer-goal" => width > 880.,
+        "composer-approval" | "composer-execution" | "footer-cache" | "footer-usage" => {
+            width > 680.
+        }
+        _ => true,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Tone {
@@ -243,13 +276,23 @@ pub(crate) fn phase(session: Option<&ui::SessionRow>, connected: bool) -> Option
 
 const SHORTCUTS: &str = "Shortcuts";
 
-/// Drops left items from the tail until both sides fit `width` with their fixed gaps; the gaps
-/// themselves never shrink.
-pub(crate) fn fit(mut left: Vec<Item>, right: &[Item], width: f32) -> Vec<Item> {
+fn connection_item(connected: bool, activity: &str) -> Item {
+    if connected {
+        Item::new("footer-connection", None, "Connected", Tone::Sage)
+    } else {
+        Item::new("footer-connection", None, activity, Tone::Caution)
+    }
+}
+
+fn connection_item_action(page: Page, tools_open: bool) -> Option<Action> {
+    (!tools_open && page == Page::Chat).then_some(Action::ComposerMenu(44))
+}
+
+fn fit_with(mut left: Vec<Item>, right: &[Item], width: f32, gap: f32, inset: f32) -> Vec<Item> {
     let span = |items: &[Item]| {
-        items.iter().map(Item::width).sum::<f32>() + GAP * items.len().saturating_sub(1) as f32
+        items.iter().map(Item::width).sum::<f32>() + gap * items.len().saturating_sub(1) as f32
     };
-    let budget = width - 2. * INSET - span(right) - GAP;
+    let budget = width - 2. * inset - span(right) - gap;
     while left.len() > 1 && span(&left) > budget {
         left.pop();
     }
@@ -567,18 +610,18 @@ impl Desktop {
         )
         .flex()
         .items_center()
-        .h(px(24.))
-        .px_1()
+        .h(px(crate::presentation::tokens::STATUS_STRIP))
+        .px_0()
         .py_0()
-        .rounded(px(4.))
+        .rounded(px(0.))
         .when(activity, |button| {
             button.aria_expanded(
                 self.inspector_open()
                     && self.companion.state.tab == crate::companion::Tab::Activity,
             )
         })
-        .hover(move |style| crate::gpui_host::shell::raise(style, palette))
-        .focus_visible(move |style| style.shadow(shell::glow(palette)));
+        .hover(move |style| style.text_color(rgb(palette.ink)))
+        .focus_visible(move |style| style.rounded(px(4.)).shadow(shell::glow(palette)));
         if item.id == "companion-context" {
             return button
                 .aria_expanded(self.companion.state.open)
@@ -676,14 +719,26 @@ impl Desktop {
             }),
             self.state.connection.revision().is_some(),
         );
+        let metrics = footer_metrics(width);
         let phase_width = phase.map_or(0., |phase| {
-            13. + phase.label().chars().count() as f32 * CHAR + GAP - 8.
+            13. + phase.label().chars().count() as f32 * CHAR + metrics.gap
         });
+        let connected = self.state.connection.revision().is_some();
+        let conn_item =
+            connection_item(connected, view::connection_activity(&self.state.connection));
+        let conn_width = 17. + conn_item.width() + metrics.gap;
         let shortcuts = Item::new("footer-shortcuts", None, SHORTCUTS, Tone::Strong);
-        let left = fit(
+        left.retain(|item| visible_for_width(item.id, width));
+        let right: Vec<Item> = right
+            .into_iter()
+            .filter(|item| visible_for_width(item.id, width))
+            .collect();
+        let left = fit_with(
             left,
             &right,
-            width - phase_width - shortcuts.width() - (GAP - 8.),
+            width - phase_width - conn_width - shortcuts.width() - metrics.gap,
+            metrics.gap,
+            metrics.inset,
         );
         div()
             .id("status-footer")
@@ -694,8 +749,9 @@ impl Desktop {
             .flex_none()
             .items_center()
             .justify_between()
+            .gap(px(metrics.gap))
             .h(px(crate::presentation::tokens::STATUS_STRIP))
-            .px(px(INSET - 4.))
+            .px(px(metrics.inset))
             .relative()
             .bg(rgb(palette.chrome))
             .child(
@@ -707,17 +763,18 @@ impl Desktop {
                     .h(px(1.))
                     .bg(rgb(palette.divider)),
             )
-            .font_family("Menlo")
+            .font_family(crate::fonts::MONO_FAMILY)
             .text_size(px(12.))
             .line_height(px(16.))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(GAP - 8.))
+                    .gap(px(metrics.gap))
                     .min_w_0()
                     .overflow_hidden()
                     .children(phase.map(|phase| self.footer_phase(phase, palette)))
+                    .child(self.footer_connection(&conn_item, connected, palette))
                     .children(left.iter().map(|item| self.footer_item(item, palette))),
             )
             .child(
@@ -725,10 +782,59 @@ impl Desktop {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(GAP - 8.))
+                    .gap(px(metrics.gap))
                     .children(right.iter().map(|item| self.footer_item(item, palette)))
                     .child(self.footer_item(&shortcuts, palette)),
             )
+    }
+
+    fn footer_connection(&self, item: &Item, connected: bool, palette: ShellPalette) -> AnyElement {
+        let (icon_glyph, ink) = if connected {
+            (icons::Icon::Check, palette.success_ink)
+        } else {
+            (icons::Icon::Refresh, palette.warning_ink)
+        };
+        let body = div()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .whitespace_nowrap()
+            .child(icons::icon(icon_glyph, 12., ink))
+            .child(
+                div()
+                    .text_color(rgb(ink))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(item.value.clone()),
+            );
+        let Some(action) = connection_item_action(self.state.page, self.tools.is_some()) else {
+            return div()
+                .id(item.id)
+                .scene_probe(item.id)
+                .role(Role::Status)
+                .aria_label(item.value.clone())
+                .child(body)
+                .into_any_element();
+        };
+        let sender = self.sender.clone();
+        gpui_view::action_button_with_body(
+            item.id.into(),
+            body,
+            format!("{}. Connection details", item.value),
+            None,
+            Rc::new(move || {
+                let _ = sender.try_send(action.clone());
+            }),
+        )
+        .flex()
+        .items_center()
+        .flex_none()
+        .h(px(crate::presentation::tokens::STATUS_STRIP))
+        .px_0()
+        .py_0()
+        .rounded(px(0.))
+        .hover(move |style| style.text_color(rgb(palette.ink)))
+        .focus_visible(move |style| style.rounded(px(4.)).shadow(shell::glow(palette)))
+        .into_any_element()
     }
 
     fn footer_phase(&self, phase: Phase, palette: ShellPalette) -> AnyElement {
@@ -1045,12 +1151,16 @@ mod tests {
             cache_tenths: Some(Some(500)),
             ..Facts::default()
         });
-        let wide = fit(left.clone(), &right, 1600.);
+        let wide = fit_with(left.clone(), &right, 1600., GAP, INSET);
         assert_eq!(wide.len(), left.len());
-        let narrow = fit(left.clone(), &right, 900.);
+        let narrow = fit_with(left.clone(), &right, 900., GAP, INSET);
         assert!(narrow.len() < left.len() && !narrow.is_empty());
         assert_eq!(narrow[..], left[..narrow.len()]);
-        assert_eq!(fit(left, &right, 10.).len(), 1, "the agent always stays");
+        assert_eq!(
+            fit_with(left, &right, 10., GAP_COMPACT, INSET_COMPACT).len(),
+            1,
+            "the agent always stays"
+        );
     }
 
     fn session(running: bool, waiting: bool, status_known: bool) -> ui::SessionRow {
@@ -1106,5 +1216,48 @@ mod tests {
         assert!(left.iter().all(|item| item.id != "footer-shortcuts"));
         assert_eq!(Phase::Ready.label(), "Ready");
         assert_eq!(Phase::Responding.label(), "Responding");
+    }
+
+    #[test]
+    fn footer_connection_reflects_live_state_and_routes_only_on_chat() {
+        let online = connection_item(true, "Offline");
+        assert_eq!(online.id, "footer-connection");
+        assert_eq!(online.value, "Connected");
+        assert_eq!(online.tone, Tone::Sage);
+        let offline = connection_item(false, "Reconnecting");
+        assert_eq!(offline.value, "Reconnecting");
+        assert_eq!(offline.tone, Tone::Caution);
+        assert!(matches!(
+            connection_item_action(Page::Chat, false),
+            Some(Action::ComposerMenu(44))
+        ));
+        assert!(connection_item_action(Page::Chat, true).is_none());
+        assert!(connection_item_action(Page::Settings, false).is_none());
+    }
+
+    #[test]
+    fn footer_metrics_and_breakpoints_match_reference_stylesheet() {
+        let wide = footer_metrics(1363.);
+        assert_eq!((wide.gap, wide.inset), (20., 20.));
+        let compact = footer_metrics(767.);
+        assert_eq!((compact.gap, compact.inset), (12., 12.));
+
+        assert!(visible_for_width("footer-subagents", 1101.));
+        assert!(!visible_for_width("footer-subagents", 1100.));
+        assert!(!visible_for_width("footer-shells", 1100.));
+
+        assert!(visible_for_width("footer-defer", 881.));
+        assert!(!visible_for_width("footer-defer", 880.));
+        assert!(!visible_for_width("composer-goal", 880.));
+
+        assert!(visible_for_width("composer-approval", 681.));
+        assert!(!visible_for_width("composer-approval", 680.));
+        assert!(!visible_for_width("composer-execution", 680.));
+        assert!(!visible_for_width("footer-cache", 680.));
+        assert!(!visible_for_width("footer-usage", 680.));
+
+        for id in ["composer-agent", "commands", "footer-shortcuts"] {
+            assert!(visible_for_width(id, 480.), "{id} always stays visible");
+        }
     }
 }

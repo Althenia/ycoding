@@ -430,6 +430,10 @@ pub(super) fn settings() -> State {
                 defer_hold: Some(false),
                 message: None,
             }),
+            quota_refresh: Read::Ready(crate::quota_interval::Interval {
+                refresh_interval_seconds: 300,
+                configured: false,
+            }),
             telemetry: Read::Ready(Some(true)),
             samples: Read::Ready(vec![
                 ui::LatencySample {

@@ -145,6 +145,25 @@ pub(crate) async fn prepare_session_usage(
     }
 }
 
+pub(crate) async fn lifecycle_target(
+    core: &Core,
+    id: &session::Id,
+) -> Result<Option<session::Info>, Failure> {
+    let Some(entry) = core
+        .sessions
+        .get_cached_async(id)
+        .await
+        .map_err(|_| error(10, "Session lifecycle unavailable"))?
+    else {
+        return Ok(None);
+    };
+    if entry.normalized_directory.is_none() {
+        return Err(error(1, "Invalid recorded directory"));
+    }
+    recorded_project_async(core, entry.info.project_id.as_lossless()).await?;
+    Ok(Some(entry.info.clone()))
+}
+
 pub(crate) async fn verify_recorded_async(
     core: &Core,
     id: &session::Id,
@@ -417,22 +436,27 @@ fn canonical_temp_dir() -> &'static PathBuf {
     })
 }
 
-fn permitted(state: &Path, directory: &LosslessString) -> bool {
+fn permitted(state: &Path, directory: &LosslessString, sessions_only: bool) -> bool {
     crate::session_placement::standalone_root(state)
-        .is_ok_and(|root| permitted_in(state, &root, directory))
+        .is_ok_and(|root| permitted_in(state, &root, directory, sessions_only))
 }
 
-fn permitted_in(state: &Path, root: &Path, directory: &LosslessString) -> bool {
+fn permitted_in(
+    state: &Path,
+    root: &Path,
+    directory: &LosslessString,
+    sessions_only: bool,
+) -> bool {
     let Ok(candidate) = crate::session_placement::path(directory) else {
         return false;
     };
     if crate::session_placement::reserved(state, &candidate).is_err() {
         return false;
     }
-    if !candidate.is_dir() {
+    if !candidate.is_dir() && !(sessions_only && matches!(candidate.try_exists(), Ok(false))) {
         return false;
     }
-    let Ok(path) = std::fs::canonicalize(&candidate) else {
+    let Ok(path) = crate::session_placement::physical(&candidate) else {
         return false;
     };
     let Some(raw) = directory.as_str() else {
@@ -568,7 +592,7 @@ async fn inventory(
                 let directory = view.directory.as_str()?;
                 let permitted = *allowed
                     .entry(directory)
-                    .or_insert_with(|| permitted_in(&state, &root, &view.directory));
+                    .or_insert_with(|| permitted_in(&state, &root, &view.directory, sessions_only));
                 permitted.then(|| wire(view))
             })
             .collect()
@@ -595,9 +619,11 @@ pub(crate) async fn workspace_lookup_async(
         return Ok(None);
     }
     let state = core.state.clone();
-    spawn_read_blocking(move || permitted(&state, &view.directory).then(|| placement(view)))
-        .await
-        .map_err(|_| error(10, "Workspace placement check failed"))
+    spawn_read_blocking(move || {
+        permitted(&state, &view.directory, sessions_only).then(|| placement(view))
+    })
+    .await
+    .map_err(|_| error(10, "Workspace placement check failed"))
 }
 
 pub fn workspace(core: &Core, id: &LosslessString) -> Result<Arc<LocationServices>, Failure> {
@@ -659,7 +685,7 @@ fn workspace_reference(core: &Core, id: &LosslessString) -> Result<Workspace, Fa
         .workspace_when_ready(id)
         .map_err(|_| error(10, "Workspace view unavailable"))?
         .map_err(readiness_failure)?
-        .filter(|view| permitted(&core.state, &view.directory))
+        .filter(|view| permitted(&core.state, &view.directory, false))
         .map(placement)
         .ok_or_else(|| error(1, "Workspace is unavailable"))
 }

@@ -848,6 +848,8 @@ impl Core {
                 .clone())
         });
         let quota = Arc::new(factory.globals.claude.quota.clone());
+        let schedule = quota.clone();
+        let wake_quota = factory.globals.composition.wake();
         let usage_locations = locations.clone();
         let provider_usage = Arc::new(move |info: &location::Info| {
             let held = usage_locations
@@ -1148,6 +1150,11 @@ impl Core {
             ),
             keep_awake,
             provider_usage: Some(provider_usage),
+            refresh_quota_schedule: Some(Arc::new(move |global| {
+                if schedule.reload_configuration(global) {
+                    wake_quota.notify_quota();
+                }
+            })),
             usage_published: Some(factory.globals.composition.usage_published()),
             retention: factory.settings.current.clone(),
             state: factory.options.roots.state.clone(),
@@ -2705,6 +2712,23 @@ impl Factory {
                             tracing::error!("MCP restoration after rejected integrations failed");
                         }
                         return Err(error);
+                    }
+                    let global_options = self.options.clone();
+                    match ycoding_core::exec::spawn_blocking(move || {
+                        load_global_configuration(&global_options)
+                    })
+                    .await
+                    {
+                        Ok(Ok(global)) => {
+                            if self.globals.claude.quota.reload_configuration(&global) {
+                                self.globals.composition.wake().notify_quota();
+                            }
+                        }
+                        _ => {
+                            tracing::error!(
+                                "provider usage configuration reload failed; keeping the last loaded interval"
+                            );
+                        }
                     }
                 }
                 composed

@@ -15,7 +15,20 @@ export function useScenarios(key: () => ScenarioKey | undefined) {
     saved,
     save: async (entry: Omit<Saved, "id">): Promise<SaveOutcome> => {
       const at = key()
-      return at ? remote.store.saveScenario(at, { label: entry.label, revision: entry.revision, content: { values: entry.values, selected: entry.selected, inputs: entry.inputs, result: entry.result } }) : offline()
+      return at ? remote.store.saveScenario(at, {
+        label: entry.label,
+        revision: entry.revision,
+        content: {
+          values: entry.values,
+          selected: entry.selected,
+          inputs: entry.inputs,
+          result: entry.result,
+          ...(entry.hidden !== undefined ? { hidden: [...entry.hidden] } : {}),
+          ...(entry.isolated !== undefined ? { isolated: entry.isolated } : {}),
+          ...(entry.explode !== undefined ? { explode: entry.explode } : {}),
+          ...(entry.camera !== undefined ? { camera: entry.camera === null ? null : { ...entry.camera, target: [...entry.camera.target] as [number, number, number] } } : {}),
+        },
+      }) : offline()
     },
     fork: async (entry: Saved): Promise<SaveOutcome> => {
       const at = key()

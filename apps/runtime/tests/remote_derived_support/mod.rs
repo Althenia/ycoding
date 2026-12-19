@@ -79,11 +79,15 @@ impl Credentials for Access {
     }
 }
 pub fn expired_peer() -> Peer {
+    peer_until(1)
+}
+
+pub fn peer_until(deadline: i64) -> Peer {
     Peer::authenticate(
         &Enrolled::new("https://relay.invalid", "device-a".into()).unwrap(),
         &Credential::new(
             "stand-in-token".into(),
-            1,
+            deadline,
             "https://relay.invalid".into(),
             "device-a".into(),
         ),
@@ -130,6 +134,10 @@ pub async fn settle_views() {
     })
     .await
     .unwrap();
+    ycoding_core::session::read_pipeline::ReadPipeline::for_client(&world().store)
+        .sync()
+        .await
+        .unwrap();
 }
 pub fn world() -> &'static World {
     static WORLD: OnceLock<World> = OnceLock::new();

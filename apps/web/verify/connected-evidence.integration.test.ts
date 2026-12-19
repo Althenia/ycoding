@@ -220,6 +220,7 @@ test("1000×600: Compare outputs and actions stay visible without scrolling, pos
   const dir = process.env.YCODING_EVIDENCE_CAPTURE_DIR
   const metrics: Record<string, unknown> = {}
   const checkCompareVisible = async (page: Page, label: string) => {
+    await until(page, `!document.documentElement.classList.contains('atelier-switching')`)
     const result = await page.evaluate(`(() => {
       const desk = ${panel}
       const body = desk.querySelector('.evidence-desk__body')

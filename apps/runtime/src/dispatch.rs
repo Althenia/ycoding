@@ -1711,6 +1711,8 @@ async fn session_exists(
                 && !matches!(
                     operation,
                     "session.archive"
+                        | "session.unarchive"
+                        | "session.team.shell.control"
                         | "session.remove"
                         | "session.interrupt"
                         | "session.turn.interrupt"

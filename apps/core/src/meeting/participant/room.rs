@@ -23,6 +23,7 @@ pub(super) struct Room<Open> {
     pub meet: String,
     pub id: String,
     pub woken: Receiver<()>,
+    pub include_mic: Option<bool>,
 }
 
 struct Voice {
@@ -161,7 +162,11 @@ where
         + 'static,
 {
     pub async fn run(self) {
+        let enabled_mic = self.include_mic == Some(true);
         let result = self.connect().await;
+        if enabled_mic {
+            self.runtime.set_microphone_enabled(false);
+        }
         let status = if result.is_err() { "error" } else { "stopped" };
         let closed = self
             .runtime
@@ -193,6 +198,9 @@ where
             .write(move |tx| records::update_meeting(tx, &id.into(), &patch, &now()))
             .await
             .map_err(|_| "Meeting storage unavailable")?;
+        if let Some(include_mic) = self.include_mic {
+            self.runtime.set_microphone_enabled(include_mic);
+        }
         let selection = {
             let state = lock(&self.state);
             (state.snapshot.phase == Phase::Joining).then(|| state.snapshot.live.clone())
@@ -342,10 +350,26 @@ where
                 generation = state.generation;
                 clear(bot, generation)?;
                 turn = Turn::default();
+                if state.retry_requested {
+                    retries = 0;
+                    state.retry_requested = false;
+                }
+                if state.paused {
+                    if let Some(previous) = voice.take() {
+                        let _ = previous.tx.try_send(live::Command::Cancel);
+                    }
+                    state.snapshot.partial_transcript = None;
+                    continue;
+                }
                 if let Some(previous) = voice.take() {
                     let _ = previous.tx.try_send(live::Command::Cancel);
                     state.snapshot.phase = Phase::Reconnecting;
                     state.snapshot.partial_transcript = None;
+                    drop(state);
+                    voice = Some(self.voice(Duration::ZERO));
+                    continue;
+                }
+                if voice.is_none() {
                     drop(state);
                     voice = Some(self.voice(Duration::ZERO));
                     continue;
@@ -374,6 +398,9 @@ where
                     if samples > 16_000 {
                         return Err(CAPACITY);
                     }
+                    if state.paused {
+                        continue;
+                    }
                     if !voice.as_ref().is_some_and(|v| {
                         v.ready && v.tx.try_send(live::Command::Audio(pcm)).is_ok()
                     }) {
@@ -382,6 +409,9 @@ where
                     }
                 }
                 Next::Provider(None) => {
+                    if state.paused {
+                        continue;
+                    }
                     if retries >= 2 {
                         return Err(VOICE);
                     }
@@ -389,6 +419,7 @@ where
                     state.fence();
                     generation = state.generation;
                     state.snapshot.phase = Phase::Reconnecting;
+                    state.snapshot.reason = Some("Audio source disconnected; retrying");
                     state.snapshot.partial_transcript = None;
                     clear(bot, generation)?;
                     turn = Turn::default();
@@ -401,6 +432,9 @@ where
                         live::Event::Ready => {
                             socket.ready = true;
                             state.snapshot.phase = Phase::Listening;
+                            if !state.paused && state.snapshot.reason != Some("Paused") {
+                                state.snapshot.reason = None;
+                            }
                             state.snapshot.revision += 1;
                             if let Some(text) = state.pending.take()
                                 && state.snapshot.can_speak()
@@ -425,6 +459,9 @@ where
                             state.snapshot.partial_transcript = None;
                         }
                         live::Event::Transcript { text, finalized } => {
+                            if state.paused {
+                                continue;
+                            }
                             let text = text.trim();
                             if text.is_empty() {
                                 continue;

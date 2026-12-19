@@ -784,3 +784,207 @@ fn source_available_lists_device_and_only_the_configured_cloud_provider() {
         vec![Source::Device, Source::GeminiLive]
     );
 }
+
+#[test]
+fn preview_and_select_operate_independently_without_clobbering_the_saved_choice() {
+    let mut lab = Lab::new(Prefs::default());
+    assert_eq!(lab.draft.voice(), Some("Kore"));
+    let Effect::Play { audition, .. } = lab.preview_voice("Puck") else {
+        panic!("expected independent preview playback");
+    };
+    assert_eq!(audition.selection().unwrap().voice, "Puck");
+    assert_eq!(lab.draft.voice(), Some("Kore"));
+    assert_eq!(lab.previewed_voice(), Some("Puck"));
+    assert_eq!(lab.select_voice("Aoede"), Effect::None);
+    assert_eq!(lab.draft.voice(), Some("Aoede"));
+}
+
+#[test]
+fn failed_audition_classifies_busy_profile_and_output_clears_playback_and_retries_once() {
+    assert_eq!(
+        ErrorKind::classify("Voice service is busy. Try again shortly."),
+        ErrorKind::Busy
+    );
+    assert_eq!(
+        ErrorKind::classify("voice.google.profile is not set."),
+        ErrorKind::Profile
+    );
+    assert_eq!(
+        ErrorKind::classify("Audio output device is blocked."),
+        ErrorKind::Output
+    );
+    assert_eq!(ErrorKind::classify("Unknown disconnect"), ErrorKind::Other);
+
+    let mut lab = Lab::new(Prefs::default());
+    let Effect::Play { generation, .. } = lab.preview_voice("Puck") else {
+        panic!("expected preview start");
+    };
+    assert!(lab.started(generation, vec![0.5; BARS], 3.0));
+    assert!(lab.advanced(generation, 1.2));
+    lab.finished(generation, Some("Service busy right now.".into()));
+    assert_eq!(lab.playback, Playback::Idle);
+    assert_eq!(lab.played_bars(), 0);
+    assert_eq!(lab.draft.voice(), Some("Kore"));
+    assert_eq!(lab.error_kind, Some(ErrorKind::Busy));
+    let Effect::Play { audition, .. } = lab.retry() else {
+        panic!("expected single retry of failed audition");
+    };
+    assert_eq!(audition.selection().unwrap().voice, "Puck");
+    assert_eq!(lab.error, None);
+    assert_eq!(lab.error_kind, None);
+}
+
+#[test]
+fn chat_gate_with_profile_uses_server_profile_and_reconfirms_after_profile_change() {
+    let prefs = Prefs {
+        source: Source::GeminiLive,
+        chat: Cloud::GeminiLive,
+        gemini_profile: Some("stale-local".into()),
+        ..Prefs::default()
+    };
+    let items = vec![serde_json::json!({
+        "id": "google",
+        "name": "Google",
+        "methods": [],
+        "connections": [
+            {"type": "credential", "id": "crd_a", "label": "studio-a", "active": true, "kind": "key", "status": "connected"},
+            {"type": "credential", "id": "crd_b", "label": "studio-b", "active": false, "kind": "key", "status": "connected"}
+        ]
+    })];
+    let first =
+        prefs.chat_gate_with_profile("this Mac", Lookup::Ready(&items), None, Some("studio-a"));
+    let Gate::Confirm(confirmed_a) = first else {
+        panic!("expected disclosure for studio-a");
+    };
+    assert_eq!(confirmed_a.profile.as_deref(), Some("studio-a"));
+    assert!(confirmed_a.disclosure().contains("studio-a"));
+    let second = prefs.chat_gate_with_profile(
+        "this Mac",
+        Lookup::Ready(&items),
+        Some(&confirmed_a),
+        Some("studio-a"),
+    );
+    assert!(matches!(second, Gate::Start(dest) if dest.profile.as_deref() == Some("studio-a")));
+    let changed = prefs.chat_gate_with_profile(
+        "this Mac",
+        Lookup::Ready(&items),
+        Some(&confirmed_a),
+        Some("studio-b"),
+    );
+    let Gate::Confirm(confirmed_b) = changed else {
+        panic!("R04: same-provider profile change must require fresh disclosure for studio-b");
+    };
+    assert_eq!(confirmed_b.profile.as_deref(), Some("studio-b"));
+    assert!(confirmed_b.disclosure().contains("studio-b"));
+}
+
+#[test]
+fn chat_gate_for_server_uses_server_provider_and_profile_and_reconfirms_changes() {
+    let mut prefs = Prefs {
+        source: Source::GeminiLive,
+        chat: Cloud::GeminiLive,
+        gemini_profile: Some("stale-local".into()),
+        ..Prefs::default()
+    };
+    let items = vec![
+        serde_json::json!({
+            "id": "google",
+            "name": "Google",
+            "methods": [],
+            "connections": [
+                {"type": "credential", "id": "crd_g", "label": "stale-local", "active": true, "kind": "key", "status": "connected"}
+            ]
+        }),
+        serde_json::json!({
+            "id": "openai",
+            "name": "OpenAI",
+            "methods": [],
+            "connections": [
+                {"type": "credential", "id": "crd_o1", "label": "work-openai", "active": true, "kind": "key", "status": "connected"},
+                {"type": "credential", "id": "crd_o2", "label": "personal-openai", "active": false, "kind": "key", "status": "connected"}
+            ]
+        }),
+    ];
+    let first = prefs.chat_gate_for_server(
+        "this Mac",
+        Lookup::Ready(&items),
+        None,
+        Cloud::OpenaiRealtime,
+        Some("work-openai"),
+    );
+    let Gate::Confirm(confirmed) = first else {
+        panic!("expected disclosure for OpenAI work-openai");
+    };
+    assert_eq!(confirmed.cloud, Cloud::OpenaiRealtime);
+    assert_eq!(confirmed.profile.as_deref(), Some("work-openai"));
+    assert!(confirmed.disclosure().contains("OpenAI Realtime"));
+    assert!(confirmed.disclosure().contains("work-openai"));
+    let ready = prefs.chat_gate_for_server(
+        "this Mac",
+        Lookup::Ready(&items),
+        Some(&confirmed),
+        Cloud::OpenaiRealtime,
+        Some("work-openai"),
+    );
+    assert!(
+        matches!(ready, Gate::Start(dest) if dest.cloud == Cloud::OpenaiRealtime && dest.profile.as_deref() == Some("work-openai"))
+    );
+    let changed = prefs.chat_gate_for_server(
+        "this Mac",
+        Lookup::Ready(&items),
+        Some(&confirmed),
+        Cloud::OpenaiRealtime,
+        Some("personal-openai"),
+    );
+    assert!(
+        matches!(changed, Gate::Confirm(dest) if dest.profile.as_deref() == Some("personal-openai"))
+    );
+    let missing = prefs.chat_gate_for_server(
+        "this Mac",
+        Lookup::Ready(&items),
+        Some(&confirmed),
+        Cloud::OpenaiRealtime,
+        Some("missing-openai"),
+    );
+    assert!(matches!(missing, Gate::Blocked(_)));
+    prefs.set_source(Source::Device);
+    assert_eq!(
+        prefs.chat_gate_for_server(
+            "this Mac",
+            Lookup::Ready(&items),
+            Some(&confirmed),
+            Cloud::OpenaiRealtime,
+            Some("work-openai"),
+        ),
+        Gate::Local
+    );
+}
+
+#[test]
+fn replay_audition_plays_disclosed_non_selected_voice_without_mutating_draft() {
+    let mut lab = Lab::new(Prefs::default());
+    let Effect::Play {
+        generation,
+        audition,
+    } = lab.preview_voice("Puck")
+    else {
+        panic!("expected preview start");
+    };
+    assert!(audition.is_cloud());
+    assert!(lab.last_audition_is_cloud());
+    assert!(!Audition::Cue(Cue::Glass, CueKind::Listen).is_cloud());
+    lab.finished(generation, None);
+    assert_eq!(lab.draft.voice(), Some("Kore"));
+
+    let Effect::Play {
+        audition: replayed, ..
+    } = lab.replay_audition(audition)
+    else {
+        panic!("expected replay of disclosed audition");
+    };
+    assert_eq!(replayed.selection().unwrap().voice, "Puck");
+    assert_eq!(lab.draft.voice(), Some("Kore"));
+
+    let _ = lab.play_cue(CueKind::Listen);
+    assert!(!lab.last_audition_is_cloud());
+}

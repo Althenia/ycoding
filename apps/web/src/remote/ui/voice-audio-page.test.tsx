@@ -1,0 +1,289 @@
+import { afterEach, expect, test } from "bun:test"
+import { renderToString } from "solid-js/web"
+
+afterEach(async () => {
+  const page = await import("./voice-audio-page")
+  page.setActiveVoiceScreen(undefined)
+  const preference = await import("../voice-preference")
+  preference.setVoiceConnection(undefined)
+  preference.setVoiceReadiness(undefined)
+  preference.setVoiceBusy(false)
+})
+
+test("resolveVoicePageScreen maps 28, 29, 30, 46, and 56 to full-page voice destinations and rejects invalid values", async () => {
+  const page = await import("./voice-audio-page")
+  expect(page.resolveVoicePageScreen(28)).toEqual({ screen: 28, focus: "provider", provider: "geminiLive" })
+  expect(page.resolveVoicePageScreen(29)).toEqual({ screen: 29, focus: "provider", provider: "openaiRealtime" })
+  expect(page.resolveVoicePageScreen(30)).toEqual({ screen: 30, focus: "persona" })
+  expect(page.resolveVoicePageScreen(46)).toEqual({ screen: 46, focus: "recovery" })
+  expect(page.resolveVoicePageScreen(56)).toEqual({ screen: 56, focus: "overview" })
+  expect(page.resolveVoicePageScreen(0)).toBeUndefined()
+  expect(page.resolveVoicePageScreen(27)).toBeUndefined()
+  expect(page.resolveVoicePageScreen(31)).toBeUndefined()
+  expect(page.resolveVoicePageScreen(47)).toBeUndefined()
+  expect(page.resolveVoicePageScreen(55)).toBeUndefined()
+  expect(page.resolveVoicePageScreen(112)).toBeUndefined()
+  expect(page.resolveVoicePageScreen(28.5)).toBeUndefined()
+  expect(page.resolveVoicePageScreen("28")).toBeUndefined()
+  expect(page.resolveVoicePageScreen(null)).toBeUndefined()
+})
+
+test("VoiceAudioPage renders a dedicated two-column page, never a modal dialog, with real voices, 96-bar waveform, playhead, persona and sounds", async () => {
+  const page = await import("./voice-audio-page")
+  const html = renderToString(() => page.VoiceAudioPage({}))
+  expect(html).not.toContain("<dialog")
+  expect(html).toContain('class="voice-page"')
+  expect(html).toContain('class="voice-page__grid"')
+  expect(html).toContain("For voice chat and Live Control")
+  expect(html).toContain("Kore selected")
+  expect(html).toContain('aria-label="Preview Kore"')
+  expect(html).toContain('aria-label="Use Kore"')
+  expect(html).toContain('class="voice-page__radio"')
+  expect(html).toContain('class="voice-page__wave"')
+  expect(html.match(/<b[ >]/g)?.length).toBe(96)
+  expect(html).toContain('class="voice-page__playhead"')
+  expect(html).toContain('class="voice-page__times"')
+  expect(html).toContain("0:00")
+  expect(html).toContain("Persona")
+  expect(html).toContain("Direct")
+  expect(html).toContain("Guide")
+  expect(html).toContain("Coach")
+  expect(html).toContain("Sounds")
+  expect(html).toContain("Glass")
+  expect(html).toContain("Felt")
+  expect(html).toContain("Off")
+  expect(html).toContain("Listen")
+  expect(html).toContain("Pause")
+  expect(html).toContain("Done")
+  expect(html).toContain("Output device")
+  expect(html).toContain("System default")
+  expect(html).toContain("Open voice conversation")
+  expect(html).toContain("Reset defaults")
+  expect(html).toContain("Save &amp; try")
+  expect(html).not.toContain("Iris")
+  expect(html).not.toContain("Rowan")
+  expect(html).not.toContain("Glen")
+})
+
+test("VoiceAudioPage honors screen 29 OpenAI Realtime with speed control and screen 28 Gemini Live natural speed", async () => {
+  const page = await import("./voice-audio-page")
+  const openaiHtml = renderToString(() => page.VoiceAudioPage({ screen: 29 }))
+  expect(openaiHtml).toContain('data-voice-screen="29"')
+  expect(openaiHtml).toContain('data-screen-focus="provider"')
+  expect(openaiHtml).toContain("Speaking speed")
+  expect(openaiHtml).toContain('min="75"')
+  expect(openaiHtml).toContain('max="130"')
+  expect(openaiHtml).toContain('step="5"')
+  expect(openaiHtml).toContain("vesper")
+
+  const geminiHtml = renderToString(() => page.VoiceAudioPage({ screen: 28 }))
+  expect(geminiHtml).toContain('data-voice-screen="28"')
+  expect(geminiHtml).toContain('data-screen-focus="provider"')
+  expect(geminiHtml).not.toContain("Speaking speed")
+  expect(geminiHtml).toContain("This route speaks at its natural speed.")
+  expect(geminiHtml).toContain("Kore")
+})
+
+test("VoiceAudioPage discloses when requested provider differs from machine-configured provider without faking a switch", async () => {
+  const page = await import("./voice-audio-page")
+  const html = renderToString(() => page.VoiceAudioPage({
+    screen: 28,
+    readiness: { ready: true, enabled: true, configured: true, provider: "openai", choice: "openaiRealtime", profile: "studio-openai" },
+  }))
+  expect(html).toContain("studio-openai")
+  expect(html).toContain("OpenAI Realtime")
+  expect(html).toContain("configured for OpenAI Realtime")
+  expect(html).toContain("Gemini Live")
+  expect(html).not.toContain('data-provider-option="geminiLive"')
+  expect(html).toContain('data-provider-option="openaiRealtime"')
+  expect(html).toContain('data-provider-option="device"')
+})
+
+test("VoiceAudioPage highlights Persona & sounds on screen 30 without modifying saved preferences", async () => {
+  const page = await import("./voice-audio-page")
+  const preference = await import("../voice-preference")
+  const before = preference.voicePreferences()
+  const html = renderToString(() => page.VoiceAudioPage({ screen: 30 }))
+  expect(html).toContain('data-voice-screen="30"')
+  expect(html).toContain('data-screen-focus="persona"')
+  expect(html).toContain('id="voice-page-persona"')
+  expect(html).toContain('id="voice-page-sounds"')
+  expect(html).toContain('aria-label="Preview Guide persona"')
+  expect(html).toContain('aria-label="Preview Listen cue"')
+  expect(preference.voicePreferences()).toEqual(before)
+})
+
+test("VoiceAudioPage screen 46 shows honest idle recovery status with zero fabricated error and surfaces busy state when active", async () => {
+  const page = await import("./voice-audio-page")
+  const preference = await import("../voice-preference")
+  const idleHtml = renderToString(() => page.VoiceAudioPage({ screen: 46 }))
+  expect(idleHtml).toContain('data-voice-screen="46"')
+  expect(idleHtml).toContain('data-screen-focus="recovery"')
+  expect(idleHtml).toContain("No active voice error")
+  expect(idleHtml).toContain("Service busy")
+  expect(idleHtml).toContain("Profile error")
+  expect(idleHtml).toContain("Audio output blocked")
+  expect(idleHtml).not.toContain("in this simulation")
+
+  preference.setVoiceBusy(true)
+  const busyHtml = renderToString(() => page.VoiceAudioPage({ screen: 46 }))
+  expect(busyHtml).toContain("End voice chat to play samples")
+})
+
+test("VoiceAudioPage discloses cloud profile/cost for cloud sources and local-only zero-capture note for device source", async () => {
+  const page = await import("./voice-audio-page")
+  const preference = await import("../voice-preference")
+  preference.setVoiceConnection({ key: "dev_9", machine: "Work Mac" })
+  const cloudHtml = renderToString(() => page.VoiceAudioPage({
+    screen: 29,
+    readiness: { ready: true, enabled: true, configured: true, provider: "openai", choice: "openaiRealtime", profile: "team-key" },
+  }))
+  expect(cloudHtml).toContain("Work Mac")
+  expect(cloudHtml).toContain("OpenAI Realtime")
+  expect(cloudHtml).toContain("team-key")
+  expect(cloudHtml).toContain("may charge")
+  expect(cloudHtml).toContain('aria-readonly="true"')
+
+  const localHtml = renderToString(() => page.VoiceAudioPage({
+    initial: { ...preference.defaultVoicePreferences, source: "device", chat: "device" },
+    readiness: { ready: true, enabled: true, configured: true, provider: "openai", choice: "openaiRealtime", profile: "team-key" },
+  }))
+  expect(localHtml).toContain("Session voice chat is local only")
+  expect(localHtml).toContain("open no microphone, provider, Session or tool")
+  expect(localHtml).not.toContain("may charge")
+  expect(localHtml).not.toContain("Work Mac")
+})
+
+test("voice-audio-page.css uses app tokens, declared breakpoints, reduced motion, and forced-colors", async () => {
+  const css = await Bun.file(new URL("./voice-audio-page.css", import.meta.url)).text()
+  expect(css).not.toContain("Inter")
+  expect(css).toContain("var(--yc-font-sans")
+  expect(css).toContain("var(--yc-accent-")
+  expect(css).toContain("var(--pref-")
+  expect(css).toContain("prefers-reduced-motion: reduce")
+  expect(css).toContain("forced-colors: active")
+  const widths = [...css.matchAll(/max-width:\s*(\d+)px/g)].map((match) => Number(match[1]))
+  for (const width of widths) {
+    expect([360, 480, 640, 768, 1024, 1280, 1600]).toContain(width)
+  }
+})
+
+test("VoiceAudioPage controller previews clicked voice row, keeps local Sounds playable while cloud is off, cancels stale cue renders, and guards Retry/save by provider readiness", async () => {
+  const { createRoot, createSignal } = await import("solid-js")
+  const settings = await import("./voice-audio-settings")
+  const preference = await import("../voice-preference")
+  const started: import("../voice-audition").AuditionRequest[] = []
+  let stops = 0
+  const engine: import("../voice-audition").AuditionEngine = {
+    start(request, events) {
+      started.push(request)
+      events.position(0.3, 1.0)
+      return { stop: () => { stops += 1 } }
+    },
+  }
+  const offReadiness: import("../voice-preference").VoiceReadiness = { ready: false, enabled: false, configured: false, setupIssue: "Voice is off." }
+  const openaiReadiness: import("../voice-preference").VoiceReadiness = { ready: true, enabled: true, configured: true, provider: "openai", choice: "openaiRealtime", profile: "work-openai" }
+
+  const previousOffline = Reflect.get(globalThis, "OfflineAudioContext")
+  const pendingRenders: { resolve: (buffer: AudioBuffer) => void }[] = []
+  class FakeOfflineAudioContext {
+    destination = {}
+    createOscillator() {
+      return {
+        type: "sine",
+        frequency: { value: 0 },
+        connect: () => ({ connect: () => undefined }),
+        start: () => undefined,
+        stop: () => undefined,
+      }
+    }
+    createGain() {
+      return {
+        gain: {
+          setValueAtTime: () => undefined,
+          linearRampToValueAtTime: () => undefined,
+          exponentialRampToValueAtTime: () => undefined,
+        },
+        connect: () => ({ connect: () => undefined }),
+      }
+    }
+    startRendering() {
+      return new Promise<AudioBuffer>((resolve) => {
+        pendingRenders.push({ resolve })
+      })
+    }
+  }
+  Reflect.set(globalThis, "OfflineAudioContext", FakeOfflineAudioContext)
+
+  await createRoot(async (dispose) => {
+    try {
+      const [draft, setDraft] = createSignal<import("../voice-preference").VoicePreferences>({ ...preference.defaultVoicePreferences, source: "geminiLive", chat: "geminiLive", provider: "geminiLive", cue: "glass" })
+      const [readiness, setReadiness] = createSignal<import("../voice-preference").VoiceReadiness | undefined>(offReadiness)
+      const [moment, setMoment] = createSignal<import("../voice-audition").CueMoment>("listen")
+      const [cueMode, setCueMode] = createSignal(false)
+      const controller = settings.createVoicePreviewController({
+        draft,
+        readiness,
+        moment,
+        isCueMode: cueMode,
+        onCueMode: setCueMode,
+        engine,
+      })
+
+      controller.previewCueRow("glass", "done")
+      expect(cueMode()).toBe(true)
+      expect(started.at(-1)).toEqual({ key: "cue:glass:done", route: "cue", cue: "glass", moment: "done" })
+
+      setMoment("pause")
+      controller.listen("cue:glass:pause")
+      expect(started.at(-1)).toEqual({ key: "cue:glass:pause", route: "cue", cue: "glass", moment: "pause" })
+      expect(controller.canRetry()).toBe(true)
+
+      controller.previewVoiceRow("Puck")
+      expect(cueMode()).toBe(false)
+      expect(controller.audition()).toMatchObject({ kind: "error", message: "Voice is off." })
+      expect(started).toHaveLength(2)
+
+      setReadiness(openaiReadiness)
+      preference.setVoiceConnection({ key: "dev_3", machine: "Work Mac" })
+      preference.setVoiceSessionlessPreviewRoute({ sessionID: "__preview__", start: async () => { throw new Error("unused") } })
+      controller.previewVoiceRow("Puck")
+      expect(controller.audition()).toMatchObject({ kind: "error" })
+      if (controller.audition().kind === "error") {
+        expect((controller.audition() as { message: string }).message).toContain("OpenAI Realtime")
+      }
+      expect(controller.canRetry()).toBe(true)
+
+      setDraft({ ...preference.defaultVoicePreferences, source: "openaiRealtime", chat: "openaiRealtime", provider: "openaiRealtime" })
+      controller.previewVoiceRow("meridian")
+      expect(controller.pendingDisclosure()?.request).toMatchObject({ route: "openaiRealtime", voice: "meridian", profile: "work-openai" })
+      controller.allowCloudPreview()
+      expect(started.at(-1)).toMatchObject({ route: "openaiRealtime", voice: "meridian", profile: "work-openai" })
+
+      setReadiness(offReadiness)
+      expect(controller.canRetry()).toBe(false)
+
+      preference.setVoiceSessionlessPreviewRoute(undefined)
+      expect(stops).toBeGreaterThan(0)
+
+      setCueMode(true)
+      controller.loadCueLevels("glass", "listen", () => true)
+      controller.loadCueLevels("felt", "pause", () => true)
+      const makeBuffer = (value: number) => ({ getChannelData: () => new Float32Array(960).fill(value) }) as unknown as AudioBuffer
+      pendingRenders[0]?.resolve(makeBuffer(0.2))
+      await Promise.resolve()
+      expect(controller.levels()).toBeUndefined()
+      pendingRenders[1]?.resolve(makeBuffer(0.8))
+      await Promise.resolve()
+      expect(controller.levels()?.every((level) => level === 1)).toBe(true)
+      controller.cancel()
+    } finally {
+      dispose()
+      preference.setVoiceConnection(undefined)
+      preference.setVoiceSessionlessPreviewRoute(undefined)
+      preference.setVoiceBusy(false)
+      if (previousOffline === undefined) Reflect.deleteProperty(globalThis, "OfflineAudioContext")
+      else Reflect.set(globalThis, "OfflineAudioContext", previousOffline)
+    }
+  })
+})

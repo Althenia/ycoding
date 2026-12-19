@@ -1,13 +1,14 @@
-import { For, Show, createEffect, createMemo, createSignal, createUniqueId, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup, type JSX } from "solid-js"
 import { Collapsible } from "../../ui/collapsible"
 import { Icon } from "../../ui/icon"
 import { useRemote } from "../context"
 import { reviewItemsInScope } from "../projection"
+import { onScreenEvent } from "./intelligent/screen-events"
 import { ReviewItemCard, reviewSummary } from "./review-box"
 
 const kinds = { permission: "Permission", question: "Question", guardrail: "Guardrail", subagent_question: "Subagent question", recovery: "Recovery" }
 
-export function FocusReview(props: { readonly onOpenSession: (sessionID: string) => void }): JSX.Element {
+export function FocusReview(props: { readonly onOpenSession: (sessionID: string) => void; readonly defaultSelected?: string }): JSX.Element {
   const remote = useRemote()
   const review = () => remote.state().view?.review
   const items = () => {
@@ -15,9 +16,20 @@ export function FocusReview(props: { readonly onOpenSession: (sessionID: string)
     return view ? reviewItemsInScope(view) : []
   }
   const scope = createMemo(() => JSON.stringify([remote.state().activeDeviceID, remote.state().activeSessionID, remote.state().generation]))
-  const [selected, select] = createSignal<string>()
+  const [selected, select] = createSignal<string | undefined>(props.defaultSelected)
   let list: HTMLDivElement | undefined
-  createEffect(() => { scope(); select(undefined) })
+  let priorScope = scope()
+  createEffect(() => {
+    const next = scope()
+    if (next === priorScope) return
+    priorScope = next
+    select(undefined)
+  })
+  onCleanup(onScreenEvent(screen => {
+    if (screen !== 22) return
+    const first = items()[0]
+    if (first) select(first.itemID)
+  }))
   createEffect(() => {
     const id = selected()
     if (!id || items().some(item => item.itemID === id)) return
@@ -26,7 +38,10 @@ export function FocusReview(props: { readonly onOpenSession: (sessionID: string)
     queueMicrotask(() => (list?.querySelector<HTMLElement>("[data-review-row]") ?? document.getElementById("focus-tab-Review"))?.focus())
   })
   return <div ref={list} class="focus-review">
-    <h3 class="focus-row">Decision queue</h3>
+    <div class="focus-heading focus-row">
+      <h3>Decision queue</h3>
+      <button type="button" data-action="view-diff" onClick={() => window.dispatchEvent(new CustomEvent("ycoding:open-companion", { detail: "changes" }))}>View diff</button>
+    </div>
     <Show when={!review()}><p class="focus-row" role="status">Reading reviews…</p></Show>
     <Show when={review()?.status === "error"}><p class="focus-row" role="alert">Review items could not be loaded. <button type="button" onClick={() => void remote.store.reloadReview()}>Retry</button></p></Show>
     <Show when={review()?.status === "unsupported"}><p class="focus-row">Review is unavailable on this machine.</p></Show>
@@ -45,7 +60,7 @@ export function FocusReview(props: { readonly onOpenSession: (sessionID: string)
           <span class="focus-status" data-state={mutation() ?? "waiting"} role="status">{status()}</span>
         </button>
         <Collapsible id={body} open={open()}>
-          <fieldset disabled={review()?.status !== "ready" || mutation() === "unknown" || remote.state().live?.status === "recovering" || remote.state().live?.status === "unavailable"}>
+          <fieldset disabled={review()?.status !== "ready" || mutation() === "sending" || mutation() === "unknown" || remote.state().live?.status === "recovering" || remote.state().live?.status === "unavailable"}>
             <ReviewItemCard item={item} onOpenSession={props.onOpenSession} />
           </fieldset>
         </Collapsible>

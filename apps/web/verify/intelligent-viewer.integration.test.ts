@@ -106,6 +106,34 @@ test("V5 block geometry: 57px head, 20px radius, one column up to and including 
   } finally { await page.close() }
 }, 60_000)
 
+test("R10: expanding at the rem and inspector boundaries keeps camera, focus and controls on Escape", async () => {
+  const page = await open()
+  try {
+    await completed(page, "lens", "msg_lens_resizing")
+    const root = el(block("lens"))
+    const canvas = el(`${block("lens")} canvas[data-yaw]`)
+    const expand = el(`${block("lens")} [data-action="expand"]`)
+    await until(page, `!!${canvas}`, "the rendered lens")
+    const rem = await page.evaluate(`parseFloat(getComputedStyle(document.documentElement).fontSize)`, decodeNumber)
+    for (const width of [45.99 * rem, 46 * rem, 46.01 * rem, 809, 810, 811]) {
+      await fit(page, width)
+      const yaw = await page.evaluate(`${canvas}.dataset.yaw`, decodeString)
+      await page.evaluate(`${canvas}.focus({preventScroll:true})`)
+      await page.pressKey("ArrowRight", "ArrowRight", 39)
+      await until(page, `${canvas}.dataset.yaw !== ${JSON.stringify(yaw)}`, "camera rotation")
+      const rotated = await page.evaluate(`${canvas}.dataset.yaw`, decodeString)
+      await page.evaluate(`${expand}.focus(); ${expand}.click()`)
+      await until(page, `${root}.dataset.expanded === 'true'`, "expanded lens")
+      expect(await columns(page)).toBe(1)
+      expect(await page.evaluate(`${root}.scrollWidth <= ${root}.clientWidth`), `overflow at ${width}`).toBe(true)
+      await page.pressEscape()
+      await until(page, `!${root}.dataset.expanded && document.activeElement === ${expand}`, "collapsed lens with retained focus")
+      expect(await page.evaluate(`${canvas}.dataset.yaw`, decodeString)).toBe(rotated)
+      expect(await columns(page)).toBe(width > 810 ? 2 : 1)
+    }
+  } finally { await page.close() }
+}, 60_000)
+
 test("V5 inspector: a 282px inspector from a 1600px window up, and 263px below it", async () => {
   for (const [window, inspector] of [[1599, "263px"], [1600, "282px"]] as const) {
     const page = await open(window, 900)

@@ -1,7 +1,8 @@
 use crate::workbench::{
-    Command, DEFAULT_WINDOW, Display, Edge, Gesture, Handle, Layout, Loaded, MIN_WINDOW, Op,
-    PanelId, Placement, Point, Rect, SAVE_FAILED, Scope, Size, Store, Target, WindowState,
-    Workbench, center_width, restore_window,
+    COMPANION_DOCK_MIN_WIDTH, COMPANION_OVERLAY_MAX_WIDTH, COMPANION_RESIZE_STEP, Command,
+    DEFAULT_COMPANION_DOCK, DEFAULT_WINDOW, Display, Edge, Gesture, Handle, Layout, Loaded,
+    MIN_COMPANION_DOCK, MIN_WINDOW, Op, PanelId, Placement, Point, Rect, SAVE_FAILED, Scope, Size,
+    Store, Target, WindowState, Workbench, center_width, restore_window,
 };
 
 const AREA: Size = Size {
@@ -52,13 +53,16 @@ fn default_layout_docks_sessions_left_and_the_inspector_right() {
     assert_eq!(bench.layout.sessions.frame(AREA), None);
     open(&mut bench, PanelId::Sessions);
     open(&mut bench, PanelId::Companion);
-    let sessions = bench.layout.sessions.frame(AREA).unwrap();
-    let companion = bench.layout.companion.frame(AREA).unwrap();
+    let [sessions, companion] = bench.layout.frames(AREA);
+    let sessions = sessions.unwrap();
+    let companion = companion.unwrap();
     assert_eq!(sessions.rect, rect(0., 0., 248., 800.));
     assert_eq!(sessions.dock, Some(Edge::Left));
     assert!(!sessions.overlay);
-    assert_eq!(companion.rect, rect(880., 0., 320., 800.));
+    assert_eq!(DEFAULT_COMPANION_DOCK, 358.);
+    assert_eq!(companion.rect, rect(842., 0., 358., 800.));
     assert_eq!(companion.dock, Some(Edge::Right));
+    assert!(!companion.overlay);
 }
 
 #[test]
@@ -66,7 +70,7 @@ fn center_width_subtracts_only_side_docked_panels_that_take_space() {
     let mut bench = Workbench::default();
     open(&mut bench, PanelId::Sessions);
     open(&mut bench, PanelId::Companion);
-    assert_eq!(center_width(AREA.width, &bench.layout.frames(AREA)), 632.);
+    assert_eq!(center_width(AREA.width, &bench.layout.frames(AREA)), 594.);
     floating(&mut bench, PanelId::Companion, rect(400., 100., 360., 420.));
     assert_eq!(center_width(AREA.width, &bench.layout.frames(AREA)), 952.);
     bench.layout.companion.placement = Placement::Docked { edge: Edge::Bottom };
@@ -117,7 +121,16 @@ fn dragging_a_header_previews_each_dock_edge_and_docks_on_release() {
 fn dragging_into_the_middle_floats_the_panel_at_the_pointer() {
     let mut bench = Workbench::default();
     open(&mut bench, PanelId::Companion);
-    bench.begin_move(PanelId::Companion, Point { x: 900., y: 10. }, AREA);
+    let start = bench.layout.frame(PanelId::Companion, AREA).unwrap().rect;
+    assert_eq!(start.x, 842.);
+    bench.begin_move(
+        PanelId::Companion,
+        Point {
+            x: start.x + 20.,
+            y: 10.,
+        },
+        AREA,
+    );
     bench.drag_to(Point { x: 420., y: 210. });
     assert_eq!(bench.finish(AREA), Some(PanelId::Companion));
     let frame = bench.layout.companion.frame(AREA).unwrap();
@@ -228,49 +241,74 @@ fn docked_dividers_resize_both_ways_and_keep_the_center_reachable() {
     bench.begin_resize(
         PanelId::Companion,
         Handle::Divider,
-        Point { x: 880., y: 400. },
+        Point { x: 842., y: 400. },
         AREA,
     );
-    bench.drag_to(Point { x: 780., y: 400. });
+    bench.drag_to(Point { x: 742., y: 400. });
     bench.finish(AREA);
-    assert_eq!(bench.layout.companion.dock.right, 420.);
+    assert_eq!(bench.layout.companion.dock.right, 458.);
+    assert_eq!(bench.layout.companion.dock.left, 458.);
     bench.begin_resize(
         PanelId::Companion,
         Handle::Divider,
-        Point { x: 780., y: 400. },
+        Point { x: 742., y: 400. },
         AREA,
     );
     bench.drag_to(Point { x: 1000., y: 400. });
     bench.finish(AREA);
-    assert_eq!(bench.layout.companion.dock.right, 200.);
+    assert_eq!(MIN_COMPANION_DOCK, 304.);
+    assert_eq!(bench.layout.companion.dock.right, 304.);
     bench.begin_resize(
         PanelId::Companion,
         Handle::Divider,
-        Point { x: 1000., y: 400. },
+        Point { x: 896., y: 400. },
         AREA,
     );
     bench.drag_to(Point { x: 0., y: 400. });
     bench.finish(AREA);
     assert_eq!(
-        bench.layout.companion.frame(AREA).unwrap().rect.width,
-        1020.
+        bench
+            .layout
+            .frame(PanelId::Companion, AREA)
+            .unwrap()
+            .rect
+            .width,
+        540.
     );
+    assert_eq!(COMPANION_DOCK_MIN_WIDTH, 780.);
+    assert_eq!(COMPANION_OVERLAY_MAX_WIDTH, 394.);
+    let threshold = Size {
+        width: 780.,
+        height: 800.,
+    };
+    let frame = bench.layout.frame(PanelId::Companion, threshold).unwrap();
+    assert_eq!(frame.rect, rect(429., 0., 351., 800.));
+    assert!(!frame.overlay);
+    let below = Size {
+        width: 779.,
+        height: 800.,
+    };
+    let frame = bench.layout.frame(PanelId::Companion, below).unwrap();
+    assert_eq!(frame.rect, rect(385., 0., 394., 800.));
+    assert!(frame.overlay);
+    assert_eq!(center_width(below.width, &bench.layout.frames(below)), 779.);
     let small = Size {
         width: 640.,
         height: 420.,
     };
-    let frame = bench.layout.companion.frame(small).unwrap();
-    assert_eq!(frame.rect, rect(180., 0., 460., 420.));
-    assert!(!frame.overlay);
+    let frame = bench.layout.frame(PanelId::Companion, small).unwrap();
+    assert_eq!(frame.rect, rect(246., 0., 394., 420.));
+    assert!(frame.overlay);
+    assert_eq!(center_width(small.width, &bench.layout.frames(small)), 640.);
     let tiny = Size {
         width: 360.,
         height: 300.,
     };
-    let frame = bench.layout.companion.frame(tiny).unwrap();
-    assert_eq!(frame.rect, rect(160., 0., 200., 300.));
+    let frame = bench.layout.frame(PanelId::Companion, tiny).unwrap();
+    assert_eq!(frame.rect, rect(0., 0., 360., 300.));
     assert!(frame.overlay, "too narrow to keep both: the panel overlays");
     assert_eq!(
-        bench.layout.companion.dock.right, 1020.,
+        bench.layout.companion.dock.right, 540.,
         "saved size is kept"
     );
 }
@@ -565,4 +603,98 @@ fn a_header_click_without_movement_keeps_the_layout() {
     bench.drag_to(Point { x: 1000., y: 20. });
     assert_eq!(bench.finish(AREA), None);
     assert_eq!(bench.layout, before);
+}
+
+#[test]
+fn companion_divider_arrows_step_by_25_points_and_clamp_between_304_and_45_percent() {
+    assert_eq!(COMPANION_RESIZE_STEP, 25.);
+    let mut bench = Workbench::default();
+    open(&mut bench, PanelId::Companion);
+    assert!(bench.nudge_companion_divider(-1, AREA));
+    assert_eq!(bench.layout.companion.dock.right, 383.);
+    assert!(bench.nudge_companion_divider(1, AREA));
+    assert_eq!(bench.layout.companion.dock.right, 358.);
+    bench.apply(Command::Panel(PanelId::Companion, Op::Resize), AREA);
+    bench.nudge(-1, 0);
+    bench.finish(AREA);
+    assert_eq!(bench.layout.companion.dock.right, 383.);
+    for _ in 0..10 {
+        bench.nudge_companion_divider(-1, AREA);
+    }
+    assert_eq!(bench.layout.companion.dock.right, 540.);
+    for _ in 0..20 {
+        bench.nudge_companion_divider(1, AREA);
+    }
+    assert_eq!(bench.layout.companion.dock.right, 304.);
+    assert!(!bench.nudge_companion_divider(
+        -1,
+        Size {
+            width: 779.,
+            height: 800.,
+        }
+    ));
+    bench.apply(Command::Side(PanelId::Companion, Edge::Left), AREA);
+    assert!(bench.nudge_companion_divider(1, AREA));
+    assert_eq!(bench.layout.companion.dock.left, 329.);
+    assert_eq!(bench.layout.companion.dock.right, 329.);
+}
+
+#[test]
+fn companion_side_and_flip_preserve_width_and_closed_state_across_relaunch() {
+    let dir = temp_dir("companion-side");
+    let path = dir.join("workbench.json");
+    let (mut store, _) = Store::open(path.clone());
+    let mut bench = Workbench::default();
+    bench.layout.companion.dock.right = 420.;
+    bench.layout.companion.tab = Some("context".into());
+    assert!(bench.apply(Command::Side(PanelId::Companion, Edge::Left), AREA));
+    assert!(!bench.layout.companion.open);
+    assert_eq!(
+        bench.layout.companion.placement,
+        Placement::Docked { edge: Edge::Left }
+    );
+    assert_eq!(bench.layout.companion.dock.left, 420.);
+    assert_eq!(bench.layout.companion.dock.right, 420.);
+    open(&mut bench, PanelId::Companion);
+    let narrow = Size {
+        width: 700.,
+        height: 600.,
+    };
+    let overlay = bench.layout.frame(PanelId::Companion, narrow).unwrap();
+    assert!(overlay.overlay);
+    assert_eq!(overlay.rect, rect(0., 0., 394., 600.));
+    assert!(bench.apply(Command::Panel(PanelId::Companion, Op::Flip), AREA));
+    assert_eq!(
+        bench.layout.companion.placement,
+        Placement::Docked { edge: Edge::Right }
+    );
+    assert!(bench.layout.companion.open);
+    assert_eq!(bench.layout.companion.dock.right, 420.);
+    store
+        .save_layout(&scope("own", "main"), &bench.layout)
+        .unwrap();
+    let (store, _) = Store::open(path);
+    let restored = store.layout(&scope("own", "main")).unwrap();
+    assert_eq!(
+        restored.companion.placement,
+        Placement::Docked { edge: Edge::Right }
+    );
+    assert_eq!(restored.companion.dock.right, 420.);
+    assert_eq!(restored.companion.tab.as_deref(), Some("context"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn legacy_companion_width_below_304_clamps_on_render_without_losing_valid_saves() {
+    let mut bench = Workbench::default();
+    open(&mut bench, PanelId::Companion);
+    bench.layout.companion.dock.right = 240.;
+    bench.layout.sanitize(|tab| tab == "context");
+    let frame = bench.layout.frame(PanelId::Companion, AREA).unwrap();
+    assert_eq!(frame.rect, rect(896., 0., 304., 800.));
+    bench.layout.companion.dock.right = 320.;
+    bench.layout.sanitize(|tab| tab == "context");
+    assert_eq!(bench.layout.companion.dock.right, 320.);
+    let frame = bench.layout.frame(PanelId::Companion, AREA).unwrap();
+    assert_eq!(frame.rect, rect(880., 0., 320., 800.));
 }
