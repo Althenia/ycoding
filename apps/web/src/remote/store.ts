@@ -6815,7 +6815,7 @@ export function notificationSessionTitle(state: {
 
 export const selectedConnectorWorkspace = (state: Pick<RemoteStoreState, "selectedSessionInfo" | "selectedWorkspaceID" | "sessionGroups">, fallback?: string): string | undefined => {
   const session = state.selectedSessionInfo
-  if (session === undefined) return state.selectedWorkspaceID ?? fallback
+  if (session?.directory === undefined) return state.selectedWorkspaceID ?? fallback
   return state.sessionGroups.find((group) => group.projectID === session.projectID && group.directory === session.directory && group.workspaceID === session.workspaceID)?.id
 }
 

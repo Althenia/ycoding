@@ -319,6 +319,7 @@ Before and After name `visual_scene` scenes. Capture each in both themes (append
 | `icon:Copy` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
 | `icon:Undo` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
 | `icon:Trash` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
+| `icon:File` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
 | `icon:Edit` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
 | `icon:ArrowUp` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
 | `icon:Stop` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |

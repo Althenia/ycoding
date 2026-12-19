@@ -996,7 +996,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     }}>
       <Show when={screen() === 4 && appScope()} keyed>{_scope =>
         <QuickSessions meetings={meeting} workspace={meetingWorkspaceID()} connected={canCreateSession()}
-          create={() => { closeTeam(); openNewSession() }} library={() => jumpFromDock(71)}
+          create={() => { closeTeam(); const workspaceID = meetingWorkspaceID(); if (workspaceID) openWorkspaceNewSession(workspaceID); else openNewSession() }} library={() => jumpFromDock(71)}
           open={id => { closeTeam(); openSession(id) }} recap={() => jumpFromDock(27)} />
       }</Show>
       <Show when={screen() === 20 && appScope()} keyed>{_scope => <ArtifactDock />}</Show>

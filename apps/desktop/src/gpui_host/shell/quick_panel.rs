@@ -576,7 +576,7 @@ impl Desktop {
                 stack = stack.child(self.quick_list_button(
                     format!("quick-meeting-{}", recent.meeting_id),
                     title,
-                    icon(Icon::Lines, 18., palette.secondary_ink).into_any_element(),
+                    icon(Icon::File, 18., palette.secondary_ink).into_any_element(),
                     QuickRow::Item,
                     palette,
                     Action::Meeting(meeting::Action::OpenRecent(recent.clone())),

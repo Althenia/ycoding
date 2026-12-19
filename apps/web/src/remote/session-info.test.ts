@@ -69,6 +69,10 @@ describe("the connector workspace that scopes a selected Session's workspace req
     expect(selectedConnectorWorkspace({ sessionGroups: groups, selectedSessionInfo: session("/work/gone", "wrk_gone"), selectedWorkspaceID: "wsp_other" }, "wsp_new")).toBeUndefined()
   })
 
+  test("a selected Session whose location has not been read yet keeps the selected workspace", () => {
+    expect(selectedConnectorWorkspace({ sessionGroups: groups, selectedSessionInfo: { id: "ses_a", title: "A", scope: "bound", updatedAt: 1, archived: false }, selectedWorkspaceID: "wsp_conn" }, "wsp_new")).toBe("wsp_conn")
+  })
+
   test("without a selected Session the selected workspace, then the new-session workspace, applies", () => {
     expect(selectedConnectorWorkspace({ sessionGroups: groups, selectedWorkspaceID: "wsp_other" }, "wsp_new")).toBe("wsp_other")
     expect(selectedConnectorWorkspace({ sessionGroups: groups }, "wsp_new")).toBe("wsp_new")

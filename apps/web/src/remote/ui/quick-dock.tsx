@@ -84,13 +84,14 @@ export function QuickSessions(props: {
     <button type="button" class="button button--secondary" disabled={!props.connected} onClick={props.create}><Icon name="plus" />New session</button>
     <Show when={error()}>{message => <p role="alert">{message()}</p>}</Show>
     <Show when={removed().at(-1)}>{id => <button type="button" class="button button--secondary" disabled={pending() || !props.connected || !isRemoteSessionActionAuthorized("unarchive")} onClick={() => void archive(id(), false)}>Undo removal</button>}</Show>
+    <Show when={sessions().length === 0 && remote.state().sessionListStatus === "loading"}><p class="companion__note" role="status">Gathering your Sessions…</p></Show>
     <For each={sessions()}>{row => <div class="quick-dock__session">
       <button type="button" class="quick-dock__row" aria-current={row.id === remote.state().activeSessionID ? "page" : undefined} onClick={() => props.open(row.id)}><Icon name="chat" size={18} /><span>{row.title}</span></button>
       <button type="button" class="rl-icon" disabled={pending() || !props.connected || remote.state().sessionRowsStale || !isRemoteSessionActionAuthorized("archive")} aria-label={`Remove ${row.title} from Sessions`} onClick={() => void archive(row.id, true)}><Icon name="trash" size={16} /></button>
     </div>}</For>
     <h3>Meetings</h3>
     <Show when={props.meetings.recentError()}>{message => <p role="alert">{message()}</p>}</Show>
-    <For each={history()}>{entry => <QuickAction icon="microphone" label={entry.title} disabled={!props.connected} run={() => void reopen(entry)} />}</For>
+    <For each={history()}>{entry => <QuickAction icon="file" label={entry.title} disabled={!props.connected} run={() => void reopen(entry)} />}</For>
   </>
 }
 
