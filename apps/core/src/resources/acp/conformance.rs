@@ -4884,6 +4884,31 @@ fn acp_turns_without_usage_keep_the_last_reported_pressure_and_its_cap() {
         "an unvalidated zero never replaces the retained sample"
     );
 
+    let mut sampled = Sampling::default();
+    sampled.settle(Some((86_900, 500_000)), 2);
+    let after_read = |data: &str, text: &str| {
+        let mut history = second.clone();
+        history.insert(3, json!({"role":"tool","content":[{"type":"tool-result","toolName":"read","toolCallId":"read-1","output":{"type":"content","value":[
+            {"type":"text","text":text},
+            {"type":"image-data","mediaType":"image/png","data":data}
+        ]}}]}));
+        downstream_budget(configured, 900_000, turn_three(&history, &sampled)).0
+    };
+    let small = after_read("AAAA", "Image read successfully");
+    assert!((86_900..87_100).contains(&small));
+    assert_eq!(
+        after_read(&"A".repeat(1_800_000), "Image read successfully"),
+        small
+    );
+    assert_eq!(
+        level(
+            &configured,
+            &policy,
+            after_read("AAAA", &"x".repeat(1_800_000))
+        ),
+        Level::Mandatory
+    );
+
     let mut measured_zero = Sampling::default();
     measured_zero.settle(Some((0, 350_000)), second.len());
     let Some(Downstream::Continued { used, size, added }) = turn_three(&second, &measured_zero)

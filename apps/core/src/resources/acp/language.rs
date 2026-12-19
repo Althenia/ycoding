@@ -544,11 +544,29 @@ fn outgoing(
         context: (used, size),
         covered,
     } = sample?;
-    let tail = Value::Array(body.history.get(covered..)?.to_vec());
+    let mut tail = body.history.get(covered..)?.to_vec();
+    for part in tail
+        .iter_mut()
+        .filter_map(|message| message.get_mut("content")?.as_array_mut())
+        .flatten()
+    {
+        if part["type"] == "file" {
+            part["data"] = Value::String(String::new());
+        } else if part["type"] == "tool-result"
+            && part["output"]["type"] == "content"
+            && let Some(items) = part["output"]["value"].as_array_mut()
+        {
+            for item in items {
+                if matches!(item["type"].as_str(), Some("image-data" | "file-data")) {
+                    item["data"] = Value::String(String::new());
+                }
+            }
+        }
+    }
     Some(context_pressure::Downstream::Continued {
         used: used as i64,
         size: size as i64,
-        added: Some(context_pressure::estimate(&tail.to_string())),
+        added: Some(context_pressure::estimate(&Value::Array(tail).to_string())),
     })
 }
 

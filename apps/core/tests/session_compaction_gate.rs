@@ -225,6 +225,46 @@ fn provider_estimates_match_the_pressure_estimator_on_plain_routes() {
     );
 }
 
+#[test]
+fn responses_replay_bytes_do_not_push_300k_input_into_advisory_compaction() {
+    let policy = policy(r#"{"advisory":{"consider_percent":95,"strongly_advised_percent":99}}"#);
+    let capabilities = Capabilities {
+        context_safety_margin_tokens: 4096,
+        ..live(1_000_000)
+    };
+    let mut request = llm::Request::new(model(Route::openai_responses()));
+    let replay = "A".repeat(2_640_000);
+    let state = parse_json(&format!(
+        r#"{{"openai":{{"itemId":"rs_1","reasoningEncryptedContent":"{replay}"}}}}"#
+    ))
+    .unwrap();
+    request.messages = vec![
+        llm::Message::user("word".repeat(300_000).as_str()),
+        llm::Message::assistant(vec![llm::Part::Reasoning(llm::Reasoning {
+            text: "summary".into(),
+            encrypted: None,
+            provider_metadata: Some(state),
+        })]),
+    ];
+    let estimate = estimated_provider_input_tokens(&request);
+    assert_eq!(
+        level(&capabilities, &policy, estimate),
+        Level::Normal,
+        "{estimate}"
+    );
+    assert!((300_000..301_000).contains(&estimate));
+    for (reported, expected) in [
+        (949_999, Level::Normal),
+        (950_000, Level::Consider),
+        (990_000, Level::Advised),
+        (995_904, Level::Mandatory),
+    ] {
+        let pressure =
+            calibrated_input_pressure(Window::Request, estimate, Some(reported), Some(estimate));
+        assert_eq!(level(&capabilities, &policy, pressure), expected);
+    }
+}
+
 fn synthetic(message: &str, text: &str, metadata: Option<&str>) -> session_message::Info {
     session_message::Info::Synthetic(session_message::Synthetic {
         id: session_message::Id::new(message).unwrap(),

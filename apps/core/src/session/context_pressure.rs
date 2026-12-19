@@ -271,12 +271,24 @@ fn part_value(part: &llm::Part) -> JsonValue {
             )
             .optional("filename", &media.filename)
             .finish(),
-        llm::Part::Reasoning(reasoning) => ObjectEncoder::new()
-            .field("type", "reasoning")
-            .field("text", &reasoning.text)
-            .optional("encrypted", &reasoning.encrypted)
-            .optional("providerMetadata", &reasoning.provider_metadata)
-            .finish(),
+        llm::Part::Reasoning(reasoning) => {
+            let mut metadata = reasoning.provider_metadata.clone();
+            if let Some(JsonValue::Object(providers)) = &mut metadata
+                && let Some(JsonValue::Object(state)) = providers.get_mut(&"openai".into())
+            {
+                state.remove(&"reasoningEncryptedContent".into());
+                state.remove(&"compactionEncryptedContent".into());
+                if let Some(JsonValue::Object(item)) = state.get_mut(&"opaqueCompactionItem".into())
+                {
+                    item.remove(&"encrypted_content".into());
+                }
+            }
+            ObjectEncoder::new()
+                .field("type", "reasoning")
+                .field("text", &reasoning.text)
+                .optional("providerMetadata", &metadata)
+                .finish()
+        }
         llm::Part::ToolCall(call) => ObjectEncoder::new()
             .field("type", "tool-call")
             .field("id", &call.id)
