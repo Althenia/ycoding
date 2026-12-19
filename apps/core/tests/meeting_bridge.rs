@@ -271,7 +271,7 @@ fn heartbeat() -> Value {
 }
 
 fn start_message(capture: &str) -> Value {
-    json!({ "type": "start", "captureID": capture, "microphone": false, "consent": true })
+    json!({ "type": "start", "captureID": capture, "microphone": false })
 }
 
 #[compio::test]
@@ -649,8 +649,9 @@ async fn validates_capture_pcm_and_every_union_field_before_delivery() {
         let base = audio();
         let invalid = [
             json!({ "type": "start", "captureID": "c", "microphone": false, "consent": false }),
-            json!({ "type": "start", "captureID": "c", "tabID": 1, "microphone": false, "consent": true }),
-            json!({ "type": "start", "captureID": "c", "microphone": "false", "consent": true }),
+            json!({ "type": "start", "captureID": "c", "microphone": false, "consent": true }),
+            json!({ "type": "start", "captureID": "c", "tabID": 1, "microphone": false }),
+            json!({ "type": "start", "captureID": "c", "microphone": "false" }),
             with(&base, "source", json!("both")),
             with(&base, "sequence", json!(-1)),
             with(&base, "sequence", json!(0.5)),
@@ -680,7 +681,7 @@ async fn validates_capture_pcm_and_every_union_field_before_delivery() {
         assert!(f.recorder.received().is_empty());
         let loud = with(&with(&base, "sampleRate", json!(192_000)), "pcm", json!(samples_base64(&vec![0.0; 192_000])));
         for valid in [
-            json!({ "type": "start", "captureID": "c", "microphone": true, "consent": true }),
+            json!({ "type": "start", "captureID": "c", "microphone": true }),
             base,
             loud,
             json!({ "type": "heartbeat", "captureID": "c" }),
@@ -1500,6 +1501,79 @@ async fn owner_outcomes_map_to_explicit_statuses_without_details() {
         assert_eq!(
             body(missing).await,
             json!({ "error": "selection_unavailable" })
+        );
+        f.bridge.close().await;
+    })
+    .await;
+}
+
+#[compio::test]
+async fn native_start_is_a_distinct_exact_message_and_only_an_accepted_start_arms_expiry() {
+    timed(async {
+        let f = Fixture::configured(
+            {
+                let mut recorder = Recorder::new();
+                recorder.on_capture = Box::new(|_, message| {
+                    let accepted = !matches!(
+                        &message,
+                        CaptureMessage::StartNative { capture_id } if capture_id == "refused"
+                    );
+                    Box::pin(async move {
+                        Ok(if accepted {
+                            json!({ "accepted": true, "native": true })
+                        } else {
+                            json!({ "accepted": false, "native": true, "reason": "native_permission_denied" })
+                        })
+                    })
+                });
+                recorder
+            },
+            |options| {
+                options.capture_timeout = Duration::from_millis(200);
+                options.expiry_interval = Duration::from_millis(50);
+            },
+        )
+        .await;
+        for invalid in [
+            json!({ "type": "startNative", "captureID": "c", "microphone": false }),
+            json!({ "type": "startNative", "captureID": "bad id" }),
+            json!({ "type": "startNative" }),
+        ] {
+            assert_eq!(f.view_post("/view/capture", &invalid).await.status(), 400);
+        }
+        assert!(f.recorder.received().is_empty());
+
+        let refused = f
+            .view_post(
+                "/view/capture",
+                &json!({ "type": "startNative", "captureID": "refused" }),
+            )
+            .await;
+        assert_eq!(refused.status(), 200);
+        let refused = body(refused).await;
+        assert_eq!(refused["reason"], "native_permission_denied");
+        ycoding_core::exec::sleep(Duration::from_millis(500)).await;
+        assert_eq!(f.recorder.disconnects.load(Ordering::SeqCst), 0);
+
+        let accepted = f
+            .view_post(
+                "/view/capture",
+                &json!({ "type": "startNative", "captureID": "native-1" }),
+            )
+            .await;
+        assert_eq!(body(accepted).await["native"], true);
+        let _ = f.recorder.disconnected.wait().await;
+        assert_eq!(f.recorder.disconnects.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            f.recorder.received(),
+            vec![
+                CaptureMessage::StartNative {
+                    capture_id: "refused".into()
+                },
+                CaptureMessage::StartNative {
+                    capture_id: "native-1".into()
+                },
+            ]
         );
         f.bridge.close().await;
     })

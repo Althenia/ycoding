@@ -1,8 +1,7 @@
 Session	Switch session		⌃x l	/sessions /resume /continue
 Session	Projects			/projects
 Session	New session		⌃x n	/new /clear
-Session	New Meeting			/new-meeting
-Session	Meetings			/meetings
+Session	Meetings			/meetings /meeting
 Session	Manage workspaces			/workspaces
 Session	Open editor		⌃x e	/editor
 Session	Generate prompt	Draft a prompt from a rough intent		/prompt

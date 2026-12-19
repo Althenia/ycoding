@@ -1,6 +1,7 @@
 import { createComputed, createSignal, onCleanup, Show } from "solid-js"
 import { Icon } from "../../ui/icon"
 import { createSteerField, interactionControlVisible, interactionMachineLabel, interactionTaskLabel, interactionViewLabel, resumableGeneration, steerLimit, stoppableGeneration, type InteractionPlatform, type InteractionView } from "../interaction-control"
+import { voiceGate, voiceReadiness, type VoiceReadiness } from "../voice-preference"
 import "./interaction-control.css"
 
 type Frame = NonNullable<InteractionView["frame"]>
@@ -144,7 +145,10 @@ export function InteractionControl(props: {
   readonly onSteer?: (generation: string, text: string) => Promise<boolean>
   readonly onPause?: (generation: string) => void
   readonly onStopAction?: (generation: string) => void
+  readonly voiceReadiness?: VoiceReadiness
 }) {
+  const currentVoice = () => props.voiceReadiness ?? voiceReadiness()
+  const voiceIssue = () => voiceGate(currentVoice())
   const state = () => typeof props.view.status === "string" ? props.view.status : props.view.status.state
   const busy = () => props.view.busy !== undefined
   const interruptBlocked = () => busy() && props.view.busy !== "steer"
@@ -190,6 +194,9 @@ export function InteractionControl(props: {
       </Show>
       <Show when={resumeGeneration()} keyed>{(current) =>
         <button type="button" class="interaction-control__button interaction-control__resume" aria-label="Resume interaction" aria-disabled={resumeBusy()} aria-busy={resumeBusy()} onClick={() => { if (!busy()) props.onResume?.(current) }}>{props.view.busy === "resume" ? "Resuming…" : "Resume"}</button>
+      }</Show>
+      <Show when={state() === "active" || state() === "paused" ? voiceIssue() : undefined}>{(issue) =>
+        <button type="button" class="interaction-control__button" aria-label="Voice disabled" aria-disabled="true" data-tooltip={issue()}><Icon name="microphone-off" size={14} /> Voice disabled</button>
       }</Show>
       <Show when={state() === "active" ? steerable() : undefined} keyed>{(current) =>
         <button type="button" class="interaction-control__button" aria-label="Pause control" aria-disabled={interruptBlocked()} aria-busy={props.view.busy === "pause"} onClick={() => { if (!interruptBlocked()) props.onPause?.(current) }}>{props.view.busy === "pause" ? "Pausing…" : "Pause"}</button>

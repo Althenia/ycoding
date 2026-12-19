@@ -10,6 +10,7 @@ import {
   formatSegmentSource,
   questionError,
   readCredentials,
+  startPlan,
 } from "../view/model.js"
 import { createCapture } from "../view/capture.js"
 import { createDelivery } from "../view/delivery.js"
@@ -80,7 +81,7 @@ describe("Meeting Passage live view-model", () => {
     expect(view.canRetry).toBe(true)
     expect(view.canStop).toBe(false)
     expect(view.notice).toContain("Retry failed audio")
-    expect(view.notice).toContain("fresh consent")
+    expect(view.notice).not.toContain("consent")
   })
 
   test("analysis errors have terminal guidance, not an invented view action", () => {
@@ -300,16 +301,56 @@ function captureFixture(
     sources,
     nodes,
     stopped: stopped.promise,
-    start: { key: "view", captureID: "c", consent: true, policy: true, microphone: false },
+    start: { key: "view", captureID: "c", microphone: false },
   }
 }
 
-test("page capture requires both fresh acknowledgements before invoking the picker", async () => {
+test("page capture starts in one click without consent or policy gates", async () => {
   const f = captureFixture()
-  await expect(f.capture.start({ ...f.start, consent: false })).rejects.toThrow("consent_required")
-  await expect(f.capture.start({ ...f.start, policy: false })).rejects.toThrow("consent_required")
+  await f.capture.start(f.start)
+  expect(f.constraints).toHaveLength(1)
+  expect(f.messages[0]).toEqual({ type: "start", captureID: "c", microphone: false })
+  await f.capture.stop("user")
+})
+
+test("native start sends one startNative message, opens no picker and stops through the runtime", async () => {
+  const f = captureFixture()
+  await f.capture.start({ ...f.start, native: true })
   expect(f.constraints).toEqual([])
-  expect(f.messages).toEqual([])
+  expect(f.messages).toEqual([{ type: "startNative", captureID: "c" }])
+  expect(f.phases).not.toContain("picker")
+  expect(f.phases.at(-1)).toBe("capturing")
+  expect(f.capture.active()).toBe(true)
+  await f.capture.heartbeat()
+  expect(f.messages.at(-1)).toEqual({ type: "heartbeat", captureID: "c" })
+  await f.capture.stop("user")
+  expect(f.messages.at(-1)).toEqual({ type: "stop", captureID: "c", reason: "user" })
+  expect(f.capture.active()).toBe(false)
+  expect(f.phases.at(-1)).toBe("stopped")
+})
+
+test("native permission failure reports its reason and never falls back to tab capture", async () => {
+  for (const reason of ["native_permission_denied", "native_unsupported", "native_failed"]) {
+    const f = captureFixture({
+      response: (message) =>
+        Response.json(message.type === "startNative" ? { accepted: false, native: true, reason } : { stop: true }),
+    })
+    await expect(f.capture.start({ ...f.start, native: true })).rejects.toThrow(reason)
+    expect(f.constraints).toEqual([])
+    expect(f.phases.at(-1)).toBe("error")
+    expect(f.reasons.at(-1)).toBe(reason)
+    expect(f.capture.active()).toBe(false)
+  }
+})
+
+test("start plan names system audio only when the runtime reports native support and no microphone is chosen", () => {
+  const native = { audio: { native: true } }
+  expect(startPlan(native, false)).toMatchObject({ native: true, label: "Start · capture system audio" })
+  expect(startPlan(native, true)).toMatchObject({ native: false, label: "Start · choose Meet tab" })
+  expect(startPlan({ audio: { native: false } }, false)).toMatchObject({ native: false, label: "Start · choose Meet tab" })
+  expect(startPlan({}, false)).toMatchObject({ native: false })
+  expect(startPlan(native, false).hint).toContain("system audio")
+  expect(startPlan(native, true).hint).toContain("tab")
 })
 
 test("no tab audio and picker cancellation release tracks without admitting capture", async () => {
@@ -338,7 +379,7 @@ test("capture sends both sources in order as float32LE and stops on Chrome track
   const f = captureFixture()
   await f.capture.start({ ...f.start, microphone: true })
   expect(f.constraints[0]).toMatchObject({ video: true, audio: true })
-  expect(f.messages[0]).toEqual({ type: "start", captureID: "c", microphone: true, consent: true })
+  expect(f.messages[0]).toEqual({ type: "start", captureID: "c", microphone: true })
   expect(f.phases).toContain("microphone_allowed")
   expect(f.sources.every((source) => source.connections.length === 1)).toBe(true)
   f.nodes[0].emit("remote", 0)

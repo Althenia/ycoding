@@ -6,8 +6,6 @@ use crate::{
 use serde_json::{Map, Value};
 
 pub(crate) const DIALOG_PROMPT_SUBMIT: &str = "dialog.prompt.submit";
-pub(crate) const VOICE_GEMINI_LIVE: char = '1';
-pub(crate) const VOICE_OPENAI_REALTIME: char = '2';
 pub(crate) const VOICE_START: char = 's';
 pub(crate) const VOICE_MUTE: char = 'm';
 pub(crate) const VOICE_INTERRUPT_PLAYBACK: char = 'i';

@@ -1,7 +1,7 @@
 import { createEffect, createSignal, For, on, onCleanup, onMount, Show, type JSX } from "solid-js"
 import { browserAuditionEngine, createAudition, cueLevels, localVoices, renderCue, type AuditionRequest, type AuditionState, type CueMoment } from "../voice-audition"
 import { cloudPreviewEngine, openPcmOutput } from "../voice-preview"
-import { voiceBusy, chooseVoicePreferences, voicePreviewRoute, cues, defaultVoicePreferences, locales, personas, sampleLine, setVoiceSettingsOpen, voiceConnection, voicePreferences, voiceProfileChoices, voiceProfileProblem, voiceProfileReady, voiceProfileScope, voiceProfiles, voiceRoute, voiceSummaries, voiceSettingsOpen, voiceSources, type VoicePreferences } from "../voice-preference"
+import { clampVoicePreferences, voiceBusy, chooseVoicePreferences, voicePreviewRoute, cues, defaultVoicePreferences, locales, personas, sampleLine, setVoiceSettingsOpen, voiceGate, voicePreferences, voiceReadiness, voiceRoute, voiceSummaries, voiceSettingsOpen, voiceSources, type VoicePreferences, type VoiceReadiness } from "../voice-preference"
 import "./voice-audio-settings.css"
 
 type Tab = "voice" | "persona" | "sounds"
@@ -31,25 +31,17 @@ function Glyph(props: { readonly name: "wave" | "play" | "stop" | "mute" | "chec
 
 const providerNames = { geminiLive: "Gemini Live", openaiRealtime: "OpenAI Realtime" } as const
 
-const previewScope = () => {
-  const connection = voiceConnection()
-  const route = voicePreviewRoute()
-  return connection && route ? voiceProfileScope(connection, route.sessionID) : ""
-}
-
 const previewEngine = () => browserAuditionEngine((request, events) => {
   const route = voicePreviewRoute()
   if (!route) throw new Error(`${providerNames[request.route]} previews play from the machine behind an open Session. Open a Session on a connected machine, or choose On this device.`)
-  const scope = previewScope()
-  if (!voiceProfileReady(voiceProfiles.directory(), scope, request.route, request.profile)) {
-    void voiceProfiles.resolve(route.sessionID)
-    throw new Error(voiceProfileProblem(voiceProfiles.directory(), scope, request.route, request.profile) ?? `The API key profile “${request.profile}” is still being checked on this machine. Play again in a moment.`)
-  }
+  const issue = voiceGate(voiceReadiness())
+  if (issue) throw new Error(issue)
   return cloudPreviewEngine(route, openPcmOutput)(request, events)
 })
 
-export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; readonly onClose: () => void; readonly onSaved: (saved: VoicePreferences, persisted: boolean) => void }): JSX.Element {
-  const [draft, setDraft] = createSignal<VoicePreferences>(props.initial ?? voicePreferences())
+export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; readonly readiness?: VoiceReadiness; readonly onClose: () => void; readonly onSaved: (saved: VoicePreferences, persisted: boolean) => void }): JSX.Element {
+  const serverReadiness = () => props.readiness ?? voiceReadiness()
+  const [draft, setDraft] = createSignal<VoicePreferences>(clampVoicePreferences(props.initial ?? voicePreferences(), serverReadiness()))
   const [tab, setTab] = createSignal<Tab>("voice")
   const [moment, setMoment] = createSignal<CueMoment>("listen")
   const [audition, setAudition] = createSignal<AuditionState>({ kind: "idle" })
@@ -65,12 +57,30 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
     setLevels((previous) => [...(previous ?? []), ...peaks].slice(-bars))
   })
   createEffect(on([voicePreviewRoute, voiceBusy], () => player.stop(), { defer: true }))
+  createEffect(() => {
+    const current = serverReadiness()
+    if (!current?.choice) return
+    setDraft((previous) => {
+      const clamped = clampVoicePreferences(previous, current)
+      if (clamped !== previous) {
+        player.stop()
+        setLevels(undefined)
+      }
+      return clamped
+    })
+  })
   const update = (change: Partial<VoicePreferences>) => {
     setLevels(undefined)
     setDraft((current) => ({ ...current, ...change }))
   }
   const route = () => voiceRoute(draft().source)
   const cloud = () => draft().source !== "device"
+  const availableSources = () => {
+    const allowed = serverReadiness()?.choice
+    return allowed ? voiceSources.filter((source) => source.id === "device" || source.id === allowed) : voiceSources
+  }
+  const setupIssue = () => voiceGate(serverReadiness())
+  const cloudBlocked = () => cloud() && setupIssue() !== undefined
   const voiceID = () => draft().source === "device" ? draft().voices.device : draft().voices[draft().source as "geminiLive" | "openaiRealtime"]
   const localeTag = () => locales.find((locale) => locale.id === draft().locale)!.tag
   const deviceVoice = () => deviceVoices().find((voice) => voice.voiceURI === draft().voices.device)
@@ -85,23 +95,14 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
     if (draft().source === "device" && !available.some((voice) => voice.voiceURI === draft().voices.device) && available[0]) update({ voices: { ...draft().voices, device: available[0].voiceURI } })
   }
   const cloudSource = () => { const source = draft().source; return source === "device" ? undefined : source }
-  const profile = () => { const source = cloudSource(); return source ? draft().profiles[source] : undefined }
-  const profileChoices = () => { const source = cloudSource(); return source && voiceProfiles.directory().scope === previewScope() ? voiceProfileChoices(voiceProfiles.directory().integrations, source) : [] }
-  const profileProblem = () => { const source = cloudSource(); return source ? voiceProfileProblem(voiceProfiles.directory(), previewScope(), source, profile()) : undefined }
-  const lookupFailed = () => voiceProfiles.directory().phase === "failed" && voiceProfiles.directory().scope === previewScope()
-  const retryLookup = () => { const route = voicePreviewRoute(); if (route) void voiceProfiles.resolve(route.sessionID, { refresh: true }) }
-  const chooseProfile = (name: string) => {
-    const source = cloudSource()
-    if (!source) return
-    player.stop()
-    const profiles: { geminiLive?: string; openaiRealtime?: string } = { ...draft().profiles }
-    if (name) profiles[source] = name
-    else delete profiles[source]
-    update({ profiles })
-  }
+  const profile = () => { const source = cloudSource(); if (!source) return undefined; return serverReadiness()?.profile }
   const speechRequest = (key: string): AuditionRequest => ({ key, route: draft().source, text: sampleLine(draft().persona, draft().locale), voice: voiceID(), persona: draft().persona, locale: localeTag(), speed: route().speed ? draft().speed : 100, ...(profile() ? { profile: profile() } : {}) })
   const cueRequest = (key: string): AuditionRequest | undefined => draft().cue === "off" ? undefined : { key, route: "cue", cue: draft().cue as "glass" | "felt", moment: moment() }
   const listen = (key: string) => {
+    if (cloudBlocked()) {
+      setAudition({ kind: "error", key, message: setupIssue()! })
+      return
+    }
     if (voiceBusy()) {
       setAudition({ kind: "error", key, message: "End voice chat to play samples. Saved choices apply to the next call." })
       return
@@ -121,9 +122,9 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
   const switchTab = (next: Tab) => { player.stop(); setLevels(undefined); setTab(next); setMoment("listen") }
   const close = () => { player.stop(); props.onClose() }
   const save = () => {
-    if (!speaks() || profileProblem() !== undefined) return
+    if (!speaks()) return
     player.stop()
-    const saved = draft()
+    const saved = clampVoicePreferences(draft(), serverReadiness())
     props.onSaved(saved, chooseVoicePreferences(saved))
   }
   createEffect(() => {
@@ -174,11 +175,11 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
   const voiceRows = (): readonly Row[] => draft().source === "device"
     ? deviceVoices().map((voice) => ({ id: voice.voiceURI, label: voice.name, detail: `${voice.lang} · On this device` }))
     : route().voices.map((voice) => ({ id: voice.id, label: voice.id, detail: voice.description }))
-  const error = () => { const state = audition(); return profileProblem() ?? (state.kind === "error" ? state.message : "") }
+  const error = () => { const state = audition(); return (cloudBlocked() ? setupIssue() : undefined) ?? (state.kind === "error" ? state.message : "") }
   const note = () => {
     if (draft().source === "device") return `${deviceVoices().length === 0 ? "No local voices for this language are available in this browser. Choose another language or a provider voice. " : ""}Device samples play in this browser only and open no microphone, provider, Session or tool. Session voice chat is local only and will not start.`
     const provider = route().label
-    return `Voices play from the connected machine through your ${provider} account${profile() ? ` (API key profile “${profile()}”)` : ""}, which may charge for audio.`
+    return `Voices play from the connected machine through your ${provider} account, which may charge for audio.`
   }
   const choiceRow = (row: Row, selected: boolean, key: string, change: Partial<VoicePreferences>, muted = false) => (
     <button type="button" class="voice-lab__choice" aria-pressed={selected} onClick={() => choose(key, change)}>
@@ -199,7 +200,7 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
       </header>
       <div class="voice-lab__preview">
         <section class="voice-lab__hero" aria-label="Voice preview">
-          <button type="button" class="voice-lab__listen" autofocus aria-label={playingKey() ? "Stop preview" : "Play sample"} title={playingKey() ? "Stop preview" : "Play sample"} disabled={tab() === "sounds" ? draft().cue === "off" : !speaks()} onClick={() => playingKey() ? player.stop() : listen(heroKey())}><Glyph name={playingKey() ? "stop" : "play"} /></button>
+          <button type="button" class="voice-lab__listen" autofocus aria-label={playingKey() ? "Stop preview" : "Play sample"} title={playingKey() ? "Stop preview" : cloudBlocked() ? setupIssue() : "Play sample"} data-tooltip={cloudBlocked() ? setupIssue() : undefined} aria-disabled={tab() !== "sounds" && cloudBlocked() ? "true" : undefined} disabled={tab() === "sounds" ? draft().cue === "off" : !speaks()} onClick={() => playingKey() ? player.stop() : listen(heroKey())}><Glyph name={playingKey() ? "stop" : "play"} /></button>
           <div class="voice-lab__copy">
             <div class="voice-lab__rowhead"><strong class="voice-lab__name">{heading()}</strong><span class="voice-lab__state" role="status">{status()}</span></div>
             <div class="voice-lab__bars" aria-hidden="true" data-measured={levels() ? "true" : "false"}>
@@ -210,7 +211,7 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
         </section>
       </div>
       <div class="voice-lab__body">
-        <Show when={error()}><p class="voice-lab__error" role="alert">{error()}<Show when={lookupFailed()}> <button type="button" class="voice-lab__retry" onClick={retryLookup}>Retry</button></Show></p></Show>
+        <Show when={error()}><p class="voice-lab__error" role="alert">{error()}</p></Show>
         <nav class="voice-lab__tabs" aria-label="Audio settings">
           <button type="button" aria-pressed={tab() === "voice"} onClick={() => switchTab("voice")}><Glyph name="wave" />Voice</button>
           <button type="button" aria-pressed={tab() === "persona"} onClick={() => switchTab("persona")}><Glyph name="persona" />Persona</button>
@@ -221,7 +222,7 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
             <div class="voice-lab__sources">
               <div class="voice-lab__source"><label for="voice-lab-source">Source</label>
                 <select id="voice-lab-source" value={draft().source} onChange={(event) => { const next = event.currentTarget.value as VoicePreferences["source"]; player.stop(); update({ source: next, chat: next }); refreshDevices() }}>
-                  <For each={voiceSources}>{(source) => <option value={source.id}>{source.label}</option>}</For>
+                  <For each={availableSources()}>{(source) => <option value={source.id}>{source.label}</option>}</For>
                 </select>
               </div>
               <div class="voice-lab__source"><label for="voice-lab-locale">Language</label>
@@ -229,13 +230,9 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
                   <For each={locales}>{(locale) => <option value={locale.id}>{locale.label}</option>}</For>
                 </select>
               </div>
-              <Show when={cloudSource() !== undefined && (profileChoices().length > 0 || profile() !== undefined)}>
-                <div class="voice-lab__source"><label for="voice-lab-profile">API key profile</label>
-                  <select id="voice-lab-profile" value={profile() ?? ""} onChange={(event) => chooseProfile(event.currentTarget.value)}>
-                    <option value="">Active profile</option>
-                    <For each={profileChoices()}>{(choice) => <option value={choice.name} selected={choice.name === profile()}>{choice.active ? `${choice.name} · active` : choice.name}</option>}</For>
-                    <Show when={profile() !== undefined && !profileChoices().some((choice) => choice.name === profile())}><option value={profile()} selected>{profile()}{profileProblem() ? " · unavailable" : ""}</option></Show>
-                  </select>
+              <Show when={cloudSource() !== undefined}>
+                <div class="voice-lab__source"><span>API key profile</span>
+                  <span class="voice-lab__profile-readonly" data-ready={cloudBlocked() ? "false" : "true"} aria-disabled={cloudBlocked() ? "true" : undefined} data-tooltip={cloudBlocked() ? setupIssue() : undefined}>{profile() ?? (serverReadiness() ? "Not set" : "Checking…")}</span>
                 </div>
               </Show>
             </div>
@@ -276,10 +273,10 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
       </div>
       <footer class="voice-lab__foot">
         <p class="voice-lab__note voice-lab__disclosure">{note()}</p>
-        <button type="button" class="voice-lab__restore" onClick={() => { player.stop(); setLevels(undefined); setDraft(defaultVoicePreferences); setTab("voice"); refreshDevices() }}>Reset defaults</button>
+        <button type="button" class="voice-lab__restore" onClick={() => { player.stop(); setLevels(undefined); setDraft(clampVoicePreferences(defaultVoicePreferences, serverReadiness())); setTab("voice"); refreshDevices() }}>Reset defaults</button>
         <div class="voice-lab__lineup">
           <button type="button" onClick={close}>Cancel</button>
-          <button type="button" class="voice-lab__save" disabled={!speaks() || profileProblem() !== undefined} onClick={save}>Save &amp; try</button>
+          <button type="button" class="voice-lab__save" disabled={!speaks()} onClick={save}>Save &amp; try</button>
         </div>
       </footer>
     </div>
@@ -293,10 +290,6 @@ export function voiceSummary(preferences: VoicePreferences) {
 
 export function VoiceAudioDialog(): JSX.Element {
   const [notice, setNotice] = createSignal("")
-  createEffect(() => {
-    const route = voicePreviewRoute()
-    if (voiceSettingsOpen() && route) void voiceProfiles.resolve(route.sessionID, { refresh: true })
-  })
   const tryout = createAudition(previewEngine(), (state) => { if (state.kind === "error") setNotice((current) => `${current}. ${state.message}`) })
   onCleanup(() => tryout.stop())
   createEffect(on([voicePreviewRoute, voiceBusy], () => tryout.stop(), { defer: true }))
@@ -315,9 +308,11 @@ export function VoiceAudioDialog(): JSX.Element {
               setNotice("Saved for the next voice chat. End the current call to try the new voice.")
               return
             }
+            if (saved.source !== "device" && voiceGate(voiceReadiness())) return
             const locale = locales.find((item) => item.id === saved.locale)!.tag
             const voice = saved.source === "device" ? saved.voices.device : saved.voices[saved.source]
-            tryout.play({ key: `try:${Date.now()}`, route: saved.source, text: sampleLine(saved.persona, saved.locale), voice, persona: saved.persona, locale, speed: voiceRoute(saved.source).speed ? saved.speed : 100, ...(saved.source !== "device" && saved.profiles[saved.source] ? { profile: saved.profiles[saved.source] } : {}) })
+            const profile = saved.source !== "device" ? voiceReadiness()?.profile : undefined
+            tryout.play({ key: `try:${Date.now()}`, route: saved.source, text: sampleLine(saved.persona, saved.locale), voice, persona: saved.persona, locale, speed: voiceRoute(saved.source).speed ? saved.speed : 100, ...(profile ? { profile } : {}) })
           }}
         />
       </dialog>

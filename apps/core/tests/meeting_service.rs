@@ -251,7 +251,7 @@ async fn live_page_capture_round_trips_through_the_bridge_into_durable_final_seg
             &key,
             "/view/capture",
             json!({
-                "type": "start", "captureID": "capture", "microphone": false, "consent": true,
+                "type": "start", "captureID": "capture", "microphone": false,
             }),
         )
         .await;
@@ -331,7 +331,7 @@ async fn the_expiry_timer_interrupts_a_capture_whose_source_stopped_sending_hear
             &key,
             "/view/capture",
             json!({
-                "type": "start", "captureID": "capture", "microphone": false, "consent": true,
+                "type": "start", "captureID": "capture", "microphone": false,
             }),
         )
         .await;

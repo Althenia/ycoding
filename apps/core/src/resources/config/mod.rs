@@ -23,7 +23,7 @@ pub use operations::{
 };
 pub use roots::Roots;
 pub use voice::{
-    VoiceAssistantSettings, VoiceInterpreterSettings, VoiceRouteProvider, VoiceSettings,
+    MeetingRouteSettings, MeetingSettings, VoiceCloudProvider, VoiceRouteSettings, VoiceSettings,
 };
 
 pub const DEFAULT_MODEL_CONTEXT_WINDOW_TOKENS: i64 = 500_000;

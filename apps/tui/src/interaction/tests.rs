@@ -353,3 +353,104 @@ fn live_control_pause_stop_action_and_typed_correction_each_send_once() {
     assert!(matches!(app.modal, Modal::None));
     assert_eq!(app.draft.text(), "keep");
 }
+
+#[test]
+fn live_control_shows_disabled_voice_state_and_refuses_start() {
+    let mut app = session("ses_live");
+    let issue = "Voice is off. Set voice.enable to true and voice.openai.profile to an API-key profile in ycoding.json.";
+    app.capabilities = crate::meeting::Capabilities::from_value(json!({
+        "voice_enabled": false,
+        "voice_configured": false,
+        "voice_provider": "openai",
+        "voice_setup_issue": issue,
+    }));
+    app.modal = Modal::Interaction;
+    let rendered = text(&app, NARROW);
+    assert!(
+        rendered.contains("Start Live Control voice [disabled]"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("Voice is off. Set voice.enable to true"),
+        "{rendered}"
+    );
+    assert_eq!(app.probe(Key::Char('v'), NARROW), "none");
+    assert_eq!(app.interaction.notice.as_deref(), Some(issue));
+    assert!(text(&app, NARROW).contains("Shared"));
+}
+
+#[test]
+fn live_control_shares_ready_voice_config_and_toggles_start_and_stop() {
+    let mut app = session("ses_live");
+    app.capabilities = crate::meeting::Capabilities::from_value(json!({
+        "voice_enabled": true,
+        "voice_configured": true,
+        "voice_provider": "google",
+        "voice_profile": "work-google",
+    }));
+    app.modal = Modal::Interaction;
+    let rendered = text(&app, NARROW);
+    assert!(
+        rendered.contains("v Start Live Control voice · Google Live · work-google"),
+        "{rendered}"
+    );
+    assert_eq!(app.probe(Key::Char('v'), NARROW), "voice start");
+    assert!(app.interaction.notice.is_none());
+}
+
+#[test]
+fn live_control_missing_profile_renders_full_setup_issue_after_press() {
+    let mut app = session("ses_live");
+    let issue = "voice.openai.profile is not set. Add an OpenAI API-key profile in Integrations, then set voice.openai.profile in ycoding.json.";
+    app.capabilities = crate::meeting::Capabilities::from_value(json!({
+        "voice_enabled": true,
+        "voice_configured": false,
+        "voice_provider": "openai",
+        "voice_setup_issue": issue,
+    }));
+    app.modal = Modal::Interaction;
+    let size = (40, 20);
+    assert_eq!(app.probe(Key::Char('v'), size), "none");
+    let rendered = text(&app, size);
+    let unwrapped = rendered.lines().map(|line| line.trim()).collect::<String>();
+    let target = issue.split_whitespace().collect::<String>();
+    assert!(
+        unwrapped
+            .split_whitespace()
+            .collect::<String>()
+            .contains(&target),
+        "expected full setup_issue in narrow Live Control panel:\n{rendered}"
+    );
+    assert!(rendered.contains("OpenAI Live profile unset"), "{rendered}");
+}
+
+#[test]
+fn live_control_footer_stays_leading_with_voice_and_meeting_badges() {
+    let mut app = session("ses_live");
+    app.capabilities = crate::meeting::Capabilities::from_value(json!({
+        "enabled": false,
+        "configured": false,
+        "default_provider": "google",
+        "voice_enabled": false,
+        "voice_configured": false,
+        "voice_provider": "openai",
+    }));
+    read_with(
+        &mut app,
+        json!({
+            "state": "active",
+            "platform": "macos",
+            "generation": FIRST,
+            "mode": "work_with_me",
+            "machine": "studio",
+        }),
+    );
+    let row = footer_row(&app, (160, 40));
+    let live_pos = row.find("macOS active").expect(&row);
+    let voice_pos = row.find("Voice: disabled").expect(&row);
+    let meeting_pos = row.find("Meeting: disabled").expect(&row);
+    assert!(
+        live_pos < voice_pos && voice_pos < meeting_pos,
+        "expected interaction leading before voice/meeting: {row}"
+    );
+}

@@ -47,6 +47,9 @@ impl Mode {
     }
 }
 
+pub const VOICE_DISABLED_TOOLTIP: &str = "Voice is off. Set voice.enable to true and voice.<provider>.profile to an API-key profile in ycoding.json.";
+pub const MEETING_DISABLED_TOOLTIP: &str = "Meeting capture is off. Set meeting.enable to true and meeting.<provider>.profile to an API-key profile in ycoding.json.";
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Capabilities {
     pub enabled: bool,
@@ -57,6 +60,73 @@ pub struct Capabilities {
     pub default_profile: Option<String>,
     pub default_voice: Option<String>,
     pub setup_issue: Option<String>,
+    #[serde(default)]
+    pub voice_enabled: Option<bool>,
+    #[serde(default)]
+    pub voice_configured: Option<bool>,
+    #[serde(default)]
+    pub voice_provider: Option<String>,
+    #[serde(default)]
+    pub voice_profile: Option<String>,
+    #[serde(default)]
+    pub voice_setup_issue: Option<String>,
+}
+
+impl Capabilities {
+    pub fn meeting_ready(&self) -> bool {
+        self.enabled && self.configured && self.setup_issue.is_none()
+    }
+
+    pub fn voice_ready(&self) -> bool {
+        self.voice_enabled == Some(true)
+            && self.voice_configured == Some(true)
+            && self.voice_setup_issue.is_none()
+    }
+
+    pub fn voice_cloud(&self) -> Option<crate::voice_audio::Cloud> {
+        match self.voice_provider.as_deref() {
+            Some("openai") => Some(crate::voice_audio::Cloud::OpenaiRealtime),
+            Some("google") => Some(crate::voice_audio::Cloud::GeminiLive),
+            _ => None,
+        }
+    }
+
+    pub fn meeting_issue(&self) -> &str {
+        self.setup_issue
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or(MEETING_DISABLED_TOOLTIP)
+    }
+
+    pub fn voice_issue(&self) -> &str {
+        self.voice_setup_issue
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or(VOICE_DISABLED_TOOLTIP)
+    }
+}
+
+pub(crate) fn sanitize_capabilities(mut caps: Capabilities) -> Capabilities {
+    caps.setup_issue = caps
+        .setup_issue
+        .as_deref()
+        .map(safe_status)
+        .filter(|s| !s.is_empty());
+    caps.default_model = caps.default_model.filter(|v| label(v));
+    caps.default_profile = caps.default_profile.filter(|v| label(v));
+    caps.default_voice = caps.default_voice.filter(|v| label(v));
+    caps.voice_provider = caps
+        .voice_provider
+        .filter(|v| matches!(v.as_str(), "openai" | "google"));
+    caps.voice_profile = caps.voice_profile.filter(|v| label(v));
+    caps.voice_setup_issue = caps
+        .voice_setup_issue
+        .as_deref()
+        .map(safe_status)
+        .filter(|s| !s.is_empty());
+    caps
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -204,6 +274,7 @@ impl std::fmt::Debug for Request {
 pub struct View {
     pub directory: String,
     pub connection: Option<u64>,
+    pub capabilities_revision: Option<u64>,
     pub capabilities: Option<Capabilities>,
     pub room: Option<Room>,
     pub notes: Option<Arc<Notes>>,
@@ -414,6 +485,65 @@ impl View {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Card {
+    pub title: Option<String>,
+    pub status: String,
+    pub capturing: bool,
+    pub meet: Option<String>,
+    pub route: Option<String>,
+    pub lines: Vec<(String, String)>,
+    pub error: Option<String>,
+}
+
+const CARD_LINES: usize = 3;
+
+pub fn card(tool: &str, structured: &str) -> Option<Card> {
+    if tool != "meeting" {
+        return None;
+    }
+    let result = serde_json::from_str::<Value>(structured).ok()?;
+    let meeting = result.get("meeting")?;
+    let status = safe_text(meeting.get("status")?.as_str()?);
+    let text = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .map(safe_text)
+            .filter(|text| !text.is_empty())
+    };
+    let transcription = &result["config"]["transcription"];
+    let route = match (
+        text(transcription.get("provider")),
+        text(transcription.get("model")),
+    ) {
+        (Some(provider), Some(model)) => Some(format!("{provider} · {model}")),
+        (provider, model) => provider.or(model),
+    };
+    let segments = result["segments"].as_array().map_or(&[][..], Vec::as_slice);
+    let lines = segments
+        .iter()
+        .skip(segments.len().saturating_sub(CARD_LINES))
+        .filter_map(|segment| {
+            let words = text(segment.get("text"))?;
+            let source = match segment.get("source").and_then(Value::as_str) {
+                Some("microphone") => "You",
+                _ => "Meet",
+            };
+            Some((source.to_owned(), words))
+        })
+        .collect();
+    Some(Card {
+        title: text(meeting.get("title")),
+        capturing: status != "stopped"
+            && result["audio"]["sources"]["remote"].as_str() == Some("capturing"),
+        status,
+        meet: text(result.get("meet")),
+        route,
+        lines,
+        error: text(result["audio"].get("error")),
+    })
+}
+
 pub fn meet_url(input: &str) -> Option<String> {
     let input = input.trim();
     if let Some(code) = meet_code(input) {
@@ -545,6 +675,28 @@ pub(crate) async fn execute(
     reply
 }
 
+pub(crate) async fn load_capabilities(
+    workspace: &Workspace,
+    directory: Option<&str>,
+) -> Result<Capabilities, WorkspaceError> {
+    let lease = workspace.lease(None, false)?;
+    let (scope, query) = match directory.filter(|d| !d.trim().is_empty()) {
+        Some(dir) => location_request(dir, None),
+        None => (crate::workspace::machine(), json!({})),
+    };
+    let caps: Capabilities = decode(
+        workspace
+            .read(
+                &lease,
+                "meeting.capabilities",
+                scope,
+                json!({"query": query}),
+            )
+            .await?,
+    )?;
+    Ok(sanitize_capabilities(caps))
+}
+
 async fn perform(
     workspace: &Workspace,
     request: Request,
@@ -559,15 +711,11 @@ async fn perform(
         workspace
             .admit_directory(&lease, &request.directory)
             .await?;
-        let mut caps: Capabilities = decode(
+        let caps = sanitize_capabilities(decode(
             workspace
                 .read(&lease, "meeting.capabilities", scope.clone(), body.clone())
                 .await?,
-        )?;
-        caps.setup_issue = caps.setup_issue.as_deref().map(safe_status);
-        caps.default_model = caps.default_model.filter(|v| label(v));
-        caps.default_profile = caps.default_profile.filter(|v| label(v));
-        caps.default_voice = caps.default_voice.filter(|v| label(v));
+        )?);
         let enabled = caps.enabled;
         reply.capabilities = Some(caps);
         if !enabled {
@@ -1240,5 +1388,156 @@ mod tests {
         assert!(view.speech_ready(Some(5), Some(SESSION)));
         assert!(!view.speech_ready(Some(5), None));
         assert!(!view.speech_ready(Some(5), Some("ses_other")));
+    }
+
+    #[test]
+    fn capabilities_parse_voice_and_meeting_readiness_and_setup_issues() {
+        let disabled: Capabilities = decode(json!({
+            "enabled": false,
+            "configured": false,
+            "providers": ["openai", "google"],
+            "default_provider": "google",
+            "setup_issue": "Meeting capture is off. Set meeting.enable to true and meeting.<provider>.profile to an API-key profile in ycoding.json.",
+            "voice_enabled": false,
+            "voice_configured": false,
+            "voice_provider": "openai",
+            "voice_setup_issue": "Voice is off. Set voice.enable to true and voice.<provider>.profile to an API-key profile in ycoding.json."
+        }))
+        .unwrap();
+        assert!(!disabled.meeting_ready());
+        assert!(!disabled.voice_ready());
+        assert_eq!(
+            disabled.voice_cloud(),
+            Some(crate::voice_audio::Cloud::OpenaiRealtime)
+        );
+        assert!(disabled.voice_issue().starts_with("Voice is off."));
+        assert!(
+            disabled
+                .meeting_issue()
+                .starts_with("Meeting capture is off.")
+        );
+
+        let missing_profile: Capabilities = decode(json!({
+            "enabled": true,
+            "configured": false,
+            "providers": ["openai", "google"],
+            "default_provider": "google",
+            "setup_issue": "meeting.google.profile is not set.",
+            "voice_enabled": true,
+            "voice_configured": false,
+            "voice_provider": "google",
+            "voice_setup_issue": "voice.google.profile is not set."
+        }))
+        .unwrap();
+        assert!(!missing_profile.meeting_ready());
+        assert!(!missing_profile.voice_ready());
+        assert_eq!(
+            missing_profile.voice_cloud(),
+            Some(crate::voice_audio::Cloud::GeminiLive)
+        );
+        assert_eq!(
+            missing_profile.voice_issue(),
+            "voice.google.profile is not set."
+        );
+        assert_eq!(
+            missing_profile.meeting_issue(),
+            "meeting.google.profile is not set."
+        );
+
+        let ready: Capabilities = decode(json!({
+            "enabled": true,
+            "configured": true,
+            "providers": ["openai", "google"],
+            "default_provider": "google",
+            "default_profile": "work-google",
+            "voice_enabled": true,
+            "voice_configured": true,
+            "voice_provider": "openai",
+            "voice_profile": "work-openai"
+        }))
+        .unwrap();
+        assert!(ready.meeting_ready());
+        assert!(ready.voice_ready());
+        assert_eq!(ready.voice_profile.as_deref(), Some("work-openai"));
+
+        let legacy: Capabilities = decode(json!({
+            "enabled": true,
+            "configured": true,
+            "providers": ["openai"]
+        }))
+        .unwrap();
+        assert!(!legacy.voice_ready());
+        assert_eq!(legacy.voice_cloud(), None);
+        assert_eq!(legacy.voice_issue(), VOICE_DISABLED_TOOLTIP);
+
+        let sanitized = sanitize_capabilities(Capabilities {
+            voice_provider: Some("anthropic".into()),
+            voice_profile: Some("sk-secret".into()),
+            voice_setup_issue: Some("see https://private.example".into()),
+            ..Default::default()
+        });
+        assert_eq!(sanitized.voice_provider, None);
+        assert_eq!(sanitized.voice_profile, None);
+        assert_eq!(
+            sanitized.voice_setup_issue.as_deref(),
+            Some("see [private]")
+        );
+    }
+
+    #[test]
+    fn a_meeting_tool_result_becomes_a_card_with_the_latest_lines_and_capture_state() {
+        let result = json!({
+            "meeting": { "id": "m1", "status": "recording", "title": "Design sync" },
+            "meet": "https://meet.google.com/abc-defg-hij",
+            "viewUrl": "http://127.0.0.1:1/meeting",
+            "segments": [
+                { "id": "s1", "text": "one", "source": "remote" },
+                { "id": "s2", "text": "two", "source": "remote" },
+                { "id": "s3", "text": "three", "source": "microphone" },
+                { "id": "s4", "text": "four", "source": "remote" }
+            ],
+            "audio": { "native": true, "sources": { "remote": "capturing", "microphone": "disabled" } },
+            "config": { "transcription": { "provider": "google", "model": "gemini-4-live-translate" } }
+        })
+        .to_string();
+        let card = card("meeting", &result).unwrap();
+        assert_eq!(card.title.as_deref(), Some("Design sync"));
+        assert_eq!(card.status, "recording");
+        assert!(card.capturing);
+        assert_eq!(
+            card.meet.as_deref(),
+            Some("https://meet.google.com/abc-defg-hij")
+        );
+        assert_eq!(
+            card.route.as_deref(),
+            Some("google · gemini-4-live-translate")
+        );
+        assert_eq!(
+            card.lines,
+            [("Meet", "two"), ("You", "three"), ("Meet", "four")]
+                .map(|(source, text)| (source.to_owned(), text.to_owned()))
+        );
+        assert_eq!(card.error, None);
+    }
+
+    #[test]
+    fn a_stopped_or_failed_meeting_result_never_reads_as_capturing() {
+        let result = json!({
+            "meeting": { "id": "m1", "status": "stopped" },
+            "audio": { "sources": { "remote": "capturing" }, "error": "Tab audio lost" }
+        })
+        .to_string();
+        let card = card("meeting", &result).unwrap();
+        assert!(!card.capturing);
+        assert_eq!(card.error.as_deref(), Some("Tab audio lost"));
+    }
+
+    #[test]
+    fn only_a_well_formed_meeting_tool_result_makes_a_card() {
+        let result = json!({ "meeting": { "status": "ready" } }).to_string();
+        assert!(card("shell", &result).is_none());
+        assert!(card("meeting", "not json").is_none());
+        assert!(card("meeting", &json!({ "action": "start" }).to_string()).is_none());
+        assert!(card("meeting", &json!({ "meeting": {} }).to_string()).is_none());
     }
 }

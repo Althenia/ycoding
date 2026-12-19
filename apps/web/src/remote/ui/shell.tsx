@@ -1,7 +1,7 @@
 import { isSessionID, noticeSequence } from "@ycoding-ai/remote"
 import { VoiceAudioDialog } from "./voice-audio-settings"
-import { setVoiceConnection } from "../voice-preference"
-import { For, Show, createEffect, createMemo, createRenderEffect, createSignal, on, onCleanup, onMount, untrack, type JSX } from "solid-js"
+import { setVoiceConnection, setVoiceReadiness, voiceUnreadable } from "../voice-preference"
+import { For, Show, createComputed, createEffect, createMemo, createRenderEffect, createSignal, on, onCleanup, onMount, untrack, type JSX } from "solid-js"
 import { Portal } from "solid-js/web"
 import { createThrottler } from "@tanstack/solid-pacer"
 import { useLocation, useNavigate, useRouter } from "@tanstack/solid-router"
@@ -18,7 +18,7 @@ import { isAlertDeviceID, readSessionSearch, sessionSearch } from "../alert"
 import { AnswerLinkNotice, connectAnswers } from "./intelligent/answer-link"
 import { useRemote } from "../context"
 import { voiceScope } from "../voice-session"
-import { createMeetingWorkspace } from "../meeting"
+import { createMeetingWorkspace, meetingUnreadable, readMeetingReadiness, readVoiceReadiness, setMeetingReadiness } from "../meeting"
 import { MeetingBar } from "./meeting"
 import { preloadKeepAwake, preloadWorkspaces } from "../preload"
 import { SIGN_IN_PROVIDERS } from "../http"
@@ -64,7 +64,6 @@ import type { PaletteModelBinding } from "./command-palette-model"
 import { modelSelectionKey } from "./composer-logic"
 import { NewSessionButton, NewSessionComposer } from "./new-session"
 import { ProviderConnect } from "./provider-connect"
-import { readProviderAuthList } from "../provider-auth"
 import { DotsConnection } from "./dots-connection"
 import type { CatalogTarget } from "../catalog"
 import { ProjectsPage, ProjectPanel, ProjectsDialogs, ProjectStatus, ProjectFreshness, createProjectsData } from "./projects"
@@ -250,11 +249,6 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     setVoiceConnection({
       key: `${scope.deviceID}:${scope.generation}`,
       machine: activeDeviceName(),
-      loadProfiles: async (sessionID) => {
-        const outcome = await remote.store.link.request(scope, "provider.auth.list", { input: { target: { sessionID } } })
-        const current = remote.scope()
-        return outcome.status === "ok" && current?.deviceID === scope.deviceID && current.generation === scope.generation ? readProviderAuthList(outcome.value) : undefined
-      },
     })
   })
   onCleanup(() => setVoiceConnection(undefined))
@@ -313,6 +307,34 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const canCreateSession = () => state().connection.kind === "connected" && state().transport.kind === "open"
   const meeting = createMeetingWorkspace(remote.store.link, () => canCreateSession() ? remote.scope() : undefined)
   createEffect(on(remote.select(current => current.activeDeviceID), meeting.clear, { defer: true }))
+  const readinessTarget = createMemo(() => {
+    const scope = canCreateSession() ? remote.scope() : undefined
+    const workspaceID = state().selectedSessionInfo?.workspaceID ?? state().selectedWorkspaceID ?? newSessionWorkspaceID()
+    return scope && workspaceID ? { key: `${scope.deviceID}:${scope.generation}:${workspaceID}`, scope, workspaceID } : undefined
+  }, undefined, { equals: (previous, next) => previous?.key === next?.key })
+  createComputed(on(() => readinessTarget()?.key, () => {
+    setMeetingReadiness(undefined)
+    setVoiceReadiness(undefined)
+  }))
+  createEffect(() => {
+    const target = readinessTarget()
+    if (!target) return
+    let cancelled = false
+    onCleanup(() => { cancelled = true })
+    void untrack(() => meeting.capabilities(target.scope, target.workspaceID)).then(result => {
+      if (cancelled) return
+      setMeetingReadiness(readMeetingReadiness(result))
+      setVoiceReadiness(readVoiceReadiness(result))
+    }, () => {
+      if (cancelled) return
+      setMeetingReadiness(meetingUnreadable)
+      setVoiceReadiness(voiceUnreadable)
+    })
+  })
+  onCleanup(() => {
+    setMeetingReadiness(undefined)
+    setVoiceReadiness(undefined)
+  })
   const [listedGeneration, setListedGeneration] = createSignal<number>()
   createEffect(() => {
     if (state().sessionListStatus === "ready" || state().sessionListStatus === "error") setListedGeneration(state().generation)
@@ -860,7 +882,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                   </RoutePanel>
                   <Show when={view() === "/remote" && state().activeDeviceID === undefined}><DeviceNotice /></Show>
                   <RoutePanel active={view() === "/remote" && firstInventoryLoading()}><LoadingPlaceholder kind="screen" label="Gathering your Sessions…" /></RoutePanel>
-                  <RoutePanel active={view() === "/remote" && showNewSession()} preserve={newSessionVisited()} onInteract={() => setNewSessionVisited(true)}><For each={showNewSession() || newSessionVisited() ? [state().activeDeviceID] : []}>{() => <NewSessionComposer meeting={meeting} onMeeting={id => { atelier.focusCreated(id); openSession(id) }} registerPaletteModel={registerPaletteModel} onOpenSession={openSession} workspaceID={originWorkspaceID()} repositoryRequired={remote.store.repositoryRequired} onCreated={openCreatedSession} onWorkspaceChange={setNewSessionWorkspaceID} />}</For></RoutePanel>
+                  <RoutePanel active={view() === "/remote" && showNewSession()} preserve={newSessionVisited()} onInteract={() => setNewSessionVisited(true)}><For each={showNewSession() || newSessionVisited() ? [state().activeDeviceID] : []}>{() => <NewSessionComposer registerPaletteModel={registerPaletteModel} onOpenSession={openSession} workspaceID={originWorkspaceID()} repositoryRequired={remote.store.repositoryRequired} onCreated={openCreatedSession} onWorkspaceChange={setNewSessionWorkspaceID} />}</For></RoutePanel>
                   <RoutePanel active={view() === "/remote/session" && routeError() !== undefined}><p class="notice-strip" role="alert">{routeError()}</p></RoutePanel>
                   <RoutePanel active={view() === "/remote/session" && officeShown() && selected()}><OfficePresentation office={office} onSelectSession={openSession} /></RoutePanel>
                   <RoutePanel active={view() === "/remote/sessions"}>

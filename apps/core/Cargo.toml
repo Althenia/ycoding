@@ -80,6 +80,7 @@ ycoding-schema = { path = "../schema" }
 ycoding-store = { path = "../store" }
 
 [build-dependencies]
+cc.workspace = true
 prost-build.workspace = true
 
 [target.'cfg(unix)'.dependencies]

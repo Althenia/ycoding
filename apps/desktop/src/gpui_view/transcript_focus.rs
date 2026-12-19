@@ -43,6 +43,7 @@ struct Tool {
     label: String,
     millis: Option<u64>,
     child: Option<String>,
+    card: Option<crate::meeting::Card>,
 }
 
 enum Entry<'a> {
@@ -107,6 +108,9 @@ fn tool(message: &ui::Message, item: ToolItem) -> Tool {
         } if *id == item.id => Some((name, status, input, *time, structured, error)),
         _ => None,
     });
+    let card = part.and_then(|(name, _, _, _, structured, _)| {
+        crate::meeting::card(name, structured.as_deref()?)
+    });
     let (family, failed, label, millis, child) = match part {
         Some((name, status, input, time, structured, error)) => (
             name.clone(),
@@ -143,6 +147,7 @@ fn tool(message: &ui::Message, item: ToolItem) -> Tool {
         family,
         millis,
         child,
+        card,
     }
 }
 
@@ -734,6 +739,88 @@ impl Reveal {
             )
             .into_any_element()
     }
+}
+
+fn meeting_card(id: String, card: &crate::meeting::Card, palette: ShellPalette) -> Stateful<Div> {
+    let failed = card.error.is_some();
+    let (label, tone) = if failed {
+        ("Capture problem".to_owned(), desk::Status::Failed)
+    } else if card.capturing {
+        ("Meeting live".to_owned(), desk::Status::Done)
+    } else if card.status == "stopped" {
+        ("Meeting ended".to_owned(), desk::Status::Quiet)
+    } else {
+        (format!("Meeting {}", card.status), desk::Status::Waiting)
+    };
+    let heading = [card.title.as_deref(), card.meet.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    shell::paper(
+        div()
+            .id(SharedString::from(id.clone()))
+            .scene_probe(&id)
+            .debug_selector({
+                let id = id.clone();
+                move || id
+            })
+            .role(Role::Group)
+            .aria_label(format!("{label}. {heading}"))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .min_w_0()
+            .p_3(),
+        palette,
+    )
+    .child(
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(desk::status_label(&label, tone, palette))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(desk::MONO)
+                    .text_size(px(12.5))
+                    .text_color(rgb(palette.ink))
+                    .child(heading),
+            )
+            .children(card.route.clone().map(|route| {
+                div()
+                    .flex_none()
+                    .font_family(desk::MONO)
+                    .text_size(px(11.))
+                    .text_color(rgb(palette.tertiary_ink))
+                    .child(route)
+            })),
+    )
+    .children(card.lines.iter().map(|(source, words)| {
+        div()
+            .flex()
+            .items_baseline()
+            .gap_3()
+            .min_w_0()
+            .child(mono_caps(source.clone(), palette.tertiary_ink).flex_none())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(13.))
+                    .text_color(rgb(palette.ink))
+                    .child(words.clone()),
+            )
+    }))
+    .children(card.error.clone().map(|error| {
+        div()
+            .text_size(px(11.5))
+            .text_color(rgb(palette.danger_ink))
+            .child(format!("↳ {error}"))
+    }))
 }
 
 fn status_label(tool: &Tool, palette: ShellPalette) -> Div {
@@ -1513,6 +1600,24 @@ pub fn focus_sheet(
                     )
                     .flex_none()
                 });
+                if let Some(card) = &tool.card {
+                    rows.push(
+                        row(0.).child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .min_w_0()
+                                .children(header)
+                                .child(meeting_card(
+                                    format!("focus-meeting-{}-{}", message.id, tool.item.id),
+                                    card,
+                                    palette,
+                                )),
+                        ),
+                    );
+                    continue;
+                }
                 let chip = InkChip {
                     id: format!("focus-tool-{}-{}", message.id, tool.item.id).into(),
                     inspect,

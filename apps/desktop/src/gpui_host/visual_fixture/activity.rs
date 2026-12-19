@@ -22,6 +22,7 @@ impl Application for Source {
             Intent::ProjectPanel(false) if self.snapshot().project_panel => {
                 Arc::make_mut(&mut self.state.borrow_mut()).project_panel = false;
             }
+            Intent::LoadMeetingCapabilities(_) => {}
             Intent::ReadCompanion(request)
                 if Some(&request.owner) == model::Owner::current(&self.snapshot()).as_ref() => {}
             _ => {

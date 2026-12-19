@@ -193,6 +193,7 @@ enum Scene {
     MeetingReady,
     MeetingReview,
     MeetingLive,
+    MeetingChat,
     MeetingWaiting,
     AtelierTimeline,
     TimelineContext,
@@ -294,6 +295,7 @@ impl Scene {
             | Self::AtelierFocusDetails
             | Self::AtelierProcessing
             | Self::MeetingLive
+            | Self::MeetingChat
             | Self::MeetingReady
             | Self::MeetingReview
             | Self::MeetingWaiting
@@ -362,6 +364,7 @@ impl Scene {
             "meeting-ready" => Ok(Self::MeetingReady),
             "meeting-review" => Ok(Self::MeetingReview),
             "meeting-live" => Ok(Self::MeetingLive),
+            "meeting-chat" => Ok(Self::MeetingChat),
             "meeting-waiting" => Ok(Self::MeetingWaiting),
             "atelier-companion-window" => Ok(Self::AtelierCompanionWindow),
             "atelier-timeline" => Ok(Self::AtelierTimeline),
@@ -412,7 +415,64 @@ impl Scene {
 
     fn state(self) -> State {
         match self {
-            Self::MeetingJourney => return Self::MeetingSetup.state(),
+            Self::MeetingJourney => return Self::MeetingReady.state(),
+            Self::MeetingChat => {
+                let mut state = Self::AtelierFocus.state();
+                let result = serde_json::json!({
+                    "meeting": { "id": "meeting_1", "status": "recording", "title": "Design sync" },
+                    "meet": "https://meet.google.com/abc-defg-hij",
+                    "viewUrl": "http://127.0.0.1:4096/meeting",
+                    "segments": [
+                        { "id": "s1", "text": "Let's ship the shared voice schema first and remove the browser consent screen.", "source": "remote" },
+                        { "id": "s2", "text": "Agreed, the CoreAudio Process Tap streams straight into this Session.", "source": "microphone" }
+                    ],
+                    "audio": { "native": true, "sources": { "remote": "capturing", "microphone": "enabled" } },
+                    "config": { "transcription": { "provider": "google", "model": "gemini-4-live-translate" } }
+                })
+                .to_string();
+                if let Read::Ready(transcript) = &mut state.chat.transcript {
+                    let message = |id: &str, from_user: bool, text: &str, parts| ui::Message {
+                        id: id.into(),
+                        text: text.into(),
+                        author: if from_user { "you" } else { "build" }.into(),
+                        delivery: ui::DeliveryStatus::Sent,
+                        from_user,
+                        streaming: false,
+                        created: 2_000,
+                        parts,
+                        rating: None,
+                    };
+                    transcript.value = vec![
+                        message(
+                            "msg_meeting_prompt",
+                            true,
+                            "Join https://meet.google.com/abc-defg-hij and keep notes here.",
+                            vec![ui::MessagePart::Text(
+                                "Join https://meet.google.com/abc-defg-hij and keep notes here."
+                                    .into(),
+                            )],
+                        ),
+                        message(
+                            "msg_meeting",
+                            false,
+                            "",
+                            vec![ui::MessagePart::Tool {
+                                id: "part_meeting".into(),
+                                name: "meeting".into(),
+                                status: "completed".into(),
+                                input: r#"{"action":"start","meet":"abc-defg-hij"}"#.into(),
+                                content: Vec::new(),
+                                executed: Some(true),
+                                time: ui::ToolTime::default(),
+                                structured: Some(result),
+                                result: None,
+                                error: None,
+                            }],
+                        ),
+                    ];
+                }
+                return state;
+            }
             Self::FirstProject => return evidence::project(),
             Self::ParityBoard | Self::ParityFocus | Self::ParityTimeline => {
                 return parity::relay();
@@ -438,12 +498,17 @@ impl Scene {
                 };
                 state.meeting.directory = "/workspace/ycoding".into();
                 state.meeting.connection = state.connection.revision();
+                state.meeting.capabilities_revision = state.connection.revision();
                 state.meeting.capabilities = Some(Capabilities {
                     enabled: true,
                     configured: true,
                     providers: vec!["openai".into(), "google".into()],
                     default_provider: Some("google".into()),
                     default_voice: Some("Kore".into()),
+                    voice_enabled: Some(true),
+                    voice_configured: Some(true),
+                    voice_provider: Some("google".into()),
+                    voice_profile: Some("work".into()),
                     ..Default::default()
                 });
                 if self == Self::MeetingSetup {

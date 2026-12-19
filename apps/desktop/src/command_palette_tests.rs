@@ -81,21 +81,14 @@ fn session_owner(id: &str) -> Owner {
 }
 
 #[test]
-fn new_meeting_is_available_before_and_during_a_session_without_a_chat_action() {
+fn new_meeting_is_absent_from_command_palette_before_and_during_a_session() {
     let owner = session_owner("ses_engineering");
     for owner in [None, Some(&owner)] {
         let list = actions(&context(&[], owner));
-        let entries: Vec<_> = list
-            .iter()
-            .filter(|item| item.label == "New Meeting")
-            .collect();
-        assert_eq!(entries.len(), 1, "New Meeting opens its own window");
-        assert_eq!(entries[0].group, Group::Session);
-        assert!(entries[0].keywords.contains("Google Meet"));
-        assert_ne!(entries[0].run, Run::NewChat);
-        assert_eq!(
-            palette::effect(&entries[0].run, &commands::Scope::default()),
-            Some(palette::Effect::NewMeeting)
+        assert!(
+            list.iter()
+                .all(|item| item.label != "New Meeting" && item.id != "new-meeting"),
+            "New Meeting must not appear in the command palette"
         );
     }
 }

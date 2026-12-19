@@ -635,3 +635,16 @@ fn an_interrupted_preview_settles_so_the_next_play_starts_on_the_first_click() {
     assert_eq!(lab.interrupt(), Effect::Stop);
     assert_eq!(lab.interrupt(), Effect::None, "settling twice is harmless");
 }
+
+#[test]
+fn source_available_lists_device_and_only_the_configured_cloud_provider() {
+    assert_eq!(Source::available(None), vec![Source::Device]);
+    assert_eq!(
+        Source::available(Some(Cloud::OpenaiRealtime)),
+        vec![Source::Device, Source::OpenaiRealtime]
+    );
+    assert_eq!(
+        Source::available(Some(Cloud::GeminiLive)),
+        vec![Source::Device, Source::GeminiLive]
+    );
+}

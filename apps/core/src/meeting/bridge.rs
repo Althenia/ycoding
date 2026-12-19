@@ -44,6 +44,9 @@ pub enum CaptureMessage {
         capture_id: String,
         microphone: bool,
     },
+    StartNative {
+        capture_id: String,
+    },
     Audio {
         capture_id: String,
         source: AudioSource,
@@ -65,6 +68,7 @@ impl CaptureMessage {
     pub fn capture_id(&self) -> &str {
         match self {
             Self::Start { capture_id, .. }
+            | Self::StartNative { capture_id }
             | Self::Audio { capture_id, .. }
             | Self::Stop { capture_id, .. }
             | Self::Heartbeat { capture_id } => capture_id,
@@ -226,6 +230,13 @@ impl Bridge {
 
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    pub fn view_url(&self) -> String {
+        format!(
+            "http://127.0.0.1:{}/view#key={}",
+            self.shared.port, self.shared.view_key
+        )
     }
 
     pub async fn close(&self) {
@@ -575,7 +586,10 @@ async fn capture(shared: &Arc<Shared>, body: Value) -> Reply {
     };
     let heartbeat = matches!(message, CaptureMessage::Heartbeat { .. });
     let stopping = matches!(message, CaptureMessage::Stop { .. });
-    let starting = matches!(message, CaptureMessage::Start { .. });
+    let starting = matches!(
+        message,
+        CaptureMessage::Start { .. } | CaptureMessage::StartNative { .. }
+    );
     let capture_id = message.capture_id().to_owned();
     let delivery = {
         let mut state = lock(&shared.state);
@@ -608,7 +622,7 @@ async fn capture(shared: &Arc<Shared>, body: Value) -> Reply {
         let mut state = lock(&shared.state);
         let was_active = state.active.is_some();
         if !state.closed {
-            if starting {
+            if starting && result.get("accepted") != Some(&Value::Bool(false)) {
                 state.active = Some((capture_id.clone(), Instant::now()));
             }
             if let Some((active, seen)) = &mut state.active
@@ -700,14 +714,14 @@ pub fn parse_capture(value: &Value) -> Option<CaptureMessage> {
         "heartbeat" if exact_keys(value, &["type", "captureID"]) => {
             Some(CaptureMessage::Heartbeat { capture_id })
         }
-        "start"
-            if exact_keys(value, &["type", "captureID", "microphone", "consent"])
-                && map.get("consent") == Some(&Value::Bool(true)) =>
-        {
+        "start" if exact_keys(value, &["type", "captureID", "microphone"]) => {
             Some(CaptureMessage::Start {
                 capture_id,
                 microphone: map.get("microphone")?.as_bool()?,
             })
+        }
+        "startNative" if exact_keys(value, &["type", "captureID"]) => {
+            Some(CaptureMessage::StartNative { capture_id })
         }
         "stop" if exact_keys(value, &["type", "captureID", "reason"]) => {
             let reason = map.get("reason")?.as_str()?;

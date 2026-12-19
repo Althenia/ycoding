@@ -51,22 +51,6 @@ impl Stage {
     }
 }
 
-pub(crate) fn engineering_routes(models: &[Value]) -> impl Iterator<Item = Value> {
-    models
-        .iter()
-        .filter(|model| selectable(model))
-        .flat_map(|model| {
-            (model["enabled"] == true)
-                .then(|| model_ref(model))
-                .into_iter()
-                .chain(profiles(model).filter_map(|profile| {
-                    let mut route = model_ref(model);
-                    route["profile"] = json!(field(profile, "name")?);
-                    Some(route)
-                }))
-        })
-}
-
 fn selectable(model: &Value) -> bool {
     model["status"] != "deprecated"
         && (model["enabled"] == true || profiles(model).next().is_some())

@@ -95,9 +95,6 @@ pub enum Downstream {
         size: i64,
         added: Option<i64>,
     },
-    Window {
-        size: i64,
-    },
     Fresh {
         bootstrap: i64,
     },
@@ -116,13 +113,6 @@ pub fn downstream_budget(
             added: Some(added),
         }) if used >= 0 && size > 0 && added >= 0 => (
             used.saturating_add(added),
-            Capabilities {
-                context_window_tokens: capabilities.context_window_tokens.min(size),
-                ..capabilities
-            },
-        ),
-        Some(Downstream::Window { size }) if size > 0 => (
-            estimate,
             Capabilities {
                 context_window_tokens: capabilities.context_window_tokens.min(size),
                 ..capabilities

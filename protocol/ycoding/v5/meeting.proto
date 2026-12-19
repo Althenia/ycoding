@@ -81,6 +81,11 @@ message MeetingCapabilities {
   optional LosslessString default_profile = 6 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
   optional LosslessString default_voice = 7 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
   optional LosslessString setup_issue = 8 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 512 }];
+  optional bool voice_enabled = 9;
+  optional bool voice_configured = 10;
+  optional LosslessString voice_provider = 11 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional LosslessString voice_profile = 12 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional LosslessString voice_setup_issue = 13 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 512 }];
 }
 
 message MeetingSnapshot {

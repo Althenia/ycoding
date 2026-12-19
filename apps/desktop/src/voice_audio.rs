@@ -25,7 +25,16 @@ pub enum Source {
 }
 
 impl Source {
-    pub const ALL: [Self; 3] = [Self::Device, Self::GeminiLive, Self::OpenaiRealtime];
+    pub fn available(configured: Option<Cloud>) -> Vec<Self> {
+        let mut sources = vec![Self::Device];
+        if let Some(cloud) = configured {
+            sources.push(match cloud {
+                Cloud::GeminiLive => Self::GeminiLive,
+                Cloud::OpenaiRealtime => Self::OpenaiRealtime,
+            });
+        }
+        sources
+    }
 
     pub fn label(self) -> &'static str {
         match self {

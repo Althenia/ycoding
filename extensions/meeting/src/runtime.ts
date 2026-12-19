@@ -740,7 +740,7 @@ export class MeetingRuntime {
     await this.stop(id)
     this.options.store.updateMeeting(id, {
       status: "interrupted",
-      error: "Capture source disconnected. Re-arm and start from the live page with fresh consent to record again.",
+      error: "Capture source disconnected. Re-arm and start from the live page to record again.",
     })
   }
 

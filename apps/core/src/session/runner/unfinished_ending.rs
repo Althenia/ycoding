@@ -6,7 +6,9 @@ pub const UNSETTLED_STEP_MESSAGE: &str = "Provider did not settle the step";
 
 pub const INCOMPLETE_RESPONSE_MESSAGE: &str = "Provider did not complete the response";
 
-pub const ANSWERLESS_AFTER_RECOVERY_MESSAGE: &str = "The provider returned no answer after text-only recovery. Retry the request or choose another model.";
+pub const ANSWERLESS_AFTER_RECOVERY_MESSAGE: &str = "I couldn’t produce a final answer after two attempts. Check any tool results above before retrying; earlier actions may have completed.";
+
+pub(super) const RECOVERY_REQUEST: &str = "Give the response to the user's latest request now, in the format they asked for, including any requested structure such as JSON. Use only what the conversation and tool results above show: report unfinished or failed work as such and never present it as done. Do not call tools.";
 
 pub(super) fn can_retry_stream(request: &llm::Request, publisher: &Publisher) -> bool {
     !matches!(request.model.route.transport, Transport::Language(_))

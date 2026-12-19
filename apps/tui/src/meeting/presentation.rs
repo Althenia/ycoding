@@ -1,53 +1,25 @@
 use super::{Item, MODES, Op, Screen, State, label};
 use crate::{
-    chrome::{self, ERROR, INFO, SUBDUED, SUCCESS, TEXT, WARNING},
+    chrome::{ERROR, INFO, SUBDUED, SUCCESS, TEXT, WARNING},
     dialog::{self, CompactOption, CompactPanel, PANEL, Panel, row, style},
     session::App,
     style::Color,
-    terminal::{self, Editor, cell_width, safe, trim_cells},
+    terminal::{self, cell_width, safe, trim_cells},
     wire::field,
 };
 
 pub(super) fn items(state: &State) -> Vec<Item> {
     use Item::*;
-    if state.screen == Screen::Setup {
-        return vec![
-            Link,
-            Workspace,
-            Agent,
-            Provider,
-            Model,
-            Profile,
-            Voice,
-            Mode,
-            Enable,
-            Engineering,
-            Start,
-            Join,
-            Refresh,
-        ];
-    }
     if state.room["meeting_id"].is_null() {
-        return vec![New, Refresh];
+        return vec![Start, Refresh];
     }
-    let mut rows = vec![
-        if state.pending_agent.is_some() {
-            RetryAgent
-        } else {
-            Chat
-        },
-        Transcript,
-        Notes,
-    ];
+    let mut rows = vec![Chat, Transcript, Notes];
     if state.phase() == "ready" {
-        if state.pending_agent.is_none() {
-            rows.extend([Link, Mode, Enable, Join]);
-        }
         rows.push(Leave);
     } else if state.active() {
         rows.extend([Mode, Enable, Mute, Interrupt, Speak, Leave]);
     } else {
-        rows.push(New);
+        rows.push(Start);
     }
     rows.extend([Activity, Refresh]);
     rows
@@ -88,115 +60,50 @@ fn work(app: &App) -> &'static str {
 
 fn entry(app: &App, item: Item, width: usize) -> CompactOption {
     let state = &app.meeting;
-    let form = &state.setup;
     let room = &state.room;
-    let setup = state.screen == Screen::Setup || state.phase() == "ready";
-    let default = |key| {
-        if form.provider.as_deref() == field(&state.caps, "default_provider") {
-            field(&state.caps, key)
-                .filter(|text| label(text))
-                .unwrap_or("Host default")
-        } else {
-            "Host default"
-        }
-    };
-    let input = |editor: &Editor, hint: &str| {
-        if editor.text().is_empty() {
-            hint.to_owned()
-        } else {
-            editor.text()
-        }
-    };
-    let (title, value, ink) = match item {
-        Item::Workspace => (
-            "Workspace",
-            app.location.workspace_id.as_ref().map_or_else(
-                || app.location.directory.clone(),
-                |id| format!("{} · {id}", app.location.directory),
-            ),
-            TEXT,
-        ),
-        Item::Agent => (
-            "Agent",
-            form.agent
-                .clone()
-                .unwrap_or_else(|| "Session default".into()),
-            TEXT,
-        ),
-        Item::Engineering => (
-            if width < 42 {
-                "Private model"
+    let (title, value, ink, detail) = match item {
+        Item::Start => {
+            if app.capabilities.meeting_ready() {
+                (
+                    "Start meeting capture",
+                    app.capabilities.meeting_short(),
+                    SUCCESS,
+                    None,
+                )
             } else {
-                "Engineering model"
-            },
-            form.engineering
-                .clone()
-                .or_else(|| crate::target::model(app))
-                .as_ref()
-                .and_then(model_name)
-                .unwrap_or_else(|| "Host default".into()),
-            TEXT,
-        ),
-        Item::Provider => (
-            "Live provider",
-            form.provider
-                .clone()
-                .unwrap_or_else(|| "Host default".into()),
-            TEXT,
-        ),
-        Item::Model => (
-            "Live model",
-            input(&form.model, default("default_model")),
-            TEXT,
-        ),
-        Item::Profile => (
-            "Stored profile",
-            input(&form.profile, default("default_profile")),
-            TEXT,
-        ),
-        Item::Voice => ("Voice", input(&form.voice, default("default_voice")), TEXT),
-        Item::Link => ("Meet URL", input(&form.link, "Link or code"), INFO),
+                (
+                    "Start meeting capture [disabled]",
+                    app.capabilities.meeting_short(),
+                    WARNING,
+                    Some(app.capabilities.meeting_issue()),
+                )
+            }
+        }
         Item::Mode => {
-            let label = if setup {
-                MODES[form.mode].1
-            } else {
-                MODES
-                    .iter()
-                    .find(|(m, _)| room["mode"] == *m)
-                    .map_or("Unknown", |(_, label)| *label)
-            };
+            let label = MODES
+                .iter()
+                .find(|(m, _)| room["mode"] == *m)
+                .map_or("Unknown", |(_, label)| *label);
             (
                 if width < 38 { "Mode" } else { "Participation" },
                 label.to_owned(),
                 INFO,
+                None,
             )
         }
         Item::Enable => {
-            let enabled = if setup {
-                form.enable
+            if room["speaking_enabled"] == true {
+                ("Speak enabled", "On".into(), SUCCESS, None)
             } else {
-                room["speaking_enabled"] == true
-            };
-            if enabled {
-                ("Speak enabled", "On".into(), SUCCESS)
-            } else {
-                ("Speak enabled", "Off".into(), SUBDUED)
+                ("Speak enabled", "Off".into(), SUBDUED, None)
             }
         }
-        Item::Chat => ("Private chat", work(app).into(), INFO),
-        Item::Activity => ("Activity", "Details".into(), INFO),
-        Item::RetryAgent => (
-            "Retry agent",
-            state.pending_agent.clone().unwrap_or_default(),
-            WARNING,
-        ),
-        Item::Transcript => ("Transcript", "Read".into(), INFO),
-        Item::Notes => ("Summary & actions", "Read".into(), INFO),
-        Item::Start if width < 42 => ("Start private", "No audio".into(), INFO),
-        Item::Start => ("Start private Session", "No audio".into(), INFO),
-        Item::Join => ("Join Google Meet", "Visible".into(), WARNING),
-        Item::Mute if room["muted"] == true => ("Unmute", "Muted".into(), WARNING),
-        Item::Mute => ("Mute", "Unmuted".into(), TEXT),
+        Item::Chat => ("Private chat", work(app).into(), INFO, None),
+        Item::Activity => ("Activity", "Details".into(), INFO, None),
+        Item::Transcript => ("Transcript", "Read".into(), INFO, None),
+        Item::Notes => ("Summary & actions", "Read".into(), INFO, None),
+        Item::Mute if room["muted"] == true => ("Unmute", "Muted".into(), WARNING, None),
+        Item::Mute => ("Mute", "Unmuted".into(), TEXT, None),
         Item::Interrupt => (
             "Interrupt speech",
             if room["speaking"] == true {
@@ -205,24 +112,24 @@ fn entry(app: &App, item: Item, width: usize) -> CompactOption {
                 String::new()
             },
             WARNING,
+            None,
         ),
-        Item::Speak if state.can_speak() => ("Speak…", "Review first".into(), WARNING),
-        Item::Speak => ("Speak…", "Not available in this meeting".into(), SUBDUED),
-        Item::Leave => ("Leave meeting", "Keep chat".into(), ERROR),
-        Item::Refresh => ("Refresh", String::new(), SUBDUED),
-        Item::New => ("New Meeting", String::new(), INFO),
-    };
-    let (value, ink) = if form.invalid_labels.contains(&item) {
-        ("Invalid label".into(), ERROR)
-    } else {
-        (value, ink)
+        Item::Speak if state.can_speak() => ("Speak…", "Review first".into(), WARNING, None),
+        Item::Speak => (
+            "Speak…",
+            "Not available in this meeting".into(),
+            SUBDUED,
+            None,
+        ),
+        Item::Leave => ("Leave meeting", "Keep chat".into(), ERROR, None),
+        Item::Refresh => ("Refresh", String::new(), SUBDUED, None),
     };
     let value = trim_cells(&safe(&value), width.saturating_sub(11 + cell_width(title)));
     CompactOption {
         title: title.into(),
         description: None,
         value: (!value.is_empty()).then_some((value, ink)),
-        detail: None,
+        detail,
     }
 }
 
@@ -230,16 +137,14 @@ fn hint(app: &App, name: &str) -> String {
     app.keymap.label(name, false).unwrap_or_else(|| "—".into())
 }
 
-fn notice(app: &App, compact: bool, item: Item) -> String {
+fn notice(app: &App, item: Item) -> String {
     let state = &app.meeting;
     if !app.online {
         return "Offline · controls unavailable".into();
     }
     if let Some(op) = state.pending.filter(|op| op.writes()) {
         return match op {
-            Op::Start => "Creating private Session…",
-            Op::Agent => "Switching engineering agent…",
-            Op::Join => "Requesting admission…",
+            Op::Start => "Starting meeting capture…",
             Op::Speak => "Submitting reviewed speech…",
             Op::Leave => "Leaving meeting…",
             _ => "Updating voice controls…",
@@ -250,30 +155,28 @@ fn notice(app: &App, compact: bool, item: Item) -> String {
         return format!("Refresh · {error}");
     }
     if let Some(error) = &state.feedback {
+        if state.room["meeting_id"].is_null()
+            && !app.capabilities.meeting_ready()
+            && error == &app.capabilities.meeting_issue()
+        {
+            return String::new();
+        }
         return error.clone();
     }
-    if state.screen == Screen::Setup {
-        return match &state.caps {
-            caps if caps.is_null() => "Checking participant setup…".into(),
-            caps if caps["enabled"] != true => {
-                "Participant disabled · ycoding-runtime serve --meeting".into()
-            }
-            caps if caps["configured"] != true => field(caps, "setup_issue")
-                .unwrap_or("Set up the host participant before joining")
-                .into(),
-            _ if compact && item == Item::Join => "Live provider receives audio".into(),
-            _ if compact => "Visible bot · private chat".into(),
-            _ => "Visible self-hosted participant · chat stays private".into(),
-        };
-    }
-    if !state.fresh {
+    if !state.fresh && item != Item::Start {
         return "Checking meeting…".into();
     }
     if let Some(reason) = field(&state.room, "reason") {
         return reason.to_owned();
     }
     if state.room["meeting_id"].is_null() {
-        return "No participant in this workspace".into();
+        if !app.capabilities.loaded {
+            return "Checking meeting readiness…".into();
+        }
+        if !app.capabilities.meeting_ready() {
+            return String::new();
+        }
+        return "Chat-first: paste a Meet URL in chat or press Enter to start".into();
     }
     let room = &state.room;
     let mut info = ["live_provider", "live_model", "live_profile", "voice"]
@@ -308,9 +211,8 @@ pub(super) fn layout(app: &App, size: (usize, usize)) -> CompactPanel {
     {
         return document(app, size);
     }
-    let setup = state.screen == Screen::Setup;
-    let title = if setup {
-        "New Meeting · Google Meet".into()
+    let title = if state.room["meeting_id"].is_null() {
+        "Meeting capture".into()
     } else {
         format!("Google Meet · {}", state.phase())
     };
@@ -322,54 +224,39 @@ pub(super) fn layout(app: &App, size: (usize, usize)) -> CompactPanel {
         .map(|item| entry(app, *item, width))
         .collect::<Vec<_>>();
     let submit = hint(app, "dialog.select.submit");
-    let model = state
-        .setup
-        .engineering
-        .clone()
-        .or_else(|| crate::target::model(app));
-    let engineering = model.as_ref().and_then(|model| {
-        Some(format!(
-            "Private Session · {}/{}",
-            field(model, "providerID")?,
-            field(model, "id")?
-        ))
-    });
+    let meeting_provider = app
+        .capabilities
+        .meeting_provider
+        .as_deref()
+        .unwrap_or("google");
     let help = match controls[selected] {
-        item if state.setup.invalid_labels.contains(&item) => "Invalid label · Backspace to clear",
-        Item::Workspace => "Switch workspace, then open New Meeting there",
-        Item::Provider | Item::Agent => "Select to cycle",
-        Item::Engineering => "Cycle private models · live voice stays separate",
-        Item::Activity => "Connection, playback and private work",
-        Item::Mute => "Mute stops playback, not capture · leave to stop capture",
-        Item::Interrupt => "Stop playback · private work continues",
-        Item::Mode => "Select to cycle · Listen and Private never speak",
-        Item::Link => "Paste the link · visible self-hosted participant",
-        Item::Profile => "Stored profile name only · never paste a key",
-        Item::Model | Item::Voice => "Type to override the host default",
-        Item::Enable => "Toggle speech · review public text separately",
-        Item::Join => "Join as YCoding AI (bot) · live provider receives audio",
-        Item::Chat => "Private engineering Session · work continues after leaving",
-        Item::RetryAgent => "Agent not confirmed · retry on the existing Session",
-        Item::Notes => "Summary, decisions and proposed actions · read only",
-        Item::Start => engineering
-            .as_deref()
-            .unwrap_or("Private Session · host model default"),
-        Item::Speak => "Review public text · never include secrets",
-        _ => "Private work stays in the Session",
+        Item::Start if app.capabilities.meeting_ready() => {
+            "Or paste a Google Meet URL in chat to start lazily".to_owned()
+        }
+        Item::Start => {
+            format!("Set meeting.enable and meeting.{meeting_provider}.profile in ycoding.json")
+        }
+        Item::Activity => "Connection, playback and private work".to_owned(),
+        Item::Mute => "Mute stops playback, not capture · leave to stop capture".to_owned(),
+        Item::Interrupt => "Stop playback · private work continues".to_owned(),
+        Item::Mode => "Select to cycle · Listen and Private never speak".to_owned(),
+        Item::Enable => "Toggle speech · review public text separately".to_owned(),
+        Item::Chat => "Private engineering Session · work continues after leaving".to_owned(),
+        Item::Notes => "Summary, decisions and proposed actions · read only".to_owned(),
+        Item::Speak => "Review public text · never include secrets".to_owned(),
+        _ => "Private work stays in the Session".to_owned(),
     };
     let arrows = format!(
         "{}{}",
         hint(app, "dialog.select.prev"),
         hint(app, "dialog.select.next")
     );
-    let notice = notice(app, width < 42, controls[selected]);
+    let notice = notice(app, controls[selected]);
     let help = if width < 42 {
         match controls[selected] {
-            Item::Join => "Join as YCoding AI (bot)",
-            Item::Mute => "Playback only · not capture",
-            Item::Mode => "Listen & Private stay silent",
-            Item::Engineering => "Cycle private models",
-            Item::Start => "No request to join",
+            Item::Mute => "Playback only · not capture".to_owned(),
+            Item::Mode => "Listen & Private stay silent".to_owned(),
+            Item::Start => "Paste Meet URL in chat".to_owned(),
             _ => help,
         }
     } else {
@@ -383,52 +270,9 @@ pub(super) fn layout(app: &App, size: (usize, usize)) -> CompactPanel {
             format!("{arrows} move · {submit} select · esc back")
         },
         trim_cells(&safe(&notice), footer_width),
-        trim_cells(&safe(help), footer_width),
+        trim_cells(&safe(&help), footer_width),
     ];
-    let mut output = dialog::compact_panel(&title, &options, selected, "", &footer, size);
-    let form = &state.setup;
-    let input = match controls[selected] {
-        Item::Link => Some(&form.link),
-        Item::Model => Some(&form.model),
-        Item::Profile => Some(&form.profile),
-        Item::Voice => Some(&form.voice),
-        _ => None,
-    };
-    let panel = &mut output.panel;
-    if let Some(editor) = input
-        && let Some(&(y, _)) = output.options.iter().find(|(_, i)| *i == selected)
-    {
-        let x = 8 + cell_width(&options[selected].title);
-        let room = width.saturating_sub(x + 4);
-        if room > 0 {
-            let (lines, (col, _)) = editor.view(room, 1);
-            let line = &mut panel.lines[y];
-            let text = if editor.text().is_empty() {
-                options[selected].value.as_ref().map_or("", |(s, _)| s)
-            } else {
-                &lines[0]
-            };
-            let text = trim_cells(text, room);
-            let field = format!("{text}{}", " ".repeat(room - cell_width(&text)));
-            *line = crate::atelier::overlay(
-                line,
-                width,
-                x,
-                &field,
-                style(
-                    if editor.text().is_empty() {
-                        SUBDUED
-                    } else {
-                        TEXT
-                    },
-                    chrome::BAND,
-                    false,
-                ),
-            );
-            panel.cursor = Some((panel.x + x + col.min(room - 1), panel.y + y));
-        }
-    }
-    output
+    dialog::compact_panel(&title, &options, selected, "", &footer, size)
 }
 
 pub(super) fn segment_meta(segment: &serde_json::Value) -> Option<String> {
@@ -548,38 +392,35 @@ fn body(app: &App, width: usize) -> Vec<(String, Color, bool)> {
             }
         }
         if let Some(text) = field(&state.room, "partial_transcript") {
-            add(&format!("Live · {text}"), SUBDUED, false);
+            add("Live", INFO, true);
+            add(text, SUBDUED, false);
         }
     } else {
-        for (heading, key) in [("SUMMARY", "summary"), ("PLAN", "plan")] {
-            add(heading, INFO, true);
-            add(
-                field(&state.notes, key).unwrap_or("No notes yet"),
-                TEXT,
-                false,
-            );
+        let notes = &state.notes;
+        if let Some(summary) = field(notes, "summary") {
+            add("Summary", INFO, true);
+            add(summary, TEXT, false);
         }
-        for (heading, key) in [
-            ("FINDINGS & DECISIONS", "findings"),
-            ("PROPOSED ACTIONS", "proposals"),
-        ] {
-            add(heading, INFO, true);
-            let items = state.notes[key].as_array().map_or(&[][..], Vec::as_slice);
-            if items.is_empty() {
-                add("None recorded yet", SUBDUED, false);
-            }
+        if let Some(plan) = field(notes, "plan") {
+            add("Plan", INFO, true);
+            add(plan, TEXT, false);
+        }
+        for (heading, key) in [("Findings", "findings"), ("Proposed actions", "proposals")] {
+            let items = notes[key].as_array().into_iter().flatten();
+            let mut shown = false;
             for item in items {
                 if let Some(text) = field(item, "text") {
-                    add(
-                        &format!("{} · {text}", field(item, "status").unwrap_or("Unknown")),
-                        TEXT,
-                        false,
-                    );
+                    if !shown {
+                        add(heading, INFO, true);
+                        shown = true;
+                    }
+                    let status = field(item, "status").unwrap_or("open");
+                    add(&format!("{status} · {text}"), TEXT, false);
                     let sources = item["segment_ids"]
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .filter_map(|id| id.as_str())
+                        .filter_map(|s| s.as_str())
                         .collect::<Vec<_>>();
                     if !sources.is_empty() {
                         add(&format!("Sources · {}", sources.join(", ")), SUBDUED, false);
@@ -668,9 +509,9 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
         );
         if review && width < 54 && max > 0 {
             format!(
-                "{arrows} choose · {submit} confirm · {}/{}",
+                "{arrows} choose · {submit} confirm · {}/{max_p}",
                 top + 1,
-                max + 1
+                max_p = max + 1
             )
         } else if review && width < 54 {
             format!("{arrows} choose · {submit} confirm")

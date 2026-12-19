@@ -4598,9 +4598,6 @@ fn downstream_budget_follows_only_the_live_conversation_it_continues() {
         tool_payloads: None,
         history: history.clone(),
     };
-    let outgoing = |previous, body: &Body, selection: &Selection, current: &[usize]| {
-        outgoing(previous, body, selection, current, None)
-    };
     let selection = Selection::default();
     let pending = PendingBatch::default();
     let name_map = NameMap::default();
@@ -4735,15 +4732,21 @@ fn downstream_budget_follows_only_the_live_conversation_it_continues() {
 }
 
 #[test]
-fn downstream_window_survives_a_turn_without_usage_and_dies_with_the_conversation() {
-    use crate::session::context_pressure::Downstream;
+fn downstream_sample_survives_a_turn_without_usage_and_dies_with_the_conversation() {
+    use crate::session::context_pressure::{Downstream, estimate};
     let user = |text: &str| json!({"role":"user","content":[{"type":"text","text":text}]});
     let assistant =
         |text: &str| json!({"role":"assistant","content":[{"type":"text","text":text}]});
     let tools = vec![json!({"name":"read"})];
-    let covered = vec![user("One"), assistant("Two")];
-    let mut history = covered.clone();
-    history.push(user("Three"));
+    let sampled = [user("One"), assistant("Two")];
+    let silent = vec![
+        user("One"),
+        assistant("Two"),
+        user("Three"),
+        assistant("Four"),
+    ];
+    let mut history = silent.clone();
+    history.push(user("Five"));
     let body = Body {
         system: "sys".into(),
         system_updates: Vec::new(),
@@ -4761,42 +4764,47 @@ fn downstream_window_survives_a_turn_without_usage_and_dies_with_the_conversatio
         system_updates: &[],
         tools: &live_tools,
         selection: &selection.options,
-        history: &covered,
+        history: &silent,
         pending: &pending,
         name_map: &name_map,
         deferred_context: false,
     };
     let open = context(false);
+    let mut sampling = Sampling::default();
     assert_eq!(
-        outgoing(Some((&open, None)), &body, &selection, &[1], Some(350_000)),
-        Some(Downstream::Window { size: 350_000 })
+        outgoing(Some((&open, sampling.retained)), &body, &selection, &[2]),
+        None,
+        "a conversation never sampled has no downstream count to continue"
     );
+    sampling.settle(Some((17_000, 129_000)), sampled.len());
+    sampling.begin_turn();
+    assert_eq!(sampling.settle(None, silent.len()), None);
+    let tail = estimate(&Value::Array(body.history[sampled.len()..].to_vec()).to_string());
     assert_eq!(
-        outgoing(Some((&open, None)), &body, &selection, &[1], None),
-        None
+        outgoing(Some((&open, sampling.retained)), &body, &selection, &[2]),
+        Some(Downstream::Continued {
+            used: 17_000,
+            size: 129_000,
+            added: Some(tail),
+        }),
+        "a turn without usage keeps the last reported count and budgets everything after it"
     );
-    let fresh = outgoing(None, &body, &selection, &[1], None);
+    let fresh = outgoing(None, &body, &selection, &[2]);
     assert!(matches!(fresh, Some(Downstream::Fresh { .. })));
     assert_eq!(
-        outgoing(None, &body, &selection, &[1], Some(350_000)),
-        fresh,
-        "a fresh binding never inherits the old conversation's window"
-    );
-    assert_eq!(
         outgoing(
-            Some((&context(true), None)),
+            Some((&context(true), sampling.retained)),
             &body,
             &selection,
-            &[1],
-            Some(350_000)
+            &[2]
         ),
         fresh,
-        "a reconnect never inherits the closed conversation's window"
+        "a reconnect never inherits the closed conversation's count"
     );
 }
 
 #[test]
-fn three_acp_turns_keep_the_live_window_across_a_turn_without_usage() {
+fn acp_turns_without_usage_keep_the_last_reported_pressure_and_its_cap() {
     use crate::session::context_pressure::{
         Capabilities, Downstream, Level, downstream_budget, hard_input_cap_tokens, level,
     };
@@ -4830,11 +4838,10 @@ fn three_acp_turns_keep_the_live_window_across_a_turn_without_usage() {
             deferred_context: false,
         };
         outgoing(
-            Some((&context, sampling.sample())),
+            Some((&context, sampling.retained)),
             &body,
             &selection,
             &[covered.iter().filter(|m| m["role"] == "user").count()],
-            sampling.window,
         )
     };
     let configured = Capabilities {
@@ -4843,33 +4850,38 @@ fn three_acp_turns_keep_the_live_window_across_a_turn_without_usage() {
         context_safety_margin_tokens: 10_000,
     };
     let policy = crate::session::compaction_policy::Resolved::default();
-
-    let mut sampling = Sampling::default();
-    let first = [user("one"), assistant("two")];
-    sampling.settle(Some((120_000, 350_000)), first.len());
-    sampling.begin_turn();
     let second = vec![
         user("one"),
         assistant("two"),
         user("three"),
         assistant("four"),
     ];
-    assert_eq!(sampling.settle(None, second.len()), None);
-    assert_eq!(sampling.window, Some(350_000), "usage omitted, window kept");
-    sampling.begin_turn();
-    let outgoing = turn_three(&second, &sampling);
-    assert_eq!(outgoing, Some(Downstream::Window { size: 350_000 }));
-    let (pressure, capabilities) = downstream_budget(configured, 400_000, outgoing);
-    assert_eq!(capabilities.context_window_tokens, 350_000);
-    assert_eq!(hard_input_cap_tokens(&capabilities), 340_000);
-    assert_eq!(level(&capabilities, &policy, pressure), Level::Mandatory);
 
+    for (used, expected) in [(120_000, Level::Normal), (345_000, Level::Mandatory)] {
+        let mut sampling = Sampling::default();
+        sampling.settle(Some((used, 350_000)), 2);
+        sampling.begin_turn();
+        assert_eq!(sampling.settle(None, second.len()), None);
+        let outgoing = turn_three(&second, &sampling);
+        assert!(matches!(
+            outgoing,
+            Some(Downstream::Continued { used: kept, size: 350_000, .. }) if kept == used as i64
+        ));
+        let (pressure, capabilities) = downstream_budget(configured, 900_000, outgoing);
+        assert_eq!(capabilities.context_window_tokens, 350_000);
+        assert_eq!(hard_input_cap_tokens(&capabilities), 340_000);
+        assert!(pressure >= used as i64 && pressure < used as i64 + 100);
+        assert_eq!(level(&capabilities, &policy, pressure), expected);
+    }
+
+    let mut sampling = Sampling::default();
+    sampling.settle(Some((120_000, 350_000)), 2);
     sampling.begin_turn();
     sampling.settle(Some((0, 0)), second.len());
     assert_eq!(
-        sampling.window,
-        Some(350_000),
-        "an unvalidated zero never replaces it"
+        sampling.retained.map(|sample| sample.context),
+        Some((120_000, 350_000)),
+        "an unvalidated zero never replaces the retained sample"
     );
 
     let mut measured_zero = Sampling::default();

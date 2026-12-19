@@ -27,10 +27,10 @@ It does not own wire shapes (`apps/schema`, `protocol/ycoding/v5`), storage engi
 | `src/event_feed` | In-process event fan-out ([guide](./src/event_feed/AGENTS.md)). |
 | `src/dots`, `src/cca` | Native Dots host; CCA executor ([dots](./src/dots/AGENTS.md), [cca](./src/cca/AGENTS.md)). |
 | `src/resources`, `src/harness`, `src/instructions` | Configuration, catalogs, credentials, in-repo MCP client (`src/resources/mcp/{protocol.rs, session.rs, http.rs, stdio.rs, transport.rs, client.rs, oauth.rs}`), agents, skills, memory, Harness² (own guides). |
-| `src/meeting/` | Tab capture, analysis, per-Location participant controls, private Session binding and the isolated Attendee transport. |
+| `src/meeting/` | Chat-started meeting capture (macOS system audio or a shared tab), analysis, per-Location participant controls, private Session binding and the isolated Attendee transport. |
 | `src/mcp_events`, `model_incident` (including `report.rs` and `report/` for incident rankings, time counters and window admission), `observability`, `telemetry`, `regexp`, `job.rs`, `remote.rs`, `usage_dashboard.rs`, `usage_view.rs` | Supporting services and prepared CQRS read views. |
 | `tests/` | One integration target per file; `*_support/` directories hold shared helpers. |
-| `build.rs` | Compiles `protocol/ycoding/extension/v6/extension.proto` with `prost-build` (honors `PROTOC`); links the clang runtime on macOS. |
+| `build.rs` | Compiles `protocol/ycoding/extension/v6/extension.proto` with `prost-build` (honors `PROTOC`); links the clang runtime and builds/links `src/meeting/macos_audio.m` on macOS. |
 
 ## Rules
 

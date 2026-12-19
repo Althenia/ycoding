@@ -1,11 +1,10 @@
-import { For, Show, batch, createEffect, createMemo, createResource, createSignal, on, onCleanup, onMount } from "solid-js"
+import { For, Show, batch, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js"
 import { Icon } from "../../ui/icon"
 import { Modal } from "../../ui/modal"
 import { appUpdate } from "../../pwa/update"
-import { useRemote } from "../context"
-import { catalogKey, type CatalogView } from "../catalog"
-import { canSpeak, inCall, labelIssue, participation, phaseOf, textOf, validJoin, validLabel, validMeet, type Join, type MeetingSetup, type MeetingWorkspace } from "../meeting"
-import type { MeetingCapabilities, MeetingIntelligence, MeetingSnapshot } from "../../../../shared/src/protocol/generated/v5/ycoding/v5/meeting_pb"
+import { canSpeak, inCall, meetingGate, meetingReadiness, participation, phaseOf, readMeetingReadiness, readVoiceReadiness, setMeetingReadiness, textOf, validJoin, validLabel, validMeet, type Join, type MeetingReadiness, type MeetingWorkspace } from "../meeting"
+import { setVoiceReadiness } from "../voice-preference"
+import type { MeetingIntelligence, MeetingSnapshot } from "../../../../shared/src/protocol/generated/v5/ycoding/v5/meeting_pb"
 import "./meeting.css"
 
 type Desk = { readonly meeting: MeetingWorkspace }
@@ -34,114 +33,6 @@ export function MeetingJoinFields(props: { value: Join; change: (value: Join) =>
     <Picker label="Participation" value={props.value.mode} change={mode => props.change({ ...props.value, mode })} options={participation} disabled={props.disabled} />
     <p class="field__hint">When addressed listens for “YCoding”. Active can reply without the name. Listen only and Private never play speech.</p>
     <label class="switch"><input type="checkbox" role="switch" checked={props.value.speaking_enabled} disabled={props.disabled} onChange={event => props.change({ ...props.value, speaking_enabled: event.currentTarget.checked })} />Enable speech for this participant.</label>
-  </>
-}
-
-export function MeetingSetupForm(props: Desk & { catalog?: CatalogView; capabilities: MeetingCapabilities; onStart: (setup: MeetingSetup, agent: string, join?: Join) => void }) {
-  const [title, setTitle] = createSignal("")
-  const [agent, setAgent] = createSignal("")
-  const [model, setModel] = createSignal("")
-  const [join, setJoin] = createSignal(emptyJoin)
-  const [provider, setProvider] = createSignal(textOf(props.capabilities.defaultProvider) ?? "")
-  const [live, setLive] = createSignal(textOf(props.capabilities.defaultModel) ?? "")
-  const [profile, setProfile] = createSignal(textOf(props.capabilities.defaultProfile) ?? "")
-  const [voice, setVoice] = createSignal(textOf(props.capabilities.defaultVoice) ?? "")
-  const agents = () => (props.catalog?.agents ?? []).filter(item => !item.hidden && item.mode !== "subagent")
-  const models = () => (props.catalog?.models ?? []).filter(entry => entry.enabled !== false)
-  const engineering = () => models().find(item => JSON.stringify([item.providerID, item.id]) === model())
-  const available = () => props.capabilities.enabled && props.capabilities.configured
-  const invalidLabel = () => ![live(), profile(), voice()].every(validLabel)
-  const blocked = () => props.meeting.pending() || invalidLabel() || !!agent() && !agents().some(item => item.id === agent()) || !!model() && !engineering()
-  const submit = (connect: boolean) => {
-    if (blocked() || connect && (!available() || !validJoin(join()))) return
-    const selected = engineering()
-    props.onStart({
-      ...(title().trim() && { title: title().trim() }),
-      ...(selected && { engineering_model: { id: selected.id, providerID: selected.providerID } }),
-      ...(provider() && { live_provider: provider() }), ...(live().trim() && { live_model: live().trim() }),
-      ...(profile().trim() && { live_profile: profile().trim() }), ...(voice().trim() && { voice: voice().trim() }),
-    }, agent(), connect ? join() : undefined)
-  }
-  return <>
-    <label class="field"><span class="field__label">Meeting title (optional)</span><input class="input" maxlength={256} value={title()} onInput={event => setTitle(event.currentTarget.value)} /></label>
-    <div class="meeting-grid">
-      <Picker label="Agent" value={agent()} change={setAgent} options={[{ value: "", label: "Default agent" }, ...agents().map(item => ({ value: item.id, label: item.name }))]} />
-      <Picker label="Engineering model" value={model()} change={setModel} options={[{ value: "", label: "Session default" }, ...models().map(item => ({ value: JSON.stringify([item.providerID, item.id]), label: `${item.providerName ?? item.providerID} · ${item.name}` }))]} />
-    </div>
-    <Show when={props.catalog?.message}><p class="field__error">{props.catalog?.message}</p></Show>
-    <div class="meeting-grid">
-      <Picker label="Live provider" value={provider()} change={value => {
-        setProvider(value)
-        const defaults = value === textOf(props.capabilities.defaultProvider)
-        setLive(defaults ? textOf(props.capabilities.defaultModel) ?? "" : "")
-        setProfile(defaults ? textOf(props.capabilities.defaultProfile) ?? "" : "")
-        setVoice(defaults ? textOf(props.capabilities.defaultVoice) ?? "" : "")
-      }} options={[{ value: "", label: "Runtime default" }, ...props.capabilities.providers.map(item => ({ value: textOf(item)!, label: textOf(item)! }))]} />
-      <label class="field"><span class="field__label">Live model</span><input class="input" maxlength={256} value={live()} placeholder="Runtime default" onInput={event => setLive(event.currentTarget.value)} /></label>
-      <label class="field"><span class="field__label">Saved profile name</span><input class="input" autocomplete="off" maxlength={128} value={profile()} placeholder="Default profile" onInput={event => setProfile(event.currentTarget.value)} /></label>
-      <label class="field"><span class="field__label">Voice</span><input class="input" maxlength={128} value={voice()} placeholder="Runtime default" onInput={event => setVoice(event.currentTarget.value)} /></label>
-    </div>
-    <Show when={invalidLabel()} fallback={<p class="field__hint">Use a profile saved on the machine. Never enter a key.</p>}>
-      <p class="field__error" role="alert">{labelIssue}</p>
-    </Show>
-    <p class="field__hint">Joining sends room audio to the live provider. Confirm participant consent before joining. Mute stops playback, not capture.</p>
-    <MeetingJoinFields value={join()} change={setJoin} disabled={!available() || props.meeting.pending()} />
-    <Show when={!available()}><p role="status">{textOf(props.capabilities.setupIssue) ?? "The participant isn't configured. Start a private Session without joining."}</p></Show>
-    <div class="meeting-actions">
-      <button type="button" class="button button--secondary" disabled={blocked()} onClick={() => submit(false)}>Start private Session</button>
-      <button type="button" class="button button--primary" aria-label="Join meeting" disabled={blocked() || !available() || !validJoin(join())} onClick={() => submit(true)}>Join meeting</button>
-    </div>
-  </>
-}
-
-export function NewMeeting(props: Desk & { workspaceID?: string; workspaces: readonly Choice[]; disabled: boolean; onOpen: (id: string) => void }) {
-  const remote = useRemote()
-  const [trigger, setTrigger] = createSignal<HTMLButtonElement>()
-  const [selected, setSelected] = createSignal("")
-  const workspaceID = () => props.workspaces.find(item => item.value === selected())?.value
-  const source = createMemo(() => {
-    const scope = remote.scope()
-    const id = workspaceID()
-    return trigger() && !props.disabled && scope && id ? { id, scope } : undefined
-  }, undefined, { equals: (a, b) => a?.id === b?.id && a?.scope === b?.scope })
-  const [data, actions] = createResource(source, async owner => {
-    void remote.store.loadCatalog({ workspaceID: owner.id })
-    return { owner, ...await props.meeting.inspect(owner.scope, owner.id) }
-  })
-  const open = (sessionID: string) => {
-    if (!trigger()) return
-    setTrigger(undefined)
-    props.onOpen(sessionID)
-  }
-  return <>
-    <button type="button" class="button button--secondary button--small meeting-new" aria-label="New Meeting" aria-haspopup="dialog" disabled={props.disabled} onClick={event => {
-      setSelected(props.workspaceID ?? "")
-      setTrigger(event.currentTarget)
-    }}><Icon name="team" size={16} />New Meeting</button>
-    <Show when={trigger()}>{opener => <Modal label="New Meeting" class="overlay--dialog meeting" returnFocus={opener()} onClose={() => setTrigger(undefined)}>
-      <div class="meeting-body">
-        <p>A visible YCoding participant joins Google Meet through your self-hosted connector. Your Session stays private.</p>
-        <Picker label="Workspace" autofocus value={selected()} change={setSelected} disabled={props.meeting.pending()} options={[{ value: "", label: "Choose a workspace" }, ...props.workspaces]} />
-        <Show when={props.disabled}><p role="status">Reconnect to check availability.</p></Show>
-        <Show when={data.loading}><p role="status">Checking meeting setup…</p></Show>
-        <Show when={data.error}><p role="alert">{data.error?.message} <button type="button" class="button button--secondary" onClick={() => void actions.refetch()}>Retry</button></p></Show>
-        <Show when={!data.loading && !data.error && source() && data()?.owner === source() && data()} keyed>{current => <>
-          <Show when={!current.capabilities.enabled}><p role="status">{textOf(current.capabilities.setupIssue) ?? "Enable Meeting on the connected machine."}</p></Show>
-          <Show when={props.meeting.heldAgent(current.owner.scope, current.owner.id)} fallback={<>
-            <Show when={current.latest?.meetingId && current.latest.sessionId && current.latest}>{latest =>
-              <button type="button" class="button button--secondary" disabled={props.meeting.pending()} onClick={() => void props.meeting.resume(current.owner.scope, current.owner.id, latest(), open)}>Open private Session · {phaseOf(latest())}</button>}
-            </Show>
-            <Show when={current.latest && (!current.latest.meetingId || ["left", "denied", "failed"].includes(phaseOf(current.latest)))}>
-              <MeetingSetupForm meeting={props.meeting} capabilities={current.capabilities} catalog={remote.state().catalogs[catalogKey({ workspaceID: current.owner.id })]} onStart={(setup, agent, join) => void props.meeting.start(current.owner.scope, current.owner.id, setup, agent, join, open)} />
-            </Show>
-          </>}>{hold => <>
-            <p role="status">{props.meeting.pending() ? "Confirming" : "Not confirmed:"} {hold().agent} on the existing private Session. Joining requires a separate action after retry.</p>
-            <button type="button" class="button button--secondary" disabled={props.meeting.pending() || !current.capabilities.enabled} onClick={() => void props.meeting.retryAgent(current.owner.scope, current.owner.id, open)}>Retry agent change</button>
-          </>}</Show>
-        </>}</Show>
-        <Show when={props.meeting.error()}><p class="field__error" role="alert">{props.meeting.error()} <button type="button" class="button button--secondary" onClick={() => void actions.refetch()}>Check status</button></p></Show>
-      </div>
-    </Modal>}</Show>
   </>
 }
 
@@ -251,7 +142,7 @@ function Speech(props: Editor & { generation?: number }) {
   </section>
 }
 
-export function MeetingBar(props: Desk & { connected: boolean; generation: number; activity?: string }) {
+export function MeetingBar(props: Desk & { connected: boolean; generation: number; activity?: string; readiness?: MeetingReadiness }) {
   const drafts = createDrafts(props.meeting)
   const room = () => props.meeting.room()!
   const snapshot = () => room().snapshot
@@ -263,10 +154,12 @@ export function MeetingBar(props: Desk & { connected: boolean; generation: numbe
   const [configured, setConfigured] = createSignal(false)
   const [issue, setIssue] = createSignal("")
   const [retry, setRetry] = createSignal(0)
-  const disabled = () => !props.connected || props.meeting.pending() || !props.meeting.verified()
+  const currentReadiness = () => props.readiness ?? meetingReadiness()
+  const setupIssue = () => meetingGate(currentReadiness())
+  const disabled = () => !props.connected || props.meeting.pending() || !props.meeting.verified() || setupIssue() !== undefined
   const status = () => !props.connected ? "Disconnected" : !props.meeting.verified() ? "Check status" : phase() === "listening" ? snapshot().speaking ? "Speaking" : "Live" : phase()
   const control = (action: "mute" | "unmute" | "interrupt" | "enable-speaking" | "disable-speaking") => !disabled() && void props.meeting.act({ operation: "meeting.control", input: { action } })
-  const problem = () => props.meeting.readError() || textOf(snapshot().reason) || props.meeting.error()
+  const problem = () => props.meeting.readError() || textOf(snapshot().reason) || props.meeting.error() || setupIssue()
   const mode = () => participation.find(item => item.value === textOf(snapshot().mode))?.label ?? "Unknown mode"
   const audio = () => snapshot().muted ? "Muted" : !snapshot().speakingEnabled ? "Speech off" : snapshot().speaking ? "Speaking" : "Speech enabled"
   const latency = () => snapshot().latencyMs === undefined ? "No latency measured" : `${snapshot().latencyMs} ms`
@@ -290,6 +183,8 @@ export function MeetingBar(props: Desk & { connected: boolean; generation: numbe
       setConfigured(false)
       void props.meeting.capabilities({ ...room().scope, generation: props.generation }, room().workspaceID).then(result => {
         if (cancelled) return
+        setMeetingReadiness(readMeetingReadiness(result))
+        setVoiceReadiness(readVoiceReadiness(result))
         setConfigured(result.enabled && result.configured)
         setIssue(textOf(result.setupIssue) ?? "")
       }, cause => { if (!cancelled) setIssue(cause.message) })
@@ -301,8 +196,8 @@ export function MeetingBar(props: Desk & { connected: boolean; generation: numbe
     <span role="status" class="meeting-phase">{status()}</span><strong>Private chat</strong>
     <div class="meeting-controls">
       <Show when={live()}>
-        <button type="button" class="button button--secondary button--small" aria-disabled={disabled()} onClick={() => control(snapshot().muted ? "unmute" : "mute")}>{snapshot().muted ? "Unmute" : "Mute"}</button>
-        <button type="button" class="button button--secondary button--small" aria-disabled={disabled()} onClick={() => control("interrupt")}>Interrupt speech</button>
+        <button type="button" class="button button--secondary button--small" aria-disabled={disabled()} data-tooltip={setupIssue()} onClick={() => control(snapshot().muted ? "unmute" : "mute")}>{snapshot().muted ? "Unmute" : "Mute"}</button>
+        <button type="button" class="button button--secondary button--small" aria-disabled={disabled()} data-tooltip={setupIssue()} onClick={() => control("interrupt")}>Interrupt speech</button>
       </Show>
       <Show when={live() || phase() === "ready"}><button type="button" class="button button--secondary button--small" disabled={!props.connected || props.meeting.pending()} onClick={() => void props.meeting.act({ operation: "meeting.leave" })}>Leave</button></Show>
     </div>
@@ -315,21 +210,21 @@ export function MeetingBar(props: Desk & { connected: boolean; generation: numbe
         <p class="meeting-meta">{mode()} · {audio()}<br />Latency: {latency()} · Dropped audio: {String(snapshot().droppedAudioMs)} ms</p>
         <p class="field__hint">Mute stops playback, not cloud capture. Leave to stop capture. Meeting notes don’t start work.</p>
         <Show when={problem()}><p class="field__error" role="alert">{problem()}</p></Show>
-        <Show when={phase() === "denied"}><p role="status">Admission denied. Your private Session is still available. Start a new meeting to request admission again.</p></Show>
+        <Show when={phase() === "denied"}><p role="status">Admission denied. Your private Session is still available. Send a Google Meet link in chat to request admission again.</p></Show>
         <Show when={phase() === "ready"}>
           <MeetingJoinFields value={join()} change={setJoin} disabled={!configured() || disabled()} />
           <Show when={issue()}><p role="status">{issue()}</p></Show>
-          <button type="button" class="button button--primary" aria-label="Join meeting" disabled={!configured() || disabled() || !validJoin(join())} onClick={() => void props.meeting.act({ operation: "meeting.join", input: join() })}>Join meeting</button>
+          <button type="button" class="button button--primary" aria-label="Join meeting" aria-disabled={!configured() || disabled() || !validJoin(join())} data-tooltip={setupIssue() || (issue() || undefined)} onClick={() => { if (configured() && !disabled() && validJoin(join())) void props.meeting.act({ operation: "meeting.join", input: join() }) }}>Join meeting</button>
         </Show>
         <Show when={live()}>
           <Picker label="Participation" options={participation} value={textOf(snapshot().mode) ?? ""} disabled={!props.connected || !props.meeting.verified()} change={mode => !disabled() && void props.meeting.act({ operation: "meeting.control", input: { action: "mode", mode } })} />
-          <label class="switch"><input type="checkbox" role="switch" checked={snapshot().speakingEnabled} aria-disabled={disabled()} onChange={event => {
+          <label class="switch" data-tooltip={setupIssue()}><input type="checkbox" role="switch" checked={snapshot().speakingEnabled} aria-disabled={disabled()} onChange={event => {
             event.currentTarget.checked = snapshot().speakingEnabled
             control(snapshot().speakingEnabled ? "disable-speaking" : "enable-speaking")
           }} />Enable speech</label>
           <div class="meeting-actions">
-            <button type="button" class="button button--secondary" aria-disabled={disabled()} onClick={() => control(snapshot().muted ? "unmute" : "mute")}>{snapshot().muted ? "Unmute" : "Mute"}</button>
-            <button type="button" class="button button--secondary" aria-disabled={disabled()} onClick={() => control("interrupt")}>Interrupt speech</button>
+            <button type="button" class="button button--secondary" aria-disabled={disabled()} data-tooltip={setupIssue()} onClick={() => control(snapshot().muted ? "unmute" : "mute")}>{snapshot().muted ? "Unmute" : "Mute"}</button>
+            <button type="button" class="button button--secondary" aria-disabled={disabled()} data-tooltip={setupIssue()} onClick={() => control("interrupt")}>Interrupt speech</button>
           </div>
         </Show>
         <Speech drafts={drafts} meeting={props.meeting} snapshot={snapshot()} disabled={disabled()} generation={connection()} />

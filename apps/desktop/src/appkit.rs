@@ -163,7 +163,7 @@ fn subclass(parent: &CStr, title: &CStr, methods: &[(&CStr, *const (), &CStr)]) 
     Some(result)
 }
 
-fn menu(app: Id, handler: Id) -> [(Id, MenuAction); 5] {
+fn menu(app: Id, handler: Id) -> [(Id, MenuAction); 4] {
     fn entry(menu: Id, title: &str, action: Sel, key: &str) -> Id {
         let item = msg!(class(c"NSMenuItem"), c"alloc"; Id);
         let item = msg!(item, c"initWithTitle:action:keyEquivalent:", ns(title) => Id, action => Sel, ns(key) => Id; Id);
@@ -211,8 +211,6 @@ fn menu(app: Id, handler: Id) -> [(Id, MenuAction); 5] {
     let file = submenu(main, "File");
     let new_chat = entry(file, "New Chat", sel(c"performAction:"), "n");
     msg!(new_chat, c"setTarget:", handler => Id);
-    let meeting = entry(file, "New Meeting", sel(c"performAction:"), "");
-    msg!(meeting, c"setTarget:", handler => Id);
     let live = entry(file, "Live Control…", sel(c"performAction:"), "");
     msg!(live, c"setTarget:", handler => Id);
     divider(file);
@@ -250,7 +248,6 @@ fn menu(app: Id, handler: Id) -> [(Id, MenuAction); 5] {
         (find, MenuAction::Find),
         (settings, MenuAction::Settings),
         (new_chat, MenuAction::NewChat),
-        (meeting, MenuAction::NewMeeting),
         (live, MenuAction::LiveControl),
     ]
 }
@@ -450,13 +447,12 @@ pub(crate) enum MenuAction {
     Find,
     Settings,
     NewChat,
-    NewMeeting,
     LiveControl,
 }
 
 type MenuHandler = Box<dyn Fn(MenuAction)>;
 struct MenuTarget {
-    items: [(Id, MenuAction); 5],
+    items: [(Id, MenuAction); 4],
     handler: MenuHandler,
 }
 

@@ -53,7 +53,7 @@ One YCoding Step is one logical model call with one provider stream call per phy
 
 A silent `stop` can finish a handback, progress or TeamView observation without another reply. A tool follow-up can do the same while a child or Session shell is outstanding. Co-promoted user input still needs an answer.[^runtime-doc][^spec-v2]
 
-A silent response that needs an answer, a truncated response or a safely recoverable malformed response can start one text-only recovery Step for the same promoted input. Failed text remains in the transcript but does not become an answer or enter later provider requests. An unsettled draft cannot execute a local tool.[^runtime-doc][^spec-v2]
+A silent response that needs an answer, a truncated response or a safely recoverable malformed response can start one text-only recovery Step for the same promoted input. A request-only reminder asks for an answer based on the available evidence without repeating tool calls. Failed text remains in the transcript but does not become an answer or enter later provider requests. An unsettled draft cannot execute a local tool.[^runtime-doc][^spec-v2]
 
 ## Autonomy
 

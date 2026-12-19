@@ -301,6 +301,7 @@ pub(crate) struct App {
     pub switcher: crate::switcher::State,
     pub dot_thread: Option<crate::dot_thread::State>,
     pub meeting: crate::meeting::State,
+    pub(crate) capabilities: crate::meeting::Capabilities,
     pub voice: crate::voice::Voice,
     pub(crate) interaction: crate::interaction::State,
     pub(crate) sheets: crate::sheet::State,
@@ -1017,6 +1018,7 @@ enum Reply {
     Skills(u64, crate::skills::Outcome),
     Switcher(u64, crate::switcher::Outcome),
     DotThread(crate::dot_thread::Outcome),
+    Capabilities(u64, Result<Value, String>),
     Meeting(crate::meeting::Outcome),
     Interaction(crate::interaction::Outcome),
     Integrations(u64, io::Result<Value>),
@@ -2693,6 +2695,7 @@ impl App {
             switcher: crate::switcher::State::default(),
             dot_thread: None,
             meeting: crate::meeting::State::default(),
+            capabilities: crate::meeting::Capabilities::default(),
             voice: crate::voice::Voice::default(),
             interaction: crate::interaction::State::default(),
             sheets: crate::sheet::State::default(),
@@ -4509,7 +4512,6 @@ impl App {
             return match crate::meeting::key(self, key, dimensions) {
                 crate::meeting::Next::None => Action::None,
                 crate::meeting::Next::Chat(id) => Action::Switch(id),
-                crate::meeting::Next::Workspaces => self.run(Command::Workspaces),
             };
         }
         if let Key::MouseMove { row, col }
@@ -5158,13 +5160,18 @@ impl App {
             return Action::Quit;
         }
         if matches!(self.modal, Modal::Interaction) {
-            crate::interaction::key(self, &key);
+            if crate::interaction::key(self, &key) {
+                return Action::StartVoice;
+            }
             return Action::None;
         }
         if matches!(self.modal, Modal::Voice) {
             if key == Key::Escape {
                 self.modal = Modal::None;
-            } else if self.voice.key(key, self.online && self.id.is_some()) {
+            } else if self
+                .voice
+                .key(key, self.online && self.id.is_some(), &self.capabilities)
+            {
                 return Action::StartVoice;
             }
             return Action::None;
@@ -6835,8 +6842,8 @@ impl App {
                 Action::List
             }
             Command::DotThreads => Action::DotThread(crate::dot_thread::open_list(self)),
-            Command::NewMeeting | Command::Meetings => {
-                crate::meeting::open(self, command == Command::NewMeeting);
+            Command::Meetings => {
+                crate::meeting::open(self);
                 Action::None
             }
             Command::New => Action::Landing,
@@ -10669,6 +10676,8 @@ struct LiveState {
     accounting: AccountingRead,
     needs_mcp: bool,
     reading_mcp: bool,
+    needs_capabilities: bool,
+    reading_capabilities: bool,
     swarm_read: u64,
     project_reads: u64,
     project_read_active: bool,
@@ -10919,6 +10928,8 @@ fn on_location_changed(
     state.reading_chrome = false;
     state.needs_mcp = true;
     state.reading_mcp = false;
+    state.needs_capabilities = true;
+    state.reading_capabilities = false;
     state.needs_forms = true;
     state.reading_forms = false;
     state.listing = false;
@@ -11162,6 +11173,8 @@ async fn connected(
         accounting: AccountingRead::default(),
         needs_mcp: true,
         reading_mcp: false,
+        needs_capabilities: true,
+        reading_capabilities: false,
         swarm_read: 0,
         project_reads: 0,
         project_read_active: false,
@@ -11514,6 +11527,24 @@ async fn connected(
             );
             state.needs_chrome = false;
             state.reading_chrome = true;
+        }
+        if state.needs_capabilities && !state.reading_capabilities {
+            let client = client.clone();
+            let location = app.location.clone();
+            let location_gen = state.location_gen;
+            jobs.spawn(async move {
+                let result = wire::read(
+                    &client,
+                    "meeting.capabilities",
+                    Scope::Location(location),
+                    json!({"query": {}}),
+                )
+                .await
+                .map_err(|error| error.to_string());
+                Reply::Capabilities(location_gen, result)
+            });
+            state.needs_capabilities = false;
+            state.reading_capabilities = true;
         }
         if let Some(completion) = &mut app.completion
             && completion.trigger.mode == crate::completion::Mode::Mention
@@ -11879,6 +11910,7 @@ async fn connected(
                             Feed::IndexGap => {
                                 app.forms_fresh = false;
                                 state.needs_forms = true;
+                                state.needs_capabilities = true;
                             }
                             Feed::IndexResubscribed => {
                                 crate::switcher::disconnected(app);
@@ -11889,6 +11921,7 @@ async fn connected(
                                 state.needs_forms = true;
                                 state.needs_mcp = true;
                                 state.needs_chrome = true;
+                                state.needs_capabilities = true;
                                 app.discovery.invalidate();
                                 app.attention.reconnect();
                                 app.shell_sync.invalidate();
@@ -12008,6 +12041,18 @@ async fn connected(
                                     )
                                 {
                                     state.needs_mcp = true;
+                                }
+                                if notice_kind.as_deref() == Some("INDEX_NOTICE_PROJECT_INVALIDATED")
+                                    || matches!(
+                                        wire::field(&event, "type"),
+                                        Some(
+                                            "config.updated"
+                                                | "integration.updated"
+                                                | "integration.connection.updated"
+                                        )
+                                    )
+                                {
+                                    state.needs_capabilities = true;
                                 }
                                 if notice_kind.as_deref() == Some("INDEX_NOTICE_SHELL_CHANGED") {
                                     if notice_session.is_none()
@@ -12196,7 +12241,11 @@ async fn connected(
                         match action {
                             Action::Quit=>return Ok(Flow::Quit),
                             Action::StartVoice=>{
-                                if app.online && let Some(id) = &app.id {
+                                if app.online
+                                    && app.capabilities.voice_ready()
+                                    && let Some(id) = &app.id
+                                {
+                                    app.voice.sync_capabilities(&app.capabilities);
                                     app.voice.start(client, id);
                                 }
                             }
@@ -12890,7 +12939,7 @@ async fn connected(
                             &mut jobs, client, state.location_gen, &app.location, app.frontend_package_cache.as_deref(), &mut state.frontend_specs,
                         );
                     }
-                    Reply::System(outcome)=>if crate::system::apply(app,outcome) {state.needs_chrome=true; app.discovery.invalidate();},
+                    Reply::System(outcome)=>if crate::system::apply(app,outcome) {state.needs_chrome=true; state.needs_capabilities=true; app.discovery.invalidate();},
                     Reply::RenderTelemetry => render_telemetry.pending = false,
                     Reply::Skills(location_gen,outcome)=>if location_gen==state.location_gen {crate::skills::apply(app,outcome);},
                     Reply::Switcher(location_gen,outcome)=>{
@@ -12917,6 +12966,28 @@ async fn connected(
                         }
                     },
                     Reply::Interaction(outcome)=>crate::interaction::apply(app,outcome),
+                    Reply::Capabilities(location_gen, result) => {
+                        if location_gen != state.location_gen {
+                            continue;
+                        }
+                        state.reading_capabilities = false;
+                        match result {
+                            Ok(value) => {
+                                let previous_issue = (!app.capabilities.voice_ready())
+                                    .then(|| app.capabilities.voice_issue());
+                                app.capabilities = crate::meeting::Capabilities::from_value(value);
+                                app.voice.sync_capabilities(&app.capabilities);
+                                if app.capabilities.voice_ready()
+                                    && let Some(issue) = previous_issue
+                                {
+                                    crate::interaction::clear_notice_if(app, &issue);
+                                }
+                            }
+                            Err(error) => {
+                                app.capabilities.record_error(&error);
+                            }
+                        }
+                    }
                     Reply::Meeting(outcome)=>{
                         if let Some(id)=crate::meeting::apply(app,outcome) {
                             transition=Some(Transition::Created(id));
@@ -17092,16 +17163,18 @@ mod tests {
             );
             let id = app.id.clone();
             let (options, commands) = crate::palette::options(&app);
-            for (title, slash) in [("New Meeting", "new-meeting"), ("Meetings", "meetings")] {
-                let index = options.iter().position(|row| row.title == title);
-                assert!(index.is_some(), "missing palette item: {title}");
+            assert!(!options.iter().any(|row| row.title == "New Meeting"));
+            assert!(crate::palette::slash(&app, "new-meeting").is_none());
+            for slash in ["meetings", "meeting"] {
+                let index = options.iter().position(|row| row.title == "Meetings");
+                assert!(index.is_some(), "missing palette item: Meetings");
                 assert_eq!(
                     crate::palette::slash(&app, slash),
                     Some(commands[index.unwrap()])
                 );
             }
             app.draft.insert("private draft");
-            app.run(crate::palette::slash(&app, "new-meeting").unwrap());
+            app.run(crate::palette::slash(&app, "meetings").unwrap());
             let size = (80, 24);
             let text = view::frame(&app, size)
                 .lines
@@ -17109,13 +17182,7 @@ mod tests {
                 .map(|line| line.text)
                 .collect::<Vec<_>>()
                 .join("\n");
-            for expected in [
-                "Meet URL",
-                "When addressed",
-                "Speak enabled",
-                "Start private Session",
-                "Join Google Meet",
-            ] {
+            for expected in ["Meeting capture", "Start meeting capture", "Refresh"] {
                 assert!(text.contains(expected), "{expected}: {text}");
             }
             assert!(matches!(app.edit(Key::Escape, size), Action::None));

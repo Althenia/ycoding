@@ -3,6 +3,9 @@ use super::audio::{
     AudioError, AudioInput, AudioProcessor, Options as AudioOptions, reconcile_overlap,
 };
 use super::bridge::CaptureMessage;
+use super::capture::{
+    NativeCapture, SystemAudioTap, TapSource, native_capture_supported, native_failure_reason,
+};
 use super::config::{AnalysisModel, ConfigError, MeetingConfig, TranscriptionConfig};
 use super::intelligence::{Generate, Intelligence, Mcp, Settings};
 use super::owner::Update;
@@ -52,6 +55,12 @@ const ACTIONS: [&str; 21] = [
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeError(pub String);
+
+pub(crate) enum NativeAudioOutcome {
+    Accepted,
+    Backpressure,
+    Stopped,
+}
 
 impl fmt::Display for RuntimeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -132,6 +141,7 @@ struct State {
     active: Option<String>,
     audio: Option<AudioProcessor>,
     audio_meeting_id: Option<String>,
+    native_capture: Option<NativeCapture>,
     failed_capture: Option<(String, String)>,
     provider: Option<Arc<dyn TranscriptionProvider>>,
     health: Health,
@@ -211,6 +221,7 @@ impl MeetingRuntime {
                 active: None,
                 audio: None,
                 audio_meeting_id: None,
+                native_capture: None,
                 failed_capture: None,
                 provider: None,
                 health,
@@ -294,6 +305,7 @@ impl MeetingRuntime {
         view.insert("findings".into(), json!(findings));
         view.insert("proposals".into(), json!(proposals));
         view.insert("health".into(), health);
+        audio_view["native"] = json!(native_capture_supported());
         view.insert("audio".into(), audio_view);
         view.insert(
             "analysis".into(),
@@ -681,6 +693,14 @@ impl MeetingRuntime {
     }
 
     pub async fn capture(self: &Arc<Self>, input: CaptureMessage) -> Result<Value, RuntimeError> {
+        self.capture_with(input, SystemAudioTap::start).await
+    }
+
+    pub async fn capture_with<T: TapSource>(
+        self: &Arc<Self>,
+        input: CaptureMessage,
+        open: impl FnOnce() -> Result<T, String>,
+    ) -> Result<Value, RuntimeError> {
         let capture_id = input.capture_id().to_owned();
         let failed = {
             let state = self.state();
@@ -719,6 +739,17 @@ impl MeetingRuntime {
             CaptureMessage::Start { microphone, .. } => {
                 self.begin_capture(&capture_id, microphone).await
             }
+            CaptureMessage::StartNative { .. } => Ok(
+                match self.start_native_capture_with(&capture_id, open).await {
+                    Ok(started) => started,
+                    Err(error) => json!({
+                        "accepted": false,
+                        "native": true,
+                        "reason": native_failure_reason(&error.0),
+                        "message": error.0,
+                    }),
+                },
+            ),
             CaptureMessage::Stop { .. } => {
                 let Some(id) = self.owner_of(&capture_id)? else {
                     return Ok(json!({ "stop": true }));
@@ -819,6 +850,126 @@ impl MeetingRuntime {
         state.last_heartbeat = Instant::now();
         state.audio = Some(audio);
         Ok(json!({ "accepted": true }))
+    }
+
+    pub async fn start_native_capture(
+        self: &Arc<Self>,
+        capture_id: &str,
+    ) -> Result<Value, RuntimeError> {
+        self.start_native_capture_with(capture_id, SystemAudioTap::start)
+            .await
+    }
+
+    pub async fn start_native_capture_with<T: TapSource>(
+        self: &Arc<Self>,
+        capture_id: &str,
+        open: impl FnOnce() -> Result<T, String>,
+    ) -> Result<Value, RuntimeError> {
+        if capture_id.is_empty()
+            || capture_id.len() > 128
+            || !capture_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        {
+            return fail("Invalid capture identifier");
+        }
+        let (config, active, selected, ready) = {
+            let state = self.state();
+            if state.shutdown {
+                return fail("Meeting runtime is closing");
+            }
+            if state.changing {
+                return Ok(json!({ "busy": true }));
+            }
+            (
+                state.config.clone(),
+                state.active.clone(),
+                state.selected.clone(),
+                state.provider.is_some(),
+            )
+        };
+        if !config.streaming.enabled {
+            return fail("Enable incremental chunking before live capture");
+        }
+        if active.is_some() {
+            return fail("Another capture is already active");
+        }
+        let meeting = match selected {
+            Some(id) => self.database.get_meeting(&id)?,
+            None => None,
+        };
+        if !meeting.is_some_and(|meeting| {
+            meeting["status"] == "ready" && ready && meeting["engineeringSessionID"].is_null()
+        }) {
+            return fail("Arm a ready meeting in YCoding before capture");
+        }
+        let tap = open().map_err(RuntimeError)?;
+        let sample_rate = tap.sample_rate();
+        self.begin_capture(capture_id, false).await?;
+        let Some(meeting_id) = self.state().active.clone() else {
+            return fail("Capture did not start");
+        };
+        let native = NativeCapture::spawn(
+            self.clone(),
+            meeting_id,
+            capture_id.to_owned(),
+            Box::new(tap),
+        );
+        self.state().native_capture = Some(native);
+        Ok(json!({ "accepted": true, "native": true, "sampleRate": sample_rate }))
+    }
+
+    pub(crate) async fn accept_native_audio(
+        self: &Arc<Self>,
+        meeting_id: &str,
+        input: AudioInput,
+    ) -> Result<NativeAudioOutcome, RuntimeError> {
+        let audio = {
+            let state = self.state();
+            if state.shutdown
+                || state.changing
+                || state.active.as_deref() != Some(meeting_id)
+                || state.failed_capture.is_some()
+            {
+                return Ok(NativeAudioOutcome::Stopped);
+            }
+            state.audio.clone()
+        };
+        let Some(audio) = audio else {
+            return Ok(NativeAudioOutcome::Stopped);
+        };
+        match audio.accept(input) {
+            Ok(accepted) => {
+                if !accepted.duplicate {
+                    let (runtime, id, audio) = (self.clone(), meeting_id.to_owned(), audio.clone());
+                    self.schedule(async move {
+                        if audio.drain(false).await.is_err() {
+                            let stoppable = {
+                                let state = runtime.state();
+                                state.active.as_deref() == Some(&id) && !state.changing
+                            };
+                            if stoppable {
+                                let _ = runtime.stop(&id).await;
+                            }
+                        }
+                    });
+                }
+                Ok(NativeAudioOutcome::Accepted)
+            }
+            Err(AudioError::Backpressure) => Ok(NativeAudioOutcome::Backpressure),
+            Err(_) if audio.stats().error.is_some() => Ok(NativeAudioOutcome::Stopped),
+            Err(error) => {
+                self.database
+                    .update_meeting(
+                        meeting_id,
+                        None,
+                        Change::Keep,
+                        Change::Set(sanitize_error(&error.to_string())),
+                    )
+                    .await?;
+                Err(error.into())
+            }
+        }
     }
 
     fn audio_options(self: &Arc<Self>, meeting_id: &str, config: &MeetingConfig) -> AudioOptions {
@@ -1208,6 +1359,10 @@ impl MeetingRuntime {
         self.database
             .update_meeting(id, Some("stopping"), Change::Keep, Change::Keep)
             .await?;
+        let native = self.state().native_capture.take();
+        if let Some(native) = native {
+            native.stop().await;
+        }
         let audio = self.state().audio.clone();
         if let Some(audio) = &audio
             && let Err(error) = audio.close().await
@@ -1257,7 +1412,7 @@ impl MeetingRuntime {
                 Some("interrupted"),
                 Change::Keep,
                 Change::Set(
-                    "Capture source disconnected. Re-arm and start from the live page with fresh consent to record again."
+                    "Capture source disconnected. Re-arm and start from the live page to record again."
                         .into(),
                 ),
             )
@@ -1379,10 +1534,17 @@ impl MeetingRuntime {
     async fn close_owned_work(&self) -> Result<(), RuntimeError> {
         self.state().changing = true;
         let mut failure = None;
-        let (active, audio) = {
-            let state = self.state();
-            (state.active.clone(), state.audio.clone())
+        let (active, audio, native) = {
+            let mut state = self.state();
+            (
+                state.active.clone(),
+                state.audio.clone(),
+                state.native_capture.take(),
+            )
         };
+        if let Some(native) = native {
+            native.stop().await;
+        }
         if let Some(active) = active {
             if let Err(error) = self
                 .database

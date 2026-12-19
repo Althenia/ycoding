@@ -78,7 +78,6 @@ export function createCapture(environment) {
     await session.stopping
   }
   const start = async (options) => {
-    if (options.consent !== true || options.policy !== true) throw new Error("consent_required")
     if (state.session) throw new Error("capture_already_active")
     const session = {
       options,
@@ -140,8 +139,19 @@ export function createCapture(environment) {
       stream.getTracks().forEach((track) => track.addEventListener("ended", session.ended))
       return stream
     }
-    notify(session, "picker")
     try {
+      if (options.native) {
+        session.admitted = true
+        await session.delivery.send({ type: "startNative", captureID: options.captureID })
+        check()
+        session.started = true
+        session.heartbeat = setInterval(() => {
+          void heartbeat()
+        }, 5000)
+        notify(session, "capturing")
+        return
+      }
+      notify(session, "picker")
       const remote = keep(
         await environment.mediaDevices
           .getDisplayMedia({
@@ -183,7 +193,6 @@ export function createCapture(environment) {
         type: "start",
         captureID: options.captureID,
         microphone: options.microphone,
-        consent: true,
       })
       check()
       session.started = true

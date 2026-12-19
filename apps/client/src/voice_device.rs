@@ -660,6 +660,12 @@ fn voice_error(error: ycoding_schema::voice::VoiceError) -> &'static str {
         VoiceError::Unsupported => {
             "The selected provider route cannot use these voice settings. Choose a listed voice, locale and speed for this provider."
         }
+        VoiceError::ProfileRequired => {
+            "Voice requires an API-key profile. Add one in Integrations, then set voice.openai.profile or voice.google.profile in ycoding.json."
+        }
+        VoiceError::Disabled => {
+            "Voice is off. Set voice.enable to true and voice.<provider>.profile to an API-key profile in ycoding.json."
+        }
     }
 }
 

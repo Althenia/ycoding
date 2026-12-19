@@ -2070,6 +2070,7 @@ pub enum Intent {
     ToggleEditor(crate::editor_context::Owner),
     ReadCompanion(crate::companion::Request),
     LoadVoiceIntegrations(ModelSource),
+    LoadMeetingCapabilities(Option<String>),
     CloseCompanion(crate::companion::Owner),
     Interaction(crate::interaction::Owner, crate::interaction::Command),
     SessionTool(crate::session_tools::Request),

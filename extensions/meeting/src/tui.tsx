@@ -523,7 +523,7 @@ export function MeetingPage(props: {
           </text>
           <text fg={theme.text.subdued}>
             ↑↓ select Meeting · ctrl+r refresh · /meeting retry · /meeting reconcile · start only arms capture; live
-            page consent starts recording
+            page Start begins recording
           </text>
         </scrollbox>
       ) : loading() ? (

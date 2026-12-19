@@ -335,10 +335,6 @@ fn current(app: &App) -> Option<&Status> {
         .flatten()
 }
 
-pub(crate) fn shown(app: &App) -> bool {
-    current(app).is_some()
-}
-
 pub(crate) fn can_stop(app: &App) -> bool {
     current(app).is_some_and(Status::stoppable) && app.interaction.pending != Some(Op::Stop)
 }
@@ -524,12 +520,15 @@ fn edit_correction(app: &mut App, key: &Key) {
     }
 }
 
-pub(crate) fn key(app: &mut App, key: &Key) {
+pub(crate) fn key(app: &mut App, key: &Key) -> bool {
     if app.interaction.correction.is_some() {
-        return edit_correction(app, key);
+        edit_correction(app, key);
+        return false;
     }
     match key {
         Key::Escape => app.modal = Modal::None,
+        Key::Char('v') => return toggle_voice(app),
+        Key::Enter if current(app).is_none() => return toggle_voice(app),
         Key::Char(INTERACTION_STOP) => stop(app),
         Key::Char(INTERACTION_RESUME) => resume(app),
         Key::Char(INTERACTION_PAUSE) => control(app, "pause"),
@@ -539,6 +538,30 @@ pub(crate) fn key(app: &mut App, key: &Key) {
         }
         _ => {}
     }
+    false
+}
+
+pub(crate) fn clear_notice_if(app: &mut App, text: &str) {
+    if app.interaction.notice.as_deref() == Some(text) {
+        app.interaction.notice = None;
+    }
+}
+
+fn toggle_voice(app: &mut App) -> bool {
+    if app.voice.is_active() {
+        app.voice.stop();
+        return false;
+    }
+    if !app.capabilities.voice_ready() {
+        app.interaction.notice = Some(app.capabilities.voice_issue());
+        return false;
+    }
+    if !app.online || app.id.is_none() {
+        app.interaction.notice = Some("Connect to a Session before starting voice".into());
+        return false;
+    }
+    app.voice.sync_capabilities(&app.capabilities);
+    true
 }
 
 pub(crate) fn panel(app: &App, size: (usize, usize)) -> Panel {
@@ -611,7 +634,33 @@ pub(crate) fn panel(app: &App, size: (usize, usize)) -> Panel {
         }
         _ => lines.push(row("No live control in this Session", SUBDUED, false)),
     }
-    if let Some(notice) = &app.interaction.notice {
+    let disabled_issue = (!app.capabilities.voice_ready()).then(|| app.capabilities.voice_issue());
+    if app.interaction.correction.is_none() {
+        if app.voice.is_active() {
+            lines.push(row("v End Live Control voice", INFO, false));
+        } else if app.capabilities.voice_ready() {
+            lines.push(row(
+                &format!(
+                    "v Start Live Control voice · {}",
+                    app.capabilities.voice_short()
+                ),
+                SUCCESS,
+                false,
+            ));
+        } else {
+            lines.push(row("v Start Live Control voice [disabled]", WARNING, false));
+            lines.push(row(&app.capabilities.voice_short(), WARNING, false));
+            if let Some(issue) = &disabled_issue {
+                for text in terminal::wrap(issue, content.max(1)).into_iter().take(6) {
+                    lines.push(row(&text, WARNING, false));
+                }
+            }
+        }
+        lines.push(row("Shared: Voice Chat & Live Control", SUBDUED, false));
+    }
+    if let Some(notice) = &app.interaction.notice
+        && disabled_issue.as_deref() != Some(notice.as_str())
+    {
         for text in terminal::wrap(notice, content.max(1)).into_iter().take(3) {
             lines.push(row(&text, ERROR, false));
         }

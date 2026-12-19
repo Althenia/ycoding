@@ -79,7 +79,7 @@ try {
     if (!response.ok) throw new Error(`Capture failed: ${response.status}`)
     return response.json()
   }
-  await capture({ type: "start", captureID: "fixture", microphone: false, consent: true })
+  await capture({ type: "start", captureID: "fixture", microphone: false })
   const decoded = Bun.spawnSync(
     ["ffmpeg", "-nostdin", "-v", "error", "-i", audio, "-t", "30", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"],
     { stdout: "pipe", stderr: "pipe", timeout: 30000 },

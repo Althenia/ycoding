@@ -54,8 +54,17 @@ describe("web build asset publisher", () => {
       const schema = JSON.parse(publishedSchema)
       const config = schema.$defs[schema.$ref.slice("#/$defs/".length)]
       expect(Object.keys(config.properties).sort()).toEqual([
-        "$schema", "account_connectors", "agents", "analytics_retention", "attachments", "autonomy", "autoupdate", "capabilities", "commands", "compaction", "coordination", "default_agent", "dots", "efficiency", "enterprise", "experimental", "extensions", "formatter", "goal", "guardrails", "harness", "image_analyzer", "instruction_max_bytes", "instructions", "lsp", "mcp", "memory", "model", "model_context_window_tokens", "model_fallbacks", "permissions", "plugins", "prediction", "provider_usage", "providers", "references", "sandbox", "session_retention", "share", "shell", "shell_memory_limit_mb", "skills", "snapshots", "tool_output", "username", "watcher",
+        "$schema", "account_connectors", "agents", "analytics_retention", "attachments", "autonomy", "autoupdate", "capabilities", "commands", "compaction", "coordination", "default_agent", "dots", "efficiency", "enterprise", "experimental", "extensions", "formatter", "goal", "guardrails", "harness", "image_analyzer", "instruction_max_bytes", "instructions", "lsp", "mcp", "meeting", "memory", "model", "model_context_window_tokens", "model_fallbacks", "permissions", "plugins", "prediction", "provider_usage", "providers", "references", "sandbox", "session_retention", "share", "shell", "shell_memory_limit_mb", "skills", "snapshots", "tool_output", "username", "voice", "watcher",
       ])
+      for (const feature of [config.properties.voice, config.properties.meeting]) {
+        expect(feature.properties.enable.default).toBe(false)
+        expect(feature.properties.provider.enum).toEqual(["openai", "google"])
+        for (const provider of ["openai", "google"]) {
+          expect(feature.properties[provider].properties.profile.pattern).toBe("\\S")
+        }
+      }
+      expect(config.properties.voice.properties.provider.default).toBe("openai")
+      expect(config.properties.meeting.properties.provider.default).toBe("google")
       expect(schema.$defs["Config.ProviderUsage"].properties.refresh_interval_seconds).toMatchObject({
         type: "integer",
         minimum: 1,

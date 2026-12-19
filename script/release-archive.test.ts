@@ -19,10 +19,11 @@ const runtimeBytes = "synthetic signed Rust runtime\n"
 const runtimePath = "backend/ycoding-runtime"
 const sha256 = (value: string) => new Bun.CryptoHasher("sha256").update(value).digest("hex")
 
-test("native Desktop packaging declares why it accesses the microphone", async () => {
+test("native Desktop packaging declares why it accesses the microphone and system audio", async () => {
   const producer = await Bun.file(path.join(import.meta.dir, "build-desktop-release.sh")).text()
   const plist = producer.match(/<plist version="1\.0">[\s\S]*?<\/plist>/)?.[0]
   expect(plist).toBeDefined()
+  expect(plist).toContain("<key>NSAudioCaptureUsageDescription</key><string>YCoding captures system audio when you start meeting transcription.</string>")
   expect(plist).toContain("<key>NSMicrophoneUsageDescription</key><string>YCoding uses your microphone only when you start a voice conversation.</string>")
 })
 

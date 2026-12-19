@@ -109,6 +109,9 @@ pub(super) struct Model<'a> {
     pub transcript: &'a Transcript,
     pub microphone: Access,
     pub height: gpui::Pixels,
+    pub voice_ready: bool,
+    pub voice_route: String,
+    pub voice_setup_issue: Option<String>,
 }
 
 fn request(target: Target) -> Request {
@@ -448,6 +451,19 @@ impl Desktop {
     }
 
     fn start_listening(&mut self, owner: Owner, window: &mut Window, cx: &mut Context<Root>) {
+        if !self.voice_ready() {
+            let error = self.voice_setup_issue().to_owned();
+            self.live.voice = Voice::Failed(error.clone());
+            self.dispatch(Intent::Interaction(
+                owner,
+                Command::PillAudio {
+                    phase: "failed".into(),
+                    text: view::safe_text(&error),
+                    level: None,
+                },
+            ));
+            return;
+        }
         let Some(scope) = crate::voice::Scope::current(&self.state) else {
             self.live.voice = Voice::Failed("Voice needs the selected root Session.".into());
             return;
@@ -659,6 +675,11 @@ impl Desktop {
         palette: presentation::ShellPalette,
     ) -> Option<gpui::Stateful<Div>> {
         self.live_view()?;
+        let hint = if self.voice_ready() {
+            ENTRY_LABEL.to_owned()
+        } else {
+            format!("{ENTRY_LABEL}. {}", self.voice_setup_issue())
+        };
         Some(
             self.icon_chip(
                 "live-control-entry",
@@ -669,7 +690,7 @@ impl Desktop {
             )
             .aria_expanded(self.live.open)
             .track_focus(&self.live.entry_focus)
-            .tooltip(super::icons::hint(ENTRY_LABEL, palette))
+            .tooltip(super::icons::hint(&hint, palette))
             .when(self.live.open, |entry| entry.bg(rgb(palette.current))),
         )
     }
@@ -703,6 +724,21 @@ impl Desktop {
             }
         });
         let sender = self.sender.clone();
+        let caps = self.voice_capabilities();
+        let voice_ready = caps.is_some_and(crate::meeting::Capabilities::voice_ready);
+        let voice_route = match caps {
+            Some(caps) if voice_ready => {
+                let provider = caps
+                    .voice_cloud()
+                    .map_or("Configured voice", crate::voice_audio::Cloud::label);
+                match caps.voice_profile.as_deref() {
+                    Some(profile) => format!("{provider} · {profile}"),
+                    None => provider.to_owned(),
+                }
+            }
+            _ => format!("Disabled · {}", self.voice_setup_issue()),
+        };
+        let voice_setup_issue = (!voice_ready).then(|| self.voice_setup_issue().to_owned());
         Some(
             panel(
                 &Model {
@@ -714,6 +750,9 @@ impl Desktop {
                     transcript: &self.live.transcript,
                     microphone: self.microphone(),
                     height: self.live.height,
+                    voice_ready,
+                    voice_route,
+                    voice_setup_issue,
                 },
                 correction,
                 palette,
@@ -874,14 +913,29 @@ pub(super) fn panel(
     if model.open && view.controlled().is_some() {
         stops = stops.child(
             if model.voice == &Voice::Off || matches!(model.voice, Voice::Failed(_)) {
-                button(
-                    "live-listen",
-                    "Listen",
-                    None,
-                    Action::Listen(owner.clone()),
-                    &emit,
-                    palette,
-                )
+                if model.voice_ready {
+                    button(
+                        "live-listen",
+                        "Listen",
+                        None,
+                        Action::Listen(owner.clone()),
+                        &emit,
+                        palette,
+                    )
+                } else {
+                    let issue = model
+                        .voice_setup_issue
+                        .as_deref()
+                        .unwrap_or(crate::meeting::VOICE_DISABLED_TOOLTIP);
+                    gpui_view::disabled_button(
+                        "live-listen".into(),
+                        "Listen",
+                        format!("Listen: {issue}"),
+                    )
+                    .debug_selector(|| "live-listen".into())
+                    .opacity(0.5)
+                    .tooltip(super::icons::hint(issue, palette))
+                }
             } else {
                 button(
                     "live-end-voice",
@@ -1274,6 +1328,20 @@ pub(super) fn panel(
         Voice::Listening | Voice::Speaking => Some("on this Mac"),
         _ => None,
     };
+    body = body.child(
+        div()
+            .scene_probe("live-voice-route")
+            .debug_selector(|| "live-voice-route".into())
+            .id("live-voice-route")
+            .font_family("Menlo")
+            .text_size(px(11.))
+            .text_color(rgb(if model.voice_ready {
+                palette.success_ink
+            } else {
+                palette.warning_ink
+            }))
+            .child(format!("Shared voice: {}", model.voice_route)),
+    );
     body = body.child(
         div()
             .scene_probe("live-routes")

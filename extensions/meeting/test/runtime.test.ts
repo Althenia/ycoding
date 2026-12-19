@@ -73,7 +73,7 @@ const packet = (sequence = 0) => {
 test("capture cannot start before arming and arming does not claim active recording", async () => {
   const { runtime } = await setup()
   await expect(
-    runtime.capture({ type: "start", captureID: "capture-1", microphone: false, consent: true }),
+    runtime.capture({ type: "start", captureID: "capture-1", microphone: false }),
   ).rejects.toThrow("Arm")
   const view = await runtime.control({ action: "start" })
   expect(view.meeting?.status).toBe("ready")
@@ -83,7 +83,7 @@ test("capture cannot start before arming and arming does not claim active record
 test("source opt-in is enforced independently from remote capture", async () => {
   const { runtime } = await setup()
   await runtime.control({ action: "start" })
-  await runtime.capture({ type: "start", captureID: "capture-1", microphone: false, consent: true })
+  await runtime.capture({ type: "start", captureID: "capture-1", microphone: false })
   await expect(runtime.capture({ ...packet(), source: "microphone" })).rejects.toThrow("Microphone")
 })
 
@@ -92,7 +92,7 @@ test("arming waits for explicit capture while connected capture still expires wi
   await runtime.control({ action: "start" })
   await runtime.expireCapture(Date.now() + 60000)
   expect(runtime.status().meeting?.status).toBe("ready")
-  await runtime.capture({ type: "start", captureID: "capture-1", microphone: false, consent: true })
+  await runtime.capture({ type: "start", captureID: "capture-1", microphone: false })
   await runtime.expireCapture(Date.now() + 20000)
   expect(runtime.status().meeting?.status).toBe("interrupted")
 })
@@ -100,7 +100,7 @@ test("arming waits for explicit capture while connected capture still expires wi
 test("captured samples persist once and stop releases recording independently from UI", async () => {
   const { runtime, calls } = await setup()
   await runtime.control({ action: "start" })
-  await runtime.capture({ type: "start", captureID: "capture-1", microphone: false, consent: true })
+  await runtime.capture({ type: "start", captureID: "capture-1", microphone: false })
   expect(await runtime.capture(packet())).toMatchObject({ accepted: true, duplicate: false })
   expect(await runtime.capture(packet())).toMatchObject({ accepted: true, duplicate: true })
   await runtime.control({ action: "stop" })
@@ -113,7 +113,7 @@ test("captured samples persist once and stop releases recording independently fr
 test("model switch drains old audio before unloading and preserves transcript model attribution", async () => {
   const { runtime, calls } = await setup()
   await runtime.control({ action: "start" })
-  await runtime.capture({ type: "start", captureID: "capture-1", microphone: false, consent: true })
+  await runtime.capture({ type: "start", captureID: "capture-1", microphone: false })
   await runtime.capture(packet())
   await runtime.control({ action: "model-select", model: "openai/whisper-large-v3" })
   expect(calls.indexOf("transcribe")).toBeLessThan(calls.indexOf("dispose"))
@@ -124,7 +124,7 @@ test("model switch drains old audio before unloading and preserves transcript mo
 test("windowed results remain temporary until a finalization boundary", async () => {
   const { runtime } = await setup()
   await runtime.control({ action: "start" })
-  await runtime.capture({ type: "start", captureID: "capture-1", microphone: false, consent: true })
+  await runtime.capture({ type: "start", captureID: "capture-1", microphone: false })
   await runtime.capture(packet())
   await runtime.control({ action: "retry" })
   expect(runtime.status().segments[0]?.state).toBe("temporary")
@@ -135,7 +135,7 @@ test("windowed results remain temporary until a finalization boundary", async ()
 test("a user correction invalidates dependent confirmation while preserving raw evidence", async () => {
   const { runtime, store } = await setup()
   await runtime.control({ action: "start" })
-  await runtime.capture({ type: "start", captureID: "capture-1", microphone: false, consent: true })
+  await runtime.capture({ type: "start", captureID: "capture-1", microphone: false })
   await runtime.capture(packet())
   await runtime.control({ action: "stop" })
   const segment = runtime.status().segments[0]
@@ -165,7 +165,7 @@ test("a user correction invalidates dependent confirmation while preserving raw 
 test("stopping a silent meeting does not send an empty transcript for model analysis", async () => {
   const { runtime, calls } = await setup()
   await runtime.control({ action: "start" })
-  await runtime.capture({ type: "start", captureID: "capture-1", microphone: false, consent: true })
+  await runtime.capture({ type: "start", captureID: "capture-1", microphone: false })
   await runtime.control({ action: "stop" })
   await runtime.intelligence.running.get(runtime.status().meeting!.id)
   expect(calls).not.toContain("generate")

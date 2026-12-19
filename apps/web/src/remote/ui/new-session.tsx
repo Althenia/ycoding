@@ -4,8 +4,6 @@ import { createRemoteQuery } from "../query"
 import { newSessionDisplayView, sessionProjectLabel, workspaceLabels } from "../view-model"
 import { LANDING_SUGGESTIONS, landingGreeting, recentSessionCards } from "./landing-model"
 import { LivingCanvas } from "./living-canvas"
-import { NewMeeting } from "./meeting"
-import type { MeetingWorkspace } from "../meeting"
 import { MiniComposer, type ComposerSubmission } from "./composer"
 import { ComposerPicker } from "./composer-picker"
 import { Icon } from "../../ui/icon"
@@ -32,7 +30,7 @@ function moveBetween(event: KeyboardEvent & { readonly currentTarget: HTMLElemen
   buttons[(index + step + buttons.length) % buttons.length]?.focus()
 }
 
-export function NewSessionComposer(props: { readonly meeting: MeetingWorkspace; readonly onMeeting: (id: string) => void; readonly workspaceID?: string; readonly onOpenSession?: (sessionID: string) => void; readonly repositoryRequired?: boolean; readonly onCreated: (sessionID: string) => void; readonly onWorkspaceChange?: (workspaceID: string | undefined) => void; readonly registerPaletteModel?: (binding: PaletteModelBinding) => () => void }): JSX.Element {
+export function NewSessionComposer(props: { readonly workspaceID?: string; readonly onOpenSession?: (sessionID: string) => void; readonly repositoryRequired?: boolean; readonly onCreated: (sessionID: string) => void; readonly onWorkspaceChange?: (workspaceID: string | undefined) => void; readonly registerPaletteModel?: (binding: PaletteModelBinding) => () => void }): JSX.Element {
   const remote = useRemote()
   const helperId = `new-session-helper-${crypto.randomUUID()}`
   const [workspaceID, setWorkspaceID] = createSignal("")
@@ -155,7 +153,6 @@ export function NewSessionComposer(props: { readonly meeting: MeetingWorkspace; 
           </button>
         </Show>
         <button type="button" class="new-session-composer__refresh" classList={{ "new-session-composer__refresh--primary": display().refreshHighlight }} aria-label="Refresh repositories" data-tooltip="Refresh repositories" disabled={!connected() || workspaceStatus() === "loading"} onClick={() => void listed().refetch()}><Icon name="refresh" /></button>
-        <NewMeeting meeting={props.meeting} onOpen={props.onMeeting} disabled={!connected() || !!creation()} workspaceID={workspace()?.id ?? previewWorkspace()} workspaces={workspaces().map(item => ({ value: item.id, label: labels().get(item.id) ?? item.name ?? "Repository" }))} />
       </div>
       <RemotePathPicker
         open={folderPickerOpen()}

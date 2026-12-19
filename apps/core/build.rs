@@ -17,8 +17,29 @@ fn link_clang_runtime() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn build_macos_audio() -> Result<(), Box<dyn std::error::Error>> {
+    if env::var("CARGO_CFG_TARGET_OS")? != "macos" {
+        return Ok(());
+    }
+    let source = "src/meeting/macos_audio.m";
+    println!("cargo:rerun-if-changed={source}");
+    cc::Build::new()
+        .file(source)
+        .flag("-fobjc-arc")
+        .flag("-Wall")
+        .flag("-Wextra")
+        .flag("-Werror")
+        .compile("ycoding_meeting_audio");
+    for framework in ["AudioToolbox", "CoreAudio", "Foundation"] {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
+    println!("cargo:rustc-link-lib=objc");
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     link_clang_runtime()?;
+    build_macos_audio()?;
     let source = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?).join("../../protocol");
     let file = source.join("ycoding/extension/v6/extension.proto");
     println!("cargo:rerun-if-changed={}", file.display());

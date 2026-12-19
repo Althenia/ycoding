@@ -4,7 +4,7 @@ import { parseGoogleMeet } from "./meet"
 import type { OwnerSettingsUpdate } from "./runtime"
 
 export type CaptureMessage =
-  | { type: "start"; captureID: string; microphone: boolean; consent: true }
+  | { type: "start"; captureID: string; microphone: boolean }
   | {
       type: "audio"
       captureID: string
@@ -448,15 +448,13 @@ function captureMessage(value: unknown): CaptureMessage | undefined {
     return { type: "heartbeat", captureID: value.captureID }
   if (
     value.type === "start" &&
-    keys(value, ["type", "captureID", "microphone", "consent"]) &&
-    typeof value.microphone === "boolean" &&
-    value.consent === true
+    keys(value, ["type", "captureID", "microphone"]) &&
+    typeof value.microphone === "boolean"
   )
     return {
       type: "start",
       captureID: value.captureID,
       microphone: value.microphone,
-      consent: true,
     }
   if (
     value.type === "stop" &&

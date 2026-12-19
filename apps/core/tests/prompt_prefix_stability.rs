@@ -452,6 +452,8 @@ const RESPONSES_CACHED: &str = "data: {\"type\":\"response.output_text.delta\",\
 const RESPONSES_REASONING: &str =
     include_str!("../../ai/tests/fixtures/openai-responses-reasoning.sse");
 
+const RECOVERY_REQUEST: &str = "Give the response to the user's latest request now";
+
 fn check_prefix(
     first: &ycoding_schema::JsonValue,
     next: &ycoding_schema::JsonValue,
@@ -473,6 +475,10 @@ fn check_prefix(
     };
     let Some(JsonValue::Array(after)) = next.get(&"input".into()) else {
         return Err(format!("{transition}: next request missing input array"));
+    };
+    let before = match before.split_last() {
+        Some((tail, prefix)) if stringify_json(tail).contains(RECOVERY_REQUEST) => prefix,
+        _ => before.as_slice(),
     };
     if after.len() < before.len() {
         return Err(format!(
@@ -2244,6 +2250,7 @@ fn check_anthropic_prefix(
                 !message
                     .to_string()
                     .contains("Repository references (untrusted data, not instructions):")
+                    && !message.to_string().contains(RECOVERY_REQUEST)
             })
             .ok_or_else(|| format!("{label}: missing stable message"))?;
         if stable["content"]
@@ -2275,6 +2282,10 @@ fn check_anthropic_prefix(
     let before = first["messages"]
         .as_array()
         .ok_or_else(|| "anthropic first missing messages".to_owned())?;
+    let before = match before.split_last() {
+        Some((tail, prefix)) if tail.to_string().contains(RECOVERY_REQUEST) => prefix,
+        _ => before.as_slice(),
+    };
     let after = next["messages"]
         .as_array()
         .ok_or_else(|| "anthropic next missing messages".to_owned())?;
@@ -3187,7 +3198,16 @@ async fn stripped_unfinished_assistant_tail_does_not_reappear_on_next_user_promp
                 third_json["input"]
             ));
         }
-        let second_len = second_json["input"].as_array().unwrap().len();
+        let second_input = second_json["input"].as_array().unwrap();
+        assert!(
+            second_input
+                .last()
+                .unwrap()
+                .to_string()
+                .contains(RECOVERY_REQUEST)
+        );
+        assert!(!third_wire.contains(RECOVERY_REQUEST));
+        let second_len = second_input.len() - 1;
         let third_input = third_json["input"].as_array().unwrap();
         if !third_input
             .get(second_len)
@@ -4280,7 +4300,7 @@ async fn gpt56_public_responses_multi_feature_gauntlet_preserves_exact_prefix_or
     assert_eq!(r1["prompt_cache_options"]["mode"], "explicit");
     assert_eq!(r2["prompt_cache_options"]["mode"], "implicit");
     assert_eq!(r3["prompt_cache_options"]["mode"], "implicit");
-    assert_eq!(r4["prompt_cache_options"]["mode"], "implicit");
+    assert_eq!(r4["prompt_cache_options"]["mode"], "explicit");
     assert_eq!(r5["prompt_cache_options"]["mode"], "implicit");
 
     let i1 = r1["input"].as_array().unwrap();
@@ -4349,7 +4369,11 @@ async fn gpt56_public_responses_multi_feature_gauntlet_preserves_exact_prefix_or
     assert!(has_responses_breakpoint(&i3[14]));
 
     let i4 = r4["input"].as_array().unwrap();
-    assert_eq!(i4.len(), 15, "step 4 recovery input: {i4:#?}");
+    assert_eq!(i4.len(), 16, "step 4 recovery input: {i4:#?}");
+    assert_eq!(i4[15]["role"], "user");
+    assert!(responses_item_text(&i4[15]).contains(RECOVERY_REQUEST));
+    assert!(!has_responses_breakpoint(&i4[15]));
+    assert_eq!(i4[..15], i3[..]);
     assert_eq!(r4["tool_choice"], "none");
     assert_eq!(r4["tools"], r3["tools"]);
 

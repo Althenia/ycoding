@@ -118,11 +118,11 @@ export function describeView(view) {
     canStop: ["ready", "recording"].includes(meeting?.status),
     canRetry: audioFailed && typeof view.audio?.backlog === "number" && view.audio.backlog > 0,
     notice: audioFailed
-      ? "Audio inference failed. Retry failed audio retained in this process. Capture remains stopped; recording requires a ready meeting and fresh consent on this page."
+      ? "Audio inference failed. Retry failed audio retained in this process. Capture remains stopped; recording requires a ready meeting on this page."
       : analysisFailed
         ? "Analysis failed; the transcript is retained. Use /meeting summary in the terminal to retry analysis."
         : meeting?.status === "interrupted"
-          ? "The capture source disconnected. Re-arm the meeting in YCoding, then give fresh consent and Start on this page."
+          ? "The capture source disconnected. Re-arm the meeting in YCoding, then Start on this page."
           : meeting?.error ||
             view.health?.error ||
             view.health?.warning ||
@@ -201,4 +201,19 @@ export function questionError(error) {
       answer_failed: "The AI provider could not answer. Retry the same question when the provider is available.",
     }[error] ?? "Could not answer. Retry when the runtime is ready."
   )
+}
+
+export function startPlan(view, microphone) {
+  const native = view?.audio?.native === true && !microphone
+  return native
+    ? {
+        native,
+        label: "Start · capture system audio",
+        hint: "Start records this Mac’s system audio, including the Meet call, until you stop. macOS may ask for System Audio Recording permission. This tab must stay open while recording.",
+      }
+    : {
+        native,
+        label: "Start · choose Meet tab",
+        hint: "Start shares tab audio in one click. This tab must stay open while recording.",
+      }
 }

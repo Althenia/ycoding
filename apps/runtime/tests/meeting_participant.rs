@@ -265,7 +265,7 @@ async fn flow(host: &production_owner::Host) {
         }
     }
     std::fs::write(directory.join("allowed.txt"), "permitted-evidence-2026").unwrap();
-    std::fs::write(roots.config.join("ycoding.json"),format!(r#"{{"efficiency":{{"prediction":"off"}},"model":{{"providerID":"openai","model":"engineering-test"}},"providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}}}}}},"agents":{{"god":{{"permissions":[{{"action":"read","resource":"*","effect":"allow"}},{{"action":"edit","resource":"*","effect":"deny"}}]}}}}}}"#)).unwrap();
+    std::fs::write(roots.config.join("ycoding.json"),format!(r#"{{"efficiency":{{"prediction":"off"}},"model":{{"providerID":"openai","model":"engineering-test"}},"providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}}}}}},"meeting":{{"enable":true,"provider":"google","google":{{"profile":"test"}}}},"agents":{{"god":{{"permissions":[{{"action":"read","resource":"*","effect":"allow"}},{{"action":"edit","resource":"*","effect":"deny"}}]}}}}}}"#)).unwrap();
     let client = host.retain(
         Store::initialize(
             root.join("store.redb"),
@@ -307,7 +307,7 @@ async fn flow(host: &production_owner::Host) {
         },
     )
     .await;
-    assert!(caps.enabled && !caps.configured);
+    assert!(caps.enabled && caps.configured && caps.setup_issue.is_none());
     let start = v5::MeetingStartRequest {
         query: query.clone(),
         request_id: text("one"),
@@ -607,13 +607,13 @@ async fn flow(host: &production_owner::Host) {
 }
 
 #[test]
-fn default_runtime_lazily_initializes_meeting_and_reloads_participant_setup_without_restart() {
+fn default_runtime_lazily_initializes_meeting_and_reloads_meeting_config_without_restart() {
     const CHILD: &str = "YCODING_TEST_LAZY_MEETING_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "default_runtime_lazily_initializes_meeting_and_reloads_participant_setup_without_restart",
+                "default_runtime_lazily_initializes_meeting_and_reloads_meeting_config_without_restart",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -699,7 +699,7 @@ async fn lazy_flow(host: &production_owner::Host) {
     std::fs::write(
         roots.config.join("ycoding.json"),
         format!(
-            r#"{{"efficiency":{{"prediction":"off"}},"model":{{"providerID":"openai","model":"engineering-test"}},"providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}}}}}}}}"#
+            r#"{{"efficiency":{{"prediction":"off"}},"model":{{"providerID":"openai","model":"engineering-test"}},"providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}}}}}},"voice":{{"enabled":true,"assistant":{{"provider":"openai_live","profile":"old"}},"interpreter":{{"provider":"gemini_live"}},"meeting":{{"profile":"old"}},"enable":true,"provider":"openai","openai":{{"profile":"voice-key"}}}}}}"#
         ),
     )
     .unwrap();
@@ -781,9 +781,33 @@ async fn lazy_flow(host: &production_owner::Host) {
     )
     .await;
     assert!(
-        caps.enabled && !caps.configured,
-        "default runtime must enable Meeting lazily without --meeting"
+        !caps.enabled && !caps.configured,
+        "Meeting is off until meeting.enable is set"
     );
+    assert_eq!(
+        caps.setup_issue.as_ref().map(units).as_deref(),
+        Some(
+            "Meeting capture is off. Set meeting.enable to true and meeting.google.profile to an API-key profile in ycoding.json."
+        )
+    );
+    assert_eq!(caps.voice_enabled, Some(true));
+    assert_eq!(caps.voice_configured, Some(true));
+    assert_eq!(
+        caps.voice_profile.as_ref().map(units).as_deref(),
+        Some("voice-key")
+    );
+    assert!(caps.voice_setup_issue.is_none());
+    let _: v5::ServiceUnavailableError = invoke(
+        &env,
+        "meeting.start",
+        scope.clone(),
+        v5::MeetingStartRequest {
+            query: query.clone(),
+            request_id: text("disabled-start"),
+            ..Default::default()
+        },
+    )
+    .await;
     assert!(
         !meeting_dir.exists(),
         "capabilities must not create Meeting directory or start runtime files"
@@ -838,6 +862,60 @@ async fn lazy_flow(host: &production_owner::Host) {
         "meeting_history on an unused Location must not create meetings.redb"
     );
 
+    let write_config = |meeting: &str| {
+        std::fs::write(
+            roots.config.join("ycoding.json"),
+            format!(
+                r#"{{"efficiency":{{"prediction":"off"}},"model":{{"providerID":"openai","model":"engineering-test"}},"providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}}}}}},"meeting":{meeting}}}"#
+            ),
+        )
+        .unwrap();
+    };
+    write_config(r#"{"enable":true,"provider":"google"}"#);
+    let unconfigured: v5::MeetingCapabilities = invoke(
+        &env,
+        "meeting.capabilities",
+        scope.clone(),
+        v5::MeetingCapabilitiesRequest {
+            query: query.clone(),
+        },
+    )
+    .await;
+    assert!(unconfigured.enabled && !unconfigured.configured);
+    assert_eq!(
+        unconfigured.setup_issue.as_ref().map(units).as_deref(),
+        Some(
+            "meeting.google.profile is not set. Add a Google API-key profile in Integrations, then set meeting.google.profile in ycoding.json."
+        )
+    );
+    write_config(r#"{"enable":true,"provider":"google","google":{"profile":"test"}}"#);
+
+    let reloaded_caps: v5::MeetingCapabilities = invoke(
+        &env,
+        "meeting.capabilities",
+        scope.clone(),
+        v5::MeetingCapabilitiesRequest {
+            query: query.clone(),
+        },
+    )
+    .await;
+    assert!(
+        reloaded_caps.enabled && reloaded_caps.configured && reloaded_caps.setup_issue.is_none(),
+        "capabilities must reflect newly written meeting config without restart"
+    );
+    assert_eq!(
+        reloaded_caps
+            .default_provider
+            .as_ref()
+            .map(units)
+            .as_deref(),
+        Some("google")
+    );
+    assert!(
+        !meeting_dir.join("bridge.json").exists() && !meeting_dir.join("runtime.lock").exists(),
+        "capabilities reload must still not boot MeetingService"
+    );
+
     std::fs::create_dir_all(&meeting_dir).unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -859,32 +937,6 @@ async fn lazy_flow(host: &production_owner::Host) {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
     }
-
-    let reloaded_caps: v5::MeetingCapabilities = invoke(
-        &env,
-        "meeting.capabilities",
-        scope.clone(),
-        v5::MeetingCapabilitiesRequest {
-            query: query.clone(),
-        },
-    )
-    .await;
-    assert!(
-        reloaded_caps.enabled && reloaded_caps.configured,
-        "capabilities must reflect newly provisioned participant files without restart"
-    );
-    assert_eq!(
-        reloaded_caps
-            .default_provider
-            .as_ref()
-            .map(units)
-            .as_deref(),
-        Some("google")
-    );
-    assert!(
-        !meeting_dir.join("bridge.json").exists() && !meeting_dir.join("runtime.lock").exists(),
-        "capabilities reload must still not boot MeetingService"
-    );
 
     use ycoding_core::ycoding_schema::{
         DomainEncode,

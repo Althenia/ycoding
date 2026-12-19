@@ -25,7 +25,6 @@ pub(super) enum Action {
     Cue(Cue),
     Try(CueKind),
     Speed(i16),
-    Profile(Option<String>),
     LiveCloud(bool),
     Menu(Option<Menu>),
     Integrations,
@@ -40,7 +39,6 @@ pub(super) enum Action {
 pub(super) enum Menu {
     Source,
     Locale,
-    Profile,
 }
 
 const HEARD: usize = 32;
@@ -484,6 +482,25 @@ impl Desktop {
                 self.voice.saved = None;
                 self.stop_auditions();
                 let mut lab = Lab::new(self.voice.prefs.clone());
+                let caps = self.voice_capabilities();
+                let configured_cloud = caps.and_then(crate::meeting::Capabilities::voice_cloud);
+                if let Some(cloud) = configured_cloud {
+                    let profile = caps.and_then(|c| c.voice_profile.clone());
+                    let _ = lab.choose_profile(profile);
+                    if lab.draft.chat != cloud {
+                        lab.draft.chat = cloud;
+                        lab.saved.chat = cloud;
+                    }
+                    if lab.draft.source.cloud().is_some() && lab.draft.source.cloud() != Some(cloud)
+                    {
+                        lab.draft.source = match cloud {
+                            Cloud::GeminiLive => Source::GeminiLive,
+                            Cloud::OpenaiRealtime => Source::OpenaiRealtime,
+                        };
+                    }
+                } else if lab.draft.source.cloud().is_some() {
+                    lab.draft.source = Source::Device;
+                }
                 if lab.draft.source == Source::Device {
                     lab.tab = Tab::Voice;
                 }
@@ -507,6 +524,8 @@ impl Desktop {
             }
             return;
         }
+        let voice_ready = self.voice_ready();
+        let voice_issue = (!voice_ready).then(|| self.voice_setup_issue().to_owned());
         let Some(host) = self.voice.lab.as_mut() else {
             return;
         };
@@ -536,12 +555,22 @@ impl Desktop {
             Action::Cue(cue) => host.lab.choose_cue(cue),
             Action::Try(kind) => host.lab.play_cue(kind),
             Action::Speed(steps) => host.lab.step_speed(steps),
-            Action::Profile(name) => {
-                host.menu = None;
-                host.lab.choose_profile(name)
+            Action::LiveCloud(enabled) => {
+                if !voice_ready {
+                    self.notice = voice_issue;
+                    Effect::None
+                } else {
+                    host.lab.choose_live_cloud(enabled)
+                }
             }
-            Action::LiveCloud(enabled) => host.lab.choose_live_cloud(enabled),
-            Action::Preview => host.lab.toggle_preview(),
+            Action::Preview => {
+                if host.lab.draft.source.cloud().is_some() && !voice_ready {
+                    self.notice = voice_issue;
+                    Effect::None
+                } else {
+                    host.lab.toggle_preview()
+                }
+            }
             Action::AllowCloud => {
                 if let Some(cloud) = host.disclosure.take() {
                     host.allowed.push(cloud);
@@ -765,6 +794,12 @@ impl Desktop {
             return Err(None);
         };
         if let Some(cloud) = source.cloud() {
+            let Some(caps) = self.voice_capabilities().filter(|c| c.voice_ready()) else {
+                return Err(Some(self.voice_setup_issue().to_owned()));
+            };
+            if caps.voice_cloud() != Some(cloud) {
+                return Err(Some(self.voice_setup_issue().to_owned()));
+            }
             if !allowed {
                 return Err(Some(format!(
                     "Allow the {} preview in Voice & audio to hear it.",
@@ -777,7 +812,8 @@ impl Desktop {
                     cloud.label()
                 )));
             };
-            let selection = audition.selection().ok_or(None)?;
+            let mut selection = audition.selection().ok_or(None)?;
+            selection.profile = caps.voice_profile.clone();
             return self
                 .application
                 .preview_voice(&scope, &selection)
@@ -1059,7 +1095,17 @@ impl Desktop {
 
         let playing = lab.playing().is_some();
         let current = lab.current();
-        let disabled = current.is_none();
+        let voice_ready = self.voice_ready();
+        let voice_issue = self.voice_setup_issue().to_owned();
+        let configured_cloud = self
+            .voice_capabilities()
+            .and_then(crate::meeting::Capabilities::voice_cloud);
+        let configured_profile = self
+            .voice_capabilities()
+            .and_then(|c| c.voice_profile.as_deref())
+            .map(str::to_owned);
+        let cloud_blocked = lab.draft.source.cloud().is_some() && !voice_ready;
+        let disabled = current.is_none() || cloud_blocked;
         let (name, state) = self.hero_labels(host);
         let played = lab.played_bars();
         let bars = match (&lab.playback, &current) {
@@ -1130,7 +1176,15 @@ impl Desktop {
             .border_color(look.hero_border)
             .child(
                 if disabled {
-                    gpui_view::disabled_button("voice-lab-play".into(), "▶", "Play sample".into())
+                    let play_label = if cloud_blocked {
+                        format!("Play sample: {voice_issue}")
+                    } else {
+                        "Play sample".into()
+                    };
+                    gpui_view::disabled_button("voice-lab-play".into(), "▶", play_label)
+                        .when(cloud_blocked, |button| {
+                            button.tooltip(super::icons::hint(&voice_issue, palette))
+                        })
                 } else {
                     control(
                         "voice-lab-play",
@@ -1473,13 +1527,7 @@ impl Desktop {
                         .role(Role::Menu)
                         .aria_label(label.to_owned())
                         .absolute()
-                        .map(|menu| {
-                            if kind == Menu::Profile {
-                                menu.bottom(px(33.))
-                            } else {
-                                menu.top(px(32.))
-                            }
-                        })
+                        .top(px(32.))
                         .right_0()
                         .min_w(px(180.))
                         .flex()
@@ -1580,7 +1628,7 @@ impl Desktop {
                                     "voice-lab-source",
                                     "Voice source",
                                     Menu::Source,
-                                    Source::ALL
+                                    Source::available(configured_cloud)
                                         .into_iter()
                                         .map(|source| {
                                             (
@@ -1634,6 +1682,9 @@ impl Desktop {
                 let note = match lab.draft.source {
                     Source::Device if empty => format!("No {} voice is installed on this Mac. Add one in System Settings › Accessibility › Spoken Content, then reopen Voice & audio.", lab.draft.locale.label()),
                     Source::Device => "Mac voices speak Live control replies on this device. Session voice chat keeps its cloud provider.".into(),
+                    Source::GeminiLive | Source::OpenaiRealtime if !voice_ready => {
+                        voice_issue.clone()
+                    }
                     Source::GeminiLive | Source::OpenaiRealtime => format!(
                         "Session voice chat uses {}. Voices follow the provider’s documented list for {}.",
                         lab.draft.source.label(),
@@ -1650,54 +1701,94 @@ impl Desktop {
                         .child(note),
                 );
                 if let Some(cloud) = lab.draft.source.cloud() {
-                    let profile = lab.draft.profile();
-                    let directory = self.voice_integrations();
-                    let reported = directory
-                        .map(|items| model::key_profiles(cloud, items))
-                        .unwrap_or_default();
-                    let mut profiles = vec![(
-                        "active".to_owned(),
-                        "Active profile".to_owned(),
-                        profile.is_none(),
-                        Action::Profile(None),
-                    )];
-                    let missing = profile
-                        .filter(|name| reported.iter().all(|known| known.name != *name))
-                        .map(|name| model::KeyProfile {
-                            name: name.to_owned(),
-                            active: false,
-                            status: directory.map(|_| "not in Integrations".to_owned()),
-                        });
-                    for (index, known) in reported.into_iter().chain(missing).enumerate() {
-                        let mut title = known.name.clone();
-                        if known.active {
-                            title.push_str(" · active");
-                        }
-                        if let Some(status) = &known.status {
-                            title.push_str(" · ");
-                            title.push_str(status);
-                        }
-                        profiles.push((
-                            index.to_string(),
-                            title,
-                            profile == Some(known.name.as_str()),
-                            Action::Profile(Some(known.name)),
-                        ));
-                    }
-                    let directory_note = match (&self.state.voice_integrations, directory) {
-                        (_, Some(_)) if profiles.len() == 1 => {
-                            format!("No {} API key in Integrations", cloud.label())
-                        }
-                        (_, Some(_)) => format!("{} API keys from Integrations", cloud.label()),
-                        (ui::Read::Failed(message), None) => view::safe_text(message),
-                        (_, None) => "Reading API keys from Integrations…".into(),
+                    let profile_label = configured_profile
+                        .as_deref()
+                        .unwrap_or("Not set")
+                        .to_owned();
+                    let directory_note = if voice_ready {
+                        format!("{} API key from ycoding.json · read-only", cloud.label())
+                    } else {
+                        voice_issue.clone()
                     };
-                    let key = profile.unwrap_or("the active profile").to_owned();
+                    let key = configured_profile
+                        .clone()
+                        .unwrap_or_else(|| "the configured profile".into());
                     let company = match cloud {
                         Cloud::GeminiLive => "Google",
                         Cloud::OpenaiRealtime => "OpenAI",
                     };
                     let live = lab.draft.live_cloud;
+                    let switch_body = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    text(
+                                        format!(
+                                            "Speak Live control summaries with {}",
+                                            cloud.label()
+                                        ),
+                                        13.,
+                                        look.ink,
+                                    )
+                                    .font_weight(FontWeight::MEDIUM),
+                                )
+                                .child(
+                                    text(
+                                        if !voice_ready {
+                                            voice_issue.clone()
+                                        } else if live {
+                                            format!("Each task summary goes to {company} with {key} and may be billed. No screen, microphone or history is sent.")
+                                        } else {
+                                            "Off: Live control summaries are spoken with this Mac’s voice and never sent to a provider for speech.".into()
+                                        },
+                                        11.7,
+                                        look.soft,
+                                    )
+                                    .mt(px(2.)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(34.))
+                                .h(px(20.))
+                                .p(px(2.))
+                                .flex()
+                                .when(live && voice_ready, |track| track.justify_end())
+                                .rounded_full()
+                                .bg(if live && voice_ready {
+                                    look.check
+                                } else {
+                                    look.divider
+                                })
+                                .child(div().size(px(16.)).rounded_full().bg(look.ink)),
+                        )
+                        .into_any_element();
+                    let switch_label =
+                        format!("Speak Live control summaries with {}", cloud.label());
+                    let live_switch = if voice_ready {
+                        control(
+                            "voice-lab-live-cloud",
+                            switch_body,
+                            switch_label,
+                            Some(live),
+                            Action::LiveCloud(!live),
+                        )
+                    } else {
+                        gpui_view::disabled_button(
+                            "voice-lab-live-cloud".into(),
+                            "",
+                            format!("{switch_label}: {voice_issue}"),
+                        )
+                        .child(switch_body)
+                        .opacity(0.5)
+                        .tooltip(super::icons::hint(&voice_issue, palette))
+                    };
                     body = body
                         .child(
                             div()
@@ -1720,80 +1811,46 @@ impl Desktop {
                                                 .scene_probe("voice-lab-key-note"),
                                         ),
                                 )
-                                .child(dropdown(
-                                    "voice-lab-profile",
-                                    "API key profile",
-                                    Menu::Profile,
-                                    profiles,
-                                )),
+                                .child(
+                                    div()
+                                        .id("voice-lab-profile")
+                                        .scene_probe("voice-lab-profile")
+                                        .h(px(29.))
+                                        .px(px(10.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .border_color(look.row_border)
+                                        .bg(look.quiet)
+                                        .text_size(px(12.5))
+                                        .text_color(if voice_ready { look.ink } else { look.soft })
+                                        .when(!voice_ready, |badge| {
+                                            badge
+                                                .opacity(0.7)
+                                                .tooltip(super::icons::hint(&voice_issue, palette))
+                                        })
+                                        .child(profile_label),
+                                ),
                         )
                         .child(
-                            control(
-                                "voice-lab-live-cloud",
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(12.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(
-                                                text(
-                                                    format!(
-                                                        "Speak Live control summaries with {}",
-                                                        cloud.label()
-                                                    ),
-                                                    13.,
-                                                    look.ink,
-                                                )
-                                                .font_weight(FontWeight::MEDIUM),
-                                            )
-                                            .child(
-                                                text(
-                                                    if live {
-                                                        format!("Each task summary goes to {company} with {key} and may be billed. No screen, microphone or history is sent.")
-                                                    } else {
-                                                        "Off: Live control summaries are spoken with this Mac’s voice and never sent to a provider for speech.".into()
-                                                    },
-                                                    11.7,
-                                                    look.soft,
-                                                )
-                                                .mt(px(2.)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .w(px(34.))
-                                            .h(px(20.))
-                                            .p(px(2.))
-                                            .flex()
-                                            .when(live, |track| track.justify_end())
-                                            .rounded_full()
-                                            .bg(if live { look.check } else { look.divider })
-                                            .child(div().size(px(16.)).rounded_full().bg(look.ink)),
-                                    )
-                                    .into_any_element(),
-                                format!(
-                                    "Speak Live control summaries with {}",
-                                    cloud.label()
-                                ),
-                                Some(live),
-                                Action::LiveCloud(!live),
-                            )
-                            .role(Role::Switch)
-                            .mt(px(12.))
-                            .w_full()
-                            .px(px(13.))
-                            .py(px(10.))
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(look.row_border)
-                            .shadow(Vec::new())
-                            .font_weight(FontWeight::NORMAL)
-                            .bg(if live { look.selected } else { look.quiet.into() })
-                            .text_color(look.ink),
+                            live_switch
+                                .role(Role::Switch)
+                                .mt(px(12.))
+                                .w_full()
+                                .px(px(13.))
+                                .py(px(10.))
+                                .rounded(px(12.))
+                                .border_1()
+                                .border_color(look.row_border)
+                                .shadow(Vec::new())
+                                .font_weight(FontWeight::NORMAL)
+                                .bg(if live && voice_ready {
+                                    look.selected
+                                } else {
+                                    look.quiet.into()
+                                })
+                                .text_color(look.ink),
                         );
                 }
             }

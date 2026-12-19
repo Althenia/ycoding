@@ -1651,3 +1651,72 @@ fn a_thought_row_names_its_disclosure_like_web(cx: &mut TestAppContext) {
             .is_some()
     );
 }
+
+#[gpui::test]
+fn a_meeting_tool_result_renders_in_chat_as_a_live_card_without_a_tool_chip(
+    cx: &mut TestAppContext,
+) {
+    let result = serde_json::json!({
+        "meeting": { "id": "m1", "status": "recording", "title": "Design sync" },
+        "meet": "https://meet.google.com/abc-defg-hij",
+        "viewUrl": "http://127.0.0.1:1/meeting",
+        "segments": [
+            { "id": "s1", "text": "Ship the shared voice schema first.", "source": "remote" },
+            { "id": "s2", "text": "Agreed, the tap streams into this Session.", "source": "microphone" }
+        ],
+        "audio": { "native": true, "sources": { "remote": "capturing", "microphone": "enabled" } },
+        "config": { "transcription": { "provider": "google", "model": "gemini-4-live-translate" } }
+    })
+    .to_string();
+    let message = |id: &str, name: &str, structured: &str| ui::Message {
+        id: id.into(),
+        created: 2_000,
+        streaming: false,
+        author: "GSD".into(),
+        text: String::new(),
+        from_user: false,
+        delivery: ui::DeliveryStatus::Sent,
+        parts: vec![ui::MessagePart::Tool {
+            id: format!("call_{name}"),
+            name: name.into(),
+            status: "completed".into(),
+            input: r#"{"action":"start","meet":"abc-defg-hij"}"#.into(),
+            content: vec![],
+            executed: Some(true),
+            time: ui::ToolTime::default(),
+            structured: Some(structured.into()),
+            result: None,
+            error: None,
+        }],
+        rating: None,
+    };
+    let session = vec![
+        message("msg_meeting", "meeting", &result),
+        message("msg_other", "shell", &result),
+    ];
+    let mut state = interactive_state(session.clone());
+    state.chat.selected_session = Some("ses_focus".into());
+    let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
+        state,
+        session,
+        ..Default::default()
+    });
+    assert!(
+        cx.debug_bounds("focus-meeting-msg_meeting-call_meeting")
+            .is_some(),
+        "the real meeting tool result is shown as a card in chat"
+    );
+    assert!(
+        cx.debug_bounds("focus-tool-msg_meeting-call_meeting-chip")
+            .is_none(),
+        "the meeting result replaces the generic tool chip"
+    );
+    assert!(
+        cx.debug_bounds("focus-tool-msg_other-call_shell-chip")
+            .is_some()
+            && cx
+                .debug_bounds("focus-meeting-msg_other-call_shell")
+                .is_none(),
+        "only the meeting tool gets the card"
+    );
+}

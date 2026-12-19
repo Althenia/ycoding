@@ -50,20 +50,12 @@
             </p>
             <form id="capture-form">
               <label class="check"
-                ><input id="consent" type="checkbox" /><span
-                  >I have participant consent for this recording.</span
-                ></label
-              >
-              <label class="check"
-                ><input id="policy" type="checkbox" /><span>Organizational policy permits this recording.</span></label
-              >
-              <label class="check"
                 ><input id="microphone" type="checkbox" /><span
                   >Include my microphone <small>Optional · headphones recommended</small></span
                 ></label
               >
               <p id="start-reason" class="hint">
-                Acknowledge both checks for every Start. This tab must stay open while recording.
+                Start shares tab audio in one click. This tab must stay open while recording.
               </p>
               <button id="start" type="submit" class="primary" disabled aria-describedby="start-reason connection">
                 Start · choose Meet tab
@@ -71,6 +63,7 @@
             </form>
             <div class="actions">
               <button id="tab-only" type="button" hidden>Use tab audio only · fresh Start</button
+              ><button id="tab-instead" type="button" hidden>Share a tab instead</button
               ><button id="settings-help" type="button">Microphone site settings help</button>
             </div>
             <div id="meet-link-group">
@@ -198,7 +191,7 @@
           <p class="hint">Source is an audio channel, not speaker identification. Temporary text can change.</p>
           <p id="evidence-feedback" class="hint" role="status" aria-live="polite"></p>
           <p id="transcript-empty" class="empty hint">
-            Audio is not being captured. Give fresh consent and Start on this page; processed evidence will appear here.
+            Audio is not being captured. Choose Start on this page; processed evidence will appear here.
           </p>
           <p id="transcript-window" class="hint" hidden>
             Showing the runtime's most recent transcript window. Earlier evidence remains in YCoding.
@@ -268,8 +261,8 @@
                   <code>/meeting summary</code> for analysis, and <code>/meeting knowledge-review</code> for proposals.
                 </p>
                 <p>
-                  To record again, arm a new meeting with <code>/meeting start</code>, open its link, and give fresh
-                  consent. Capture cannot resume this meeting.
+                  To record again, arm a new meeting with <code>/meeting start</code> and open its link. Capture
+                  cannot resume this meeting.
                 </p>
               </div>
             </details>
@@ -379,7 +372,7 @@
       <h2 id="stop-title">Stop and finalize?</h2>
       <p>
         Release the shared tab and microphone, then process remaining buffered audio. Recording again requires a ready
-        meeting and fresh consent.
+        meeting.
       </p>
       <form method="dialog" class="actions">
         <button value="cancel" autofocus>Keep recording</button
@@ -398,7 +391,7 @@
       <h2 id="settings-title">Microphone site settings</h2>
       <p>
         Open Chrome’s site controls beside the address, then Site settings → Microphone → Allow. Return here and Start
-        with fresh consent, or choose tab audio only.
+        again, or choose tab audio only.
       </p>
       <p id="permission-origin" class="mono"></p>
       <p class="hint">

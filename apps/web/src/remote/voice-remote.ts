@@ -8,6 +8,8 @@ const errors: Record<VoiceError, string> = {
   overloaded: "Voice is busy. Wait briefly, then start again.",
   provider: "The provider could not connect. Check its setup on the machine and try again.",
   unsupported: "The machine cannot use this voice, language or speed on this route. Choose another in Voice & audio.",
+  profile_required: "voice.<provider>.profile is not set. Add an API-key profile in Integrations, then set voice.<provider>.profile in ycoding.json.",
+  disabled: "Voice is off. Set voice.enable to true and voice.<provider>.profile to an API-key profile in ycoding.json.",
 }
 
 async function receiveVoice(stream: VoiceStream, signal: AbortSignal, receive: (event: VoiceSessionEvent) => void) {

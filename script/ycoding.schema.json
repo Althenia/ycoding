@@ -3379,6 +3379,145 @@
           ],
           "description": "Default model to use when no session or agent model is selected"
         },
+        "voice": {
+          "type": "object",
+          "properties": {
+            "enable": {
+              "type": "boolean",
+              "default": false
+            },
+            "provider": {
+              "enum": [
+                "openai",
+                "google"
+              ],
+              "default": "openai"
+            },
+            "openai": {
+              "type": "object",
+              "properties": {
+                "profile": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "model": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "voice": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "persona": {
+                  "enum": [
+                    "direct",
+                    "guide",
+                    "coach"
+                  ]
+                },
+                "locale": {
+                  "type": "string",
+                  "pattern": "\\S"
+                }
+              },
+              "additionalProperties": false
+            },
+            "google": {
+              "type": "object",
+              "properties": {
+                "profile": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "model": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "voice": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "persona": {
+                  "enum": [
+                    "direct",
+                    "guide",
+                    "coach"
+                  ]
+                },
+                "locale": {
+                  "type": "string",
+                  "pattern": "\\S"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "meeting": {
+          "type": "object",
+          "properties": {
+            "enable": {
+              "type": "boolean",
+              "default": false
+            },
+            "provider": {
+              "enum": [
+                "openai",
+                "google"
+              ],
+              "default": "google"
+            },
+            "openai": {
+              "type": "object",
+              "properties": {
+                "profile": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "model": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "voice": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "target_language": {
+                  "type": "string",
+                  "pattern": "\\S"
+                }
+              },
+              "additionalProperties": false
+            },
+            "google": {
+              "type": "object",
+              "properties": {
+                "profile": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "model": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "voice": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "target_language": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "echo_target_language": {
+                  "type": "boolean"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
         "model_context_window_tokens": {
           "anyOf": [
             {

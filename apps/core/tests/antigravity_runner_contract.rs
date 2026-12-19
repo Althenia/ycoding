@@ -401,6 +401,242 @@ mod runner {
     }
 
     #[compio::test]
+    async fn antigravity_gate_keeps_the_last_reported_context_across_turns_without_usage() {
+        use std::os::unix::fs::PermissionsExt;
+        use ycoding_core::{
+            process::guardrails::{Guardrails, Limits, Settings},
+            session::{
+                autonomy::{ExecutionMode, Service as AutonomyService},
+                runner::AntigravityHost,
+            },
+            tools::policy::{Authority, permissions::Permissions},
+            tools::{builtin::antigravity::CatalogSource, context::policy::LeafPolicy},
+        };
+        use ycoding_schema::{guardrail, model::Ref, permission, project_id::ProjectId};
+
+        let fixture = delegation_filesystem_fixture::Fixture::new();
+        let usage = |used: u64, size: u64| {
+            format!(
+                r#"printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"fixture-session","update":{{"sessionUpdate":"usage_update","size":{size},"used":{used}}}}}}}' ;;"#
+            )
+        };
+        let script = include_str!("fixtures/antigravity/acp.sh")
+            .replace(
+                "    case \"$line\" in *'\"text\":\".\"'*|*'Current user request:\\n.\"'*|*'\\\"text\\\":\\\".\\\"'*) ;; *) exit 9 ;; esac",
+                "    :",
+            )
+            .replace(
+            "    [ -f \"$marker_dir/instructions\" ] || exit 9",
+            &format!(
+                "    [ -f \"$marker_dir/instructions\" ] || exit 9\n    case \"$line\" in\n    *'Reported sample'*) {}\n    *'Near the limit'*) {}\n    esac",
+                usage(17_000, 129_000),
+                usage(128_000, 129_000),
+            ),
+        );
+        assert!(!script.contains(r#"*'"text":"."'*"#));
+        assert!(script.contains(SETTINGS_PATTERN));
+        assert!(script.contains("Reported sample"));
+        let executable = fixture.write("agy", &script);
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = support::store();
+        let directory = fixture.0.to_str().unwrap();
+        let mut record = support::record("ses_agy_contract");
+        record.directory = directory.into();
+        record.agent = Some("build".into());
+        store
+            .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+            .unwrap()
+            .await
+            .unwrap();
+        let tools = registry();
+        let mut services = recovery_services(
+            &store,
+            "http://127.0.0.1:1",
+            &fixture.0,
+            Vec::new(),
+            false,
+            tools.clone(),
+        );
+        let mut catalog = (*services.models.catalog()).clone();
+        catalog
+            .configure(&[parse_json(r#"{"providers":{"google":{"models":{"gemini-4-neon":{"cost":{"input":2,"output":6,"cache":{"read":0.5}}}}}}}"#).unwrap()])
+            .unwrap();
+        services.models.replace(catalog).unwrap();
+        services
+            .instructions
+            .push(ycoding_core::instructions::constant(
+                "fixture/antigravity",
+                "Normal runner fixture instruction",
+            ));
+        let service = services.store.clone();
+        let (requests, events) = async_channel::unbounded();
+        let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
+            if matches!(event.type_, "permission.asked" | "guardrail.asked") {
+                requests
+                    .try_send(event)
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        });
+        let authority = Authority {
+            store: store.client(),
+            agents: Arc::new(|_| Some(("build".into(), Vec::new()))),
+        };
+        let permissions = Permissions::new(
+            authority.clone(),
+            ProjectId::new("prj_one").unwrap(),
+            publish.clone(),
+        );
+        let guardrails = Guardrails::new(
+            authority,
+            Settings {
+                workdir: directory.into(),
+                custom: Arc::new(|| {
+                    vec![ycoding_core::process::guardrails::CustomLayer {
+                        rules: vec![guardrail::Rule {
+                            id: "acp-review".into(),
+                            source: guardrail::RuleSource::Custom,
+                            decision: guardrail::RuleDecision::Ask,
+                            actions: vec!["shell".into()],
+                            resources: vec!["*".into()],
+                            reason: "Review shell launch".into(),
+                            priority: ycoding_schema::schema::Int::new(0).unwrap(),
+                        }],
+                        invalid_files: vec![],
+                    }]
+                }),
+                enabled: true,
+                limits: Limits::default(),
+            },
+            publish,
+        );
+        services.guardrails = guardrails.clone();
+        let autonomy = AutonomyService::new(store.client());
+        let host = || {
+            AntigravityHost::new(
+                CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone())),
+                Some(executable.clone()),
+                LeafPolicy {
+                    permissions: permissions.clone(),
+                    guardrails: guardrails.clone(),
+                },
+                autonomy.clone(),
+            )
+        };
+        let runner = Arc::new(Local::new(services).with_antigravity(host()));
+        let coordinator = Coordinator::new(runner.clone());
+        let id = session::Id::new("ses_agy_contract").unwrap();
+        autonomy
+            .set_execution(&id, ExecutionMode::FullAccess)
+            .await
+            .unwrap();
+        let selected = Ref::decode(
+            &parse_json(r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        runner
+            .switch_model(&coordinator, &id, &selected, None)
+            .await
+            .unwrap();
+        // A launch is reviewed once per ACP connection: a follow-up turn reuses the live
+        // session without asking again, while a restarted runtime launches and asks anew.
+        let launches = || {
+            std::fs::read_to_string(fixture.0.join("launches"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        let admitted = |store: &ycoding_store::Store| {
+            ycoding_core::session::store::Service::new(store.client())
+                .log(&id, None, 200)
+                .unwrap()
+                .events
+                .into_iter()
+                .filter(|entry| {
+                    entry.event.0.event_type.as_str() == Some("session.compaction.admitted")
+                })
+                .count()
+        };
+        let big = "x".repeat(600_000);
+        for (message, text, now) in [
+            ("msg_one", format!("Reported sample {big}"), 4),
+            ("msg_two", "Silent follow-up".to_owned(), 5),
+            ("msg_three", "Next question".to_owned(), 6),
+        ] {
+            checkpoint::admit(&service, "ses_agy_contract", message, &text, now).await;
+            let completion = ycoding_core::exec::spawn({
+                let coordinator = coordinator.clone();
+                let id = id.clone();
+                async move { coordinator.run(&id).await }
+            });
+            if message == "msg_one" {
+                let asked =
+                    ycoding_core::exec::timeout(std::time::Duration::from_secs(10), events.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(asked.type_, "permission.asked");
+                let pending = permissions.list();
+                permissions
+                    .reply(&pending[0].id, permission::Reply("once".into()), None)
+                    .unwrap();
+                let asked =
+                    ycoding_core::exec::timeout(std::time::Duration::from_secs(10), events.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(asked.type_, "guardrail.asked");
+                let pending = guardrails.list_ordered();
+                guardrails
+                    .reply(&id, &pending[0].1.id, guardrail::Reply::Once)
+                    .unwrap();
+            }
+            ycoding_core::exec::timeout(std::time::Duration::from_secs(20), completion)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                admitted(&store),
+                0,
+                "{message}: the downstream reported 17,000 of 129,000 tokens, so the gate must not compact"
+            );
+        }
+        assert_eq!(
+            launches(),
+            2,
+            "one metadata probe and one private ACP process"
+        );
+        checkpoint::admit(
+            &service,
+            "ses_agy_contract",
+            "msg_four",
+            "Near the limit",
+            7,
+        )
+        .await;
+        coordinator.run(&id).await.unwrap();
+        assert_eq!(admitted(&store), 0);
+        checkpoint::admit(
+            &service,
+            "ses_agy_contract",
+            "msg_five",
+            "Silent after high use",
+            8,
+        )
+        .await;
+        let outcome =
+            ycoding_core::exec::timeout(std::time::Duration::from_secs(20), coordinator.run(&id))
+                .await;
+        let refused = format!("{outcome:?}");
+        assert!(
+            admitted(&store) > 0 || refused.contains("/124904 tokens"),
+            "a reported 128,000 of 129,000 tokens still gates the next silent turn: {refused}"
+        );
+    }
+
+    #[compio::test]
     async fn antigravity_recovers_answerless_turn_on_fresh_session_without_relaunch() {
         use std::os::unix::fs::PermissionsExt;
         use ycoding_core::{

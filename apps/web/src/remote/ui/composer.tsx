@@ -20,6 +20,7 @@ import { ModelControl } from "./model-control"
 import { ComposerStatus } from "./status-bar"
 import { ComposerToolbar } from "./composer-toolbar"
 import { VoiceControl, type VoiceStatus } from "./voice-control"
+import { meetingGate, meetingReadiness } from "../meeting"
 import { composerDockCollapsed, composerReserve, type ComposerDockEvent } from "./composer-dock"
 import { SharedComposerSurface } from "./shared-workspace"
 import { PendingTray } from "./pending-tray"
@@ -798,6 +799,7 @@ export function MiniComposer(props: {
         <div class="composer__actions"><button type="button" class="composer__attach" aria-label="Attach files" aria-description="Attaches files chosen in this browser (up to 20 MiB per file, 40 MiB total). Host filesystem paths are not read by the browser." disabled={props.disabled || reading() > 0} onClick={() => fileInput?.click()} data-tooltip="Attach files"><Icon name="paperclip" size={16} /></button>
           <button ref={pathPickerTrigger} type="button" class="composer__browse-path" aria-label="Browse machine files or folders" disabled={props.disabled || remote.state().transport.kind !== "open" || remote.state().connection.kind !== "connected"} onClick={() => setPathPickerOpen(true)} data-tooltip="Browse files & folders"><Icon name="folder" size={16} /></button>
           <Show when={props.voiceScope && sessionIDForTarget()}><VoiceControl sessionID={sessionIDForTarget()} owner={voiceOwner()} suspended={collapsed() || props.disabled} start={remote.store.startVoice} onStatus={setVoiceStatus} /></Show>
+          <Show when={props.voiceScope && sessionIDForTarget() ? meetingGate(meetingReadiness()) : undefined}>{(issue) => <button type="button" class="composer__meeting" aria-label="Meeting capture disabled" aria-disabled="true" data-tooltip={issue()} aria-description={issue()}><Icon name="team" size={16} /></button>}</Show>
           <Show when={!props.allowEmpty}><button type="button" class="composer__delivery-toggle" aria-label={delivery() === "steer" ? "Steer mode; switch to Queue" : "Queue mode; switch to Steer"} aria-pressed={delivery() === "queue"} onClick={() => setDelivery(delivery() === "steer" ? "queue" : "steer")}>{delivery()}</button></Show>
           <ComposerSubmit kind={interruptAction() ? "interrupt" : props.allowEmpty ? "new" : "send"} busy={interruptAction() ? props.interruptPending : undefined} description={!interruptAction() && props.sendDisabled ? props.sendDescription : undefined} disabled={props.disabled || (interruptAction() ? props.interruptPending : sendUnavailable())} onClick={() => { if (interruptAction()) props.onInterrupt?.(); else void send() }} />
         </div>

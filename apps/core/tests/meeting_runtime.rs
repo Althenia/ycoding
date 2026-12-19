@@ -157,6 +157,16 @@ async fn open_with(
     config: Value,
     generate: Option<Generate>,
 ) -> Fixture {
+    open_timed(directory, run, config, generate, HEARTBEAT_TIMEOUT).await
+}
+
+async fn open_timed(
+    directory: PathBuf,
+    run: Script,
+    config: Value,
+    generate: Option<Generate>,
+    heartbeat_timeout: Duration,
+) -> Fixture {
     let initializations = Arc::new(AtomicUsize::new(0));
     let counter = initializations.clone();
     let factory: ProviderFactory = Arc::new(move |config: &TranscriptionConfig| {
@@ -174,7 +184,7 @@ async fn open_with(
         config: MeetingConfig::parse(&config).unwrap(),
         create_session: Arc::new(|_, _| Box::pin(async { Ok("analysis-session".to_owned()) })),
         provider_factory: Some(factory),
-        heartbeat_timeout: HEARTBEAT_TIMEOUT,
+        heartbeat_timeout,
         generate,
         mcp: None,
     })
@@ -1586,4 +1596,314 @@ async fn approve_and_reject_controls_review_proposals_without_a_knowledge_writer
         runtime.close().await.unwrap();
     })
     .await;
+}
+
+#[compio::test]
+async fn native_capture_streams_non_retained_pcm_stops_cleanly_and_preserves_ready_state_on_error()
+{
+    use ycoding_core::meeting::capture::{TapSource, native_capture_supported};
+
+    struct MockTap {
+        rate: u32,
+        samples: Vec<f32>,
+        dropped_flag: Arc<AtomicBool>,
+    }
+
+    impl TapSource for MockTap {
+        fn sample_rate(&self) -> u32 {
+            self.rate
+        }
+
+        fn drain(&mut self, out: &mut [f32]) -> usize {
+            let count = out.len().min(self.samples.len());
+            out[..count].copy_from_slice(&self.samples[..count]);
+            self.samples.drain(..count);
+            count
+        }
+
+        fn dropped(&self) -> u64 {
+            0
+        }
+    }
+
+    impl Drop for MockTap {
+        fn drop(&mut self) {
+            self.dropped_flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    bounded(async {
+        assert_eq!(native_capture_supported(), cfg!(target_os = "macos"));
+        let fixture = fixture(script(|call| async move {
+            Ok(said(
+                call.chunk.start_ms,
+                call.chunk.start_ms + 900.0,
+                "Native tap speech",
+            ))
+        }))
+        .await;
+        let runtime = &fixture.runtime;
+        let opened = Arc::new(AtomicBool::new(false));
+        let opened_check = opened.clone();
+        let error = runtime
+            .start_native_capture_with("native-1", move || {
+                opened_check.store(true, Ordering::SeqCst);
+                Err::<MockTap, _>("should not open before arming".into())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, "Arm a ready meeting in YCoding before capture");
+        assert!(!opened.load(Ordering::SeqCst));
+
+        let view = runtime.control(json!({ "action": "start" })).await.unwrap();
+        let id = view["meeting"]["id"].as_str().unwrap().to_owned();
+        let error = runtime
+            .start_native_capture_with("native-1", || {
+                Err::<MockTap, _>("CoreAudio permission denied".into())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, "CoreAudio permission denied");
+        assert_eq!(meeting(&fixture, &id)["status"], "ready");
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let tap = MockTap {
+            rate: 16_000,
+            samples: vec![0.25; 16_000],
+            dropped_flag: dropped.clone(),
+        };
+        let started = runtime
+            .start_native_capture_with("native-1", move || Ok(tap))
+            .await
+            .unwrap();
+        assert_eq!(started["accepted"], true);
+        assert_eq!(started["native"], true);
+        assert_eq!(
+            runtime.status(Some(&id)).unwrap()["audio"]["sources"]["remote"],
+            "capturing"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while segments(&fixture, &id).is_empty() && Instant::now() < deadline {
+            ycoding_core::exec::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!segments(&fixture, &id).is_empty());
+
+        runtime
+            .control(json!({ "action": "stop", "meetingID": id }))
+            .await
+            .unwrap();
+        assert!(dropped.load(Ordering::SeqCst));
+        let stored = segments(&fixture, &id);
+        assert_eq!(stored[0]["rawText"], "Native tap speech");
+        assert_eq!(stored[0]["state"], "final");
+        for entry in std::fs::read_dir(&fixture.directory).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.ends_with(".wav") && !name.ends_with(".pcm") && !name.ends_with(".raw"),
+                "unexpected retained audio file {name}"
+            );
+        }
+        runtime.close().await.unwrap();
+    })
+    .await;
+}
+
+struct ScriptedTap {
+    samples: Vec<f32>,
+    endless: bool,
+    idle_next: bool,
+    released: Arc<AtomicBool>,
+}
+
+impl ScriptedTap {
+    fn finite(samples: usize, released: Arc<AtomicBool>) -> Self {
+        Self {
+            samples: vec![0.0; samples],
+            endless: false,
+            idle_next: false,
+            released,
+        }
+    }
+
+    fn endless(released: Arc<AtomicBool>) -> Self {
+        Self {
+            samples: Vec::new(),
+            endless: true,
+            idle_next: false,
+            released,
+        }
+    }
+}
+
+impl ycoding_core::meeting::capture::TapSource for ScriptedTap {
+    fn sample_rate(&self) -> u32 {
+        16_000
+    }
+
+    fn drain(&mut self, out: &mut [f32]) -> usize {
+        if self.endless {
+            self.idle_next = !self.idle_next;
+            let count = if self.idle_next {
+                out.len().min(800)
+            } else {
+                0
+            };
+            out[..count].fill(0.0);
+            return count;
+        }
+        let count = out.len().min(self.samples.len());
+        out[..count].copy_from_slice(&self.samples[..count]);
+        self.samples.drain(..count);
+        count
+    }
+
+    fn dropped(&self) -> u64 {
+        0
+    }
+}
+
+impl Drop for ScriptedTap {
+    fn drop(&mut self) {
+        self.released.store(true, Ordering::SeqCst);
+    }
+}
+
+fn start_native(capture_id: &str) -> CaptureMessage {
+    CaptureMessage::StartNative {
+        capture_id: capture_id.into(),
+    }
+}
+
+#[compio::test]
+async fn native_start_message_reports_typed_failures_and_opens_no_tap_until_armed() {
+    bounded(async {
+        let fixture = fixture(silent()).await;
+        let runtime = &fixture.runtime;
+        let opened = Arc::new(AtomicBool::new(false));
+        let probe = opened.clone();
+        let refused = runtime
+            .capture_with(start_native("native-1"), move || {
+                probe.store(true, Ordering::SeqCst);
+                Err::<ScriptedTap, _>("unreachable".into())
+            })
+            .await
+            .unwrap();
+        assert_eq!(refused["accepted"], false);
+        assert_eq!(refused["native"], true);
+        assert_eq!(refused["reason"], "native_failed");
+        assert_eq!(
+            refused["message"],
+            "Arm a ready meeting in YCoding before capture"
+        );
+        assert!(!opened.load(Ordering::SeqCst));
+
+        let view = runtime.control(json!({ "action": "start" })).await.unwrap();
+        let id = view["meeting"]["id"].as_str().unwrap().to_owned();
+        for (failure, reason) in [
+            (
+                "System audio capture could not start (OSStatus 1). Allow System Audio Recording for YCoding in System Settings.",
+                "native_permission_denied",
+            ),
+            (
+                "Native system audio capture requires macOS 14.2 or newer; use the live Meeting page for tab audio capture.",
+                "native_unsupported",
+            ),
+            ("Unable to create CoreAudio tap aggregate device (OSStatus 7)", "native_failed"),
+        ] {
+            let result = runtime
+                .capture_with(start_native("native-1"), || {
+                    Err::<ScriptedTap, _>(failure.into())
+                })
+                .await
+                .unwrap();
+            assert_eq!(result["accepted"], false);
+            assert_eq!(result["reason"], reason);
+            assert_eq!(result["message"], failure);
+            assert_eq!(meeting(&fixture, &id)["status"], "ready");
+        }
+        runtime.close().await.unwrap();
+    })
+    .await;
+}
+
+#[compio::test]
+async fn native_start_message_records_through_the_capture_route_and_stop_releases_the_tap() {
+    bounded(async {
+        let fixture = fixture(silent()).await;
+        let runtime = &fixture.runtime;
+        let view = runtime.control(json!({ "action": "start" })).await.unwrap();
+        let id = view["meeting"]["id"].as_str().unwrap().to_owned();
+        let released = Arc::new(AtomicBool::new(false));
+        let tap = ScriptedTap::finite(1_600, released.clone());
+        let started = runtime
+            .capture_with(start_native("native-1"), move || Ok(tap))
+            .await
+            .unwrap();
+        assert_eq!(started["accepted"], true);
+        assert_eq!(started["native"], true);
+        assert_eq!(meeting(&fixture, &id)["status"], "recording");
+        assert_eq!(
+            runtime
+                .capture(CaptureMessage::Heartbeat {
+                    capture_id: "native-1".into()
+                })
+                .await
+                .unwrap(),
+            json!({ "accepted": true })
+        );
+        assert_eq!(
+            runtime
+                .capture(CaptureMessage::Stop {
+                    capture_id: "native-1".into(),
+                    reason: "user".into()
+                })
+                .await
+                .unwrap(),
+            json!({ "stop": true })
+        );
+        assert!(released.load(Ordering::SeqCst));
+        assert_eq!(meeting(&fixture, &id)["status"], "stopped");
+        runtime.close().await.unwrap();
+    })
+    .await;
+}
+
+#[compio::test]
+async fn native_audio_alone_never_keeps_a_capture_alive_after_the_page_stops_its_heartbeat() {
+    bounded(async {
+        let fixture = open_timed(
+            directory(),
+            silent(),
+            base(),
+            None,
+            Duration::from_millis(300),
+        )
+        .await;
+        let runtime = &fixture.runtime;
+        let view = runtime.control(json!({ "action": "start" })).await.unwrap();
+        let id = view["meeting"]["id"].as_str().unwrap().to_owned();
+        let released = Arc::new(AtomicBool::new(false));
+        let tap = ScriptedTap::endless(released.clone());
+        runtime
+            .capture_with(start_native("native-1"), move || Ok(tap))
+            .await
+            .unwrap();
+        ycoding_core::exec::sleep(Duration::from_millis(900)).await;
+        runtime.expire_capture(Instant::now()).await.unwrap();
+        assert_eq!(meeting(&fixture, &id)["status"], "interrupted");
+        assert!(released.load(Ordering::SeqCst));
+        runtime.close().await.unwrap();
+    })
+    .await;
+}
+
+#[compio::test]
+async fn status_reports_whether_native_system_audio_is_supported_on_this_platform() {
+    let fixture = fixture(silent()).await;
+    assert_eq!(
+        fixture.runtime.status(None).unwrap()["audio"]["native"],
+        cfg!(target_os = "macos")
+    );
+    fixture.runtime.close().await.unwrap();
 }

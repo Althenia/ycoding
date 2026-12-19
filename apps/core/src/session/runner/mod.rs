@@ -3021,6 +3021,15 @@ impl Local {
                 }
                 prepared.tool_choice = Some(llm::ToolChoice::None);
             }
+            if recovery {
+                let mut request = if prepared.model.route.protocol.id() == "anthropic-messages" {
+                    llm::Message::system(unfinished_ending::RECOVERY_REQUEST)
+                } else {
+                    llm::Message::context(unfinished_ending::RECOVERY_REQUEST)
+                };
+                request.volatile = true;
+                prepared.messages.push(request);
+            }
             let system_parts = prepared.system.len();
             if let Some(run) = harness.as_ref() {
                 prepared.system =

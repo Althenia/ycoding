@@ -92,7 +92,7 @@ fn v2_blocks_render_between_their_paragraphs_with_computed_values_and_no_raw_pay
                 "Raising concurrency adds capacity",
                 "Worker queue",
                 "80 items/s",
-                "This is a constant-rate approximation",
+                "This is a bounded fluid estimate",
             ][..],
         ),
     ] {
@@ -110,7 +110,7 @@ fn v2_blocks_render_between_their_paragraphs_with_computed_values_and_no_raw_pay
     let queue = screen(&answer(QUEUE));
     assert!(queue.contains("1,200 items"), "{queue}");
     assert!(
-        line(&queue, "Queue depth (constant-rate approximation)").contains("0 items"),
+        line(&queue, "Queue depth (bounded fluid estimate)").contains("0 items"),
         "{queue}"
     );
 }
@@ -230,12 +230,15 @@ fn presets_blend_the_cooler_inputs_and_the_time_input_scrubs_the_curve() {
 fn queue_workers_and_paint_tables_respond_to_keys() {
     let mut app = answer(QUEUE);
     explore(&mut app);
-    let mut keys = vec![Key::Down];
+    let mut keys = vec![Key::Down, Key::Down, Key::Down, Key::Down];
     keys.extend(typed("6"));
     let shown = press(&mut app, &keys);
     assert!(line(&shown, "Capacity").contains("120 items/s"), "{shown}");
-    assert!(line(&shown, "Queue depth").contains("0 items"), "{shown}");
-    assert!(line(&shown, "Keeps up").contains("yes"));
+    assert!(line(&shown, "Peak backlog").contains("0 items"), "{shown}");
+    assert!(
+        line(&shown, "Drains after the burst").contains("yes"),
+        "{shown}"
+    );
 
     let mut app = answer(PAINT);
     let shown = explore(&mut app);

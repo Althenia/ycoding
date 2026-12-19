@@ -55,7 +55,7 @@ for (const scene of [{ width: 1440, theme: "dark", provider: "geminiLive" }, { w
           return destination.stream;
         }});
       })()`)
-      const fixture = new URL(`/verify/remote.html?scenario=reading-room-${scene.width}&theme=${scene.theme}&voiceFixture`, origin).href
+      const fixture = new URL(`/verify/remote.html?scenario=reading-room-${scene.width}&theme=${scene.theme}&voiceFixture&voiceProvider=${scene.provider === "geminiLive" ? "google" : "openai"}`, origin).href
       await page.navigate(fixture)
       await waitFor(page, `!!${mic} && !!document.querySelector('.composer__input:not(:disabled)')`)
       await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__switcher').click()`)
@@ -132,3 +132,46 @@ for (const scene of [{ width: 1440, theme: "dark", provider: "geminiLive" }, { w
     } finally { await page.close() }
   }, 30_000)
 }
+
+const gates = [
+  { mode: "hold", text: "Checking this machine's voice setup" },
+  { mode: "fail", text: "voice setup could not be read" },
+  { mode: "off", text: "Voice is off. Set voice.enable to true" },
+  { mode: "unconfigured", text: "voice.google.profile is not set" },
+] as const
+
+for (const gate of gates) {
+  test(`the microphone stays off with no cloud voice or microphone request while voice readiness is ${gate.mode}`, async () => {
+    const page = await browser.openPage()
+    try {
+      await page.injectOnNewDocument(`window.syntheticMic = { requests: 0 }; Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { value: async () => { syntheticMic.requests++; throw new DOMException('synthetic denial', 'NotAllowedError') } })`)
+      await page.navigate(new URL(`/verify/remote.html?scenario=reading-room-1440&theme=dark&voiceFixture&voiceReadiness=${gate.mode}`, origin).href)
+      await waitFor(page, `!!${mic} && !!document.querySelector('.composer__input:not(:disabled)')`)
+      await waitFor(page, `(${mic}.getAttribute('aria-description') ?? '').includes(${JSON.stringify(gate.text)})`)
+      expect(await page.evaluate(`${mic}.getAttribute('aria-disabled')`)).toBe("true")
+      await page.evaluate(`${mic}.click()`)
+      await waitFor(page, `${status}.includes(${JSON.stringify(gate.text)})`)
+      await page.evaluate(`${mic}.click()`)
+      await Bun.sleep(150)
+      expect(await page.evaluate(`[syntheticMic.requests, voiceFixture.report().starts.length, ${mic}.dataset.voice]`)).toEqual([0, 0, "idle"])
+    } finally { await page.close() }
+  }, 30_000)
+}
+
+test("a new machine scope clears the previous voice readiness before its own answer and a streaming reply never asks again", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.navigate(new URL("/verify/remote.html?scenario=reading-room-1440&theme=dark&voiceFixture", origin).href)
+    await waitFor(page, `!!${mic} && !!document.querySelector('.composer__input:not(:disabled)')`)
+    await waitFor(page, `${mic}.getAttribute('aria-disabled') === 'false' && (${mic}.getAttribute('aria-description') ?? '').includes('Gemini Live')`)
+    const reads = await page.evaluate(`remoteCapabilityReads()`) as number
+    expect(reads).toBe(1)
+    for (let delta = 0; delta < 20; delta++) await page.evaluate(`transcriptDelta('streamed ')`)
+    await Bun.sleep(300)
+    expect(await page.evaluate(`remoteCapabilityReads()`)).toBe(reads)
+    await page.evaluate(`remoteVoiceReadiness('hold')`)
+    await page.evaluate(`remoteConnect('dev_laptop')`)
+    await waitFor(page, `${mic}.getAttribute('aria-disabled') === 'true' && (${mic}.getAttribute('aria-description') ?? '').includes("Checking this machine's voice setup")`)
+    expect(await page.evaluate(`remoteCapabilityReads()`)).toBe(reads + 1)
+  } finally { await page.close() }
+}, 30_000)

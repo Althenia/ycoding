@@ -3,9 +3,10 @@ import { LANDING_SUGGESTIONS, landingGreeting, livingCanvasLive, recentSessionCa
 
 const now = Date.UTC(2026, 11, 11, 12, 0, 0)
 
-test("New Meeting is a separate action on the landing, not a prompt suggestion", async () => {
+test("landing has no separate New Meeting button or Meeting starter card", async () => {
   const landing = await Bun.file(new URL("new-session.tsx", import.meta.url)).text()
-  expect(landing.match(/<NewMeeting\b/g)).toHaveLength(1)
+  expect(landing).not.toMatch(/NewMeeting\b/)
+  expect(landing).not.toContain("meeting-new")
   expect(LANDING_SUGGESTIONS.some(item => item.title.includes("Meeting"))).toBe(false)
 })
 const session = (id: string, init: Partial<Parameters<typeof recentSessionCards>[0][number]> = {}) => ({ id, title: `Session ${id}`, updatedAt: now - 60_000, archived: false, ...init })

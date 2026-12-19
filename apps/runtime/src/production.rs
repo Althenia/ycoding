@@ -104,6 +104,7 @@ pub struct Composed {
     closed: std::sync::atomic::AtomicBool,
     _registration: Registration,
     _meeting: Option<Registration>,
+    _meeting_tool: Option<Registration>,
     _ycoding_app: Registration,
     _session_tools: Option<Registration>,
 }
@@ -1976,8 +1977,8 @@ impl Factory {
                         directory: &directory,
                         mcp: mcp.clone(),
                         models: prepared.models.clone(),
-                        voice: prepared.disk.voice(),
-                        env: &self.options.env,
+                        configuration: prepared.disk.clone(),
+                        meeting: prepared.disk.meeting(),
                     },
                 )
                 .await;
@@ -1996,6 +1997,20 @@ impl Factory {
                 })
                 .transpose()
                 .map_err(|_| unavailable("meeting history tool"))?;
+            let meeting_tool = meeting
+                .as_ref()
+                .map(|meeting| {
+                    let handle = meeting.handle.clone();
+                    ycoding_core::meeting::tool::register(
+                        &registry,
+                        Arc::new(move || {
+                            let handle = handle.clone();
+                            Box::pin(async move { handle.start_tool().await })
+                        }),
+                    )
+                })
+                .transpose()
+                .map_err(|_| unavailable("meeting tool"))?;
             let ycoding_app_tools =
                 crate::dots::register_builtin_ycoding_app(&registry, self.globals.local_mcp.clone())
                     .map_err(|_| unavailable("ycoding_app tools"))?;
@@ -2570,6 +2585,7 @@ impl Factory {
                 closed: std::sync::atomic::AtomicBool::new(false),
                 _registration: registration,
                 _meeting: meeting_history,
+                _meeting_tool: meeting_tool,
                 _ycoding_app: ycoding_app_tools,
                 _session_tools: session_registration,
             };

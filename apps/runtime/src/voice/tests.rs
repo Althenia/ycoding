@@ -229,11 +229,77 @@ fn stop_pause_correction_owner_or_summary_change_retires_the_spoken_summary() {
 }
 
 #[test]
-fn absent_key_does_not_switch_providers_or_repurpose_oauth() {
-    let settings = Coordinator::new(&[("OPENAI_API_KEY".into(), "fixture".into())].into());
-    assert!(settings.gemini.is_none());
-    assert!(settings.openai.is_some());
-    assert!(!format!("{:?}", settings.openai).contains("fixture"));
+fn voice_config_gates_disabled_unsupported_missing_profile_and_wire_selection() {
+    use ycoding_core::resources::config::{VoiceCloudProvider, VoiceRouteSettings, VoiceSettings};
+
+    let coordinator = Coordinator::new(
+        &[
+            ("OPENAI_API_KEY".into(), "fixture".into()),
+            ("YCODING_VOICE".into(), "1".into()),
+            ("YCODING_EXPERIMENTAL_VOICE".into(), "1".into()),
+        ]
+        .into(),
+    );
+    let mut start = VoiceStart {
+        session_id: SESSION.into(),
+        provider: VoiceProvider::OpenAIRealtime,
+        client_epoch: "epoch".into(),
+        options: Default::default(),
+    };
+    assert_eq!(
+        coordinator
+            .build_config(&start, &VoiceSettings::default())
+            .err(),
+        Some(VoiceError::Disabled)
+    );
+
+    let mut settings = VoiceSettings {
+        enable: true,
+        provider: VoiceCloudProvider::OpenAi,
+        openai: VoiceRouteSettings {
+            profile: None,
+            ..VoiceRouteSettings::openai_default()
+        },
+        google: VoiceRouteSettings {
+            profile: Some("work-google".into()),
+            ..VoiceRouteSettings::google_default()
+        },
+    };
+    start.options.profile = Some("client-chosen".into());
+    assert_eq!(
+        coordinator.build_config(&start, &settings).err(),
+        Some(VoiceError::ProfileRequired)
+    );
+
+    start.provider = VoiceProvider::GeminiLive;
+    assert_eq!(
+        coordinator.build_config(&start, &settings).err(),
+        Some(VoiceError::Unsupported)
+    );
+
+    start.provider = VoiceProvider::OpenAIRealtime;
+    settings.openai.profile = Some("work-openai".into());
+    let (live_wire, profile, vendor) = coordinator.build_config(&start, &settings).unwrap();
+    assert_eq!(live_wire.provider, live::Provider::OpenAILive);
+    assert_eq!(profile, "work-openai");
+    assert_eq!(vendor, "openai");
+
+    settings.openai.model = "gpt-realtime-2.1".into();
+    let (rt_wire, profile, vendor) = coordinator.build_config(&start, &settings).unwrap();
+    assert_eq!(rt_wire.provider, live::Provider::OpenAIRealtime);
+    assert_eq!(profile, "work-openai");
+    assert_eq!(vendor, "openai");
+
+    settings.provider = VoiceCloudProvider::Google;
+    assert_eq!(
+        coordinator.build_config(&start, &settings).err(),
+        Some(VoiceError::Unsupported)
+    );
+    start.provider = VoiceProvider::GeminiLive;
+    let (google_wire, profile, vendor) = coordinator.build_config(&start, &settings).unwrap();
+    assert_eq!(google_wire.provider, live::Provider::GeminiLive);
+    assert_eq!(profile, "work-google");
+    assert_eq!(vendor, "google");
 }
 
 use crate::{Core, Identity, LocalAuth, Production, ProductionOwner, Services};
@@ -1113,8 +1179,24 @@ async fn master_conversation(
     stream.stop().unwrap();
 }
 
-async fn audition_previews(client: &Client, speech: &TcpListener, global: &Path) {
+async fn audition_previews(
+    client: &Client,
+    speech: &TcpListener,
+    global: &Path,
+    project: &Path,
+    endpoint: &str,
+) {
     use ycoding_core::ycoding_schema::voice::{VoiceOptions, VoicePersona};
+    let write_voice = |provider: &str, model: &str, profile: &str| {
+        std::fs::write(
+            project.join("ycoding.json"),
+            format!(
+                r#"{{"model":{{"providerID":"openai","model":"gpt-runtime"}},"providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}}}}}},"voice":{{"enable":true,"provider":"{provider}","openai":{{"profile":"{profile}","model":"{model}"}},"google":{{"profile":"{profile}"}}}}}}"#
+            ),
+        )
+        .unwrap();
+    };
+    write_voice("openai", "gpt-realtime-2.1", "voice-key");
     let start = |provider, epoch: &str, options| VoiceStart {
         session_id: SESSION.into(),
         provider,
@@ -1211,6 +1293,7 @@ async fn audition_previews(client: &Client, speech: &TcpListener, global: &Path)
         Some(VoiceEvent::Audio { output_id, pcm }) if output_id == "sample_audio" && pcm == [0x34, 0x12, 0xcc, 0xed]
     ));
     assert!(matches!(stream.recv().await, Some(VoiceEvent::End)));
+    write_voice("google", "gemini-4-live", "voice-google");
     let guide = VoiceOptions {
         voice: Some("Puck".into()),
         persona: Some(VoicePersona::Guide),
@@ -1252,6 +1335,7 @@ async fn audition_previews(client: &Client, speech: &TcpListener, global: &Path)
         stream.recv().await,
         Some(VoiceEvent::Error(VoiceError::Invalid))
     ));
+    write_voice("openai", "gpt-realtime-2.1", "voice-key");
     let file = global.join("ycoding.json");
     assert!(!file.exists());
     for (index, content) in [
@@ -1296,32 +1380,39 @@ async fn profiles_and_live_summary(
     client: &Client,
     speech: &TcpListener,
     global: &Path,
+    project: &Path,
+    endpoint: &str,
 ) {
     use ycoding_core::{ycoding_schema::voice::VoiceOptions, ycoding_store::resources::Secret};
-    let openai: ycoding_core::ycoding_schema::LosslessString = "openai".into();
-    for (id, label, secret) in [
-        (
-            "credential_voice_key",
-            "voice-key",
-            r#"{"type":"key","key":"synthetic-openai"}"#,
-        ),
-        (
-            "credential_voice_oauth",
-            "voice-oauth",
-            r#"{"type":"oauth","methodID":"chatgpt-browser","access":"synthetic-access","refresh":"synthetic-refresh","expires":9007199254740000,"metadata":{"accountID":"synthetic-account"}}"#,
-        ),
-    ] {
-        core.credentials
-            .create(
-                id.into(),
-                "openai".into(),
-                Some(label.into()),
-                Secret::new(parse_json(secret).unwrap()).unwrap(),
-                1,
+    let write_voice = |enable: bool, provider: &str, profile: Option<&str>| {
+        let profile_json = profile
+            .map(|name| format!(r#","profile":"{name}""#))
+            .unwrap_or_default();
+        std::fs::write(
+            project.join("ycoding.json"),
+            format!(
+                r#"{{"model":{{"providerID":"openai","model":"gpt-runtime"}},"providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}}}}}},"voice":{{"enable":{enable},"provider":"{provider}","openai":{{"model":"gpt-realtime-2.1"{profile_json}}}}}}}"#
+            ),
+        )
+        .unwrap();
+    };
+    core.credentials
+        .create(
+            "credential_voice_oauth".into(),
+            "openai".into(),
+            Some("voice-oauth".into()),
+            Secret::new(
+                parse_json(
+                    r#"{"type":"oauth","methodID":"chatgpt-browser","access":"synthetic-access","refresh":"synthetic-refresh","expires":9007199254740000,"metadata":{"accountID":"synthetic-account"}}"#,
+                )
+                .unwrap(),
             )
-            .await
-            .unwrap();
-    }
+            .unwrap(),
+            2,
+        )
+        .await
+        .unwrap();
+    let openai: ycoding_core::ycoding_schema::LosslessString = "openai".into();
     let active = |core: &Core| {
         core.credentials
             .active(&openai)
@@ -1342,10 +1433,11 @@ async fn profiles_and_live_summary(
         profile: profile.map(str::to_owned),
         ..Default::default()
     };
+    write_voice(true, "openai", Some("voice-key"));
     let (stream, mut peer) = futures_util::join!(
         async {
             client
-                .start_voice(start("profile_selected", preview(Some("voice-key"))))
+                .start_voice(start("profile_selected", preview(Some("voice-oauth"))))
                 .await
                 .unwrap()
         },
@@ -1375,32 +1467,81 @@ async fn profiles_and_live_summary(
     send(&mut peer, r#"{"type":"response.done","response":{"id":"profile_sample","status":"completed","output":[],"usage":null}}"#).await;
     assert!(matches!(stream.recv().await, Some(VoiceEvent::End)));
     assert_eq!(active(core).as_str(), Some("voice-oauth"));
-    for (index, options) in [
-        preview(Some("Voice-Key")),
-        preview(Some("voice-oauth")),
-        preview(None),
-        VoiceOptions {
-            live_generation: Some(LIVE_GENERATION.into()),
-            live_intent: Some(1),
-            profile: Some("voice-key".into()),
-            ..Default::default()
-        },
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let expected = if options.live() {
-            VoiceError::Denied
-        } else {
-            VoiceError::Unavailable
-        };
+
+    for (index, enable, provider, profile, route_provider, options, expected) in [
+        (
+            0,
+            false,
+            "openai",
+            Some("voice-key"),
+            VoiceProvider::OpenAIRealtime,
+            preview(Some("voice-key")),
+            VoiceError::Disabled,
+        ),
+        (
+            1,
+            true,
+            "openai",
+            Some("voice-key"),
+            VoiceProvider::GeminiLive,
+            preview(Some("voice-key")),
+            VoiceError::Unsupported,
+        ),
+        (
+            2,
+            true,
+            "openai",
+            None,
+            VoiceProvider::OpenAIRealtime,
+            preview(Some("voice-key")),
+            VoiceError::ProfileRequired,
+        ),
+        (
+            3,
+            true,
+            "openai",
+            Some("Voice-Key"),
+            VoiceProvider::OpenAIRealtime,
+            preview(Some("voice-key")),
+            VoiceError::ProfileRequired,
+        ),
+        (
+            4,
+            true,
+            "openai",
+            Some("voice-oauth"),
+            VoiceProvider::OpenAIRealtime,
+            preview(Some("voice-key")),
+            VoiceError::ProfileRequired,
+        ),
+        (
+            5,
+            true,
+            "openai",
+            Some("voice-key"),
+            VoiceProvider::OpenAIRealtime,
+            VoiceOptions {
+                live_generation: Some(LIVE_GENERATION.into()),
+                live_intent: Some(1),
+                profile: Some("voice-key".into()),
+                ..Default::default()
+            },
+            VoiceError::Denied,
+        ),
+    ] {
+        write_voice(enable, provider, profile);
         let refused = client
-            .start_voice(start(&format!("profile_refused_{index}"), options))
+            .start_voice(VoiceStart {
+                session_id: SESSION.into(),
+                provider: route_provider,
+                client_epoch: format!("profile_refused_{index}"),
+                options,
+            })
             .await
             .unwrap();
         assert!(
             matches!(refused.recv().await, Some(VoiceEvent::Error(error)) if error == expected),
-            "profile case {index} was not refused"
+            "profile case {index} did not return {expected:?}"
         );
         assert!(
             exec::timeout(Duration::from_millis(200), speech.accept())
@@ -1409,6 +1550,7 @@ async fn profiles_and_live_summary(
             "profile case {index} reached the provider"
         );
     }
+    write_voice(true, "openai", Some("voice-key"));
     let file = global.join("ycoding.json");
     for (index, content) in [
         r#"{"live_control":{"local_only":true}}"#,
@@ -1445,16 +1587,16 @@ async fn profiles_and_live_summary(
             "openai".into(),
             Some("voice-gone".into()),
             Secret::new(parse_json(r#"{"type":"key","key":"synthetic-openai"}"#).unwrap()).unwrap(),
-            2,
+            3,
         )
         .await
         .unwrap();
     core.credentials
-        .remove("credential_voice_gone".into(), 3)
+        .remove("credential_voice_gone".into(), 4)
         .await
         .unwrap();
     core.credentials
-        .activate("credential_voice_key".into(), 4)
+        .activate("credential_voice_key".into(), 5)
         .await
         .unwrap();
     assert_eq!(active(core).as_str(), Some("voice-key"));
@@ -1462,16 +1604,17 @@ async fn profiles_and_live_summary(
         .into_iter()
         .enumerate()
     {
+        write_voice(true, "openai", Some(name));
         let refused = client
             .start_voice(start(
                 &format!("profile_unresolved_{index}"),
-                preview(Some(name)),
+                preview(Some("voice-key")),
             ))
             .await
             .unwrap();
         let event = refused.recv().await;
         assert!(
-            matches!(event, Some(VoiceEvent::Error(VoiceError::Unavailable))),
+            matches!(event, Some(VoiceEvent::Error(VoiceError::ProfileRequired))),
             "named profile {name} fell back instead of being refused: {}",
             match &event {
                 Some(VoiceEvent::Error(error)) => format!("error {error:?}"),
@@ -1487,6 +1630,7 @@ async fn profiles_and_live_summary(
             "named profile {name} reached the provider through the active account"
         );
     }
+    write_voice(true, "openai", Some("voice-key"));
     core.credentials
         .activate("credential_voice_oauth".into(), 6)
         .await
@@ -1660,7 +1804,16 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
     roots.initialize().unwrap();
     let directory = root.join("project");
     std::fs::create_dir_all(&directory).unwrap();
-    std::fs::write(directory.join("ycoding.json"),format!(r#"{{"model":{{"providerID":"openai","model":"gpt-runtime"}},"providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}}}}}},"voice":{{"assistant":{{"provider":"openai_realtime"}}}}}}"#)).unwrap();
+    let write_project_voice = |provider: &str| {
+        std::fs::write(
+            directory.join("ycoding.json"),
+            format!(
+                r#"{{"model":{{"providerID":"openai","model":"gpt-runtime"}},"providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}}}}}},"voice":{{"enable":true,"provider":"{provider}","openai":{{"profile":"voice-key","model":"gpt-realtime-2.1"}},"google":{{"profile":"voice-google","model":"gemini-4-live"}}}}}}"#
+            ),
+        )
+        .unwrap();
+    };
+    write_project_voice("google");
     let placement = directory.to_str().unwrap().to_owned();
     store
         .submit(move |tx| {
@@ -1701,7 +1854,7 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
         Production {
             analytics: roots.data.join("analytics"),
             configuration: config::LoadOptions {
-                directory,
+                directory: directory.clone(),
                 roots: roots.clone(),
                 project: true,
                 file: None,
@@ -1723,7 +1876,7 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
                 ]),
             },
             catalog: models_dev::Options {
-                source: endpoint,
+                source: endpoint.clone(),
                 cache: roots.cache.join("models.json"),
                 file: None,
                 bundled: Some(parse_json(MODELS).unwrap()),
@@ -1737,6 +1890,34 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
     )
     .await
     .unwrap();
+    {
+        use ycoding_core::ycoding_store::resources::Secret;
+        for (id, provider, label, secret) in [
+            (
+                "credential_voice_google",
+                "google",
+                "voice-google",
+                r#"{"type":"key","key":"synthetic-google"}"#,
+            ),
+            (
+                "credential_voice_key",
+                "openai",
+                "voice-key",
+                r#"{"type":"key","key":"synthetic-openai"}"#,
+            ),
+        ] {
+            core.credentials
+                .create(
+                    id.into(),
+                    provider.into(),
+                    Some(label.into()),
+                    Secret::new(parse_json(secret).unwrap()).unwrap(),
+                    1,
+                )
+                .await
+                .unwrap();
+        }
+    }
     let server = crate::serve(
         TcpListener::bind("127.0.0.1:0").await.unwrap(),
         Services {
@@ -1755,6 +1936,7 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
     .unwrap();
     let mut ids = HashSet::new();
     for openai in [false, true] {
+        write_project_voice(if openai { "openai" } else { "google" });
         let origin = format!("http://{}", server.address());
         let client = Client::connect(Endpoint::explicit(&origin, Some("fixture".into())).unwrap())
             .await
@@ -1766,13 +1948,22 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
         other.shutdown().await.unwrap();
         client.shutdown().await.unwrap();
     }
+    write_project_voice("google");
     let origin = format!("http://{}", server.address());
     let client = Client::connect(Endpoint::explicit(&origin, Some("fixture".into())).unwrap())
         .await
         .unwrap();
     master_conversation(&core, store, &client, &speech, &requests).await;
-    audition_previews(&client, &speech, &roots.config).await;
-    profiles_and_live_summary(&core, &client, &speech, &roots.config).await;
+    audition_previews(&client, &speech, &roots.config, &directory, &endpoint).await;
+    profiles_and_live_summary(
+        &core,
+        &client,
+        &speech,
+        &roots.config,
+        &directory,
+        &endpoint,
+    )
+    .await;
     live_summary_reaches_the_provider_and_is_cut(&client, &speech, &root.join("live-status.json"))
         .await;
     client.shutdown().await.unwrap();
@@ -1890,10 +2081,14 @@ async fn run_openai_live(owner: &crate::Handle, root: &Path, store: &Store) {
     let custom_dir = root.join("custom-project");
     std::fs::create_dir_all(&default_dir).unwrap();
     std::fs::create_dir_all(&custom_dir).unwrap();
-    std::fs::write(default_dir.join("ycoding.json"), "{}").unwrap();
+    std::fs::write(
+        default_dir.join("ycoding.json"),
+        r#"{"voice":{"enable":true,"provider":"openai","openai":{"profile":"live-key"}}}"#,
+    )
+    .unwrap();
     std::fs::write(
         custom_dir.join("ycoding.json"),
-        r#"{"voice":{"assistant":{"provider":"openai_live","model":"gpt-live-1","voice":"meridian"}}}"#,
+        r#"{"voice":{"enable":true,"provider":"openai","openai":{"profile":"live-key","model":"gpt-live-1","voice":"meridian"}}}"#,
     )
     .unwrap();
     let default_path = default_dir.to_str().unwrap().to_owned();
@@ -1948,13 +2143,10 @@ async fn run_openai_live(owner: &crate::Handle, root: &Path, store: &Store) {
                 project: true,
                 file: None,
                 content: None,
-                env: BTreeMap::from([
-                    ("OPENAI_API_KEY".into(), "synthetic-openai".into()),
-                    (
-                        "YCODING_VOICE_TEST_PEER".into(),
-                        speech.local_addr().unwrap().to_string(),
-                    ),
-                ]),
+                env: BTreeMap::from([(
+                    "YCODING_VOICE_TEST_PEER".into(),
+                    speech.local_addr().unwrap().to_string(),
+                )]),
             },
             catalog: models_dev::Options {
                 source: "https://models.invalid".into(),
@@ -1971,6 +2163,19 @@ async fn run_openai_live(owner: &crate::Handle, root: &Path, store: &Store) {
     )
     .await
     .unwrap();
+    core.credentials
+        .create(
+            "credential_live_key".into(),
+            "openai".into(),
+            Some("live-key".into()),
+            ycoding_core::ycoding_store::resources::Secret::new(
+                parse_json(r#"{"type":"key","key":"synthetic-openai"}"#).unwrap(),
+            )
+            .unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
     let server = crate::serve(
         TcpListener::bind("127.0.0.1:0").await.unwrap(),
         Services {

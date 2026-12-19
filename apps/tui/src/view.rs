@@ -39,7 +39,7 @@ struct DeferredRows<'a> {
     app: &'a App,
     source: RowSource<'a>,
     root: bool,
-    closing: bool,
+    closing: (bool, bool),
     now: u64,
     width: usize,
     selected: Option<crate::find::Match>,
@@ -346,7 +346,7 @@ struct CachedMessage {
     ends_blank: bool,
     sequence: u64,
     message: Arc<Value>,
-    closing: bool,
+    closing: (bool, bool),
     time: Option<u64>,
     receipt: Option<(String, Color, bool)>,
     active_part: Option<String>,
@@ -462,6 +462,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                 .and_then(|message| field(message, "id"))
         })
         .flatten();
+    let background = app.subagents > 0 || crate::composer::running(app) > 0;
     let now = app
         .transcript
         .clock
@@ -533,7 +534,10 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
         if message["type"] == "skill" && replaced_activations.contains(id) {
             continue;
         }
-        let closing = closing == Some(id);
+        let closing = {
+            let last = closing == Some(id);
+            (last, last && background)
+        };
         let selected = active.as_ref().filter(|found| found.message == id);
         let still = app.transcript.still || !app.settings.animations();
         let sending = message["type"] == "user" && app.is_submission_sending(id);
@@ -838,7 +842,7 @@ fn captured_lines(
 fn message_lines(
     app: &App,
     message: &Value,
-    (root, closing): (bool, bool),
+    (root, (closing, waiting)): (bool, (bool, bool)),
     now: u64,
     width: usize,
     (active_find, latest_todo): (Option<&crate::find::Match>, Option<(&str, &str)>),
@@ -849,6 +853,7 @@ fn message_lines(
         app,
         root,
         closing,
+        waiting,
         now,
         still: app.transcript.still || !app.settings.animations(),
         active_find,
@@ -2222,7 +2227,10 @@ fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
         Modal::Chrome(scroll) => {
             crate::dialog::overlay(&mut frame, crate::dialog::chrome_panel(*scroll, size))
         }
-        Modal::Voice => place(&mut frame, app.voice.panel(size, app.online)),
+        Modal::Voice => place(
+            &mut frame,
+            app.voice.panel(size, app.online, &app.capabilities),
+        ),
         Modal::Interaction => place(&mut frame, crate::interaction::panel(app, size)),
         _ => {}
     }
@@ -6743,11 +6751,11 @@ mod tests {
             },
             crate::launch::Selection::Exact("ses_a".into()),
         );
-        assert!(message_lines(&app, &json!({"id":"msg_a","type":"assistant","content":[{"type":"tool","name":"subagent","state":{"status":"running"}}]}),(true,false),0,20,(None,None),&mut Default::default()).is_empty());
+        assert!(message_lines(&app, &json!({"id":"msg_a","type":"assistant","content":[{"type":"tool","name":"subagent","state":{"status":"running"}}]}),(true,(false,false)),0,20,(None,None),&mut Default::default()).is_empty());
         let lines = message_lines(
             &app,
             &json!({"id":"msg_a","type":"assistant","content":[{"type":"tool","name":"decision","state":{"status":"completed","content":"secret"}},{"type":"text","text":"Reply"}]}),
-            (true, false),
+            (true, (false, false)),
             0,
             70,
             (None, None),

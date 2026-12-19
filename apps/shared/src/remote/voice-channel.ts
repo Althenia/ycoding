@@ -26,6 +26,8 @@ const errors = {
   [VoiceError.OVERLOADED]: "overloaded",
   [VoiceError.PROVIDER]: "provider",
   [VoiceError.UNSUPPORTED]: "unsupported",
+  [VoiceError.PROFILE_REQUIRED]: "profile_required",
+  [VoiceError.DISABLED]: "disabled",
 } as const
 type Failure = VoiceStartError["code"]
 type Body = MessageInitShape<typeof VoicePacketSchema>["body"]

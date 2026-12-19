@@ -49,12 +49,60 @@ test("the panel discloses local-only device mode vs cloud voice cost in the foot
   expect(cloud).toContain("through your OpenAI Realtime account, which may charge for audio")
 })
 
-test("a cloud source shows its saved unavailable API key profile name", async () => {
+test("a cloud source shows its API key profile as read-only info, never an editable select", async () => {
   const module = await import("./voice-audio-settings")
   const preference = await import("../voice-preference")
-  const html = renderToString(() => module.VoiceAudioPanel({ initial: { ...preference.defaultVoicePreferences, source: "openaiRealtime", chat: "openaiRealtime", provider: "openaiRealtime", profiles: { openaiRealtime: "work" } }, onClose: () => undefined, onSaved: () => undefined }))
+  const html = renderToString(() => module.VoiceAudioPanel({
+    initial: { ...preference.defaultVoicePreferences, source: "openaiRealtime", chat: "openaiRealtime", provider: "openaiRealtime"},
+    readiness: { ready: true, enabled: true, configured: true, provider: "openai", choice: "openaiRealtime", profile: "work-openai" },
+    onClose: () => undefined,
+    onSaved: () => undefined,
+  }))
   expect(html).toContain("API key profile")
-  expect(html).toContain('<option value="work" selected>work</option>')
-  const local = renderToString(() => module.VoiceAudioPanel({ initial: { ...preference.defaultVoicePreferences, source: "device", chat: "device", profiles: { openaiRealtime: "work" } }, onClose: () => undefined, onSaved: () => undefined }))
+  expect(html).not.toContain('id="voice-lab-profile"')
+  expect(html).toContain("work-openai")
+  expect(html).toContain("OpenAI Realtime")
+  expect(html).not.toContain('value="geminiLive"')
+  const local = renderToString(() => module.VoiceAudioPanel({
+    initial: { ...preference.defaultVoicePreferences, source: "device", chat: "device"},
+    readiness: { ready: true, enabled: true, configured: true, provider: "openai", choice: "openaiRealtime", profile: "work-openai" },
+    onClose: () => undefined,
+    onSaved: () => undefined,
+  }))
   expect(local).not.toContain("API key profile")
+  expect(local).toContain('value="device"')
+  expect(local).toContain('value="openaiRealtime"')
+  expect(local).not.toContain('value="geminiLive"')
+})
+
+test("when server voice is not ready Voice Lab shows only the configured provider and read-only profile with setup tooltip", async () => {
+  const module = await import("./voice-audio-settings")
+  const preference = await import("../voice-preference")
+  const issue = "voice.google.profile is not set. Add a Google API-key profile in Integrations, then set voice.google.profile in ycoding.json."
+  const html = renderToString(() => module.VoiceAudioPanel({
+    initial: { ...preference.defaultVoicePreferences, source: "openaiRealtime", chat: "openaiRealtime", provider: "openaiRealtime" },
+    readiness: { ready: false, enabled: true, configured: false, provider: "google", choice: "geminiLive", setupIssue: issue },
+    onClose: () => undefined,
+    onSaved: () => undefined,
+  }))
+  expect(html).toContain('value="device"')
+  expect(html).toContain('value="geminiLive"')
+  expect(html).not.toContain('value="openaiRealtime"')
+  expect(html).toContain("Not set")
+  expect(html).toContain(`data-tooltip="${issue}"`)
+  expect(html).toContain('aria-disabled="true"')
+})
+
+test("until the machine reports voice readiness a cloud source shows the check and stays disabled, with no stored profile offered", async () => {
+  const module = await import("./voice-audio-settings")
+  const preference = await import("../voice-preference")
+  const html = renderToString(() => module.VoiceAudioPanel({
+    initial: { ...preference.defaultVoicePreferences, source: "openaiRealtime", chat: "openaiRealtime", provider: "openaiRealtime" },
+    onClose: () => undefined,
+    onSaved: () => undefined,
+  }))
+  expect(html).toContain("Checking…")
+  expect(html).toContain("Checking this machine's voice setup")
+  expect(html).toContain('aria-disabled="true"')
+  expect(html).not.toContain("Not set")
 })

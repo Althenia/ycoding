@@ -2,7 +2,15 @@ import catalog from "../protocol/voice-catalog.json"
 
 export type VoiceProvider = "geminiLive" | "openaiRealtime"
 export type VoiceStatus = "listening" | "speaking" | "thinking" | "interrupted"
-export type VoiceError = "unavailable" | "denied" | "invalid" | "overloaded" | "provider" | "unsupported"
+export type VoiceError =
+  | "unavailable"
+  | "denied"
+  | "invalid"
+  | "overloaded"
+  | "provider"
+  | "unsupported"
+  | "profile_required"
+  | "disabled"
 export type VoicePersona = "direct" | "guide" | "coach"
 export type VoiceOptions = {
   readonly sessionID: string

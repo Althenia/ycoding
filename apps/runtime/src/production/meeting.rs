@@ -12,7 +12,7 @@ use ycoding_core::{
         discovery,
         intelligence::ServiceMcp,
         owner::{Catalog, CatalogModel},
-        participant::{Coordinator, Selection, load_defaults},
+        participant::Coordinator,
         runtime::SessionFactory,
         service::{MeetingService, ServiceOptions, saved_config},
         store::MeetingDatabase,
@@ -20,7 +20,7 @@ use ycoding_core::{
     },
     platform::{git, project_identity},
     resources::{
-        config::{Roots, VoiceSettings},
+        config::{Configuration, MeetingSettings, Roots},
         credential, mcp, model,
     },
     session::{
@@ -58,8 +58,8 @@ struct PendingMeeting {
     vcs: Option<LosslessString>,
     mcp: Arc<mcp::Service>,
     models: Arc<model::Resolver>,
-    voice: VoiceSettings,
-    env: BTreeMap<String, String>,
+    configuration: Arc<Configuration>,
+    meeting: MeetingSettings,
     analysis: Arc<Analysis>,
 }
 
@@ -76,13 +76,16 @@ struct Meeting {
 struct StartedHandles {
     participant: Arc<Coordinator>,
     database: MeetingDatabase,
+    runtime: Arc<ycoding_core::meeting::runtime::MeetingRuntime>,
+    view_url: String,
 }
 
 pub(crate) struct LocationMeeting {
     key: Key,
     inner: Arc<MeetingsInner>,
     meeting_dir: PathBuf,
-    voice: Mutex<VoiceSettings>,
+    configuration: Arc<Configuration>,
+    meeting: Mutex<MeetingSettings>,
     started: Mutex<Option<StartedHandles>>,
 }
 
@@ -101,8 +104,8 @@ pub(super) struct Target<'a> {
     pub directory: &'a Path,
     pub mcp: Arc<mcp::Service>,
     pub models: Arc<model::Resolver>,
-    pub voice: VoiceSettings,
-    pub env: &'a BTreeMap<String, String>,
+    pub configuration: Arc<Configuration>,
+    pub meeting: MeetingSettings,
 }
 
 impl Meetings {
@@ -145,12 +148,13 @@ impl Meetings {
             Some(Entry::Pending(pending)) if !self.inner.enabled => {
                 pending.mcp = target.mcp;
                 pending.models = target.models;
-                pending.voice = target.voice.clone();
+                pending.configuration = target.configuration;
+                pending.meeting = target.meeting.clone();
                 *pending
                     .handle
-                    .voice
+                    .meeting
                     .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = target.voice;
+                    .unwrap_or_else(|error| error.into_inner()) = target.meeting;
                 return Some(Attached {
                     participant: None,
                     analysis: pending.analysis.clone(),
@@ -169,7 +173,7 @@ impl Meetings {
         };
         let analysis = match entries.get(&key) {
             Some(Entry::Pending(pending)) => pending.analysis.clone(),
-            _ => match MeetingConfig::defaults_with_voice(&target.voice) {
+            _ => match MeetingConfig::defaults_with_meeting(&target.meeting) {
                 Ok(config) => Analysis::new(config.analysis.max_characters as usize),
                 Err(error) => {
                     tracing::error!(%error, "Meeting configuration failed for this Location");
@@ -183,7 +187,8 @@ impl Meetings {
                 key: key.clone(),
                 inner: self.inner.clone(),
                 meeting_dir: meeting_dir.clone(),
-                voice: Mutex::new(target.voice.clone()),
+                configuration: target.configuration.clone(),
+                meeting: Mutex::new(target.meeting.clone()),
                 started: Mutex::new(None),
             }),
         };
@@ -203,8 +208,8 @@ impl Meetings {
                 vcs,
                 mcp: target.mcp,
                 models: target.models,
-                voice: target.voice,
-                env: target.env.clone(),
+                configuration: target.configuration,
+                meeting: target.meeting,
                 analysis: analysis.clone(),
             };
             entries.insert(key, Entry::Pending(pending));
@@ -232,8 +237,7 @@ impl Meetings {
                 vcs,
                 mcp: target.mcp,
                 models: target.models,
-                voice: target.voice,
-                env: target.env,
+                meeting: target.meeting,
             },
             analysis,
             handle,
@@ -241,6 +245,16 @@ impl Meetings {
         .await
         {
             Ok(meeting) => {
+                *meeting
+                    .handle
+                    .started
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(StartedHandles {
+                    participant: meeting.participant.clone(),
+                    database: meeting.service.runtime().database().clone(),
+                    runtime: meeting.service.runtime().clone(),
+                    view_url: meeting.service.view_url(),
+                });
                 let attached = meeting.attached();
                 entries.insert(key, Entry::Started(meeting));
                 Some(attached)
@@ -291,20 +305,20 @@ impl LocationMeeting {
             .map(|started| started.participant.clone())
     }
 
-    pub async fn defaults(&self) -> Option<Selection> {
-        if let Some(coordinator) = self.coordinator() {
-            return coordinator.defaults();
+    pub async fn settings(&self) -> MeetingSettings {
+        let configuration = self.configuration.clone();
+        if let Ok(Ok(snapshot)) = exec::spawn_blocking(move || configuration.snapshot()).await {
+            let meeting = snapshot.meeting();
+            *self
+                .meeting
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = meeting.clone();
+            return meeting;
         }
-        let dir = self.meeting_dir.clone();
-        let voice = self
-            .voice
+        self.meeting
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        exec::spawn_blocking(move || load_defaults(&dir, Some(&voice)))
-            .await
-            .ok()
-            .flatten()
+            .clone()
     }
 
     pub fn history_database(&self) -> Result<Option<MeetingDatabase>, String> {
@@ -326,6 +340,10 @@ impl LocationMeeting {
     }
 
     pub async fn start(&self) -> Result<Arc<Coordinator>, String> {
+        let settings = self.settings().await;
+        if let Some(issue) = settings.setup_issue() {
+            return Err(issue);
+        }
         if let Some(coordinator) = self.coordinator() {
             return Ok(coordinator);
         }
@@ -348,8 +366,7 @@ impl LocationMeeting {
                 vcs: pending.vcs.clone(),
                 mcp: pending.mcp.clone(),
                 models: pending.models.clone(),
-                voice: pending.voice.clone(),
-                env: &pending.env,
+                meeting: settings,
             },
             pending.analysis.clone(),
             pending.handle.clone(),
@@ -362,9 +379,25 @@ impl LocationMeeting {
             .unwrap_or_else(|error| error.into_inner()) = Some(StartedHandles {
             participant: participant.clone(),
             database: meeting.service.runtime().database().clone(),
+            runtime: meeting.service.runtime().clone(),
+            view_url: meeting.service.view_url(),
         });
         entries.insert(self.key.clone(), Entry::Started(meeting));
         Ok(participant)
+    }
+
+    pub async fn start_tool(&self) -> Result<ycoding_core::meeting::tool::StartedMeeting, String> {
+        let _ = self.start().await?;
+        let started = self
+            .started
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .ok_or_else(|| "Meeting service is not started".to_owned())?;
+        Ok(ycoding_core::meeting::tool::StartedMeeting {
+            runtime: started.runtime,
+            view_url: started.view_url,
+        })
     }
 }
 
@@ -406,8 +439,7 @@ struct StartInput<'a> {
     vcs: Option<LosslessString>,
     mcp: Arc<mcp::Service>,
     models: Arc<model::Resolver>,
-    voice: VoiceSettings,
-    env: &'a BTreeMap<String, String>,
+    meeting: MeetingSettings,
 }
 
 async fn start_with_analysis(
@@ -420,7 +452,7 @@ async fn start_with_analysis(
     let execution = Execution::global().ok_or("Session execution is not installed")?;
     let config = saved_config(
         &directory,
-        MeetingConfig::defaults_with_voice(&target.voice).map_err(|error| error.to_string())?,
+        MeetingConfig::defaults_with_meeting(&target.meeting).map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
     let now = crate::ids::now_millis();
@@ -492,16 +524,9 @@ async fn start_with_analysis(
         Box::pin(async move { listed })
     });
     let live_credentials = credential::Service::new(client.clone());
-    let google_env_key = target.env.get("GOOGLE_GENERATIVE_AI_API_KEY").cloned();
-    let openai_env_key = target.env.get("OPENAI_API_KEY").cloned();
     let mut options = ServiceOptions::new(directory.clone(), config, create_session);
     options.provider_factory = Some(Arc::new(move |transcription| {
-        let env_key = match transcription.provider.as_str() {
-            "openai" => openai_env_key.clone(),
-            "google" => google_env_key.clone(),
-            _ => None,
-        };
-        create_live_provider(transcription, live_credentials.clone(), env_key)
+        create_live_provider(transcription, live_credentials.clone())
     }));
     options.generator = Some(generator);
     options.analysis = Some(analysis.clone());
@@ -510,11 +535,11 @@ async fn start_with_analysis(
     let service = MeetingService::start(options)
         .await
         .map_err(|error| error.to_string())?;
-    let participant = Coordinator::new_with_voice(
+    let participant = Coordinator::new_with_meeting(
         service.runtime().clone(),
         directory,
         credential::Service::new(client.clone()),
-        Some(target.voice),
+        Some(target.meeting),
     )
     .await;
     *handle
@@ -523,6 +548,8 @@ async fn start_with_analysis(
         .unwrap_or_else(|error| error.into_inner()) = Some(StartedHandles {
         participant: participant.clone(),
         database: service.runtime().database().clone(),
+        runtime: service.runtime().clone(),
+        view_url: service.view_url(),
     });
     Ok(Meeting {
         handle,

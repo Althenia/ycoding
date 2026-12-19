@@ -161,7 +161,6 @@ enum Pane {
 enum Action {
     Board(atelier::board::Action),
     Evidence(evidence::Action),
-    OpenMeeting,
     Meeting(meeting::Action),
     AtelierView(crate::atelier::View),
     AtelierSheet(String, String),
@@ -288,7 +287,6 @@ const SUGGESTION_HINTS: f32 = 24.;
 struct Desktop {
     _window_services: WindowServices,
     meeting: Option<meeting::Panel>,
-    meeting_window: Option<gpui::WindowHandle<Root>>,
     _events: gpui::Task<()>,
     _snapshots: gpui::Task<()>,
     application: Rc<dyn Application>,
@@ -529,7 +527,6 @@ impl Desktop {
             composer.native_window(),
             meeting.is_none().then_some(Box::new(move |action| {
                 let action = match action {
-                    MenuAction::NewMeeting => Action::OpenMeeting,
                     MenuAction::LiveControl => Action::Live(live_control::Action::Toggle),
                     MenuAction::Find => Action::Find(None),
                     MenuAction::Settings => Action::Intent(Intent::Show(Page::Settings)),
@@ -706,7 +703,6 @@ impl Desktop {
         let mut root = Self {
             _window_services: window_services,
             meeting,
-            meeting_window: None,
             _events: events,
             _snapshots: snapshots,
             application,
@@ -1966,7 +1962,6 @@ impl Desktop {
         match action {
             Action::Board(action) => self.board_action(action),
             Action::Evidence(action) => self.evidence_action(action, window, cx),
-            Action::OpenMeeting => self.open_meeting(window, cx),
             Action::Meeting(action) => self.meeting_action(action, window, cx),
             Action::Voice(action) => self.voice_action(action, window, cx),
             Action::Live(action) => self.live_action(action, window, cx),
@@ -3688,7 +3683,6 @@ impl Desktop {
             palette::Effect::ToggleLiveControl => {
                 self.live_action(live_control::Action::Toggle, window, cx)
             }
-            palette::Effect::NewMeeting => self.open_meeting(window, cx),
             palette::Effect::CompanionWindow => self.open_companion_window(window, cx),
             palette::Effect::Workbench(command) => self.workbench_command(command, window, cx),
             palette::Effect::Goal(objective) => self.goal_command(objective, window, cx),
@@ -5317,7 +5311,8 @@ impl Desktop {
             .gap_2()
             .child(attach)
             .children(self.voice_entry(palette))
-            .children(self.live_entry(palette));
+            .children(self.live_entry(palette))
+            .children(self.meeting_entry(palette));
         let composer = composer
             .relative()
             .children(self.voice_strip(palette))

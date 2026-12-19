@@ -1,10 +1,8 @@
 use crate::{
-    chrome::{ERROR, INFO, WARNING},
-    dialog::{self, PANEL, Panel, SUBDUED, TEXT, style},
-    keymap::{
-        VOICE_GEMINI_LIVE, VOICE_INTERRUPT_PLAYBACK, VOICE_MUTE, VOICE_OPENAI_REALTIME,
-        VOICE_START, VOICE_STOP,
-    },
+    chrome::{ERROR, INFO, SUBDUED, SUCCESS, WARNING},
+    dialog::{self, PANEL, Panel, TEXT, style},
+    keymap::{VOICE_INTERRUPT_PLAYBACK, VOICE_MUTE, VOICE_START, VOICE_STOP},
+    meeting::Capabilities,
     style::Color,
     terminal::{self, Key},
 };
@@ -196,9 +194,31 @@ impl Voice {
         )
     }
 
-    pub(crate) fn key(&mut self, key: Key, online: bool) -> bool {
-        let Key::Char(key) = key else { return false };
+    pub(crate) fn is_active(&self) -> bool {
+        self.device.is_some()
+    }
+
+    pub(crate) fn sync_capabilities(&mut self, capabilities: &Capabilities) {
+        if self.device.is_some() {
+            return;
+        }
+        if capabilities.voice_ready() {
+            self.provider = capabilities.voice_route_provider();
+            if self
+                .error
+                .as_deref()
+                .is_some_and(|err| err == capabilities.voice_issue())
+            {
+                self.error = None;
+            }
+        } else {
+            self.provider = None;
+        }
+    }
+
+    pub(crate) fn key(&mut self, key: Key, online: bool, capabilities: &Capabilities) -> bool {
         if let Some(device) = &self.device {
+            let Key::Char(key) = key else { return false };
             let result = match key {
                 VOICE_STOP if self.phase != Phase::Stopping => {
                     self.stop();
@@ -219,15 +239,21 @@ impl Voice {
             }
             return false;
         }
-        let choice = match key {
-            VOICE_GEMINI_LIVE => Provider::GeminiLive,
-            VOICE_OPENAI_REALTIME => Provider::OpenAIRealtime,
-            VOICE_START => return online && self.provider.is_some(),
-            _ => return false,
-        };
-        if self.provider != Some(choice) {
-            self.provider = Some(choice);
-            self.error = None;
+        if matches!(key, Key::Char(VOICE_START) | Key::Enter) {
+            if !capabilities.voice_ready() {
+                self.note_error(&capabilities.voice_issue());
+                return false;
+            }
+            if !online {
+                self.note_error("Connect to start voice");
+                return false;
+            }
+            self.provider = capabilities.voice_route_provider();
+            if self.provider.is_some() {
+                self.error = None;
+                return true;
+            }
+            self.note_error(&capabilities.voice_issue());
         }
         false
     }
@@ -246,15 +272,22 @@ impl Voice {
         }
     }
 
-    pub(crate) fn footer(&self) -> Option<(String, Color)> {
-        if self.device.is_none() && self.error.is_none() {
+    pub(crate) fn footer(&self, capabilities: &Capabilities) -> Option<(String, Color)> {
+        if self.device.is_none()
+            && (self.error.is_none() || (capabilities.loaded && !capabilities.voice_ready()))
+        {
             return None;
         }
         let (state, ink) = self.status();
         Some((format!("Voice: {state}"), ink))
     }
 
-    pub(crate) fn panel(&self, size: (usize, usize), online: bool) -> Panel {
+    pub(crate) fn panel(
+        &self,
+        size: (usize, usize),
+        online: bool,
+        capabilities: &Capabilities,
+    ) -> Panel {
         let (x, _, width, height) = dialog::palette_geometry(size);
         let content_width = width.saturating_sub(6);
         let row = |text: &str, ink, bg, bold| {
@@ -267,14 +300,33 @@ impl Voice {
                 )],
             )
         };
-        let (state, ink) = self.status();
+        let (state, ink) =
+            if self.device.is_some() || (capabilities.voice_ready() && self.error.is_some()) {
+                self.status()
+            } else if !capabilities.voice_ready() {
+                if !capabilities.loaded && capabilities.error.is_none() {
+                    ("Checking…", SUBDUED)
+                } else {
+                    ("Disabled", WARNING)
+                }
+            } else {
+                ("Stopped", SUBDUED)
+            };
         let mut lines = vec![
             row("Voice conversation", TEXT, PANEL, true),
+            row("Shared: Voice Chat & Live Control", SUBDUED, PANEL, false),
             row(state, ink, PANEL, true),
         ];
         if self.device.is_some() {
-            if let Some(provider) = self.provider {
-                lines.push(row(provider_name(provider), TEXT, PANEL, false));
+            let route = if capabilities.voice_ready() {
+                capabilities.voice_short()
+            } else if let Some(provider) = self.provider {
+                provider_name(provider).into()
+            } else {
+                String::new()
+            };
+            if !route.is_empty() {
+                lines.push(row(&route, TEXT, PANEL, false));
             }
             if self.phase != Phase::Stopping {
                 lines.push(row(&format!("{VOICE_STOP} Stop"), TEXT, PANEL, false));
@@ -301,42 +353,69 @@ impl Voice {
                 "Esc close · voice stays active"
             };
             lines.push(row(close, SUBDUED, PANEL, false));
-        } else {
-            for (key, provider) in [
-                (VOICE_GEMINI_LIVE, Provider::GeminiLive),
-                (VOICE_OPENAI_REALTIME, Provider::OpenAIRealtime),
-            ] {
-                let selected = self.provider == Some(provider);
-                let mark = if selected { "▸" } else { " " };
-                lines.push(row(
-                    &format!("{mark} {key} {}", provider_name(provider)),
-                    if selected { INFO } else { TEXT },
-                    if selected { dialog::SELECTED } else { PANEL },
-                    selected,
-                ));
-            }
-            if online && self.provider.is_some() {
-                let caption = if self.error.is_some() {
-                    "Retry"
-                } else {
-                    "Start"
-                };
-                lines.push(row(&format!("{VOICE_START} {caption}"), TEXT, PANEL, false));
-            } else {
-                lines.push(row(
-                    if online {
-                        "Choose a provider to start"
-                    } else {
-                        "Connect to start voice"
-                    },
-                    SUBDUED,
-                    PANEL,
-                    false,
-                ));
+        } else if !capabilities.voice_ready() {
+            let expected_issue = capabilities.voice_issue();
+            lines.push(row(
+                &format!("▸ {VOICE_START} Start voice chat [disabled]"),
+                WARNING,
+                dialog::SELECTED,
+                true,
+            ));
+            lines.push(row(&capabilities.voice_short(), WARNING, PANEL, false));
+            lines.push(row(
+                "Shared voice config · governs /voice and /live",
+                SUBDUED,
+                PANEL,
+                false,
+            ));
+            let issue_ink = match self.error.as_deref() {
+                Some(err) if err != expected_issue => ERROR,
+                _ => WARNING,
+            };
+            let issue = self.error.as_deref().unwrap_or(&expected_issue);
+            for text in terminal::wrap(issue, content_width.max(1))
+                .into_iter()
+                .take(6)
+            {
+                lines.push(row(&text, issue_ink, PANEL, false));
             }
             lines.push(row("Esc close", SUBDUED, PANEL, false));
+        } else {
+            lines.push(row(&capabilities.voice_short(), SUCCESS, PANEL, false));
+            if online {
+                let caption = if self.error.is_some() {
+                    "Retry voice chat"
+                } else {
+                    "Start voice chat"
+                };
+                lines.push(row(
+                    &format!("▸ {VOICE_START} {caption}"),
+                    INFO,
+                    dialog::SELECTED,
+                    true,
+                ));
+            } else {
+                lines.push(row("Connect to start voice", SUBDUED, PANEL, false));
+            }
+            lines.push(row(
+                "Shared voice config · governs /voice and /live",
+                SUBDUED,
+                PANEL,
+                false,
+            ));
+            lines.push(row("Esc close", SUBDUED, PANEL, false));
+            if let Some(error) = &self.error {
+                for text in terminal::wrap(error, content_width.max(1))
+                    .into_iter()
+                    .take(3)
+                {
+                    lines.push(row(&text, ERROR, PANEL, false));
+                }
+            }
         }
-        if let Some(error) = &self.error {
+        if self.device.is_some()
+            && let Some(error) = &self.error
+        {
             for text in terminal::wrap(error, content_width.max(1))
                 .into_iter()
                 .take(3)
@@ -412,12 +491,29 @@ mod tests {
             .join("\n")
     }
 
-    fn start(voice: &mut Voice) -> FakeDevice {
+    fn ready_caps() -> Capabilities {
+        Capabilities::from_value(serde_json::json!({
+            "voice_enabled": true,
+            "voice_configured": true,
+            "voice_provider": "openai",
+            "voice_profile": "work-openai",
+        }))
+    }
+
+    fn disabled_caps(issue: &str) -> Capabilities {
+        Capabilities::from_value(serde_json::json!({
+            "voice_enabled": false,
+            "voice_configured": false,
+            "voice_provider": "openai",
+            "voice_setup_issue": issue,
+        }))
+    }
+
+    fn start(voice: &mut Voice, capabilities: &Capabilities) -> FakeDevice {
         let fake = FakeDevice::default();
-        assert!(!voice.key(Key::Char(VOICE_START), true));
-        assert!(!voice.key(Key::Char(VOICE_OPENAI_REALTIME), true));
-        assert!(!voice.key(Key::Char(VOICE_START), false));
-        assert!(voice.key(Key::Char(VOICE_START), true));
+        voice.sync_capabilities(capabilities);
+        assert!(!voice.key(Key::Char(VOICE_START), false, capabilities));
+        assert!(voice.key(Key::Char(VOICE_START), true, capabilities));
         voice.start_with(|choice| {
             assert_eq!(choice, Provider::OpenAIRealtime);
             Ok(Device::Fake(fake.clone()))
@@ -429,18 +525,21 @@ mod tests {
     fn active_controls_keep_the_draft_and_interrupt_only_playback() {
         let size = (80, 24);
         let mut app = session();
+        app.capabilities = ready_caps();
+        app.voice.sync_capabilities(&app.capabilities);
         app.draft.insert("draft β");
         let cursor = app.draft.cursor();
-        assert_eq!(app.probe(Key::Char(VOICE_START), size), "none");
-        app.press(Key::Char(VOICE_GEMINI_LIVE), size);
-        assert!(text(&app, size).contains("s Start"));
+        assert!(text(&app, size).contains("s Start voice chat"));
         assert_eq!(app.probe(Key::Char(VOICE_START), size), "voice start");
         assert!(app.voice.device.is_none());
         app.voice.reset();
-        let fake = start(&mut app.voice);
+        let fake = start(&mut app.voice, &app.capabilities);
         let generation = app.voice.generation;
         app.voice.start_with(|_| panic!("duplicate Start"));
-        assert!(!app.voice.key(Key::Char(VOICE_START), true));
+        assert!(
+            !app.voice
+                .key(Key::Char(VOICE_START), true, &app.capabilities)
+        );
         assert!(text(&app, size).contains("Connecting"));
         assert!(!text(&app, size).contains("Interrupt playback"));
 
@@ -448,7 +547,7 @@ mod tests {
         for (w, h) in [(110, 50), size] {
             let frame = text(&app, (w, h));
             for expected in [
-                "OpenAI Realtime",
+                "OpenAI Live · work-openai",
                 "Speaking",
                 "m Mute",
                 "x Stop",
@@ -500,7 +599,10 @@ mod tests {
         app.press(Key::Char(VOICE_STOP), size);
         app.press(Key::Char(VOICE_STOP), size);
         assert!(text(&app, size).contains("Stopping"));
-        assert!(!app.voice.key(Key::Char(VOICE_START), true));
+        assert!(
+            !app.voice
+                .key(Key::Char(VOICE_START), true, &app.capabilities)
+        );
         app.voice.update((generation, Some(State::Ended)));
         assert!(text(&app, size).contains("Stopped"));
         assert_eq!(
@@ -518,8 +620,9 @@ mod tests {
     fn failure_retry_and_session_change_retire_the_exact_generation() {
         let size = (80, 24);
         let mut app = session();
+        app.capabilities = ready_caps();
         app.draft.insert("keep this after switching");
-        let first = start(&mut app.voice);
+        let first = start(&mut app.voice, &app.capabilities);
         let obsolete = app.voice.generation;
         let diagnostic = format!("device \x1b\u{202e} {}", "z".repeat(4096));
         app.voice
@@ -527,12 +630,15 @@ mod tests {
         assert!(first.0.borrow().is_empty());
         assert!(app.voice.error.as_ref().unwrap().len() < 256);
         let frame = text(&app, size);
-        assert!(frame.contains("s Retry") && frame.contains("device \\u{1b}\\u{202e}"));
+        assert!(frame.contains("s Retry voice chat") && frame.contains("device \\u{1b}\\u{202e}"));
         assert!(!frame.contains('\x1b') && !frame.contains('\u{202e}'));
         app.voice.update((obsolete, Some(State::Listening)));
         assert_eq!(app.voice.phase, Phase::Stopped);
 
-        assert!(app.voice.key(Key::Char(VOICE_START), true));
+        assert!(
+            app.voice
+                .key(Key::Char(VOICE_START), true, &app.capabilities)
+        );
         let second = FakeDevice::default();
         app.voice.start_with(|_| Ok(Device::Fake(second.clone())));
         let current = app.voice.generation;
@@ -544,7 +650,7 @@ mod tests {
         app.voice.update((current, Some(State::Listening)));
         assert_eq!(app.voice.phase, Phase::Stopping);
         app.voice.update((current, Some(State::Ended)));
-        assert!(app.voice.footer().is_none());
+        assert!(app.voice.footer(&app.capabilities).is_none());
         app.switch("ses_voice".into());
         assert_eq!(app.draft.text(), "keep this after switching");
     }
@@ -552,7 +658,8 @@ mod tests {
     #[test]
     fn voice_disconnect_and_reset_do_not_restart_capture() {
         let mut app = session();
-        let fake = start(&mut app.voice);
+        app.capabilities = ready_caps();
+        let fake = start(&mut app.voice, &app.capabilities);
         let generation = app.voice.generation;
         app.voice.disconnect();
         app.voice.disconnect();
@@ -563,7 +670,7 @@ mod tests {
         let frame = text(&app, (80, 24));
         assert!(frame.contains("Runtime connection lost") && !frame.contains("s Retry"));
         app.online = true;
-        assert!(text(&app, (80, 24)).contains("s Retry"));
+        assert!(text(&app, (80, 24)).contains("s Retry voice chat"));
         assert!(app.voice.device.is_none());
 
         let current = FakeDevice::default();
@@ -571,6 +678,60 @@ mod tests {
         app.bind_connection(app.location.clone(), "replacement");
         assert_eq!(current.0.borrow().as_slice(), [FakeAction::Stop]);
         app.voice.update((app.voice.generation, Some(State::Ended)));
-        assert!(app.voice.footer().is_none());
+        assert!(app.voice.footer(&app.capabilities).is_none());
+    }
+
+    #[test]
+    fn disabled_voice_renders_setup_issue_and_refuses_to_start() {
+        let mut app = session();
+        let issue = "Voice is off. Set voice.enable to true and voice.openai.profile to an API-key profile in ycoding.json.";
+        app.capabilities = disabled_caps(issue);
+        app.modal = Modal::Voice;
+        assert_eq!(app.probe(Key::Char(VOICE_START), (80, 24)), "none");
+        assert_eq!(app.probe(Key::Enter, (80, 24)), "none");
+        let rendered = text(&app, (80, 24));
+        assert!(rendered.contains("Disabled"), "{rendered}");
+        assert!(
+            rendered.contains("Start voice chat [disabled]"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Shared: Voice Chat & Live Control"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Voice is off. Set voice.enable to true")
+                && rendered.contains("profile in ycoding.json."),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Voice: disabled"), "{rendered}");
+        assert!(!rendered.contains("Voice: Connecting"), "{rendered}");
+        assert!(app.voice.device.is_none());
+    }
+
+    #[test]
+    fn missing_profile_voice_renders_full_setup_issue_and_refuses_start() {
+        let mut app = session();
+        let issue = "voice.openai.profile is not set. Add an OpenAI API-key profile in Integrations, then set voice.openai.profile in ycoding.json.";
+        app.capabilities = Capabilities::from_value(serde_json::json!({
+            "voice_enabled": true,
+            "voice_configured": false,
+            "voice_provider": "openai",
+            "voice_setup_issue": issue,
+        }));
+        app.modal = Modal::Voice;
+        let size = (40, 20);
+        assert_eq!(app.probe(Key::Char(VOICE_START), size), "none");
+        let rendered = text(&app, size);
+        let unwrapped = rendered.split_whitespace().collect::<String>();
+        let target = issue.split_whitespace().collect::<String>();
+        assert!(rendered.contains("Disabled"), "{rendered}");
+        assert!(rendered.contains("OpenAI Live profile unset"), "{rendered}");
+        assert!(
+            unwrapped.contains(&target),
+            "expected full setup_issue in narrow Voice panel:\n{rendered}"
+        );
+        assert!(rendered.contains("Voice: disabled"), "{rendered}");
+        assert!(app.voice.device.is_none());
     }
 }

@@ -1438,13 +1438,6 @@ impl Desktop {
             .px_4()
             .py_2()
             .child(self.switcher_link(
-                "new-meeting",
-                "New Meeting",
-                palette,
-                Action::OpenMeeting,
-                true,
-            ))
-            .child(self.switcher_link(
                 "dots-access",
                 "Dots access",
                 palette,

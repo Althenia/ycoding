@@ -387,7 +387,7 @@ mod tests {
         assert!(
             !replayed(
                 text,
-                "The provider returned no answer after text-only recovery. Retry the request or choose another model."
+                "I couldn’t produce a final answer after two attempts. Check any tool results above before retrying; earlier actions may have completed."
             )
             .contains("Partial ending")
         );

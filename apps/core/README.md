@@ -1135,7 +1135,8 @@ exponential backoff and a ten-attempt ceiling; a provider retry hint extends the
 wait but never shortens it. A provider retry hint above two minutes fails
 without a retry. Interruption during backoff closes the Step with one `aborted`
 failure. An empty, truncated or safely recoverable malformed answer can start
-one text-only recovery Step for the same input. Recovery does not replay partial
+one text-only recovery Step for the same input. A request-only reminder asks for
+the final answer in the requested format. Recovery does not replay partial
 assistant text or add a synthetic user prompt. If it cannot get a complete
 answer, the Step records the cause and the Session remains available.
 

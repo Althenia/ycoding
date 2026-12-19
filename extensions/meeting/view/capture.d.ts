@@ -47,9 +47,8 @@ export function createCapture(environment: {
   start: (options: {
     key: string
     captureID: string
-    consent: boolean
-    policy: boolean
     microphone: boolean
+    native?: boolean
   }) => Promise<void>
   stop: (reason?: string) => Promise<void>
   heartbeat: () => Promise<void>

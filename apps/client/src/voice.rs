@@ -445,6 +445,12 @@ async fn negotiate(
                     Ok(v5::VoiceError::Invalid) => "invalid voice request",
                     Ok(v5::VoiceError::Overloaded) => "voice overloaded",
                     Ok(v5::VoiceError::Provider) => "voice provider failed",
+                    Ok(v5::VoiceError::ProfileRequired) => {
+                        "Voice requires an API-key profile. Add one in Integrations, then set voice.openai.profile or voice.google.profile in ycoding.json."
+                    }
+                    Ok(v5::VoiceError::Disabled) => {
+                        "Voice is off. Set voice.enable to true and voice.<provider>.profile to an API-key profile in ycoding.json."
+                    }
                     _ => "voice unavailable",
                 }))
             }
@@ -491,6 +497,8 @@ fn event(body: Option<Body>) -> Option<VoiceEvent> {
             v5::VoiceError::Overloaded => VoiceError::Overloaded,
             v5::VoiceError::Provider => VoiceError::Provider,
             v5::VoiceError::Unsupported => VoiceError::Unsupported,
+            v5::VoiceError::ProfileRequired => VoiceError::ProfileRequired,
+            v5::VoiceError::Disabled => VoiceError::Disabled,
         }),
         Body::End(_) => VoiceEvent::End,
         _ => return None,

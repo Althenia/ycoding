@@ -119,7 +119,7 @@ test("close disconnects active page capture exactly once", async () => {
       await fetch(`${bridge.url}/view/capture`, {
         method: "POST",
         headers: { origin: bridge.url, authorization: `Bearer ${token}`, "content-type": "application/json" },
-        body: JSON.stringify({ type: "start", captureID: "c", microphone: false, consent: true }),
+        body: JSON.stringify({ type: "start", captureID: "c", microphone: false }),
       })
     ).status,
   ).toBe(200)
@@ -172,8 +172,9 @@ test("validates capture PCM and every union field before delivery", async () => 
   }
   for (const invalid of [
     { type: "start", captureID: "c", microphone: false, consent: false },
-    { type: "start", captureID: "c", tabID: 1, microphone: false, consent: true },
-    { type: "start", captureID: "c", microphone: "false", consent: true },
+    { type: "start", captureID: "c", microphone: false, consent: true },
+    { type: "start", captureID: "c", tabID: 1, microphone: false },
+    { type: "start", captureID: "c", microphone: "false" },
     { ...audio, source: "both" },
     { ...audio, sequence: -1 },
     { ...audio, sequence: 0.5 },
@@ -194,7 +195,7 @@ test("validates capture PCM and every union field before delivery", async () => 
     expect((await f.request("/view/capture", invalid, token)).status).toBe(400)
   expect(received).toEqual([])
   for (const valid of [
-    { type: "start", captureID: "c", microphone: true, consent: true },
+    { type: "start", captureID: "c", microphone: true },
     audio,
     { ...audio, sampleRate: 192000, pcm: pcm(Array.from({ length: 192000 }, () => 0)) },
     { type: "heartbeat", captureID: "c" },
@@ -318,7 +319,7 @@ test("page heartbeat keeps capture alive, then expiry disconnects once when the 
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: JSON.stringify(message),
     })
-  expect((await post({ type: "start", captureID: "c", microphone: false, consent: true })).status).toBe(200)
+  expect((await post({ type: "start", captureID: "c", microphone: false })).status).toBe(200)
   setSystemTime(Date.now() + 19_000)
   expect((await post({ type: "heartbeat", captureID: "c" })).status).toBe(200)
   expect(disconnects).toBe(0)

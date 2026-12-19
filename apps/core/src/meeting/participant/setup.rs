@@ -1,5 +1,5 @@
 use super::{Error, attendee, credential};
-use crate::resources::config::VoiceSettings;
+use crate::resources::config::MeetingSettings;
 use serde::Deserialize;
 use std::path::Path;
 use ycoding_schema::credential::Value;
@@ -135,7 +135,7 @@ pub(super) fn key(
     Ok(key)
 }
 
-pub(super) fn load(directory: &Path, voice: Option<&VoiceSettings>) -> Option<Setup> {
+pub(super) fn load(directory: &Path, meeting: Option<&MeetingSettings>) -> Option<Setup> {
     let file = |name: &str, limit: u64| {
         let path = directory.join(name);
         let metadata = std::fs::symlink_metadata(&path).ok()?;
@@ -163,15 +163,14 @@ pub(super) fn load(directory: &Path, voice: Option<&VoiceSettings>) -> Option<Se
         Some(port) => connector.with_callback_port(port).ok()?,
         None => connector,
     };
-    let voice_defaults = voice.map(|settings| Selection {
-        provider: settings.assistant.provider.vendor().into(),
-        model: settings.assistant.model.clone(),
-        profile: settings
-            .assistant
-            .profile
-            .clone()
-            .unwrap_or_else(|| "default".into()),
-        voice: settings.assistant.voice.clone(),
+    let meeting_defaults = meeting.map(|settings| {
+        let route = settings.selected();
+        Selection {
+            provider: settings.provider.as_str().into(),
+            model: route.model.clone(),
+            profile: route.profile.clone().unwrap_or_else(|| "default".into()),
+            voice: route.voice.clone(),
+        }
     });
     let defaults = Overrides {
         provider: settings.live_provider,
@@ -179,7 +178,7 @@ pub(super) fn load(directory: &Path, voice: Option<&VoiceSettings>) -> Option<Se
         profile: settings.live_profile,
         voice: settings.voice,
     }
-    .resolve(voice_defaults.as_ref())
+    .resolve(meeting_defaults.as_ref())
     .ok()?;
     Some(Setup {
         defaults,
@@ -187,8 +186,15 @@ pub(super) fn load(directory: &Path, voice: Option<&VoiceSettings>) -> Option<Se
     })
 }
 
-pub fn load_defaults(directory: &Path, voice: Option<&VoiceSettings>) -> Option<Selection> {
-    load(directory, voice).map(|setup| setup.defaults)
+pub fn load_defaults(_directory: &Path, meeting: Option<&MeetingSettings>) -> Option<Selection> {
+    let settings = meeting?;
+    let route = settings.selected();
+    Some(Selection {
+        provider: settings.provider.as_str().into(),
+        model: route.model.clone(),
+        profile: route.profile.clone().unwrap_or_default(),
+        voice: route.voice.clone(),
+    })
 }
 
 #[test]

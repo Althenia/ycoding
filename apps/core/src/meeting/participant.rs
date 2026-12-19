@@ -219,7 +219,7 @@ pub struct Coordinator {
     runtime: Arc<MeetingRuntime>,
     credentials: credential::Service,
     directory: PathBuf,
-    voice: Option<crate::resources::config::VoiceSettings>,
+    meeting: Option<crate::resources::config::MeetingSettings>,
     setup: Mutex<Option<setup::Setup>>,
     current: Mutex<Option<Current>>,
     gate: async_lock::Mutex<bool>,
@@ -242,25 +242,25 @@ impl Coordinator {
         directory: PathBuf,
         credentials: credential::Service,
     ) -> Arc<Self> {
-        Self::new_with_voice(runtime, directory, credentials, None).await
+        Self::new_with_meeting(runtime, directory, credentials, None).await
     }
 
-    pub async fn new_with_voice(
+    pub async fn new_with_meeting(
         runtime: Arc<MeetingRuntime>,
         directory: PathBuf,
         credentials: credential::Service,
-        voice: Option<crate::resources::config::VoiceSettings>,
+        meeting: Option<crate::resources::config::MeetingSettings>,
     ) -> Arc<Self> {
         let path = directory.clone();
-        let voice_for_load = voice.clone();
-        let setup = exec::spawn_blocking(move || setup::load(&path, voice_for_load.as_ref()))
+        let meeting_for_load = meeting.clone();
+        let setup = exec::spawn_blocking(move || setup::load(&path, meeting_for_load.as_ref()))
             .await
             .ok()
             .flatten();
         Arc::new(Self {
             runtime,
             directory,
-            voice,
+            meeting,
             credentials,
             setup: Mutex::new(setup),
             current: Mutex::new(None),
@@ -269,15 +269,15 @@ impl Coordinator {
     }
 
     fn current_setup(&self) -> Option<setup::Setup> {
-        let loaded = setup::load(&self.directory, self.voice.as_ref());
+        let loaded = setup::load(&self.directory, self.meeting.as_ref());
         *lock(&self.setup) = loaded.clone();
         loaded
     }
 
     async fn reload_setup(&self) -> Option<setup::Setup> {
         let path = self.directory.clone();
-        let voice = self.voice.clone();
-        let loaded = exec::spawn_blocking(move || setup::load(&path, voice.as_ref()))
+        let meeting = self.meeting.clone();
+        let loaded = exec::spawn_blocking(move || setup::load(&path, meeting.as_ref()))
             .await
             .ok()
             .flatten();

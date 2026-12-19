@@ -67,6 +67,9 @@ const accountParams = new URLSearchParams(window.location.search)
 const voice = accountParams.has("voiceFixture") ? voiceFixture() : undefined
 if (voice) Object.assign(window, { voiceFixture: voice.api })
 const paletteAcceptance = accountParams.get("paletteAcceptance") === "1"
+let voiceReadinessMode = accountParams.get("voiceReadiness") ?? "ready"
+const capabilityReads: string[] = []
+Object.assign(window, { remoteVoiceReadiness: (mode: string) => { voiceReadinessMode = mode }, remoteCapabilityReads: () => capabilityReads.length })
 const acceptanceReadModes = new Map<string, "held" | "failed" | "unknown">()
 const acceptanceReadWaiters = new Map<string, (() => void)[]>()
 if (paletteAcceptance && accountParams.get("acceptanceWorkspace") === "held") acceptanceReadModes.set("workspace.list", "held")
@@ -1178,9 +1181,17 @@ function createFixtureStore(): Fixture {
     targetWorkspaceID?: string,
   ): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
     if (operation.startsWith("meeting.")) {
-      if (targetWorkspaceID !== "workspace_fixture") throw new Error("Unexpected meeting workspace")
+      if (operation !== "meeting.capabilities" && targetWorkspaceID !== "workspace_fixture") throw new Error("Unexpected meeting workspace")
       prepareRemoteRequest(operation, { workspaceID: targetWorkspaceID, input })
-      if (operation === "meeting.capabilities") return { status: "ok", value: { enabled: true, configured: true, providers: ["openai", "google"], default_provider: "openai", default_model: "live-example", default_voice: "example" } }
+      if (operation === "meeting.capabilities") {
+        capabilityReads.push(operation)
+        const readiness = voiceReadinessMode
+        const provider = accountParams.get("voiceProvider") ?? "google"
+        if (readiness === "hold") return new Promise<RemoteRequestOutcome>(() => undefined)
+        if (readiness === "fail") return { status: "failed", error: { code: "internal_error", message: "Synthetic capabilities read failed" } }
+        const voiceIssue = readiness === "off" ? "Voice is off. Set voice.enable to true and voice.<provider>.profile to an API-key profile in ycoding.json." : readiness === "unconfigured" ? `voice.${provider}.profile is not set. Add a ${provider === "google" ? "Google" : "OpenAI"} API-key profile in Integrations, then set voice.${provider}.profile in ycoding.json.` : undefined
+        return { status: "ok", value: { enabled: true, configured: true, providers: ["openai", "google"], default_provider: "openai", default_model: "live-example", default_voice: "example", voice_enabled: readiness !== "off", voice_configured: readiness === "ready", voice_provider: provider, ...(readiness === "ready" ? { voice_profile: "studio" } : { voice_setup_issue: voiceIssue }) } }
+      }
       if (operation === "meeting.intelligence") return { status: "ok", value: {
         meeting_id: "meeting_fixture", summary: "Discussed retry policy.",
         segments: Array.from({ length: 32 }, (_, index) => ({ id: `line-${index}`, source: "remote", text: `Review retry timing ${index}` })),
@@ -2452,7 +2463,7 @@ Object.assign(window, { remoteComposerState: (mode: "prediction" | "upload" | "c
 Object.assign(window, { transcriptDelta: fixture.transcriptDelta, transcriptRefresh: fixture.transcriptRefresh, responseSnapshot: fixture.responseSnapshot, responseStatus: () => fixture.store.state().view?.status, remoteDisconnect: fixture.drop })
 Object.assign(window, { remoteReadingTail: fixture.readingTail })
 Object.assign(window, { remoteQuestionAssessment: fixture.assessQuestion })
-Object.assign(window, { providerAuthState: () => fixture.store.state() })
+Object.assign(window, { providerAuthState: () => fixture.store.state(), remoteConnect: (id: string) => fixture.store.connect(id) })
 Object.assign(window, { remoteQuotaNotice: (frame: RemoteNoticeFrame) => fixture.noticeFrame(frame) })
 Object.assign(window, { remoteSetDefer: fixture.store.setDefer, remoteReloadMessages: fixture.store.reloadMessages })
 Object.assign(window, { remoteOfflineInventory: () => { sessionInventoryOffline = true; fixture.invalidateSessions() } })

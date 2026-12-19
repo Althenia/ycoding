@@ -4,7 +4,6 @@ use crate::{dialog::SelectOption, session::App, wire};
 pub(crate) enum Command {
     Sessions,
     New,
-    NewMeeting,
     Meetings,
     Refresh,
     Share,
@@ -296,18 +295,10 @@ const ENTRIES: &[Entry] = &[
         Scope::Always,
     ),
     entry(
-        Command::NewMeeting,
-        "New Meeting",
-        "Session",
-        &["new-meeting"],
-        "",
-        Scope::Always,
-    ),
-    entry(
         Command::Meetings,
         "Meetings",
         "Session",
-        &["meetings"],
+        &["meetings", "meeting"],
         "",
         Scope::Always,
     ),
@@ -1130,7 +1121,7 @@ const ENTRIES: &[Entry] = &[
         Command::Interaction,
         "Live control",
         "Session",
-        &[],
+        &["live"],
         "",
         Scope::Interaction,
     ),
@@ -1276,7 +1267,7 @@ pub(crate) fn route_enabled(app: &App, command: Command) -> bool {
         Command::Scrap => app.settings.builtin_enabled("ycoding.scrap"),
         Command::Diff => app.settings.builtin_enabled("diff-viewer"),
         Command::Voice => app.id.is_some() && app.dot_thread.is_none(),
-        Command::Interaction => crate::interaction::shown(app),
+        Command::Interaction => app.id.is_some(),
         Command::InteractionStop => crate::interaction::can_stop(app),
         Command::InteractionResume => crate::interaction::can_resume(app),
         _ => true,
@@ -1329,6 +1320,9 @@ fn slashable(app: &App) -> impl Iterator<Item = &'static Entry> {
     let project = session && crate::browse::owned(app);
     ENTRIES.iter().filter(move |entry| match entry.scope {
         Scope::Always | Scope::SessionPalette | Scope::Voice => route_enabled(app, entry.command),
+        Scope::Interaction => {
+            entry.command == Command::Interaction && route_enabled(app, entry.command)
+        }
         Scope::Project => project,
         Scope::Session | Scope::SessionSlash => session,
         Scope::Reverted => reverted,
@@ -1345,7 +1339,6 @@ fn slashable(app: &App) -> impl Iterator<Item = &'static Entry> {
         | Scope::SendRetry
         | Scope::SendRecovery
         | Scope::ProjectComposer
-        | Scope::Interaction
         | Scope::Gate => false,
     })
 }
@@ -1618,9 +1611,8 @@ mod tests {
                 let text = screen(app);
                 for expected in [
                     "Voice conversation",
-                    "Gemini Live",
-                    "OpenAI Realtime",
-                    "Stopped",
+                    "Shared: Voice Chat & Live Control",
+                    "Start voice chat [disabled]",
                 ] {
                     assert!(
                         text.contains(expected),
@@ -1701,5 +1693,26 @@ mod tests {
         assert!(matches!(app.modal, Modal::Chrome(0)));
         app.press(Key::Escape, size);
         assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn new_meeting_is_removed_and_live_and_meeting_slashes_open_dialogs() {
+        let mut app = home();
+        assert!(slash(&app, "new-meeting").is_none());
+        assert!(
+            !options(&app)
+                .0
+                .iter()
+                .any(|option| option.title == "New Meeting")
+        );
+        assert_eq!(slash(&app, "meetings"), Some(Command::Meetings));
+        assert_eq!(slash(&app, "meeting"), Some(Command::Meetings));
+
+        app.switch("ses_live_and_meeting".into());
+        app.fresh = true;
+        assert!(slash(&app, "new-meeting").is_none());
+        assert_eq!(slash(&app, "live"), Some(Command::Interaction));
+        assert_eq!(slash(&app, "meeting"), Some(Command::Meetings));
+        assert!(options(&app).1.contains(&Command::Interaction));
     }
 }

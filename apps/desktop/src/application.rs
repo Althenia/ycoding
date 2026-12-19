@@ -696,6 +696,7 @@ struct View {
     file_request: u64,
     system_request: u64,
     voice_integrations_request: u64,
+    meeting_capabilities_request: u64,
     project_board_request: u64,
     project_source: Option<(url::Url, String)>,
     backend_settings_request: u64,
@@ -840,6 +841,11 @@ enum Job {
         token: u64,
         revision: u64,
         outcome: Result<AtRevision<(ui::ModelSource, Vec<Value>)>, WorkspaceError>,
+    },
+    MeetingCapabilities {
+        token: u64,
+        revision: u64,
+        outcome: Result<crate::meeting::Capabilities, WorkspaceError>,
     },
     Companion(u64, companion::Request, companion::Output),
     Inspector(u64),
@@ -1369,6 +1375,30 @@ async fn window_loop(
                                 token,
                                 revision,
                                 outcome: read_voice_integrations(&workspace, source).await,
+                            }
+                        });
+                    }
+                    Intent::LoadMeetingCapabilities(directory) => {
+                        let Some(revision) = workspace.revision() else {
+                            update(&snapshot, |state| {
+                                state.meeting.capabilities = None;
+                                state.meeting.capabilities_revision = None;
+                            });
+                            continue;
+                        };
+                        view.meeting_capabilities_request =
+                            view.meeting_capabilities_request.wrapping_add(1);
+                        let token = view.meeting_capabilities_request;
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            Job::MeetingCapabilities {
+                                token,
+                                revision,
+                                outcome: crate::meeting::load_capabilities(
+                                    &workspace,
+                                    directory.as_deref(),
+                                )
+                                .await,
                             }
                         });
                     }
@@ -4320,6 +4350,26 @@ async fn window_loop(
                     update(&snapshot, |state| {
                         settle_voice_integrations(state, current, revision, outcome)
                     });
+                }
+                Some(Ok(Job::MeetingCapabilities {
+                    token,
+                    revision,
+                    outcome,
+                })) => {
+                    let current = token == view.meeting_capabilities_request
+                        && workspace.revision() == Some(revision);
+                    if current {
+                        update(&snapshot, |state| match outcome {
+                            Ok(caps) => {
+                                state.meeting.capabilities = Some(caps);
+                                state.meeting.capabilities_revision = Some(revision);
+                            }
+                            Err(_) => {
+                                state.meeting.capabilities = None;
+                                state.meeting.capabilities_revision = None;
+                            }
+                        });
+                    }
                 }
                 Some(Ok(Job::System {
                     token,

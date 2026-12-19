@@ -127,6 +127,27 @@ impl Application for VoiceFixture {
                     .push((revision, source.clone()));
                 self.set_integrations(revision, source.clone());
             }
+            Intent::LoadMeetingCapabilities(_) => {
+                let mut snapshot = self.state.borrow_mut();
+                let revision = snapshot
+                    .connection
+                    .revision()
+                    .ok_or("Synthetic connection is not ready")?;
+                let state = Arc::make_mut(&mut snapshot);
+                state.meeting.capabilities_revision = Some(revision);
+                state.meeting.capabilities = Some(crate::meeting::Capabilities {
+                    enabled: true,
+                    configured: true,
+                    providers: vec!["openai".into(), "google".into()],
+                    default_provider: Some("google".into()),
+                    default_voice: Some("Kore".into()),
+                    voice_enabled: Some(true),
+                    voice_configured: Some(true),
+                    voice_provider: Some("google".into()),
+                    voice_profile: Some("studio-key".into()),
+                    ..Default::default()
+                });
+            }
             _ => {}
         }
         Ok(())
@@ -436,47 +457,9 @@ impl Journey {
 
     async fn open_key_menu(&self, cx: &mut gpui::AsyncApp, name: &str) -> Result<(), String> {
         self.reveal_key_controls(cx, name)?;
-        self.click(cx, "voice-lab-profile")?;
-        self.until(cx, "API key menu", |_, _| {
-            probe("voice-lab-profile-menu").is_some()
-        })
-        .await
-        .or_else(|_| {
-            draw_scene(self.window.into(), cx)?;
-            check(probe("voice-lab-profile-menu").is_some(), || {
-                format!("{name}: the API key menu did not open")
-            })
-        })?;
-        draw_scene(self.window.into(), cx)?;
-        let (top, bottom, _) = Self::lab_viewport()?;
-        let (width, height) = self.update(cx, |_, window, _| {
-            let size = window.viewport_size();
-            (f32::from(size.width), f32::from(size.height))
-        })?;
-        let menu = probe("voice-lab-profile-menu")
-            .ok_or_else(|| format!("{name}: the API key menu did not open"))?;
         check(
-            menu[0] >= 0.
-                && menu[0] + menu[2] <= width
-                && menu[1] >= top.max(0.) - 0.5
-                && menu[1] + menu[3] <= bottom.min(height) + 0.5,
-            || {
-                format!(
-                    "{name}: the API key menu {menu:?} is outside the window or under the header or footer ({top}–{bottom})"
-                )
-            },
-        )?;
-        let inside = |id: &str| {
-            probe(id).is_some_and(|[x, y, w, h]| {
-                x >= menu[0]
-                    && y >= menu[1]
-                    && x + w <= menu[0] + menu[2]
-                    && y + h <= menu[1] + menu[3]
-            })
-        };
-        check(
-            inside("voice-lab-profile-active") && inside("voice-lab-profile-0"),
-            || format!("{name}: the API key menu items are not visible inside the menu"),
+            probe("voice-lab-profile").is_some() && probe("voice-lab-profile-menu").is_none(),
+            || format!("{name}: the API key profile must be read-only with no dropdown menu"),
         )?;
         self.capture(cx, name, None).map(|_| ())
     }
@@ -668,9 +651,11 @@ impl Journey {
             probe("voice-lab-key").is_some()
                 && probe("voice-lab-live-cloud").is_some()
                 && self.lab(cx, |lab| {
-                    !lab.draft.live_cloud && lab.draft.profile().is_none()
+                    !lab.draft.live_cloud && lab.draft.profile() == Some("studio-key")
                 })?,
-            || "Cloud source did not offer the key profile and an off Live control opt-in".into(),
+            || {
+                "Cloud source did not show the configured key profile and an off Live control opt-in".into()
+            },
         )?;
         let owner = ui::ModelSource::Session(OTHER.into());
         let read_count = || self.fixture.integration_reads.borrow().len();
@@ -702,18 +687,13 @@ impl Journey {
             .await?;
         self.open_key_menu(cx, "09a-lab-key-profile").await?;
         check(
-            probe("voice-lab-profile-1").is_none()
-                && self.lab(cx, |lab| lab.draft.live_cloud && !lab.saved.live_cloud)?,
-            || {
-                "The key menu must list Active profile and studio-key only, never the OAuth sign-in"
-                    .into()
-            },
+            self.lab(cx, |lab| {
+                lab.draft.live_cloud
+                    && !lab.saved.live_cloud
+                    && lab.draft.profile() == Some("studio-key")
+            })?,
+            || "Voice Lab did not keep the configured studio-key profile read-only".into(),
         )?;
-        self.click(cx, "voice-lab-profile-0")?;
-        self.lab_until(cx, "studio-key chosen", |lab| {
-            lab.draft.profile() == Some("studio-key")
-        })
-        .await?;
         self.scroll_lab_to_rest(cx, rest)?;
         {
             let mut snapshot = self.fixture.state.borrow_mut();
@@ -752,7 +732,6 @@ impl Journey {
                 "Another owner's directory was shown, retried every frame, or replaced the chosen key".into()
             },
         )?;
-        send(Lab::Profile(None), cx)?;
         self.fixture.set_revision(1)?;
         self.update(cx, |desktop, window, cx| desktop.refresh(window, cx))?;
         draw_scene(self.window.into(), cx)?;
@@ -894,12 +873,10 @@ impl Journey {
         self.open_key_menu(cx, "14c-lab-new-key-menu").await?;
         check(
             read_count() == reads + 6
-                && probe("voice-lab-profile-1").is_some_and(|[_, y, _, h]| {
-                    probe("voice-lab-profile-menu")
-                        .is_some_and(|menu| y >= menu[1] && y + h <= menu[1] + menu[3])
-                }),
+                && probe("voice-lab-profile-1").is_none()
+                && self.lab(cx, |lab| lab.draft.profile() == Some("studio-key"))?,
             || {
-                "A key connected in Integrations did not appear after reopening Voice & audio"
+                "A key connected in Integrations changed the configured read-only voice profile"
                     .into()
             },
         )?;
@@ -934,7 +911,7 @@ impl Journey {
         }
         self.choose(cx, Provider::OpenAIRealtime, "openaiRealtime")?;
         self.fixture.check_calls(&[])?;
-        let open_ai = || Call::Start(SESSION_ID.into(), "OpenAI Realtime");
+        let configured = || Call::Start(SESSION_ID.into(), "Gemini Live");
         self.click(cx, "voice-entry")?;
         self.until(cx, "voice cloud disclosure", |_, _| {
             probe("voice-gate-confirm").is_some()
@@ -948,7 +925,7 @@ impl Journey {
         })?;
         self.capture(cx, "01b-cloud-disclosure", Some(&base))?;
         self.confirm_gate(cx, 1).await?;
-        self.fixture.check_calls(&[open_ai()])?;
+        self.fixture.check_calls(&[configured()])?;
         self.status(cx, "Connecting…").await?;
         self.capture(cx, "02-connecting", Some(&base))?;
         self.fixture.emit(VoiceState::Listening)?;
@@ -978,7 +955,7 @@ impl Journey {
         })
         .await?;
         self.fixture.check_calls(&[
-            open_ai(),
+            configured(),
             Call::Mute(true),
             Call::Mute(false),
             Call::InterruptPlayback,
@@ -1082,14 +1059,14 @@ impl Journey {
         }
         let gemini = || Call::Start(OTHER.into(), "Gemini Live");
         self.fixture.check_calls(&[
-            open_ai(),
+            configured(),
             Call::Mute(true),
             Call::Mute(false),
             Call::InterruptPlayback,
             Call::Stop,
-            open_ai(),
+            configured(),
             Call::Stop,
-            open_ai(),
+            configured(),
             Call::Stop,
             gemini(),
             Call::Stop,

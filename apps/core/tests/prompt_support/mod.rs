@@ -222,9 +222,9 @@ pub async fn effective_prompt(world: &PromptWorld, session: &str, agent_id: &str
 
 pub fn assert_swarm(text: &str) {
     for rule in [
-        "coordinators direct the responsible members, who own their assigned boundaries.",
-        "Control only direct children.",
-        "Never relaunch running work.",
+        "Keep one writer per resource.",
+        "Leave the admitted operation with its owner.",
+        "Do not relaunch to recover output.",
     ] {
         assert_eq!(text.matches(rule).count(), 1, "{rule}");
     }

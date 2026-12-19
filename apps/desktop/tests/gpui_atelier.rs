@@ -2400,30 +2400,27 @@ fn an_active_profile_exposes_effort_and_apply_without_reselection() {
 
 #[test]
 fn meeting_window_separates_private_focus_from_live_speech_and_preserves_geometry() {
-    let setup = capture("meeting-setup", (1360, 860));
-    for field in [
-        "meeting-url",
-        "meeting-profile",
-        "meeting-model",
-        "meeting-agent-0",
-        "meeting-voice",
-        "meeting-when-addressed",
-        "meeting-speaking",
-        "meeting-join",
-        "meeting-start",
+    for (scene, viewport) in [
+        ("meeting-setup", (1360, 860)),
+        ("meeting-setup-daylight", (1000, 600)),
     ] {
-        assert_inside(setup.rect(field), setup.rect("meeting-setup"), field);
-    }
-    assert!(!setup.has("meeting-speak"));
-    let compact = capture("meeting-setup-daylight", (1000, 600));
-    for field in [
-        "meeting-url",
-        "meeting-when-addressed",
-        "meeting-speaking",
-        "meeting-join",
-        "meeting-start",
-    ] {
-        assert_inside(compact.rect(field), compact.rect("meeting-setup"), field);
+        let setup = capture(scene, viewport);
+        assert!(
+            setup.has("meeting-empty"),
+            "{scene} explains chat-first capture"
+        );
+        for field in [
+            "meeting-url",
+            "meeting-profile",
+            "meeting-model",
+            "meeting-agent-0",
+            "meeting-voice",
+            "meeting-join",
+            "meeting-start",
+            "meeting-speak",
+        ] {
+            assert!(!setup.has(field), "{scene} offers {field} outside chat");
+        }
     }
     let ready = capture("meeting-ready", (1360, 860));
     for id in ["meeting-when-addressed", "meeting-speaking", "meeting-join"] {
@@ -2479,9 +2476,30 @@ fn meeting_window_separates_private_focus_from_live_speech_and_preserves_geometr
 }
 
 #[test]
+fn a_meeting_tool_result_shows_as_an_in_chat_card_inside_the_reading_track() {
+    for scene in ["meeting-chat", "meeting-chat-daylight"] {
+        let chat = capture(scene, (1360, 860));
+        let card = chat.rect("focus-meeting-msg_meeting-part_meeting");
+        assert_inside(card, chat.rect("reading-track"), scene);
+        assert!(bottom(card) <= top(chat.rect("composer-dock")), "{scene}");
+        assert!(
+            !chat.has("focus-tool-msg_meeting-part_meeting-chip"),
+            "{scene}"
+        );
+        assert!(
+            !chat.has("meeting-room") && !chat.has("meeting-join"),
+            "{scene}"
+        );
+    }
+}
+
+#[test]
 fn meeting_controls_preserve_the_private_session_through_leave() {
     let left = capture("meeting-journey", (1000, 600));
-    assert!(left.has("meeting-another"));
+    assert!(
+        !left.has("meeting-another"),
+        "a finished meeting offers no New Meeting control"
+    );
     assert!(left.has("meeting-transcript-scroll"));
     assert!(
         !left.has("meeting-speak") && !left.has("meeting-voice-tab") && !left.has("meeting-leave")

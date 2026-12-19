@@ -45,3 +45,4 @@ export function catchupPayload(question: unknown): { mode: "catchup"; question?:
 export function formatChatAuthor(entry: unknown): string
 export function canCatchup(state: unknown): boolean
 export function questionError(error: string): string
+export function startPlan(view: unknown, microphone: boolean): { native: boolean; label: string; hint: string }

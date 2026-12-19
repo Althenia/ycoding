@@ -63,6 +63,7 @@ pub(super) struct Voice {
     stopping: bool,
     mute_pending: Option<bool>,
     pub(super) entry_focus: FocusHandle,
+    caps_key: Option<(u64, Option<String>)>,
 }
 
 impl Voice {
@@ -85,6 +86,7 @@ impl Voice {
             stopping: false,
             mute_pending: None,
             entry_focus: cx.focus_handle().tab_stop(true),
+            caps_key: None,
         }
     }
 
@@ -210,7 +212,61 @@ impl Desktop {
         Scope::current(&self.state)
     }
 
+    pub(super) fn voice_capabilities(&self) -> Option<&crate::meeting::Capabilities> {
+        let rev = self.state.connection.revision()?;
+        let caps = self.state.meeting.capabilities.as_ref()?;
+        match self.state.meeting.capabilities_revision {
+            Some(caps_rev) if caps_rev == rev => Some(caps),
+            None if self.state.meeting.connection == Some(rev) => Some(caps),
+            _ => None,
+        }
+    }
+
+    pub(super) fn voice_ready(&self) -> bool {
+        self.voice_capabilities()
+            .is_some_and(crate::meeting::Capabilities::voice_ready)
+    }
+
+    pub(super) fn voice_setup_issue(&self) -> &str {
+        self.voice_capabilities().map_or(
+            crate::meeting::VOICE_DISABLED_TOOLTIP,
+            crate::meeting::Capabilities::voice_issue,
+        )
+    }
+
+    pub(super) fn meeting_ready(&self) -> bool {
+        self.voice_capabilities()
+            .is_some_and(crate::meeting::Capabilities::meeting_ready)
+    }
+
+    pub(super) fn meeting_setup_issue(&self) -> &str {
+        self.voice_capabilities().map_or(
+            crate::meeting::MEETING_DISABLED_TOOLTIP,
+            crate::meeting::Capabilities::meeting_issue,
+        )
+    }
+
+    pub(super) fn sync_meeting_capabilities(&mut self) {
+        let Some(revision) = self.state.connection.revision() else {
+            self.voice.caps_key = None;
+            return;
+        };
+        let directory = self
+            .state
+            .chat
+            .session
+            .as_ref()
+            .and_then(|s| s.directory.clone())
+            .or_else(|| self.draft.directory.clone());
+        let key = (revision, directory.clone());
+        if self.voice.caps_key.as_ref() != Some(&key) {
+            self.voice.caps_key = Some(key);
+            self.dispatch(Intent::LoadMeetingCapabilities(directory));
+        }
+    }
+
     pub(super) fn sync_voice_scope(&mut self) {
+        self.sync_meeting_capabilities();
         let scope = self.voice_scope();
         if self.voice.preview_scope != scope {
             self.stop_auditions();
@@ -270,6 +326,10 @@ impl Desktop {
     }
 
     fn begin_voice(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Root>) {
+        if !self.voice_ready() {
+            self.set_voice_state(VoiceState::Failed(self.voice_setup_issue().to_owned()), cx);
+            return;
+        }
         match self.gate_for(true) {
             Gate::Start(_) => {
                 self.voice.gate = None;
@@ -297,6 +357,9 @@ impl Desktop {
                         active.conversation.stop();
                         self.voice.stopping = true;
                         self.announce_voice(cx);
+                    }
+                    None if !self.voice_ready() => {
+                        self.notice = Some(self.voice_setup_issue().to_owned());
                     }
                     None => self.begin_voice(scope, window, cx),
                 }
@@ -374,6 +437,14 @@ impl Desktop {
     }
 
     fn start_voice(&mut self, window: &mut Window, cx: &mut Context<Root>) {
+        let Some((cloud, profile)) = self
+            .voice_capabilities()
+            .filter(|c| c.voice_ready())
+            .and_then(|c| Some((c.voice_cloud()?, c.voice_profile.clone())))
+        else {
+            self.set_voice_state(VoiceState::Failed(self.voice_setup_issue().to_owned()), cx);
+            return;
+        };
         let Some(scope) = self.voice.scope.clone().filter(|scope| {
             self.voice.active.is_none() && self.voice_scope().as_ref() == Some(scope)
         }) else {
@@ -381,7 +452,12 @@ impl Desktop {
         };
         self.voice.saved = None;
         self.stop_auditions();
-        let selection = self.voice.prefs.selection();
+        let mut selection = self.voice.prefs.selection();
+        selection.provider = cloud.provider();
+        selection.profile = profile;
+        if !cloud.offers(&selection.voice) {
+            selection.voice = cloud.default_voice().to_owned();
+        }
         self.voice.generation = self.voice.generation.wrapping_add(1);
         let generation = self.voice.generation;
         let conversation = match self.application.start_voice(&scope, &selection) {
@@ -509,7 +585,36 @@ impl Desktop {
     ) -> Option<gpui::Stateful<Div>> {
         let scope = self.voice_scope()?;
         let active = self.voice.active.is_some();
+        let ready = self.voice_ready();
         let label = entry_label(active);
+        if !active && !ready {
+            let issue = self.voice_setup_issue();
+            let settings = self.sender.clone();
+            return Some(
+                gpui_view::disabled_button("voice-entry".into(), "", format!("{label}: {issue}"))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(26.))
+                    .p_0()
+                    .rounded(px(6.))
+                    .bg(rgb(palette.sheet))
+                    .opacity(0.5)
+                    .child(super::icons::icon(
+                        super::icons::Icon::Microphone,
+                        16.,
+                        palette.tertiary_ink,
+                    ))
+                    .on_mouse_down(gpui::MouseButton::Right, move |_, _, cx| {
+                        let _ = settings.try_send(HostAction::Voice(Action::Lab(
+                            super::voice_lab::Action::Open,
+                        )));
+                        cx.stop_propagation();
+                    })
+                    .track_focus(&self.voice.entry_focus)
+                    .tooltip(super::icons::hint(issue, palette)),
+            );
+        }
         let ink = if self.voice.failed() {
             palette.danger_graphic
         } else if !active {

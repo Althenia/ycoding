@@ -182,6 +182,7 @@ impl Application for Stream {
             Intent::WatchEditor(_)
             | Intent::ReadComposer { .. }
             | Intent::ReadModels { .. }
+            | Intent::LoadMeetingCapabilities(_)
             | Intent::ReadCompanion(_) => {}
             _ => {
                 self.mutated.set(true);

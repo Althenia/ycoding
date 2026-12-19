@@ -4780,7 +4780,7 @@ fn provider_error(error: &Value) -> String {
     .into()
 }
 
-fn footer(frame: &mut Frame, app: &App, message: &Value) {
+fn footer(frame: &mut Frame, app: &App, message: &Value, headed: bool) {
     let agent = chrome::titlecase(field(message, "agent").unwrap_or_default());
     let model = model_name(app, &message["model"]);
     let time = &message["time"];
@@ -4791,7 +4791,9 @@ fn footer(frame: &mut Frame, app: &App, message: &Value) {
     let error = &message["error"];
     let interrupted = field(error, "message") == Some("Step interrupted");
     let failed = !error.is_null() && !interrupted;
-    if failed {
+    if failed && headed {
+        frame.text(0, &provider_error(error), ERROR);
+    } else if failed {
         frame.text(2, &agent, ERROR);
         frame.text(2, &provider_error(error), ERROR);
     }
@@ -4891,6 +4893,7 @@ pub(crate) struct Assistant<'a> {
     pub root: bool,
     pub latest_todo: Option<(&'a str, &'a str)>,
     pub closing: bool,
+    pub waiting: bool,
     pub now: u64,
     pub still: bool,
 }
@@ -4966,6 +4969,60 @@ fn complete(rows: &mut [Row]) {
     if let Some(Row::Explore(_, completed)) = rows.last_mut() {
         *completed = true;
     }
+}
+
+const NO_ANSWER: &str = "The model finished without writing an answer.";
+
+fn answer_heading(frame: &mut Frame, app: &App, root: bool, message: &Value) {
+    let (label, color) = if root {
+        ("╰─ YCoding".to_owned(), SUCCESS)
+    } else {
+        (
+            format!(
+                "{} SUBAGENT",
+                field(&app.transcript.info, "title")
+                    .unwrap_or("Subagent")
+                    .to_uppercase()
+            ),
+            INFO,
+        )
+    };
+    let mut heading = frame.canvas();
+    let end = heading.put(0, &label, color, true);
+    if root && let Some(agent) = field(message, "agent").filter(|agent| !agent.is_empty()) {
+        heading.put(
+            end,
+            &format!("  /  {}", terminal::safe(agent)),
+            SUBDUED,
+            false,
+        );
+    }
+    let mut line = heading.line();
+    line.selectable = terminal::SelectionArea::Text(
+        ORIGIN..ORIGIN + terminal::cell_width(&label).min(frame.span()),
+    );
+    frame.lines.push(line);
+}
+
+fn finished_without_text(context: &Assistant, message: &Value) -> bool {
+    let error = &message["error"];
+    if field(error, "message") == Some("Step interrupted") {
+        return false;
+    }
+    let settled = message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .all(|part| {
+            field(part, "type") != Some("tool")
+                || matches!(field(&part["state"], "status"), Some("completed" | "error"))
+        });
+    let failed = !error.is_null() || field(message, "finish") == Some("error");
+    let finished = matches!(
+        field(message, "finish"),
+        Some("stop" | "length" | "content-filter")
+    );
+    settled && (failed || (finished && context.closing && !context.waiting))
 }
 
 pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) -> Vec<Line> {
@@ -5056,37 +5113,7 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
                     .map(|_| crate::find::ACTIVE);
                 if !headed {
                     headed = true;
-                    let (label, color) = if context.root {
-                        ("╰─ YCoding".to_owned(), SUCCESS)
-                    } else {
-                        (
-                            format!(
-                                "{} SUBAGENT",
-                                field(&context.app.transcript.info, "title")
-                                    .unwrap_or("Subagent")
-                                    .to_uppercase()
-                            ),
-                            INFO,
-                        )
-                    };
-                    let mut heading = frame.canvas();
-                    let end = heading.put(0, &label, color, true);
-                    if context.root
-                        && let Some(agent) =
-                            field(message, "agent").filter(|agent| !agent.is_empty())
-                    {
-                        heading.put(
-                            end,
-                            &format!("  /  {}", terminal::safe(agent)),
-                            SUBDUED,
-                            false,
-                        );
-                    }
-                    let mut line = heading.line();
-                    line.selectable = terminal::SelectionArea::Text(
-                        ORIGIN..ORIGIN + terminal::cell_width(&label).min(frame.span()),
-                    );
-                    frame.lines.push(line);
+                    answer_heading(&mut frame, context.app, context.root, message);
                     frame.blank();
                 }
                 let hint = answer_row(&crate::answer::hint(context.app));
@@ -5185,9 +5212,20 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
         }
     }
     if footer_row {
-        frame.blank();
+        let answered = !headed && finished_without_text(context, message);
+        if answered {
+            frame.blank();
+            answer_heading(&mut frame, context.app, context.root, message);
+            frame.blank();
+            if message["error"].is_null() {
+                frame.text(0, NO_ANSWER, SUBDUED);
+                frame.blank();
+            }
+        } else {
+            frame.blank();
+        }
         let before = frame.lines.len();
-        footer(&mut frame, context.app, message);
+        footer(&mut frame, context.app, message, answered);
         if !message["error"].is_null()
             && field(&message["error"], "message") != Some("Step interrupted")
         {
@@ -5960,6 +5998,7 @@ mod tests {
             root: true,
             latest_todo: None,
             closing: false,
+            waiting: false,
             now: 100,
             still: true,
         };
@@ -6007,6 +6046,7 @@ mod tests {
             root: true,
             latest_todo: None,
             closing: false,
+            waiting: false,
             now: 100,
             still: true,
         };
@@ -6336,6 +6376,7 @@ mod tests {
                 root,
                 latest_todo: super::latest_todo(&app.transcript.messages),
                 closing: false,
+                waiting: false,
                 now: 100,
                 still: true,
             };
@@ -6377,6 +6418,7 @@ mod tests {
             root: false,
             latest_todo: super::latest_todo(&app.transcript.messages),
             closing: false,
+            waiting: false,
             now: 100,
             still: true,
         };
@@ -6497,6 +6539,7 @@ mod tests {
             root: true,
             latest_todo: None,
             closing: false,
+            waiting: false,
             now: 100,
             still: true,
         };
@@ -6527,6 +6570,7 @@ mod tests {
             root: true,
             latest_todo: None,
             closing: false,
+            waiting: false,
             now: 100,
             still: true,
         };
@@ -6583,6 +6627,7 @@ mod tests {
             root: true,
             latest_todo: None,
             closing: false,
+            waiting: false,
             now: 100,
             still: true,
         };
@@ -6648,6 +6693,7 @@ mod tests {
             root: true,
             latest_todo: None,
             closing: false,
+            waiting: false,
             now: 100,
             still: true,
         };
@@ -7640,6 +7686,7 @@ width boundary|t14
             root: true,
             latest_todo: None,
             closing: false,
+            waiting: false,
             now: 100,
             still: true,
         };
@@ -7660,6 +7707,165 @@ width boundary|t14
         let frame = view::session_frame(&app, (110, 50), "local", None, 0);
         assert!(frame.lines.iter().any(|line| line.text.contains(partial)));
         assert!(frame.lines.iter().any(|line| line.text.contains(cause)));
+    }
+
+    fn transcript_rows(messages: Value, running: bool) -> Vec<String> {
+        let mut app = app(messages);
+        app.transcript.running = running;
+        rows_of(&app)
+    }
+
+    fn rows_of(app: &App) -> Vec<String> {
+        view::session_frame(app, (110, 50), "local", None, 0)
+            .lines
+            .iter()
+            .map(|line| line.text.trim_end().to_owned())
+            .collect()
+    }
+
+    fn row(rows: &[String], needle: &str) -> Option<usize> {
+        rows.iter().position(|row| row.contains(needle))
+    }
+
+    fn thought_and_tools(finish: Value) -> Value {
+        json!([
+            {"id": "msg_user_1", "type": "user", "text": "Audit it", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_assistant_1", "type": "assistant", "agent": "build", "model": model(),
+                "content": [
+                    {"type": "reasoning", "text": "**Checking the layer**\n\nNothing else to add.", "time": {"created": 1000, "completed": 2000}},
+                    {"type": "tool", "id": "call_ls", "name": "bash", "state": {"status": "completed", "input": {"command": "ls"}, "content": [{"type": "text", "text": "a"}], "structured": {}}, "time": {"created": 2000, "ran": 2000, "completed": 2100}},
+                ],
+                "finish": finish, "time": {"created": 1000, "completed": 3000}},
+        ])
+    }
+
+    #[test]
+    fn settled_reasoning_and_tools_only_response_ends_with_the_answer_header() {
+        let rows = transcript_rows(thought_and_tools(json!("stop")), false);
+        let header = row(&rows, "╰─ YCoding  /  build").unwrap_or_else(|| panic!("{rows:#?}"));
+        let body = row(&rows, super::NO_ANSWER).unwrap_or_else(|| panic!("{rows:#?}"));
+        let footer = row(&rows, "Test Model").unwrap_or_else(|| panic!("{rows:#?}"));
+        assert!(header < body && body < footer, "{rows:#?}");
+        assert_eq!(
+            rows.iter().filter(|row| row.contains("╰─ YCoding")).count(),
+            1
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.contains(super::NO_ANSWER))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn textless_provider_failure_gets_the_header_and_shows_its_cause_once() {
+        let cause = "The provider returned no answer after text-only recovery. Retry the request or choose another model.";
+        let mut messages = thought_and_tools(json!("error"));
+        messages[1]["error"] = json!({"type": "provider.invalid-output", "message": cause});
+        for running in [false, true] {
+            let rows = transcript_rows(messages.clone(), running);
+            let header = row(&rows, "╰─ YCoding  /  build").unwrap_or_else(|| panic!("{rows:#?}"));
+            let body = row(&rows, cause).unwrap_or_else(|| panic!("{rows:#?}"));
+            let footer = row(&rows, "Test Model").unwrap_or_else(|| panic!("{rows:#?}"));
+            assert!(header < body && body < footer, "{rows:#?}");
+            assert_eq!(rows.iter().filter(|row| row.contains(cause)).count(), 1);
+            assert_eq!(
+                rows.iter().filter(|row| row.contains("╰─ YCoding")).count(),
+                1
+            );
+            assert!(row(&rows, super::NO_ANSWER).is_none(), "{rows:#?}");
+        }
+    }
+
+    #[test]
+    fn answers_with_text_keep_one_header_and_no_placeholder() {
+        let rows = transcript_rows(reasoning(), false);
+        assert_eq!(
+            rows.iter().filter(|row| row.contains("╰─ YCoding")).count(),
+            1
+        );
+        assert!(row(&rows, super::NO_ANSWER).is_none(), "{rows:#?}");
+    }
+
+    #[test]
+    fn waiting_on_background_work_shows_no_empty_answer_until_it_finishes() {
+        let cause = "The provider returned no answer after text-only recovery.";
+        let shell = |status: &str| crate::shell::Shell {
+            owner: "ses_palette_keyboard".into(),
+            label: "Main chat".into(),
+            id: "sh_wait".into(),
+            location: Location {
+                directory: "/tmp/ycoding/palette-keyboard".into(),
+                workspace_id: None,
+            },
+            info: json!({"command": "sleep 60", "status": status, "time": {"started": 0}}),
+        };
+        let mut quiet = app(thought_and_tools(json!("stop")));
+        quiet.subagents = 2;
+        let rows = rows_of(&quiet);
+        assert!(row(&rows, "╰─ YCoding").is_none(), "{rows:#?}");
+        assert!(row(&rows, super::NO_ANSWER).is_none(), "{rows:#?}");
+        assert!(row(&rows, "Test Model").is_some(), "{rows:#?}");
+        quiet.subagents = 0;
+        quiet.shells = vec![shell("running")];
+        let rows = rows_of(&quiet);
+        assert!(row(&rows, "╰─ YCoding").is_none(), "{rows:#?}");
+        assert!(row(&rows, super::NO_ANSWER).is_none(), "{rows:#?}");
+        quiet.shells = vec![shell("exited")];
+        let rows = rows_of(&quiet);
+        assert!(row(&rows, super::NO_ANSWER).is_some(), "{rows:#?}");
+        let mut failed = thought_and_tools(json!("error"));
+        failed[1]["error"] = json!({"type": "provider.invalid-output", "message": cause});
+        let mut waiting = app(failed);
+        waiting.subagents = 1;
+        let rows = rows_of(&waiting);
+        assert!(
+            row(&rows, "╰─ YCoding").is_some() && row(&rows, cause).is_some(),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn waiting_and_interrupted_responses_stay_quiet() {
+        let live = transcript_rows(thought_and_tools(json!("stop")), true);
+        assert!(row(&live, "╰─ YCoding").is_none(), "{live:#?}");
+        assert!(row(&live, super::NO_ANSWER).is_none(), "{live:#?}");
+
+        let calling = transcript_rows(thought_and_tools(json!("tool-calls")), false);
+        assert!(row(&calling, "╰─ YCoding").is_none(), "{calling:#?}");
+
+        let mut pending = thought_and_tools(json!("stop"));
+        pending[1]["content"][1]["state"]["status"] = json!("running");
+        let pending = transcript_rows(pending, false);
+        assert!(row(&pending, "╰─ YCoding").is_none(), "{pending:#?}");
+
+        let mut interrupted = thought_and_tools(json!("error"));
+        interrupted[1]["error"] = json!({"type": "aborted", "message": "Step interrupted"});
+        let interrupted = transcript_rows(interrupted, false);
+        assert!(
+            row(&interrupted, "╰─ YCoding").is_none(),
+            "{interrupted:#?}"
+        );
+        assert!(
+            row(&interrupted, "interrupted").is_some(),
+            "{interrupted:#?}"
+        );
+
+        let mut earlier = thought_and_tools(json!("stop"));
+        earlier.as_array_mut().unwrap().push(json!({"id": "msg_user_2", "type": "user", "text": "Go on", "time": {"created": 4000, "consumed": 4001}}));
+        earlier.as_array_mut().unwrap().push(json!({"id": "msg_assistant_2", "type": "assistant", "agent": "build", "model": model(),
+            "content": [{"type": "text", "text": "Continuing."}], "finish": "stop", "time": {"created": 4000, "completed": 5000}}));
+        let earlier = transcript_rows(earlier, false);
+        assert_eq!(
+            earlier
+                .iter()
+                .filter(|row| row.contains("╰─ YCoding"))
+                .count(),
+            1,
+            "{earlier:#?}"
+        );
+        assert!(row(&earlier, super::NO_ANSWER).is_none(), "{earlier:#?}");
     }
 
     fn notices() -> Value {
@@ -7803,11 +8009,26 @@ width boundary|t14
             for size in [(110, 50), (80, 24)] {
                 let mut app = snapshot(expanding());
                 for label in labels {
-                    let row = view::frame(&app, size)
-                        .lines
-                        .iter()
-                        .position(|line| line.text.contains(label))
-                        .unwrap_or_else(|| panic!("{name} {size:?}: {label}"));
+                    let mut wheeled = 0;
+                    let row = loop {
+                        if let Some(row) = view::frame(&app, size)
+                            .lines
+                            .iter()
+                            .position(|line| line.text.contains(label))
+                        {
+                            break row;
+                        }
+                        assert!(wheeled < 24, "{name} {size:?}: {label}");
+                        app.press(
+                            Key::Wheel {
+                                up: wheeled < 8,
+                                row: 6,
+                                col: 12,
+                            },
+                            size,
+                        );
+                        wheeled += 1;
+                    };
                     app.press(Key::Click { row, col: 12 }, size);
                 }
                 let frame = view::session_frame(&app, size, "local", None, 0);

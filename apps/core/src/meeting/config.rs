@@ -1,4 +1,4 @@
-use crate::resources::config::VoiceSettings;
+use crate::resources::config::MeetingSettings;
 use serde_json::{Map, Value, json};
 use std::fmt;
 use ycoding_schema::{DomainDecode, LosslessString, ObjectEncoder, model};
@@ -200,20 +200,17 @@ impl MeetingConfig {
         Self::parse(&json!({}))
     }
 
-    pub fn defaults_with_voice(voice: &VoiceSettings) -> Result<Self, ConfigError> {
-        let interpreter = &voice.interpreter;
+    pub fn defaults_with_meeting(meeting: &MeetingSettings) -> Result<Self, ConfigError> {
+        let route = meeting.selected();
         let mut transcription = Map::new();
-        transcription.insert("provider".into(), json!(interpreter.provider.vendor()));
-        transcription.insert("model".into(), json!(interpreter.model));
-        transcription.insert("language".into(), json!(interpreter.target_language));
-        transcription.insert(
-            "echoTargetLanguage".into(),
-            json!(interpreter.echo_target_language),
-        );
-        if let Some(voice_name) = &interpreter.voice {
-            transcription.insert("voice".into(), json!(voice_name));
+        transcription.insert("provider".into(), json!(meeting.provider.as_str()));
+        transcription.insert("model".into(), json!(route.model));
+        transcription.insert("language".into(), json!(route.target_language));
+        transcription.insert("voice".into(), json!(route.voice));
+        if route.echo_target_language {
+            transcription.insert("echoTargetLanguage".into(), json!(true));
         }
-        if let Some(profile) = &interpreter.profile {
+        if let Some(profile) = &route.profile {
             transcription.insert("profile".into(), json!(profile));
         }
         Self::parse(&json!({ "transcription": Value::Object(transcription) }))

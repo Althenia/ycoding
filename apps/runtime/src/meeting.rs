@@ -154,29 +154,67 @@ async fn capabilities(
     invocation: Invocation,
     request: v5::MeetingCapabilitiesRequest,
 ) -> Result<v5::MeetingCapabilities, Failure> {
-    let target = resolve(&invocation, &request.query).await?;
-    let defaults = match &target {
-        Some(Resolved::Ready { coordinator, .. }) => coordinator.defaults(),
-        Some(Resolved::Lazy { meeting, .. }) => meeting.defaults().await,
-        None => None,
+    if invocation.mcp.is_some()
+        || invocation.external.is_some()
+        || invocation.remote
+            && (request.query.location.is_some()
+                || !matches!(
+                    invocation.scope.target,
+                    Some(v5::scope::Target::Workspace(_))
+                ))
+    {
+        return Err(Failure::Unauthorized(
+            "Meeting requires an owner and backend-resolved workspace".into(),
+        ));
+    }
+    let services = invocation
+        .location_async(request.query.location.as_ref())
+        .await?;
+    let (has_meeting, configuration) = match services.production.as_ref() {
+        Some(production) => (
+            production.participant.is_some() || production.meeting.is_some(),
+            Some(production.configuration.clone()),
+        ),
+        None => (false, None),
+    };
+    let (meeting, voice) = match configuration {
+        Some(configuration) => {
+            let fallback = configuration.clone();
+            let snapshot = ycoding_core::exec::spawn_blocking(move || configuration.snapshot())
+                .await
+                .ok()
+                .and_then(Result::ok);
+            let active = snapshot.as_ref().unwrap_or(&fallback);
+            (active.meeting(), active.voice())
+        }
+        None => (Default::default(), Default::default()),
+    };
+    let meeting_route = meeting.selected();
+    let meeting_profile = meeting.profile();
+    let voice_profile = voice.profile();
+    let setup_issue = if !has_meeting {
+        if meeting.enable {
+            Some("Meeting runtime is unavailable for this Location".to_owned())
+        } else {
+            meeting.setup_issue()
+        }
+    } else {
+        meeting.setup_issue()
     };
     Ok(v5::MeetingCapabilities {
-        enabled: target.is_some(),
-        configured: defaults.is_some(),
+        enabled: has_meeting && meeting.enable,
+        configured: meeting_profile.is_some(),
         providers: vec![text("openai"), text("google")],
-        default_provider: defaults.as_ref().map(|v| text(&v.provider)),
-        default_model: defaults.as_ref().map(|v| text(&v.model)),
-        default_profile: defaults.as_ref().map(|v| text(&v.profile)),
-        default_voice: defaults.as_ref().map(|v| text(&v.voice)),
-        setup_issue: if target.is_none() {
-            Some(text("Start the runtime with --meeting"))
-        } else if defaults.is_none() {
-            Some(text(
-                "Configure participant.json and attendee.token in the Location Meeting directory",
-            ))
-        } else {
-            None
-        },
+        default_provider: Some(text(meeting.provider.as_str())),
+        default_model: Some(text(&meeting_route.model)),
+        default_profile: meeting_profile.map(text),
+        default_voice: Some(text(&meeting_route.voice)),
+        setup_issue: setup_issue.as_deref().map(text),
+        voice_enabled: Some(voice.enable),
+        voice_configured: Some(voice.is_configured()),
+        voice_provider: Some(text(voice.provider.as_str())),
+        voice_profile: voice_profile.map(text),
+        voice_setup_issue: voice.setup_issue().as_deref().map(text),
     })
 }
 

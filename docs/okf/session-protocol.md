@@ -44,7 +44,7 @@ verified: []
 
 ## Operations
 
-Nine private `meeting.*` operations use Location scope locally or the runtime-advertised workspace ID and empty query over Remote. `meeting.start` returns the private engineering Session ID without joining. An explicit `meeting.join` requests admission directly from the host through the visible participant. Speech is off by default; deliberate public statements require reviewed text. Reconnect by snapshot, not by replaying Join, speech or work.[^meeting-wire]
+Nine private `meeting.*` operations use Location scope locally or the runtime-advertised workspace ID and empty query over Remote. `meeting.start` returns the private engineering Session ID without joining. `meeting.capabilities` carries `meeting.enable`/profile readiness and voice readiness with exact setup-issue text; a Meet link in the normal composer starts a meeting through the agent `meeting` tool. An explicit `meeting.join` requests admission directly from the host through the visible participant. Speech is off by default; deliberate public statements require reviewed text. Reconnect by snapshot, not by replaying Join, speech or work.[^meeting-wire]
 
 A YCoding client sends `session.prompt` with text, attachments and a delivery of `steer` or `queue`.[^arch-doc] Every YCoding operation other than the runtime's eight HTTP routes is a v5 operation whose descriptor lists the peer roles that may call it.[^arch-doc]
 

@@ -19,6 +19,21 @@ fn app() -> App {
     app
 }
 
+fn ready_caps() -> Value {
+    json!({
+        "enabled": true,
+        "configured": true,
+        "default_provider": "google",
+        "default_profile": "work-google",
+        "default_model": "gemini-4-live-translate",
+        "default_voice": "Charon",
+        "voice_enabled": true,
+        "voice_configured": true,
+        "voice_provider": "openai",
+        "voice_profile": "work-openai",
+    })
+}
+
 fn frame(app: &App) -> String {
     testing::grid(&view::frame(app, SIZE)).rows().join("\n")
 }
@@ -27,17 +42,14 @@ fn room(phase: &str, revision: u64) -> Value {
     json!({"meeting_id":"meet_1","session_id":"ses_room","phase":phase,"revision":revision,"muted":false,"speaking_enabled":phase == "listening","mode":"when-addressed","speaking":false,"dropped_audio_ms":0})
 }
 
+fn idle_room() -> Value {
+    json!({"phase":"idle","mode":"when-addressed","muted":false,"speaking_enabled":false,"speaking":false,"dropped_audio_ms":0,"revision":0})
+}
+
 fn take(app: &mut App, name: &str) -> Job {
     let job = due(app, Instant::now()).unwrap_or_else(|| panic!("missing {name}"));
     assert_eq!(job.call.operation, name);
-    assert_eq!(
-        job.call.scope,
-        if name == "session.switchAgent" {
-            Scope::Session("ses_room".into())
-        } else {
-            Scope::Location(app.location.clone())
-        }
-    );
+    assert_eq!(job.call.scope, Scope::Location(app.location.clone()));
     let descriptor = OPERATIONS
         .iter()
         .find(|op| op.diagnostic_name == name)
@@ -82,83 +94,35 @@ fn press(app: &mut App, item: Item) {
 
 fn live() -> App {
     let mut app = app();
-    open(&mut app, false);
+    app.capabilities = Capabilities::from_value(ready_caps());
+    open(&mut app);
     let job = take(&mut app, "meeting.snapshot");
     reply(&mut app, job, room("listening", 1));
     app
 }
 
-fn setup() -> App {
+fn idle() -> App {
     let mut app = app();
-    open(&mut app, true);
+    open(&mut app);
     let job = take(&mut app, "meeting.capabilities");
-    reply(
-        &mut app,
-        job,
-        json!({"enabled":true,"configured":true,"providers":["openai","google"],"default_provider":"openai"}),
-    );
-    app.press(
-        Key::Paste("https://meet.google.com/abc-defg-hij".into()),
-        SIZE,
-    );
+    reply(&mut app, job, ready_caps());
+    let snap = take(&mut app, "meeting.snapshot");
+    reply(&mut app, snap, idle_room());
     app
 }
 
 #[test]
-fn invalid_meet_link_does_not_start_a_private_session_or_request_admission() {
-    let mut app = setup();
-    app.press(Key::Paste("?authuser=1".into()), SIZE);
-    press(&mut app, Item::Join);
-    assert!(due(&mut app, Instant::now()).is_none());
-    assert!(frame(&app).contains("Google Meet link or code"));
-}
-
-#[test]
-fn new_meeting_waits_for_one_join_then_switches_agent_and_requests_admission() {
-    let mut app = setup();
+fn start_starts_capture_without_consent_or_setup_form_and_preserves_draft() {
+    let mut app = idle();
     assert!(due(&mut app, Instant::now()).is_none());
     let text = frame(&app);
-    assert!(text.contains("Visible self-hosted participant"), "{text}");
-    assert!(
-        text.lines()
-            .any(|line| line.contains("Speak enabled") && line.contains("Off")),
-        "{text}"
-    );
-    press(&mut app, Item::Agent);
-    press(&mut app, Item::Provider);
-    for (item, value) in [
-        (Item::Profile, "test-profile"),
-        (Item::Model, "voice-model"),
-        (Item::Voice, "sample"),
-    ] {
-        app.meeting.selected = presentation::items(&app.meeting)
-            .iter()
-            .position(|i| *i == item)
-            .unwrap();
-        app.press(Key::Paste(value.into()), SIZE);
-    }
-    press(&mut app, Item::Join);
+    assert!(text.contains("Start meeting capture"), "{text}");
+    assert!(text.contains("Google Live · work-google"), "{text}");
+    assert!(!text.contains("Join Google Meet"), "{text}");
+    press(&mut app, Item::Start);
     let job = take(&mut app, "meeting.start");
     let id = job.call.request["request_id"].clone();
-    assert_eq!(
-        job.call.request,
-        json!({"request_id":id,"query":{},"live_model":"voice-model","live_profile":"test-profile","voice":"sample","live_provider":"google"})
-    );
-    assert_eq!(reply(&mut app, job, room("ready", 1)), None);
-    let job = take(&mut app, "session.switchAgent");
-    assert_eq!(
-        job.call.request,
-        json!({"params":{"sessionID":"ses_room"},"payload":{"agent":"review"}})
-    );
-    assert!(reply(&mut app, job, json!({"data":{}})).is_none());
-    let job = take(&mut app, "meeting.join");
-    let join_id = &job.call.request["request_id"];
-    assert_ne!(join_id, &id);
-    assert_eq!(
-        job.call.request,
-        json!({"query":{},"meeting_id":"meet_1","request_id":join_id,"mode":"when-addressed","meet":"https://meet.google.com/abc-defg-hij","speaking_enabled":false})
-    );
-    assert!(frame(&app).contains("Requesting admission"));
+    assert_eq!(job.call.request, json!({"request_id":id,"query":{}}));
     assert_eq!(
         reply(&mut app, job, room("waiting", 2)).as_deref(),
         Some("ses_room")
@@ -170,72 +134,12 @@ fn new_meeting_waits_for_one_join_then_switches_agent_and_requests_admission() {
 }
 
 #[test]
-fn starting_private_work_and_reopening_a_valid_room_never_join() {
-    let mut app = setup();
-    press(&mut app, Item::Start);
-    let start = take(&mut app, "meeting.start");
-    assert!(reply(&mut app, start, room("ready", 1)).is_none());
-    let switch = take(&mut app, "session.switchAgent");
-    assert_eq!(
-        reply(&mut app, switch, json!({"data":{}})).as_deref(),
-        Some("ses_room")
-    );
-    assert!(due(&mut app, Instant::now()).is_none());
-    app.press(Key::Escape, SIZE);
-    open(&mut app, false);
-    let snapshot = take(&mut app, "meeting.snapshot");
-    reply(&mut app, snapshot, room("ready", 1));
-    let text = frame(&app);
-    assert!(
-        text.contains("abc-defg-hij") && text.contains("Join Google Meet"),
-        "{text}"
-    );
-    assert!(due(&mut app, Instant::now() + Duration::from_secs(10)).is_none());
-}
-
-#[test]
-fn ready_room_opens_read_only_and_joins_once_on_enter_with_speech_still_off() {
+fn ready_room_opens_read_only_and_polls_until_denied() {
     let mut app = app();
-    open(&mut app, false);
+    app.capabilities = Capabilities::from_value(ready_caps());
+    open(&mut app);
     let snapshot = take(&mut app, "meeting.snapshot");
-    reply(&mut app, snapshot, room("ready", 1));
-    let caps = take(&mut app, "meeting.capabilities");
-    reply(
-        &mut app,
-        caps,
-        json!({"enabled":true,"configured":true,"providers":["openai"]}),
-    );
-    assert!(due(&mut app, Instant::now()).is_none());
-    for _ in 0..3 {
-        app.press(Key::Down, SIZE);
-    }
-    app.press(Key::Paste("abc-defg-hij".into()), SIZE);
-    app.press(Key::Down, SIZE);
-    app.press(Key::Enter, SIZE);
-    app.press(Key::Down, SIZE);
-    app.press(Key::Down, SIZE);
-    let text = frame(&app);
-    assert!(text.contains("Active"), "{text}");
-    assert!(
-        text.lines().any(|line| line.contains('▌')
-            && line.contains("Join Google Meet")
-            && line.contains("Visible")),
-        "{text}"
-    );
-    app.press(Key::Repeat(Box::new(Key::Enter)), SIZE);
-    assert!(due(&mut app, Instant::now()).is_none());
-    app.press(Key::Enter, SIZE);
-    let join = take(&mut app, "meeting.join");
-    assert_eq!(
-        join.call.request,
-        json!({"query":{},"meeting_id":"meet_1","request_id":join.call.request["request_id"],
-            "mode":"active","meet":"abc-defg-hij","speaking_enabled":false})
-    );
-    app.press(Key::Enter, SIZE);
-    assert!(due(&mut app, Instant::now()).is_none());
-    let mut joining = room("joining", 2);
-    joining["mode"] = json!("active");
-    reply(&mut app, join, joining);
+    reply(&mut app, snapshot, room("waiting", 1));
     let now = refresh_at(&app).unwrap();
     let snapshot = due(&mut app, now).unwrap();
     assert_eq!(snapshot.call.operation, "meeting.snapshot");
@@ -247,124 +151,11 @@ fn ready_room_opens_read_only_and_joins_once_on_enter_with_speech_still_off() {
         text.contains("Google Meet · denied")
             && text.contains("Host declined admission")
             && text.contains("Private chat")
-            && !text.contains("Join Google Meet"),
+            && text.contains("Start meeting capture"),
         "{text}"
     );
     assert!(due(&mut app, Instant::now()).is_none());
     assert_eq!(app.draft.text(), "private code review");
-}
-
-#[test]
-fn agent_refusal_preserves_created_private_session_without_join_or_prompt() {
-    let mut app = setup();
-    app.meeting.caps["configured"] = json!(false);
-    press(&mut app, Item::Join);
-    assert!(due(&mut app, Instant::now()).is_none());
-    assert!(frame(&app).contains("Set up the host participant"));
-    press(&mut app, Item::Start);
-    let job = take(&mut app, "meeting.start");
-    assert!(reply(&mut app, job, room("ready", 1)).is_none());
-    let agent = take(&mut app, "session.switchAgent");
-    assert!(
-        apply(
-            &mut app,
-            Outcome {
-                serial: agent.serial,
-                result: Err("Agent unavailable".into())
-            }
-        )
-        .is_none()
-    );
-    let snapshot = take(&mut app, "meeting.snapshot");
-    assert_eq!(snapshot.call.request["meeting_id"], "meet_1");
-    reply(&mut app, snapshot, room("ready", 1));
-    let text = frame(&app);
-    assert!(
-        text.contains("Agent unavailable")
-            && text.contains("Retry agent")
-            && !text.contains("Private chat")
-            && !text.contains("Join Google Meet"),
-        "{text}"
-    );
-    assert!(matches!(activate(&mut app, Item::Chat), Next::None));
-    app.meeting.caps["configured"] = json!(true);
-    activate(&mut app, Item::Join);
-    assert!(due(&mut app, Instant::now()).is_none());
-    app.press(Key::Enter, SIZE);
-    let retry = take(&mut app, "session.switchAgent");
-    assert_eq!(
-        retry.call.request,
-        json!({"params":{"sessionID":"ses_room"},"payload":{"agent":"build"}})
-    );
-    assert_eq!(
-        reply(&mut app, retry, json!({"data":{}})).as_deref(),
-        Some("ses_room")
-    );
-    assert!(matches!(activate(&mut app,Item::Chat),Next::Chat(id) if id=="ses_room"));
-    assert!(due(&mut app, Instant::now()).is_none());
-}
-
-#[test]
-fn disconnected_agent_switch_does_not_attach_to_another_room() {
-    let mut app = setup();
-    press(&mut app, Item::Join);
-    let start = take(&mut app, "meeting.start");
-    reply(&mut app, start, room("ready", 1));
-    let stale = take(&mut app, "session.switchAgent");
-    app.meeting.disconnected();
-    let refresh = take(&mut app, "meeting.snapshot");
-    reply(&mut app, refresh, room("ready", 1));
-    assert!(reply(&mut app, stale, json!({"data":{}})).is_none());
-    assert!(frame(&app).contains("Retry agent"));
-    open(&mut app, false);
-    let current = take(&mut app, "meeting.snapshot");
-    let mut replacement = room("ready", 1);
-    replacement["meeting_id"] = json!("meet_2");
-    replacement["session_id"] = json!("ses_other");
-    reply(&mut app, current, replacement);
-    assert!(!frame(&app).contains("Retry agent"));
-    assert!(matches!(activate(&mut app,Item::Chat),Next::Chat(id) if id=="ses_other"));
-    assert!(due(&mut app, Instant::now()).is_none());
-}
-
-#[test]
-fn invalid_voice_labels_are_never_rendered_or_dispatched() {
-    for (item, bad) in [
-        (Item::Model, "https://example.invalid"),
-        (Item::Profile, "sk-not-a-profile"),
-        (Item::Voice, "AIza-not-a-voice"),
-        (Item::Profile, "Bearer placeholder"),
-        (Item::Profile, "user@example.invalid"),
-    ] {
-        let mut app = setup();
-        app.meeting.selected = presentation::items(&app.meeting)
-            .iter()
-            .position(|i| *i == item)
-            .unwrap();
-        app.press(Key::Paste(bad.into()), SIZE);
-        assert!(!frame(&app).contains(bad));
-        press(&mut app, Item::Start);
-        assert!(due(&mut app, Instant::now()).is_none());
-        assert!(frame(&app).contains("Invalid label"));
-        press(&mut app, Item::Join);
-        assert!(due(&mut app, Instant::now()).is_none());
-        app.meeting.selected = presentation::items(&app.meeting)
-            .iter()
-            .position(|i| *i == item)
-            .unwrap();
-        app.press(Key::Backspace, SIZE);
-        app.press(Key::Paste("valid-name".into()), SIZE);
-        press(&mut app, Item::Start);
-        let start = take(&mut app, "meeting.start");
-        assert_eq!(
-            start.call.request[match item {
-                Item::Profile => "live_profile",
-                Item::Model => "live_model",
-                _ => "voice",
-            }],
-            "valid-name"
-        );
-    }
 }
 
 #[test]
@@ -526,43 +317,9 @@ fn room_notes_and_transcript_render_host_evidence_without_speaker_inference_or_f
 }
 
 #[test]
-fn compact_setup_keyboard_and_pointer_share_selection_and_keep_the_private_draft() {
-    let mut app = setup();
-    app.apply_settings(crate::settings::Settings::with(json!({"animations":false})));
-    let size = (40, 14);
-    for _ in 0..7 {
-        app.press(Key::Down, size);
-    }
-    let rendered = view::frame(&app, size);
-    let rows = testing::monochrome(&rendered).rows();
-    let mode = rows
-        .iter()
-        .position(|s| s.contains("When addressed"))
-        .unwrap();
-    assert!(rows[mode].contains('▌'), "{rows:#?}");
-    app.press(Key::Click { row: mode, col: 8 }, size);
-    app.presentation_time = Some(60_000);
-    let changed = testing::monochrome(&view::frame(&app, size)).rows();
-    assert!(
-        changed[mode].contains("Active") && changed[mode].contains('▌'),
-        "{changed:#?}"
-    );
-    app.press(Key::End, size);
-    app.press(Key::Up, size);
-    let panel = testing::grid(&view::frame(&app, size)).rows().join("\n");
-    assert!(panel.contains("Join Google Meet"), "{panel}");
-    app.press(Key::Escape, size);
-    assert!(matches!(app.modal, Modal::None));
-    assert_eq!(app.draft.text(), "private code review");
-    assert!(due(&mut app, Instant::now()).is_none());
-}
-
-#[test]
-fn changing_rooms_cannot_transfer_join_settings_or_a_public_draft() {
-    let mut app = setup();
-    press(&mut app, Item::Mode);
-    press(&mut app, Item::Enable);
-    press(&mut app, Item::Join);
+fn changing_rooms_cannot_transfer_a_public_draft() {
+    let mut app = idle();
+    press(&mut app, Item::Start);
     let start = take(&mut app, "meeting.start");
     apply(
         &mut app,
@@ -573,11 +330,8 @@ fn changing_rooms_cannot_transfer_join_settings_or_a_public_draft() {
     );
     let snapshot = take(&mut app, "meeting.snapshot");
     reply(&mut app, snapshot, room("ready", 2));
-    assert!(!app.meeting.setup.enable);
-    assert_eq!(app.meeting.setup.mode, 0);
-    assert!(app.meeting.setup.link.text().is_empty());
     assert!(due(&mut app, Instant::now()).is_none());
-    open(&mut app, false);
+    open(&mut app);
     let snapshot = take(&mut app, "meeting.snapshot");
     assert_eq!(snapshot.call.request, json!({"query":{}}));
     let mut new = room("listening", 3);
@@ -732,20 +486,16 @@ fn location_query() -> Value {
 }
 
 #[compio::test]
-async fn workspace_reconciles_lost_admission_then_displays_denial_without_replay() {
-    compio::time::timeout(Duration::from_secs(10), lost_admission())
+async fn workspace_reconciles_lost_start_then_displays_denial_without_replay() {
+    compio::time::timeout(Duration::from_secs(10), lost_start())
         .await
         .unwrap();
 }
 
-async fn lost_admission() {
-    let mut app = setup();
-    press(&mut app, Item::Join);
-    let start = take(&mut app, "meeting.start");
-    reply(&mut app, start, room("ready", 1));
-    let agent = take(&mut app, "session.switchAgent");
-    reply(&mut app, agent, json!({"data":{}}));
-    let lost = take(&mut app, "meeting.join");
+async fn lost_start() {
+    let mut app = idle();
+    press(&mut app, Item::Start);
+    let lost = take(&mut app, "meeting.start");
     let (client, mut peer) = testing::peer().await;
     let (late, (name, body)) = futures_util::join!(lost.perform(&client), async {
         let request = peer.ignore().await;
@@ -753,25 +503,26 @@ async fn lost_admission() {
         request
     });
     assert!(late.result.is_err());
-    assert_eq!(name, "meeting.join");
+    assert_eq!(name, "meeting.start");
     assert_eq!(
         body,
-        json!({"query":location_query(),"meeting_id":"meet_1","request_id":body["request_id"],"mode":"when-addressed","meet":"https://meet.google.com/abc-defg-hij","speaking_enabled":false})
+        json!({"query":location_query(),"request_id":body["request_id"]})
     );
     app.meeting.disconnected();
     let (client, mut peer) = testing::peer().await;
     let mut denied = room("denied", 3);
     denied["reason"] = json!("Host declined admission");
-    for response in [room("waiting", 2), denied] {
+    for (index, response) in [room("waiting", 2), denied].into_iter().enumerate() {
         let at = refresh_at(&app).unwrap();
         let read = due(&mut app, at).unwrap();
         let (result, (name, body)) =
             futures_util::join!(read.perform(&client), peer.answer(response));
         assert_eq!(name, "meeting.snapshot");
-        assert_eq!(
-            body,
-            json!({"query":location_query(),"meeting_id":"meet_1"})
-        );
+        let mut expected = json!({"query":location_query()});
+        if index > 0 {
+            expected["meeting_id"] = json!("meet_1");
+        }
+        assert_eq!(body, expected);
         apply(&mut app, result);
         if refresh_at(&app).is_some() {
             assert!(capture(&app, "waiting", SIZE).contains("waiting"));
@@ -780,7 +531,6 @@ async fn lost_admission() {
     apply(&mut app, late);
     assert!(capture(&app, "denial", SIZE).contains("Host declined admission"));
     assert!(due(&mut app, Instant::now() + Duration::from_secs(60)).is_none());
-    assert!(!presentation::items(&app.meeting).contains(&Item::Join));
     client.shutdown().await.unwrap();
 }
 
@@ -792,32 +542,27 @@ fn capture(app: &App, scene: &str, size: (usize, usize)) -> String {
 }
 
 #[test]
-fn workspace_setup_selects_only_the_private_route() {
-    let mut app = setup();
+fn workspace_setup_refuses_small_terminal_and_starts_with_selected_model() {
+    let mut app = idle();
     app.models = vec![
         json!({"providerID":"old","id":"unavailable","enabled":true,"status":"deprecated"}),
         json!({"providerID":"test","id":"engine","profiles":[{"name":"work"}]}),
     ];
-    press(&mut app, Item::Engineering);
     let text = capture(&app, "setup", SIZE);
-    assert!(text.contains("test/engine · work") && text.contains("openai"));
-    assert!(crate::target::model(&app).is_none());
-    app.press(Key::Down, SIZE);
-    app.press(Key::Down, SIZE);
-    let compact = capture(&app, "join", (40, 14));
+    assert!(text.contains("Start meeting capture"), "{text}");
+    let compact = capture(&app, "start-compact", (40, 14));
     assert!(
         compact
             .lines()
-            .any(|line| line.contains("Join Google Meet") && line.contains('▌'))
+            .any(|line| line.contains("Start meeting capture") && line.contains('▌'))
     );
     app.press(Key::Enter, (27, 10));
     assert!(due(&mut app, Instant::now()).is_none());
-    app.press(Key::Up, SIZE);
     app.press(Key::Enter, SIZE);
     let start = take(&mut app, "meeting.start");
     assert_eq!(
         start.call.request,
-        json!({"query":{},"request_id":start.call.request["request_id"],"engineering_model":{"providerID":"test","id":"engine","profile":"work"},"live_provider":"openai"})
+        json!({"query":{},"request_id":start.call.request["request_id"]})
     );
 }
 
@@ -946,4 +691,183 @@ async fn mute_modes_and_review() {
     assert!(due(&mut app, Instant::now()).is_none());
     assert_eq!(app.draft.text(), "private code review");
     client.shutdown().await.unwrap();
+}
+
+#[test]
+fn disabled_meeting_renders_setup_issue_and_refuses_start() {
+    let mut app = app();
+    let issue = "Meeting capture is off. Set meeting.enable to true and meeting.google.profile to an API-key profile in ycoding.json.";
+    app.capabilities = Capabilities::from_value(json!({
+        "enabled": false,
+        "configured": false,
+        "default_provider": "google",
+        "setup_issue": issue,
+        "voice_enabled": false,
+        "voice_configured": false,
+        "voice_provider": "openai",
+    }));
+    open(&mut app);
+    let snapshot = take(&mut app, "meeting.snapshot");
+    reply(&mut app, snapshot, idle_room());
+    let rendered = frame(&app);
+    assert!(
+        rendered.contains("Start meeting capture [disabled]"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("Meeting capture is off."), "{rendered}");
+    assert!(rendered.contains("Voice: disabled"), "{rendered}");
+    assert!(rendered.contains("Meeting: disabled"), "{rendered}");
+    app.press(Key::Enter, SIZE);
+    assert!(due(&mut app, Instant::now()).is_none());
+    assert!(frame(&app).contains("Meeting capture is off."));
+}
+
+#[test]
+fn missing_profile_and_ready_footer_badges_render_accurately() {
+    let mut app = app();
+    let issue = "meeting.google.profile is not set. Add a Google API-key profile in Integrations, then set meeting.google.profile in ycoding.json.";
+    app.capabilities = Capabilities::from_value(json!({
+        "enabled": true,
+        "configured": false,
+        "default_provider": "google",
+        "setup_issue": issue,
+        "voice_enabled": true,
+        "voice_configured": false,
+        "voice_provider": "openai",
+        "voice_setup_issue": "voice.openai.profile is not set. Add an OpenAI API-key profile in Integrations, then set voice.openai.profile in ycoding.json.",
+    }));
+    let footer = testing::grid(&view::frame(&app, (110, 50)))
+        .rows()
+        .join("\n");
+    assert!(footer.contains("Voice: disabled"), "{footer}");
+    assert!(footer.contains("Meeting: disabled"), "{footer}");
+    open(&mut app);
+    let snapshot = take(&mut app, "meeting.snapshot");
+    reply(&mut app, snapshot, idle_room());
+    let rendered = frame(&app);
+    assert!(
+        rendered.contains("Start meeting capture [disabled]"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("Google Live profile unset"), "{rendered}");
+    assert!(
+        rendered.contains("meeting.google.profile is not set."),
+        "{rendered}"
+    );
+    app.press(Key::Enter, SIZE);
+    assert!(due(&mut app, Instant::now()).is_none());
+
+    app.modal = Modal::None;
+    app.capabilities = Capabilities::from_value(ready_caps());
+    let ready_footer = testing::grid(&view::frame(&app, (110, 50)))
+        .rows()
+        .join("\n");
+    assert!(
+        ready_footer.contains("Voice: openai/work-openai"),
+        "{ready_footer}"
+    );
+    assert!(
+        ready_footer.contains("Meeting: google/work-google"),
+        "{ready_footer}"
+    );
+}
+
+#[test]
+fn disabled_meeting_renders_full_setup_issue_once_without_duplicate_notice() {
+    let mut app = app();
+    let issue = "meeting.google.profile is not set. Add a Google API-key profile in Integrations, then set meeting.google.profile in ycoding.json.";
+    app.capabilities = Capabilities::from_value(json!({
+        "enabled": true,
+        "configured": false,
+        "default_provider": "google",
+        "setup_issue": issue,
+        "voice_enabled": false,
+        "voice_configured": false,
+        "voice_provider": "openai",
+    }));
+    open(&mut app);
+    let snapshot = take(&mut app, "meeting.snapshot");
+    reply(&mut app, snapshot, idle_room());
+    let rendered = frame(&app);
+    assert_eq!(
+        rendered
+            .matches("meeting.google.profile is not set.")
+            .count(),
+        1,
+        "expected setup_issue rendered once without truncated duplicate:\n{rendered}"
+    );
+    let unwrapped = rendered.split_whitespace().collect::<String>();
+    let target = issue.split_whitespace().collect::<String>();
+    assert!(
+        unwrapped.contains(&target),
+        "expected full setup_issue:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("Set meeting.enable and meeting.google.profile in ycoding.json"),
+        "expected concrete provider in help line:\n{rendered}"
+    );
+}
+
+#[test]
+fn capabilities_fallback_issue_names_provider_and_rpc_error_disables_start() {
+    let google = Capabilities::from_value(json!({
+        "enabled": true,
+        "configured": false,
+        "default_provider": "google",
+        "voice_enabled": true,
+        "voice_configured": false,
+        "voice_provider": "google",
+    }));
+    assert!(
+        google
+            .meeting_issue()
+            .contains("Add a Google API-key profile")
+    );
+    assert!(
+        google
+            .voice_issue()
+            .contains("Add a Google API-key profile")
+    );
+    let openai = Capabilities::from_value(json!({
+        "enabled": true,
+        "configured": false,
+        "default_provider": "openai",
+        "voice_enabled": true,
+        "voice_configured": false,
+        "voice_provider": "openai",
+    }));
+    assert!(
+        openai
+            .meeting_issue()
+            .contains("Add an OpenAI API-key profile")
+    );
+    assert!(
+        openai
+            .voice_issue()
+            .contains("Add an OpenAI API-key profile")
+    );
+
+    let mut failed = app();
+    failed.capabilities.record_error("runtime unavailable");
+    assert!(!failed.capabilities.meeting_ready());
+    assert!(!failed.capabilities.voice_ready());
+    assert_eq!(failed.capabilities.meeting_issue(), "runtime unavailable");
+    assert_eq!(failed.capabilities.voice_issue(), "runtime unavailable");
+    open(&mut failed);
+    let job = take(&mut failed, "meeting.capabilities");
+    apply(
+        &mut failed,
+        Outcome {
+            serial: job.serial,
+            result: Err("meeting.capabilities failed".into()),
+        },
+    );
+    let rendered = frame(&failed);
+    assert!(
+        rendered.contains("Start meeting capture [disabled]"),
+        "{rendered}"
+    );
+    failed.press(Key::Enter, SIZE);
+    let retry = take(&mut failed, "meeting.capabilities");
+    assert_eq!(retry.call.operation, "meeting.capabilities");
 }

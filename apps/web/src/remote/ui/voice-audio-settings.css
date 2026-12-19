@@ -112,7 +112,10 @@
 
 .voice-lab__sources { flex-wrap: wrap; display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 0 0 12px; }
 .voice-lab__source { font-size: 13px; font-weight: 550; gap: 10px; justify-content: flex-start; }
-.voice-lab select { display: inline-flex; align-items: center; gap: 6px; width: auto; white-space: nowrap; max-width: 100%; text-overflow: ellipsis; background-color: var(--lab-fill); border: 1px solid var(--lab-border); border-radius: 8px; padding: 4px 7px; font-size: 12.5px; font-weight: 450; min-height: 28px; }
+.voice-lab select, .voice-lab__profile-readonly { display: inline-flex; align-items: center; gap: 6px; width: auto; white-space: nowrap; max-width: 100%; text-overflow: ellipsis; background-color: var(--lab-fill); border: 1px solid var(--lab-border); border-radius: 8px; padding: 4px 7px; font-size: 12.5px; font-weight: 450; min-height: 28px; }
+.voice-lab__profile-readonly { overflow: hidden; color: var(--lab-ink); }
+.voice-lab__profile-readonly[data-ready="false"] { color: var(--lab-warn); border-color: color-mix(in srgb, var(--lab-warn) 45%, transparent); opacity: 0.85; }
+.voice-lab__listen[aria-disabled="true"] { opacity: 0.52; }
 .voice-lab option { background: #2a2633; color: #f6f1fb; }
 [data-theme="light"] .voice-lab option { background: #fff; color: #231b2c; }
 

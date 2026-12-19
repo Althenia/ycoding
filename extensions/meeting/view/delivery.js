@@ -36,6 +36,15 @@ export function createDelivery(options) {
           acknowledged = true
           break
         }
+        if (
+          response?.status === 200 &&
+          result?.accepted === false &&
+          typeof result.reason === "string" &&
+          result.reason.startsWith("native_")
+        ) {
+          fail(result.reason)
+          break
+        }
         if (response?.status === 429 && result?.error === "busy") {
           options.onState("reconnecting")
           if (attempt < 3) await options.wait(1000)

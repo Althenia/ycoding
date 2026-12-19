@@ -844,7 +844,8 @@ dialog .actions {
   .metrics {
     gap: var(--gap);
   }
-  #tab-only {
+  #tab-only,
+  #tab-instead {
     min-height: var(--wrapped-height);
   }
 }

@@ -310,9 +310,6 @@ test("Passage captures real tab audio, preserves evidence, recovers failure and 
     expect(await evaluate(browser.cdp, session, "document.querySelector('#start').disabled")).toBe(true)
     expect(await evaluate(browser.cdp, session, "document.querySelector('#passage').dataset.phase")).toBe("setup")
     await checkLifecycleLayout(browser.cdp, session, "setup")
-    await click(browser.cdp, session, "#consent")
-    expect(await evaluate(browser.cdp, session, "document.querySelector('#start').disabled")).toBe(true)
-    await click(browser.cdp, session, "#policy")
     await click(browser.cdp, session, "#microphone")
     await click(browser.cdp, session, "#start")
     await waitDOM(
@@ -337,7 +334,7 @@ test("Passage captures real tab audio, preserves evidence, recovers failure and 
       await evaluate(
         browser.cdp,
         session,
-        "!document.querySelector('#consent').checked && !document.querySelector('#policy').checked && !document.querySelector('#ownership').hidden",
+        "!document.querySelector('#consent') && !document.querySelector('#policy') && !document.querySelector('#ownership').hidden",
       ),
     ).toBe(true)
     expect(await evaluate(browser.cdp, media.session, "!document.querySelector('audio').paused")).toBe(true)
@@ -580,11 +577,8 @@ test("Passage captures real tab audio, preserves evidence, recovers failure and 
     await waitDOM(
       browser.cdp,
       session,
-      "document.querySelector('#meeting-title').textContent === 'Second capture' && !document.querySelector('#consent').disabled",
+      "document.querySelector('#meeting-title').textContent === 'Second capture' && !document.querySelector('#start').disabled",
     )
-    expect(await evaluate(browser.cdp, session, "document.querySelector('#start').disabled")).toBe(true)
-    await click(browser.cdp, session, "#consent")
-    await click(browser.cdp, session, "#policy")
     await click(browser.cdp, session, "#start")
     await waitDOM(
       browser.cdp,
@@ -772,8 +766,6 @@ test("Passage captures real tab audio, preserves evidence, recovers failure and 
     await click(browser.cdp, session, "#original")
     await runtime.control({ action: "start", title: "Chrome sharing ended" })
     await waitDOM(browser.cdp, session, "document.querySelector('#meeting-title').textContent==='Chrome sharing ended'")
-    await click(browser.cdp, session, "#consent")
-    await click(browser.cdp, session, "#policy")
     await click(browser.cdp, session, "#start")
     await waitDOM(
       browser.cdp,
@@ -884,8 +876,6 @@ test("native tab sharing without audio and denied microphone recover without run
       await browser.cdp.send("Page.enable", {}, session)
       await navigate(browser.cdp, session, url)
       await waitDOM(browser.cdp, session, "document.querySelector('#connection').textContent.includes('Connected')")
-      await click(browser.cdp, session, "#consent")
-      await click(browser.cdp, session, "#policy")
       if (surface === "tab") await click(browser.cdp, session, "#microphone")
       await click(browser.cdp, session, "#start")
       await waitDOM(
@@ -901,7 +891,7 @@ test("native tab sharing without audio and denied microphone recover without run
         await evaluate(
           browser.cdp,
           session,
-          "document.querySelector('#start').disabled && !document.querySelector('#consent').checked && !document.querySelector('#policy').checked",
+          "!document.querySelector('#start').disabled && !document.querySelector('#consent') && !document.querySelector('#policy')",
         ),
       ).toBe(true)
       if (surface === "tab") {
@@ -926,7 +916,7 @@ test("native tab sharing without audio and denied microphone recover without run
           await evaluate(
             browser.cdp,
             session,
-            "!document.querySelector('#microphone').checked && document.activeElement.id==='consent'",
+            "!document.querySelector('#microphone').checked && document.activeElement.id==='start'",
           ),
         ).toBe(true)
       }
@@ -1008,8 +998,6 @@ test.each(["failed", "denied", "pending"] as const)(
         session,
         "(()=>{const capture=navigator.mediaDevices.getDisplayMedia.bind(navigator.mediaDevices);navigator.mediaDevices.getDisplayMedia=async options=>{const stream=await capture(options);window.fixtureTracks=stream.getTracks();return stream};return true})()",
       )
-      await click(browser.cdp, session, "#consent")
-      await click(browser.cdp, session, "#policy")
       await click(browser.cdp, session, "#start")
       await waitDOM(
         browser.cdp,

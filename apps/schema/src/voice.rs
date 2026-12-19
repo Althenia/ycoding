@@ -191,6 +191,8 @@ pub enum VoiceError {
     Overloaded,
     Provider,
     Unsupported,
+    ProfileRequired,
+    Disabled,
 }
 
 #[derive(PartialEq, Eq)]

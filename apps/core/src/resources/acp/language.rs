@@ -457,21 +457,16 @@ impl Conversation {
             .collect();
         let slot = self.live.lock().await;
         let previous = match slot.as_ref() {
-            Some(SessionSlot::Live(live)) => Some((
-                resume_context(live),
-                live.sampling.sample(),
-                live.sampling.window,
-            )),
+            Some(SessionSlot::Live(live)) => Some((resume_context(live), live.sampling.retained)),
             _ => None,
         };
         outgoing(
             previous
                 .as_ref()
-                .map(|(context, sample, _)| (context, *sample)),
+                .map(|(context, sample)| (context, *sample)),
             &body,
             selection,
             &current,
-            previous.as_ref().and_then(|(_, _, window)| *window),
         )
     }
 }
@@ -480,8 +475,7 @@ impl Conversation {
 #[derive(Default)]
 struct Sampling {
     context: Option<(u64, u64)>,
-    sampled: usize,
-    window: Option<u64>,
+    retained: Option<Sample>,
 }
 
 #[cfg(unix)]
@@ -491,21 +485,14 @@ impl Sampling {
     }
 
     fn settle(&mut self, observed: Option<(u64, u64)>, history: usize) -> Option<(u64, u64)> {
-        if observed.is_some() {
-            self.sampled = history;
+        if let Some(context) = observed.filter(|(_, size)| *size > 0) {
+            self.retained = Some(Sample {
+                context,
+                covered: history,
+            });
         }
         self.context = observed.or(self.context);
-        self.window = observed
-            .and_then(|(_, size)| (size > 0).then_some(size))
-            .or(self.window);
         self.context
-    }
-
-    fn sample(&self) -> Option<Sample> {
-        self.context.map(|context| Sample {
-            context,
-            covered: self.sampled,
-        })
     }
 }
 
@@ -522,7 +509,6 @@ fn outgoing(
     body: &Body,
     selection: &Selection,
     current: &[usize],
-    window: Option<u64>,
 ) -> Option<context_pressure::Downstream> {
     let continued = previous.filter(|(context, _)| {
         matches!(
@@ -554,13 +540,10 @@ fn outgoing(
                 + context_pressure::estimate(&prompt),
         });
     };
-    let Some(Sample {
+    let Sample {
         context: (used, size),
         covered,
-    }) = sample
-    else {
-        return window.map(|size| context_pressure::Downstream::Window { size: size as i64 });
-    };
+    } = sample?;
     let tail = Value::Array(body.history.get(covered..)?.to_vec());
     Some(context_pressure::Downstream::Continued {
         used: used as i64,

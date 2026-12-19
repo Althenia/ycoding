@@ -1,6 +1,6 @@
-import type { ProviderAuthInfo, VoiceEvent, VoiceOptions, VoiceStream } from "@ycoding-ai/remote"
+import type { VoiceEvent, VoiceOptions, VoiceStream } from "@ycoding-ai/remote"
 import { render } from "solid-js/web"
-import { setVoiceConnection, setVoicePreviewRoute, setVoiceSettingsOpen, voicePreferences } from "../src/remote/voice-preference"
+import { setVoiceConnection, setVoicePreviewRoute, setVoiceReadiness, setVoiceSettingsOpen, voicePreferences, voiceUnreadable, type VoiceReadiness } from "../src/remote/voice-preference"
 import { VoiceAudioDialog } from "../src/remote/ui/voice-audio-settings"
 import "../src/styles/tokens.css"
 import "../src/styles/base.css"
@@ -8,13 +8,16 @@ import "../src/styles/remote.css"
 
 const starts: Omit<VoiceOptions, "signal">[] = []
 const sent: string[] = []
-const key = (name: string, active = false) => ({ name, active, kind: "key" as const, status: "connected" as const })
-const integrations: ProviderAuthInfo[] = [
-  { id: "openai", name: "OpenAI", providers: ["openai"], methods: [], profiles: [key("work", true), key("personal"), { name: "chatgpt", active: false, kind: "oauth", status: "connected" }] },
-  { id: "google", name: "Google", providers: ["google"], methods: [], profiles: [key("studio", true), key("alt")] },
-]
-let offered: readonly ProviderAuthInfo[] | undefined = integrations
-const loads: string[] = []
+const issue = "voice.google.profile is not set. Add a Google API-key profile in Integrations, then set voice.google.profile in ycoding.json."
+const readiness: Record<string, VoiceReadiness | undefined> = {
+  ready: { ready: true, enabled: true, configured: true, provider: "google", choice: "geminiLive", profile: "studio" },
+  openai: { ready: true, enabled: true, configured: true, provider: "openai", choice: "openaiRealtime", profile: "work" },
+  unconfigured: { ready: false, enabled: true, configured: false, provider: "google", choice: "geminiLive", setupIssue: issue },
+  unreadable: voiceUnreadable,
+  unknown: undefined,
+}
+const initial = new URLSearchParams(location.search).get("voiceReadiness") ?? "ready"
+setVoiceReadiness(readiness[initial])
 
 function tone(frequency: number, seconds: number) {
   const samples = Math.round(24_000 * seconds)
@@ -38,7 +41,7 @@ function machineStart(input: VoiceOptions): Promise<VoiceStream> {
   })
 }
 
-setVoiceConnection({ key: "fixture:1", machine: "Fixture Mac", loadProfiles: (sessionID) => { loads.push(sessionID); return Promise.resolve(offered) } })
+setVoiceConnection({ key: "fixture:1", machine: "Fixture Mac" })
 
 Object.assign(window, {
   voiceOpen: () => setVoiceSettingsOpen(true),
@@ -46,7 +49,6 @@ Object.assign(window, {
   voiceConnect: () => setVoicePreviewRoute({ sessionID: "ses_fixture", start: machineStart }),
   voiceStarts: () => starts,
   voiceSent: () => sent,
-  voiceProfilesSet: (names: Record<string, readonly string[]> | undefined) => { offered = names === undefined ? undefined : integrations.map((item) => ({ ...item, profiles: item.profiles.filter((profile) => names[item.id]?.includes(profile.name)) })) },
-  voiceProfileLoads: () => loads,
+  voiceReadinessSet: (name: string) => setVoiceReadiness(readiness[name]),
 })
 render(() => <main style={{ "min-height": "100dvh" }}><button type="button" id="opener" onClick={() => setVoiceSettingsOpen(true)}>Voice &amp; audio</button><VoiceAudioDialog /></main>, document.getElementById("root")!)

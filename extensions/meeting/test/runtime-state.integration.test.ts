@@ -129,7 +129,7 @@ async function arm(resource: ReturnType<typeof fixture>) {
   const view = await resource.runtime.control({ action: "start" })
   const meeting = view.meeting
   if (!meeting) throw new Error("Arming did not create a meeting")
-  expect(await resource.capture({ type: "start", captureID: "capture", microphone: false, consent: true })).toEqual({
+  expect(await resource.capture({ type: "start", captureID: "capture", microphone: false })).toEqual({
     accepted: true,
   })
   return meeting.id
@@ -154,7 +154,7 @@ describe("MeetingRuntime real SQLite lifecycle regressions", () => {
     })
     resource.release.push(() => release.resolve())
     const meetingID = await arm(resource)
-    expect(await resource.capture({ type: "start", captureID: "capture", microphone: false, consent: true })).toEqual({
+    expect(await resource.capture({ type: "start", captureID: "capture", microphone: false })).toEqual({
       accepted: true,
       duplicate: true,
     })

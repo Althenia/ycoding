@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "85fbea1c402624c92c427bacef0a65e5c4feb65fd714555d28984ec2e5e1311e"
+export const CONTRACT_DIGEST = "199ef3e07afd7c0c62c224bee8ad0b90ae54720583036776667aa2b1103a8ca9"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -67977,6 +67977,58 @@ export const messages = {
           utf16Max: 512,
         },
       },
+      {
+        tag: 9,
+        name: "voice_enabled",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+      {
+        tag: 10,
+        name: "voice_configured",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+      {
+        tag: 11,
+        name: "voice_provider",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 128,
+        },
+      },
+      {
+        tag: 12,
+        name: "voice_profile",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 128,
+        },
+      },
+      {
+        tag: 13,
+        name: "voice_setup_issue",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 512,
+        },
+      },
     ],
   },
   "ycoding.v5.MeetingSnapshot": {
@@ -91823,6 +91875,6 @@ export const enums = {
   "ycoding.v5.FrontendPackageError_code": [1, 2, 3, 4, 5],
   "ycoding.v5.VoiceProvider": [1, 2],
   "ycoding.v5.VoiceStatus": [1, 2, 3, 4],
-  "ycoding.v5.VoiceError": [1, 2, 3, 4, 5, 6],
+  "ycoding.v5.VoiceError": [1, 2, 3, 4, 5, 6, 7, 8],
   "ycoding.v5.VoicePersona": [1, 2, 3],
 } as const

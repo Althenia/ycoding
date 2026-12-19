@@ -22,6 +22,38 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.3.8",
+    date: "2026-12-19",
+    title: "Start meetings from chat, configure voice and recover missing replies",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "On macOS 14.2 or later, Start on the meeting page can capture system audio for transcription. Choose Share a tab instead to limit capture to one browser tab.",
+      },
+      {
+        tag: "Changed",
+        text: "Send a Google Meet link in chat instead of opening New Meeting. Open the private meeting page and select Start when you are ready to record. Sending the link alone does not record audio.",
+      },
+      {
+        tag: "Changed",
+        text: "Voice Chat and Live Control share `voice` settings. Meeting transcription uses `meeting`. To upgrade, move your assistant and interpreter settings into the respective provider blocks in `ycoding.json`, set `enable` to `true` for each feature you want, and name an API-key profile from Integrations. Neither feature falls back to an active profile or environment key.",
+      },
+      {
+        tag: "Fixed",
+        text: "Antigravity ACP keeps the last reported context count across replies without usage updates, so a long local transcript no longer triggers mandatory compaction when the live conversation still has room.",
+      },
+      {
+        tag: "Fixed",
+        text: "If a reply ends without an answer, YCoding asks for the answer without repeating tool calls. The terminal shows the final reply or failure under the YCoding heading instead of ending on a Thought or tool result.",
+      },
+      {
+        tag: "Fixed",
+        text: "On macOS, voice input can use the standard microphone path when voice processing fails to start.",
+      },
+    ],
+  },
+  {
     version: "0.3.7",
     date: "2026-12-18",
     title: "Configurable live voice models, lazy Meeting startup, top-priority control actions and stability fixes",

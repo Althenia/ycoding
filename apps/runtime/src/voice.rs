@@ -13,7 +13,7 @@ use std::{
 use ycoding_core::{
     exec,
     platform::interaction::{Value, planner::SpeechOutput},
-    resources::config::VoiceRouteProvider,
+    resources::config::{VoiceCloudProvider, VoiceRouteSettings, VoiceSettings},
     session::{
         store::Service,
         voice::{Binding, Error, Receipt},
@@ -29,7 +29,7 @@ use ycoding_core::{
     },
     ycoding_schema::{
         credential, provider, session,
-        voice::{Playback, preview_sample, route},
+        voice::{Playback, preview_sample},
     },
 };
 
@@ -59,26 +59,19 @@ fn language(locale: &str) -> &'static str {
     }
 }
 
-fn instructions(start: &VoiceStart) -> String {
-    let options = &start.options;
+fn instructions(persona: VoicePersona, locale: &str) -> String {
     let mut text = String::from(INSTRUCTIONS);
-    if let Some(persona) = options.persona {
-        text.push(' ');
-        text.push_str(style(persona));
-        text.push_str(" The style never changes facts, uncertainty, warnings, consent, permissions or the work you propose.");
-    }
-    if let Some(locale) = &options.locale {
-        text.push(' ');
-        text.push_str(language(locale));
-    }
+    text.push(' ');
+    text.push_str(style(persona));
+    text.push_str(" The style never changes facts, uncertainty, warnings, consent, permissions or the work you propose.");
+    text.push(' ');
+    text.push_str(language(locale));
     text
 }
 
 const INSTRUCTIONS: &str = "Discuss the user's request conversationally. Only propose work explicitly requested in the current utterance. A proposal is never approval, consent, a review answer or permission to change settings. Submit one complete request, or steer existing work using its returned work_id. You can continue talking during work. Check status for that work_id before reporting results. Accepted means admitted, not completed. Cancel only an explicitly named pending item or active voice turn on request. Never infer a cancellation from an interruption. Do not ask for credentials.";
 
 pub(crate) struct Coordinator {
-    gemini: Option<Credential>,
-    openai: Option<Credential>,
     owners: Arc<Mutex<HashSet<session::Id>>>,
     #[cfg(test)]
     peer: Option<std::net::SocketAddr>,
@@ -106,13 +99,6 @@ impl LiveStatus {
 }
 
 struct Lease(Arc<Mutex<HashSet<session::Id>>>, session::Id);
-type Prepared = (
-    Option<Lease>,
-    live::VoiceConfig,
-    Option<Credential>,
-    Option<String>,
-    &'static str,
-);
 impl Drop for Lease {
     fn drop(&mut self) {
         self.0
@@ -124,14 +110,8 @@ impl Drop for Lease {
 
 impl Coordinator {
     pub(crate) fn new(env: &BTreeMap<String, String>) -> Self {
-        let key = |name: &str| {
-            env.get(name)
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| Credential::value(s.as_str()))
-        };
+        let _ = env;
         Self {
-            gemini: key("GOOGLE_GENERATIVE_AI_API_KEY"),
-            openai: key("OPENAI_API_KEY"),
             owners: Default::default(),
             #[cfg(test)]
             peer: env
@@ -144,105 +124,92 @@ impl Coordinator {
         }
     }
 
-    fn prepare(&self, context: &VoiceContext, start: &VoiceStart) -> Result<Prepared, VoiceError> {
-        let id = &context.session.id;
-        if id.as_lossless().as_str() != Some(&start.session_id)
+    fn validate(context: &VoiceContext, start: &VoiceStart) -> Result<(), VoiceError> {
+        if context.session.id.as_lossless().as_str() != Some(&start.session_id)
             || start.client_epoch.is_empty()
             || context.conversation_id.is_empty()
         {
             return Err(VoiceError::Invalid);
         }
-        let configured = context
-            .services
-            .production
-            .as_ref()
-            .map(|services| services.configuration.voice().assistant)
-            .unwrap_or_default();
-        start.options.check(start.provider)?;
-        let options = &start.options;
-        let route = route(start.provider);
-        let (provider, endpoint, key, vendor, model, default_voice, profile) = match start.provider
-        {
-            VoiceProvider::GeminiLive => {
-                let matched = configured.provider == VoiceRouteProvider::GeminiLive;
-                (
-                    live::Provider::GeminiLive,
-                    live::GEMINI_LIVE_ENDPOINT,
-                    &self.gemini,
-                    "google",
-                    if matched {
-                        configured.model
-                    } else {
-                        route.model.into()
-                    },
-                    if matched {
-                        configured.voice
-                    } else {
-                        route.default_voice.into()
-                    },
-                    options
-                        .profile
-                        .clone()
-                        .or_else(|| matched.then_some(configured.profile).flatten()),
-                )
-            }
-            VoiceProvider::OpenAIRealtime => match configured.provider {
-                VoiceRouteProvider::OpenAiRealtime => (
-                    live::Provider::OpenAIRealtime,
-                    live::OPENAI_REALTIME_ENDPOINT,
-                    &self.openai,
-                    "openai",
-                    configured.model,
-                    configured.voice,
-                    options.profile.clone().or(configured.profile),
-                ),
-                VoiceRouteProvider::OpenAiLive => (
-                    live::Provider::OpenAILive,
-                    live::OPENAI_LIVE_ENDPOINT,
-                    &self.openai,
-                    "openai",
-                    configured.model,
-                    configured.voice,
-                    options.profile.clone().or(configured.profile),
-                ),
-                VoiceRouteProvider::GeminiLive => (
-                    live::Provider::OpenAILive,
-                    live::OPENAI_LIVE_ENDPOINT,
-                    &self.openai,
-                    "openai",
-                    route.model.into(),
-                    route.default_voice.into(),
-                    options.profile.clone(),
-                ),
-            },
+        start.options.check(start.provider)
+    }
+
+    fn build_config(
+        &self,
+        start: &VoiceStart,
+        settings: &VoiceSettings,
+    ) -> Result<(live::VoiceConfig, String, &'static str), VoiceError> {
+        if !settings.enable {
+            return Err(VoiceError::Disabled);
+        }
+        let matches_provider = matches!(
+            (settings.provider, start.provider),
+            (VoiceCloudProvider::OpenAi, VoiceProvider::OpenAIRealtime)
+                | (VoiceCloudProvider::Google, VoiceProvider::GeminiLive)
+        );
+        if !matches_provider {
+            return Err(VoiceError::Unsupported);
+        }
+        let selected: &VoiceRouteSettings = settings.selected();
+        let Some(profile) = selected
+            .profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            return Err(VoiceError::ProfileRequired);
         };
-        let mut config = live::VoiceConfig::new(provider, endpoint, model);
+        let (provider, endpoint, vendor) = match settings.provider {
+            VoiceCloudProvider::Google => (
+                live::Provider::GeminiLive,
+                live::GEMINI_LIVE_ENDPOINT,
+                "google",
+            ),
+            VoiceCloudProvider::OpenAi => {
+                if selected.model.starts_with("gpt-realtime") {
+                    (
+                        live::Provider::OpenAIRealtime,
+                        live::OPENAI_REALTIME_ENDPOINT,
+                        "openai",
+                    )
+                } else {
+                    (
+                        live::Provider::OpenAILive,
+                        live::OPENAI_LIVE_ENDPOINT,
+                        "openai",
+                    )
+                }
+            }
+        };
+        let options = &start.options;
+        let persona = options.persona.unwrap_or(selected.persona);
+        let locale = options
+            .locale
+            .as_deref()
+            .unwrap_or(selected.locale.as_str());
+        let mut config = live::VoiceConfig::new(provider, endpoint, selected.model.clone());
         config.voice = Some(
             options
                 .voice
                 .as_deref()
                 .map(str::to_owned)
-                .unwrap_or(default_voice),
+                .unwrap_or_else(|| selected.voice.clone()),
         );
-        config.language = options
-            .locale
-            .clone()
-            .filter(|_| provider == live::Provider::GeminiLive);
+        config.language = (provider == live::Provider::GeminiLive).then(|| locale.to_owned());
         config.speed_percent = options
             .speed_percent
             .filter(|speed| *speed != 100 && provider == live::Provider::OpenAIRealtime);
         if options.preview || options.live() {
             let mut text = String::from(PREVIEW_INSTRUCTIONS);
-            if let Some(locale) = &options.locale {
-                text.push(' ');
-                text.push_str(language(locale));
-            }
+            text.push(' ');
+            text.push_str(language(locale));
             config.instructions = Some(text);
             config.sample = options
                 .preview
-                .then(|| preview_sample(options.persona, options.locale.as_deref()).into());
+                .then(|| preview_sample(Some(persona), Some(locale)).into());
         } else {
-            config.instructions = Some(instructions(start));
+            config.instructions = Some(instructions(persona, locale));
             config.gemini_async_tools = provider == live::Provider::GeminiLive;
         }
         #[cfg(test)]
@@ -250,19 +217,7 @@ impl Coordinator {
             assert!(peer.ip().is_loopback());
             config.endpoint = format!("ws://{peer}{}", url::Url::parse(endpoint).unwrap().path());
         }
-        let lease = if options.preview || options.live() {
-            None
-        } else if self
-            .owners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id.clone())
-        {
-            Some(Lease(self.owners.clone(), id.clone()))
-        } else {
-            return Err(VoiceError::Denied);
-        };
-        Ok((lease, config, key.clone(), profile, vendor))
+        Ok((config, profile, vendor))
     }
 }
 
@@ -273,10 +228,14 @@ impl VoiceHandler for Coordinator {
         start: VoiceStart,
         stream: VoiceDuplex,
     ) -> Boxed<Result<(), VoiceError>> {
-        let route = self.prepare(&context, &start);
+        let validation = Self::validate(&context, &start);
+        let owners = self.owners.clone();
+        #[cfg(test)]
+        let peer = self.peer;
         #[cfg(test)]
         let file = self.live_status.clone();
         Box::pin(async move {
+            validation?;
             let options = &start.options;
             if options.live() && context.remote {
                 return Err(VoiceError::Denied);
@@ -297,7 +256,39 @@ impl VoiceHandler for Coordinator {
                     return Err(VoiceError::Denied);
                 }
             }
-            let (_lease, mut config, env, profile, vendor) = route?;
+            let services = context
+                .services
+                .production
+                .as_ref()
+                .ok_or(VoiceError::Denied)?;
+            let configuration = services.configuration.clone();
+            let fallback = configuration.clone();
+            let snapshot = exec::spawn_blocking(move || configuration.snapshot())
+                .await
+                .ok()
+                .and_then(Result::ok);
+            let voice_settings = snapshot.as_ref().unwrap_or(&fallback).voice();
+            let coordinator = Coordinator {
+                owners: owners.clone(),
+                #[cfg(test)]
+                peer,
+                #[cfg(test)]
+                live_status: file.clone(),
+            };
+            let (mut config, profile, vendor) =
+                coordinator.build_config(&start, &voice_settings)?;
+            let session = &context.session.id;
+            let _lease = if options.preview || options.live() {
+                None
+            } else if owners
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(session.clone())
+            {
+                Some(Lease(owners, session.clone()))
+            } else {
+                return Err(VoiceError::Denied);
+            };
             let source = context.core.interaction.clone().map(LiveStatus::Authority);
             #[cfg(test)]
             let source = file.map(LiveStatus::File).or(source);
@@ -315,7 +306,6 @@ impl VoiceHandler for Coordinator {
                     same_task(&source.read(&start.session_id), initial)
                 })
             };
-            let session = &context.session.id;
             let binding = if options.preview || options.live() {
                 None
             } else {
@@ -328,11 +318,6 @@ impl VoiceHandler for Coordinator {
                         .map_err(|_| VoiceError::Denied)?,
                 )
             };
-            let services = context
-                .services
-                .production
-                .as_ref()
-                .ok_or(VoiceError::Denied)?;
             let catalog = services.models.catalog();
             if !catalog.provider_permitted(&provider::Id(vendor.into()))
                 || catalog.builtin_disabled(vendor)
@@ -341,37 +326,27 @@ impl VoiceHandler for Coordinator {
             }
             let credentials = context.core.credentials.clone();
             let key = exec::spawn_blocking(move || {
-                let selected = match &profile {
-                    Some(name) => {
-                        let mut matching = credentials
-                            .list(&vendor.into())
-                            .map_err(|_| VoiceError::Unavailable)?
-                            .into_iter()
-                            .filter(|row| row.label().as_str() == Some(name.as_str()));
-                        match (matching.next(), matching.next()) {
-                            (Some(info), None) => Some(info),
-                            _ => return Err(VoiceError::Unavailable),
-                        }
-                    }
-                    None => credentials
-                        .active(&vendor.into())
-                        .map_err(|_| VoiceError::Unavailable)?,
+                let mut matching = credentials
+                    .list(&vendor.into())
+                    .map_err(|_| VoiceError::Unavailable)?
+                    .into_iter()
+                    .filter(|row| row.label().as_str() == Some(profile.as_str()));
+                let info = match (matching.next(), matching.next()) {
+                    (Some(info), None) => info,
+                    _ => return Err(VoiceError::ProfileRequired),
                 };
-                match selected {
-                    Some(info) => match info
-                        .secret()
-                        .domain()
-                        .map_err(|_| VoiceError::Unavailable)?
-                    {
-                        credential::Value::Key(value) => value
-                            .key
-                            .as_str()
-                            .filter(|s| !s.trim().is_empty())
-                            .map(Credential::value)
-                            .ok_or(VoiceError::Unavailable),
-                        credential::Value::OAuth(_) => Err(VoiceError::Unavailable),
-                    },
-                    None => env.ok_or(VoiceError::Unavailable),
+                match info
+                    .secret()
+                    .domain()
+                    .map_err(|_| VoiceError::Unavailable)?
+                {
+                    credential::Value::Key(value) => value
+                        .key
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(Credential::value)
+                        .ok_or(VoiceError::ProfileRequired),
+                    credential::Value::OAuth(_) => Err(VoiceError::ProfileRequired),
                 }
             })
             .await

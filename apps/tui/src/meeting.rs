@@ -1,13 +1,15 @@
 use crate::{
+    chrome,
     decision::Call,
     keymap::SelectAction,
-    session::{self, App, Modal},
+    session::{App, Modal},
+    style::Color,
     terminal::{self, Editor, Key},
     wire::{self, field},
 };
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
-use ycoding_client::{Client, Location, Scope};
+use ycoding_client::{Client, Location, Scope, voice_device::Provider};
 
 mod presentation;
 pub(crate) use presentation::panel;
@@ -21,9 +23,225 @@ const MODES: [(&str, &str); 4] = [
     ("private", "Private"),
 ];
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Capabilities {
+    pub loaded: bool,
+    pub error: Option<String>,
+    pub meeting_enabled: bool,
+    pub meeting_configured: bool,
+    pub meeting_provider: Option<String>,
+    pub meeting_model: Option<String>,
+    pub meeting_profile: Option<String>,
+    pub meeting_voice: Option<String>,
+    pub meeting_setup_issue: Option<String>,
+    pub voice_enabled: bool,
+    pub voice_configured: bool,
+    pub voice_provider: Option<String>,
+    pub voice_profile: Option<String>,
+    pub voice_setup_issue: Option<String>,
+}
+
+impl Capabilities {
+    pub(crate) fn from_value(value: Value) -> Self {
+        Self {
+            loaded: true,
+            error: None,
+            meeting_enabled: value["enabled"] == true,
+            meeting_configured: value["configured"] == true,
+            meeting_provider: field(&value, "default_provider").map(terminal::safe),
+            meeting_model: field(&value, "default_model").map(terminal::safe),
+            meeting_profile: field(&value, "default_profile").map(terminal::safe),
+            meeting_voice: field(&value, "default_voice").map(terminal::safe),
+            meeting_setup_issue: field(&value, "setup_issue").map(terminal::safe),
+            voice_enabled: value["voice_enabled"] == true,
+            voice_configured: value["voice_configured"] == true,
+            voice_provider: field(&value, "voice_provider").map(terminal::safe),
+            voice_profile: field(&value, "voice_profile").map(terminal::safe),
+            voice_setup_issue: field(&value, "voice_setup_issue").map(terminal::safe),
+        }
+    }
+
+    pub(crate) fn record_error(&mut self, error: &str) {
+        self.error = Some(terminal::safe(error));
+    }
+
+    pub(crate) fn meeting_ready(&self) -> bool {
+        self.meeting_enabled && self.meeting_configured
+    }
+
+    pub(crate) fn voice_ready(&self) -> bool {
+        self.voice_enabled && self.voice_configured
+    }
+
+    pub(crate) fn voice_route_provider(&self) -> Option<Provider> {
+        match self.voice_provider.as_deref() {
+            Some("google" | "gemini_live") => Some(Provider::GeminiLive),
+            Some("openai" | "openai_live" | "openai_realtime") => Some(Provider::OpenAIRealtime),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn provider_label(provider: &str) -> String {
+        match provider {
+            "openai" | "openai_live" => "OpenAI Live".into(),
+            "openai_realtime" => "OpenAI Realtime".into(),
+            "google" | "gemini_live" => "Google Live".into(),
+            other => terminal::safe(other),
+        }
+    }
+
+    pub(crate) fn voice_short(&self) -> String {
+        if self.voice_ready() {
+            return match (
+                self.voice_provider.as_deref(),
+                self.voice_profile.as_deref(),
+            ) {
+                (Some(provider), Some(profile)) => {
+                    format!("{} · {profile}", Self::provider_label(provider))
+                }
+                (Some(provider), None) => Self::provider_label(provider),
+                _ => "Ready".into(),
+            };
+        }
+        if !self.loaded {
+            return if self.error.is_some() {
+                "Voice unavailable".into()
+            } else {
+                "Checking…".into()
+            };
+        }
+        if !self.voice_enabled {
+            return "Voice disabled".into();
+        }
+        match self.voice_provider.as_deref() {
+            Some(provider) => format!("{} profile unset", Self::provider_label(provider)),
+            None => "Voice profile unset".into(),
+        }
+    }
+
+    pub(crate) fn meeting_short(&self) -> String {
+        if self.meeting_ready() {
+            return match (
+                self.meeting_provider.as_deref(),
+                self.meeting_profile.as_deref(),
+            ) {
+                (Some(provider), Some(profile)) => {
+                    format!("{} · {profile}", Self::provider_label(provider))
+                }
+                (Some(provider), None) => Self::provider_label(provider),
+                _ => "Ready".into(),
+            };
+        }
+        if !self.loaded {
+            return if self.error.is_some() {
+                "Meeting unavailable".into()
+            } else {
+                "Checking…".into()
+            };
+        }
+        if !self.meeting_enabled {
+            return "Meeting capture disabled".into();
+        }
+        match self.meeting_provider.as_deref() {
+            Some(provider) => format!("{} profile unset", Self::provider_label(provider)),
+            None => "Meeting profile unset".into(),
+        }
+    }
+
+    fn provider_article_name(provider: &str) -> &'static str {
+        match provider {
+            "google" | "gemini_live" => "a Google",
+            _ => "an OpenAI",
+        }
+    }
+
+    pub(crate) fn voice_issue(&self) -> String {
+        if let Some(issue) = &self.voice_setup_issue {
+            return issue.clone();
+        }
+        if let Some(error) = &self.error {
+            return error.clone();
+        }
+        if !self.loaded {
+            return "Checking voice readiness…".into();
+        }
+        let provider = self.voice_provider.as_deref().unwrap_or("openai");
+        if !self.voice_enabled {
+            format!(
+                "Voice is off. Set voice.enable to true and voice.{provider}.profile to an API-key profile in ycoding.json."
+            )
+        } else {
+            format!(
+                "voice.{provider}.profile is not set. Add {} API-key profile in Integrations, then set voice.{provider}.profile in ycoding.json.",
+                Self::provider_article_name(provider)
+            )
+        }
+    }
+
+    pub(crate) fn meeting_issue(&self) -> String {
+        if let Some(issue) = &self.meeting_setup_issue {
+            return issue.clone();
+        }
+        if let Some(error) = &self.error {
+            return error.clone();
+        }
+        if !self.loaded {
+            return "Checking meeting readiness…".into();
+        }
+        let provider = self.meeting_provider.as_deref().unwrap_or("google");
+        if !self.meeting_enabled {
+            format!(
+                "Meeting capture is off. Set meeting.enable to true and meeting.{provider}.profile to an API-key profile in ycoding.json."
+            )
+        } else {
+            format!(
+                "meeting.{provider}.profile is not set. Add {} API-key profile in Integrations, then set meeting.{provider}.profile in ycoding.json.",
+                Self::provider_article_name(provider)
+            )
+        }
+    }
+
+    pub(crate) fn voice_footer_badge(&self) -> Option<(String, Color)> {
+        if !self.loaded {
+            return None;
+        }
+        if self.voice_ready() {
+            let label = match (
+                self.voice_provider.as_deref(),
+                self.voice_profile.as_deref(),
+            ) {
+                (Some(provider), Some(profile)) => format!("Voice: {provider}/{profile}"),
+                (Some(provider), None) => format!("Voice: {provider}"),
+                _ => "Voice: ready".into(),
+            };
+            Some((label, chrome::SUCCESS))
+        } else {
+            Some(("Voice: disabled".into(), chrome::WARNING))
+        }
+    }
+
+    pub(crate) fn meeting_footer_badge(&self) -> Option<(String, Color)> {
+        if !self.loaded {
+            return None;
+        }
+        if self.meeting_ready() {
+            let label = match (
+                self.meeting_provider.as_deref(),
+                self.meeting_profile.as_deref(),
+            ) {
+                (Some(provider), Some(profile)) => format!("Meeting: {provider}/{profile}"),
+                (Some(provider), None) => format!("Meeting: {provider}"),
+                _ => "Meeting: ready".into(),
+            };
+            Some((label, chrome::SUCCESS))
+        } else {
+            Some(("Meeting: disabled".into(), chrome::WARNING))
+        }
+    }
+}
+
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 enum Screen {
-    Setup,
     #[default]
     Room,
     Transcript,
@@ -35,20 +253,10 @@ enum Screen {
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Item {
-    Link,
-    Workspace,
-    Agent,
-    Engineering,
-    Provider,
-    Model,
-    Profile,
-    Voice,
     Mode,
     Enable,
     Start,
-    Join,
     Chat,
-    RetryAgent,
     Transcript,
     Notes,
     Activity,
@@ -57,21 +265,6 @@ enum Item {
     Speak,
     Leave,
     Refresh,
-    New,
-}
-
-#[derive(Default)]
-struct Setup {
-    link: Editor,
-    agent: Option<String>,
-    engineering: Option<Value>,
-    provider: Option<String>,
-    model: Editor,
-    profile: Editor,
-    voice: Editor,
-    invalid_labels: Vec<Item>,
-    mode: usize,
-    enable: bool,
 }
 
 fn label(value: &str) -> bool {
@@ -89,61 +282,10 @@ fn label(value: &str) -> bool {
             .any(|word| word.eq_ignore_ascii_case("bearer") || word.eq_ignore_ascii_case("basic"))
 }
 
-impl Setup {
-    fn editor(&mut self, item: Item) -> Option<&mut Editor> {
-        match item {
-            Item::Link => Some(&mut self.link),
-            Item::Model => Some(&mut self.model),
-            Item::Profile => Some(&mut self.profile),
-            Item::Voice => Some(&mut self.voice),
-            _ => None,
-        }
-    }
-
-    fn start(&self, app: &App) -> Option<Value> {
-        if !self.invalid_labels.is_empty() {
-            return None;
-        }
-        let mut body = json!({});
-        if let Some(model) = self
-            .engineering
-            .clone()
-            .or_else(|| crate::target::model(app))
-        {
-            body["engineering_model"] = model;
-        }
-        if let Some(provider) = &self.provider {
-            body["live_provider"] = json!(provider);
-        }
-        for (name, value) in [
-            ("live_model", &self.model),
-            ("live_profile", &self.profile),
-            ("voice", &self.voice),
-        ] {
-            let value = value.text();
-            if !label(&value) {
-                return None;
-            }
-            if !value.trim().is_empty() {
-                body[name] = json!(value.trim());
-            }
-        }
-        Some(body)
-    }
-
-    fn join(&self) -> Value {
-        json!({"meet": self.link.text().trim(), "mode": MODES[self.mode].0,
-            "speaking_enabled": self.enable})
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct State {
     screen: Screen,
     selected: usize,
-    setup: Setup,
-    pending_agent: Option<String>,
-    caps: Value,
     room: Value,
     notes: Value,
     speech: Editor,
@@ -157,8 +299,6 @@ pub(crate) struct State {
     pending: Option<Op>,
     queued: Option<Call>,
     refresh: Option<Instant>,
-    joining: bool,
-    admission_unknown: bool,
     prefixed: bool,
 }
 
@@ -169,8 +309,6 @@ enum Op {
     Snapshot,
     Intelligence,
     Start,
-    Agent,
-    Join,
     Control,
     Speak,
     Leave,
@@ -190,8 +328,6 @@ impl Op {
             Self::Current | Self::Snapshot => "meeting.snapshot",
             Self::Intelligence => "meeting.intelligence",
             Self::Start => "meeting.start",
-            Self::Agent => "session.switchAgent",
-            Self::Join => "meeting.join",
             Self::Control => "meeting.control",
             Self::Speak => "meeting.speak",
             Self::Leave => "meeting.leave",
@@ -231,7 +367,7 @@ impl State {
         field(&self.room, "phase").unwrap_or("unknown")
     }
 
-    fn active(&self) -> bool {
+    pub(crate) fn active(&self) -> bool {
         matches!(
             self.phase(),
             "joining" | "waiting" | "listening" | "reconnecting" | "leaving"
@@ -274,18 +410,6 @@ impl State {
         self.refresh = None;
     }
 
-    fn switch_agent(&mut self) {
-        if let Some(agent) = &self.pending_agent
-            && let Some(id) = field(&self.room, "session_id")
-        {
-            self.feedback = None;
-            self.queue(
-                Op::Agent,
-                session::session_call(Op::Agent.name(), id, json!({"agent":agent})),
-            );
-        }
-    }
-
     fn request(&mut self, location: &Location, op: Op, mut body: Value) {
         if !matches!(op, Op::Capabilities | Op::Start | Op::Current) {
             if let Some(id) = field(&self.room, "meeting_id") {
@@ -315,7 +439,6 @@ impl State {
 
     pub(crate) fn disconnected(&mut self) {
         if self.writing() {
-            self.admission_unknown = self.pending == Some(Op::Join);
             if self.pending == Some(Op::Start) {
                 self.forget_room();
             }
@@ -328,22 +451,17 @@ impl State {
         }
         self.pending = None;
         self.queued = None;
-        self.joining = false;
         self.fresh = false;
         self.refresh = Some(Instant::now());
     }
 
     fn forget_room(&mut self) {
         self.room = Value::Null;
-        self.admission_unknown = false;
         self.read_error = None;
-        self.pending_agent = None;
         self.notes = Value::Null;
-        self.setup = Setup::default();
         self.speech.clear();
         self.screen = Screen::Room;
         self.selected = 0;
-        self.joining = false;
     }
 }
 
@@ -351,40 +469,29 @@ pub(crate) fn reset(app: &mut App) {
     if matches!(app.modal, Modal::Meeting) {
         app.modal = Modal::None;
     }
+    app.capabilities = Capabilities::default();
     app.meeting = State {
         serial: app.meeting.serial,
         ..State::default()
     };
 }
 
-pub(crate) fn open(app: &mut App, new: bool) {
-    let agent = crate::target::agent(app)
-        .and_then(|v| field(v, "id"))
-        .map(str::to_owned);
-    let state = &mut app.meeting;
+pub(crate) fn open(app: &mut App) {
     app.modal = Modal::Meeting;
-    if state.writing() {
+    if app.meeting.writing() {
         return;
     }
-    state.selected = 0;
-    state.prefixed = false;
-    state.read_error = None;
-    state.speech.clear();
-    state.fresh = false;
-    if new
-        && (state.pending_agent.is_none() || matches!(state.phase(), "left" | "denied" | "failed"))
-    {
-        state.screen = Screen::Setup;
-        state.setup = Setup {
-            agent,
-            ..Setup::default()
-        };
-        state.feedback = None;
-        state.caps = Value::Null;
-        state.request(&app.location, Op::Capabilities, json!({}));
+    app.meeting.selected = 0;
+    app.meeting.prefixed = false;
+    app.meeting.read_error = None;
+    app.meeting.speech.clear();
+    app.meeting.fresh = false;
+    app.meeting.screen = Screen::Room;
+    if !app.capabilities.loaded {
+        app.meeting
+            .request(&app.location, Op::Capabilities, json!({}));
     } else {
-        state.screen = Screen::Room;
-        state.request(&app.location, Op::Current, json!({}));
+        app.meeting.request(&app.location, Op::Current, json!({}));
     }
 }
 
@@ -430,12 +537,7 @@ pub(crate) fn due(app: &mut App, now: Instant) -> Option<Job> {
     }
     if refresh_at(app).is_some_and(|at| at <= now) {
         let state = &mut app.meeting;
-        let op = if matches!(app.modal, Modal::Meeting) && state.screen == Screen::Setup {
-            Op::Capabilities
-        } else {
-            Op::Snapshot
-        };
-        state.request(&app.location, op, json!({}));
+        state.request(&app.location, Op::Snapshot, json!({}));
     }
     let state = &mut app.meeting;
     let call = state.queued.take()?;
@@ -460,6 +562,9 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
             value
         }
         Err(error) => {
+            if op == Op::Capabilities {
+                app.capabilities.record_error(&error);
+            }
             if op.writes() {
                 state.feedback = Some(error);
             } else {
@@ -468,8 +573,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
                     state.refresh = Some(Instant::now() + Duration::from_secs(2));
                 }
             }
-            state.joining = false;
-            if op == Op::Agent || op == Op::Join || op == Op::Speak {
+            if op == Op::Speak {
                 state.screen = Screen::Room;
                 state.selected = 0;
             }
@@ -493,17 +597,20 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
         }
     };
     if op == Op::Capabilities {
-        if state.caps.is_null() {
-            state.setup.provider = field(&value, "default_provider")
-                .filter(|value| label(value))
-                .map(str::to_owned);
-        }
-        state.caps = value;
-        if state.screen == Screen::Room
-            && state.caps["configured"] == true
-            && state.pending_agent.is_none()
+        let previous_issue =
+            (!app.capabilities.voice_ready()).then(|| app.capabilities.voice_issue());
+        app.capabilities = Capabilities::from_value(value);
+        app.voice.sync_capabilities(&app.capabilities);
+        if app.capabilities.voice_ready()
+            && let Some(issue) = previous_issue
         {
-            state.feedback = None;
+            crate::interaction::clear_notice_if(app, &issue);
+        }
+        if app.capabilities.meeting_ready() {
+            app.meeting.feedback = None;
+        }
+        if visible && !app.meeting.fresh {
+            app.meeting.request(&app.location, Op::Current, json!({}));
         }
         return None;
     }
@@ -531,7 +638,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
             }
             state.notes = value;
         }
-    } else if op != Op::Agent {
+    } else {
         if op == Op::Current
             && (value["meeting_id"] != state.room["meeting_id"]
                 || value["session_id"] != state.room["session_id"]
@@ -557,12 +664,8 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
         let selected = presentation::items(state).get(state.selected).copied();
         let previous_mode = field(&state.room, "mode").map(str::to_owned);
         state.room = value;
-        if (state.admission_unknown && state.active())
-            || matches!(state.phase(), "denied" | "failed" | "left")
-        {
-            state.admission_unknown = false;
+        if matches!(state.phase(), "denied" | "failed" | "left") {
             state.feedback = None;
-            state.setup = Setup::default();
         }
         if state.screen == Screen::Room {
             state.selected = selected
@@ -582,39 +685,14 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
         state.notes = Value::Null;
         state.screen = Screen::Room;
         state.selected = 0;
-        state.pending_agent = state.setup.agent.take();
-        if state.pending_agent.is_some() {
-            state.switch_agent();
-            return None;
-        }
-    }
-    if op == Op::Agent {
-        state.pending_agent = None;
-    }
-    if matches!(op, Op::Start | Op::Agent)
-        && std::mem::take(&mut state.joining)
-        && visible
-        && state.phase() == "ready"
-    {
-        state.request(&app.location, Op::Join, state.setup.join());
-        return None;
-    }
-    if op == Op::Join {
-        state.setup = Setup::default();
-        state.screen = Screen::Room;
-        state.selected = 0;
     }
     if state.active() {
         state.refresh = Some(Instant::now() + Duration::from_secs(2));
     }
-    if matches!(op, Op::Snapshot | Op::Current) && visible {
-        if state.reading() {
-            state.request(&app.location, Op::Intelligence, json!({}));
-        } else if state.phase() == "ready" && state.caps.is_null() {
-            state.request(&app.location, Op::Capabilities, json!({}));
-        }
+    if matches!(op, Op::Snapshot | Op::Current) && visible && state.reading() {
+        state.request(&app.location, Op::Intelligence, json!({}));
     }
-    if matches!(op, Op::Start | Op::Agent | Op::Join) && visible {
+    if op == Op::Start && visible {
         return field(&state.room, "session_id").map(str::to_owned);
     }
     None
@@ -623,85 +701,20 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
 pub(crate) enum Next {
     None,
     Chat(String),
-    Workspaces,
-}
-
-fn next<T: PartialEq + Clone>(values: impl Iterator<Item = T>, current: &Option<T>) -> Option<T> {
-    let values = values.collect::<Vec<_>>();
-    let index = values
-        .iter()
-        .position(|s| Some(s) == current.as_ref())
-        .map_or(0, |i| i + 1);
-    values.get(index).or_else(|| values.first()).cloned()
 }
 
 fn activate(app: &mut App, item: Item) -> Next {
-    let creating = app.meeting.screen == Screen::Setup;
-    if item == Item::New {
-        open(app, true);
-        return Next::None;
-    }
-    if item == Item::Agent {
-        app.meeting.setup.agent = next(
-            app.selectable_agents()
-                .into_iter()
-                .filter_map(|a| field(a, "id").map(str::to_owned)),
-            &app.meeting.setup.agent,
-        );
-        return Next::None;
-    }
-    if item == Item::Engineering {
-        let current = app
-            .meeting
-            .setup
-            .engineering
-            .clone()
-            .or_else(|| crate::target::model(app));
-        if let Some(route) = next(crate::model::engineering_routes(&app.models), &current) {
-            app.meeting.setup.engineering = Some(route);
-            app.meeting.feedback = None;
-        } else {
-            app.meeting.feedback = Some("No alternate engineering model available".into());
-        }
-        return Next::None;
-    }
+    let model = crate::target::model(app);
+    let ready_to_start = app.capabilities.meeting_ready();
+    let issue = app.capabilities.meeting_issue();
+    let capabilities_loaded = app.capabilities.loaded;
     let state = &mut app.meeting;
     let place = &app.location;
-    let ready = creating || state.phase() == "ready";
-    let form = &mut state.setup;
+    let ready = state.phase() == "ready";
     match item {
-        Item::Workspace => return Next::Workspaces,
-        Item::Provider => {
-            form.provider = next(
-                state.caps["providers"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|p| p.as_str().filter(|value| label(value)).map(str::to_owned)),
-                &form.provider,
-            );
-            form.model.clear();
-            form.profile.clear();
-            form.voice.clear();
-            form.invalid_labels.clear();
-        }
-        Item::Mode if ready => form.mode = (form.mode + 1) % MODES.len(),
-        Item::Enable if ready => form.enable = !form.enable,
-        Item::Link | Item::Model | Item::Profile | Item::Voice => state.selected += 1,
         Item::Refresh => {
             state.feedback = None;
-            state.request(
-                place,
-                if creating {
-                    Op::Capabilities
-                } else {
-                    Op::Current
-                },
-                json!({}),
-            );
-        }
-        Item::Chat | Item::Join if !creating && state.pending_agent.is_some() => {
-            state.feedback = Some("Agent not confirmed · Retry agent first".into());
+            state.request(place, Op::Current, json!({}));
         }
         Item::Chat => {
             if let Some(id) = field(&state.room, "session_id") {
@@ -721,33 +734,27 @@ fn activate(app: &mut App, item: Item) -> Next {
             state.scroll = (item == Item::Notes).then_some(0);
             state.request(place, Op::Intelligence, json!({}));
         }
-        _ if !app.online || (!creating && !state.fresh) => {
+        Item::Start => {
+            if !ready_to_start {
+                state.feedback = Some(issue);
+                if app.online && !capabilities_loaded {
+                    state.request(place, Op::Capabilities, json!({}));
+                }
+                return Next::None;
+            }
+            if !app.online {
+                state.feedback = Some("Offline · controls unavailable".into());
+                return Next::None;
+            }
+            let mut body = json!({});
+            if let Some(model) = model {
+                body["engineering_model"] = model;
+            }
+            state.request(place, Op::Start, body);
+        }
+        _ if !app.online || !state.fresh => {
             state.feedback = Some("Refresh Meetings before using this control".into())
         }
-        Item::RetryAgent => state.switch_agent(),
-        Item::Join if ycoding_schema::meeting::meet_code(form.link.text().trim()).is_none() => {
-            state.feedback = Some("Enter a valid Google Meet link or code".into())
-        }
-        Item::Join if state.caps["configured"] != true || state.caps["enabled"] != true => {
-            state.feedback = Some(
-                field(&state.caps, "setup_issue")
-                    .unwrap_or("Set up the host participant before joining")
-                    .to_owned(),
-            );
-            if !creating {
-                state.request(place, Op::Capabilities, json!({}));
-            }
-        }
-        Item::Start | Item::Join if creating => {
-            let Some(body) = app.meeting.setup.start(app) else {
-                app.meeting.feedback =
-                    Some("Invalid label · use a model, profile or voice name".into());
-                return Next::None;
-            };
-            app.meeting.joining = item == Item::Join;
-            app.meeting.request(place, Op::Start, body);
-        }
-        Item::Join if ready => state.request(place, Op::Join, state.setup.join()),
         Item::Speak if state.can_speak() => {
             state.screen = Screen::Speech;
             state.speech.clear();
@@ -814,15 +821,6 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             back = true;
         } else if let Some((_, index)) = view.options.iter().find(|(y, _)| row == p.y + y) {
             app.meeting.selected = *index;
-            if app.meeting.screen != Screen::Review
-                && app
-                    .meeting
-                    .setup
-                    .editor(presentation::items(&app.meeting)[*index])
-                    .is_some()
-            {
-                return Next::None;
-            }
             action = Some(Submit);
         } else {
             return Next::None;
@@ -838,16 +836,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             Screen::Notes => state.return_to_room(Item::Notes),
             Screen::Activity => state.return_to_room(Item::Activity),
             Screen::Speech => state.return_to_room(Item::Speak),
-            _ => {
-                if state.screen == Screen::Setup {
-                    state.setup = Setup::default();
-                    state.pending = None;
-                    state.queued = None;
-                    state.refresh = Some(Instant::now());
-                }
-                state.screen = Screen::Room;
-                app.modal = Modal::None;
-            }
+            Screen::Room => app.modal = Modal::None,
         }
         return Next::None;
     }
@@ -954,38 +943,9 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         Some(Previous) => state.selected = state.selected.checked_sub(1).unwrap_or(last),
         Some(PageUp) => state.selected = state.selected.saturating_sub(8),
         Some(PageDown) => state.selected = (state.selected + 8).min(last),
-        Some(Home | End) if state.setup.editor(item).is_none() => {
-            state.selected = if matches!(action, Some(Home)) {
-                0
-            } else {
-                last
-            }
-        }
-        _ => {
-            if state.setup.invalid_labels.contains(&item) {
-                if matches!(key, Key::Backspace | Key::Delete) {
-                    state.setup.invalid_labels.retain(|bad| *bad != item);
-                    state.feedback = None;
-                }
-            } else if let Some(editor) = state.setup.editor(item) {
-                if let Key::Paste(text) = key {
-                    editor.insert(if item == Item::Link {
-                        text.trim()
-                    } else {
-                        &text
-                    });
-                } else if !matches!(key, Key::Newline) {
-                    editor.edit(key);
-                }
-                let limit = if item == Item::Model { 256 } else { 128 };
-                if item != Item::Link
-                    && (!label(&editor.text()) || editor.text().encode_utf16().count() > limit)
-                {
-                    editor.clear();
-                    state.setup.invalid_labels.push(item);
-                }
-            }
-        }
+        Some(Home) => state.selected = 0,
+        Some(End) => state.selected = last,
+        _ => {}
     }
     Next::None
 }

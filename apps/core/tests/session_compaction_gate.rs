@@ -459,27 +459,10 @@ fn acp_gate_uses_the_live_window_for_cap_and_advisory_levels() {
 }
 
 #[test]
-fn acp_window_without_fresh_usage_still_caps_the_estimate_before_dispatch() {
-    let policy = policy(r#"{"advisory":{"consider_percent":50,"strongly_advised_percent":70}}"#);
-    let (pressure, capabilities) = downstream_budget(
-        live(500_000),
-        400_000,
-        Some(Downstream::Window { size: 350_000 }),
-    );
+fn acp_without_any_downstream_sample_budgets_the_transcript_estimate() {
+    let (pressure, capabilities) = downstream_budget(live(500_000), 400_000, None);
     assert_eq!(pressure, 400_000);
-    assert_eq!(capabilities.context_window_tokens, 350_000);
-    assert_eq!(level(&capabilities, &policy, pressure), Level::Mandatory);
-
-    let (_, larger) = downstream_budget(
-        live(500_000),
-        400_000,
-        Some(Downstream::Window { size: 900_000 }),
-    );
-    assert_eq!(larger.context_window_tokens, 500_000);
-
-    let (_, unvalidated) =
-        downstream_budget(live(500_000), 400_000, Some(Downstream::Window { size: 0 }));
-    assert_eq!(unvalidated.context_window_tokens, 500_000);
+    assert_eq!(capabilities.context_window_tokens, 500_000);
 
     assert_eq!(
         calibrated_input_pressure(Window::of("openai-responses"), 400_000, None, None),

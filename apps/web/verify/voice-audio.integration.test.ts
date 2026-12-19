@@ -32,12 +32,12 @@ async function capture(page: Page, name: string) {
   writeFileSync(join(captures, `${name}.png`), Buffer.from(await page.screenshot(), "base64"))
 }
 
-async function open(page: Page, width: number, height: number, theme: string) {
+async function open(page: Page, width: number, height: number, theme: string, query = "") {
   if (width < 500) await page.setMobileViewport(width, height)
   else await page.setViewport(width, height)
-  await page.navigate(url)
+  await page.navigate(url + query)
   await page.evaluate(`localStorage.clear()`)
-  await page.navigate(url)
+  await page.navigate(url + query)
   for (let attempt = 0; attempt < 80 && !await page.evaluate(`typeof window.voiceOpen === 'function'`); attempt++) await Bun.sleep(25)
   await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`)
   await page.evaluate(`window.voiceOpen()`)
@@ -105,7 +105,7 @@ test("Voice tab at 1440x900 sits at the reference positions with source and lang
     near(selects[0]![1]!, 28)
     near(selects[1]![0]!, selects[0]![0]!)
     expect(selects[1]![2]!).toBeGreaterThan(selects[0]![2]!)
-    expect(await page.evaluate(`document.querySelector('.voice-lab__source:last-child select').getBoundingClientRect().right`)).toBeCloseTo(1033, 0)
+    expect(await page.evaluate(`document.querySelector('.voice-lab__source:last-child').getBoundingClientRect().right`)).toBeCloseTo(1033, 0)
     const list = await rect(page, ".voice-lab__voices")
     near(list.y, 431)
     near(list.height, 185)
@@ -223,95 +223,65 @@ test("at 200% and 300% zoom with reduced motion every control is reachable by ke
 
 const sources = (page: Page) => page.evaluate(`[...document.querySelectorAll('.voice-lab__source select')].map((select) => { const box = select.getBoundingClientRect(); return { id: select.id, y: box.y, right: box.right, options: [...select.options].map((option) => option.textContent), value: select.value } })`) as Promise<{ id: string; y: number; right: number; options: string[]; value: string }[]>
 const waitFor = async (page: Page, expression: string) => { for (let attempt = 0; attempt < 80 && !await page.evaluate(expression); attempt++) await Bun.sleep(25); expect(await page.evaluate(expression)).toBe(true) }
-const choose = (page: Page, id: string, value: string) => page.evaluate(`(() => { const select = document.querySelector('#${id}'); select.value = ${JSON.stringify(value)}; select.dispatchEvent(new Event('change', { bubbles: true })) })()`)
 
-test("each cloud provider offers its connected API-key profile names, keeps its own choice and sends it with auditions and Save & try", async () => {
+test("the machine's configured provider and profile are read-only and sent with auditions and Save & try, never a browser choice", async () => {
   const page = await browser!.openPage()
   try {
     await open(page, 1440, 900, "dark")
-    expect((await sources(page)).map((select) => select.id)).toEqual(["voice-lab-source", "voice-lab-locale"])
     await page.evaluate(`window.voiceConnect()`)
-    await waitFor(page, `!!document.querySelector('#voice-lab-profile')`)
-    expect(await page.evaluate(`window.voiceProfileLoads()`)).toEqual(["ses_fixture"])
-    let selects = await sources(page)
-    expect(selects.map((select) => select.id)).toEqual(["voice-lab-source", "voice-lab-locale", "voice-lab-profile"])
-    expect(new Set(selects.map((select) => select.y)).size).toBe(1)
-    expect(selects[2]!.right).toBeLessThanOrEqual(1033)
-    expect(selects[2]!.options).toEqual(["Active profile", "studio · active", "alt"])
-    expect(selects[2]!.value).toBe("")
+    expect((await sources(page)).map((select) => select.id)).toEqual(["voice-lab-source", "voice-lab-locale"])
+    expect((await sources(page))[0]!.options).toEqual(["On this device", "Gemini Live"])
+    expect(await page.evaluate(`document.querySelector('#voice-lab-profile') === null`)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('.voice-lab__profile-readonly').textContent`)).toBe("studio")
     expect((await rect(page, ".voice-lab__voices")).y).toBeCloseTo(431, 0)
     expect(await page.evaluate(`document.querySelector('dialog.voice-lab').getBoundingClientRect().height`)).toBe(624)
 
-    await choose(page, "voice-lab-profile", "alt")
     await press(page, ".voice-lab__listen")
     await waitFor(page, `window.voiceStarts().length === 1`)
-    expect(await page.evaluate(`window.voiceStarts()[0]`)).toMatchObject({ provider: "geminiLive", profile: "alt", preview: true })
-    expect(await page.evaluate(`document.querySelector('.voice-lab__disclosure').textContent`)).toContain("API key profile “alt”")
-
-    await choose(page, "voice-lab-source", "openaiRealtime")
-    selects = await sources(page)
-    expect(selects[2]!.options).toEqual(["Active profile", "work · active", "personal"])
-    expect(selects[2]!.value).toBe("")
-    await choose(page, "voice-lab-profile", "personal")
-    await choose(page, "voice-lab-source", "geminiLive")
-    expect((await sources(page))[2]!.value).toBe("alt")
-    await choose(page, "voice-lab-source", "openaiRealtime")
-    await capture(page, "voice-profile-openai-1440x900-dark")
+    expect(await page.evaluate(`window.voiceStarts()[0]`)).toMatchObject({ provider: "geminiLive", profile: "studio", preview: true })
+    expect(await page.evaluate(`document.querySelector('.voice-lab__disclosure').textContent`)).toContain("through your Gemini Live account")
     await click(page, ".voice-lab__save")
-    expect(await page.evaluate(`window.voiceSaved().profiles`)).toEqual({ geminiLive: "alt", openaiRealtime: "personal" })
+    expect(await page.evaluate(`window.voiceSaved()`)).not.toHaveProperty("profiles")
     await waitFor(page, `window.voiceStarts().length === 2`)
-    expect(await page.evaluate(`window.voiceStarts()[1]`)).toMatchObject({ provider: "openaiRealtime", profile: "personal" })
-    expect(await page.evaluate(`JSON.stringify(localStorage)`)).not.toMatch(/sk-|secret|credential/i)
-
-    await page.evaluate(`window.voiceOpen()`)
-    await waitFor(page, `!!document.querySelector('#voice-lab-profile')`)
-    expect((await sources(page))[2]!.value).toBe("personal")
-    await click(page, ".voice-lab__foot .voice-lab__lineup button")
+    expect(await page.evaluate(`window.voiceStarts()[1]`)).toMatchObject({ provider: "geminiLive", profile: "studio" })
+    expect(await page.evaluate(`JSON.stringify(localStorage)`)).not.toMatch(/sk-|secret|credential|studio/i)
   } finally { await page.close() }
 }, 60_000)
 
-test("an explicitly selected profile that disappears blocks Save and every audition until the active profile or another is chosen", async () => {
-  const page = await browser!.openPage()
-  try {
-    await open(page, 1440, 900, "dark")
-    await page.evaluate(`window.voiceConnect()`)
-    await waitFor(page, `!!document.querySelector('#voice-lab-profile')`)
-    await choose(page, "voice-lab-profile", "alt")
-    await click(page, ".voice-lab__save")
-    await waitFor(page, `window.voiceStarts().length === 1`)
-    await page.evaluate(`window.voiceProfilesSet({ google: ["studio"], openai: ["work"] })`)
-    await page.evaluate(`window.voiceOpen()`)
-    await waitFor(page, `document.querySelector('#voice-lab-profile')?.value === 'alt' && [...document.querySelector('#voice-lab-profile').options].some((option) => option.textContent === 'alt · unavailable')`)
-    expect(await page.evaluate(`document.querySelector('.voice-lab__error').textContent`)).toContain('The API key profile "alt" is not available for Gemini Live')
-    expect(await page.evaluate(`document.querySelector('.voice-lab__save').disabled`)).toBe(true)
-    await capture(page, "voice-profile-unavailable-1440x900-dark")
-    await press(page, ".voice-lab__listen")
-    await Bun.sleep(150)
-    expect(await page.evaluate(`window.voiceStarts().length`)).toBe(1)
-    await page.evaluate(`[...document.querySelectorAll('.voice-lab__voices .voice-lab__choice')][0].click()`)
-    await Bun.sleep(150)
-    expect(await page.evaluate(`window.voiceStarts().length`)).toBe(1)
-    expect(await page.evaluate(`window.voiceSaved().profiles.geminiLive`)).toBe("alt")
-    await choose(page, "voice-lab-profile", "")
-    expect(await page.evaluate(`document.querySelector('.voice-lab__save').disabled`)).toBe(false)
-    expect(await page.evaluate(`document.querySelector('.voice-lab__error') === null`)).toBe(true)
-    await click(page, ".voice-lab__save")
-    expect(await page.evaluate(`window.voiceSaved().profiles`)).toEqual({})
-  } finally { await page.close() }
-}, 60_000)
+for (const mode of [
+  { name: "unconfigured", text: "voice.google.profile is not set", profile: "Not set" },
+  { name: "unreadable", text: "voice setup could not be read", profile: "Not set" },
+  { name: "unknown", text: "Checking this machine's voice setup", profile: "Checking…" },
+] as const) {
+  test(`with voice readiness ${mode.name} no audition or Save & try reaches the provider and the reason stays visible`, async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page, 1440, 900, "dark")
+      await page.evaluate(`window.voiceReadinessSet(${JSON.stringify(mode.name)})`)
+      await page.evaluate(`window.voiceConnect()`)
+      await waitFor(page, `document.querySelector('.voice-lab__error')?.textContent.includes(${JSON.stringify(mode.text)})`)
+      expect(await page.evaluate(`document.querySelector('.voice-lab__profile-readonly').textContent`)).toBe(mode.profile)
+      expect(await page.evaluate(`document.querySelector('.voice-lab__profile-readonly').getAttribute('aria-disabled')`)).toBe("true")
+      await press(page, ".voice-lab__listen")
+      await page.evaluate(`[...document.querySelectorAll('.voice-lab__voices .voice-lab__choice')][1].click()`)
+      await Bun.sleep(150)
+      await click(page, ".voice-lab__save")
+      await Bun.sleep(150)
+      expect(await page.evaluate(`window.voiceStarts().length`)).toBe(0)
+      await capture(page, `voice-readiness-${mode.name}-1440x900-dark`)
+    } finally { await page.close() }
+  }, 60_000)
+}
 
-test("the profile choice keeps the panel inside narrow and enlarged viewports and stays keyboard reachable", async () => {
+test("the configured profile line keeps the panel inside narrow and enlarged viewports", async () => {
   for (const [width, height] of [[390, 844], [720, 450]] as const) {
     const page = await browser!.openPage()
     try {
       await open(page, width, height, "dark")
       await page.evaluate(`window.voiceConnect()`)
-      await waitFor(page, `!!document.querySelector('#voice-lab-profile')`)
+      await waitFor(page, `document.querySelector('.voice-lab__profile-readonly')?.textContent === 'studio'`)
       expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
-      expect(await page.evaluate(`(() => { const select = document.querySelector('#voice-lab-profile'); select.scrollIntoView({ block: 'center' }); const box = select.getBoundingClientRect(); return box.left >= 0 && box.right <= innerWidth && document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === select })()`)).toBe(true)
-      await page.evaluate(`document.querySelector('#voice-lab-locale').focus()`)
-      await page.pressKey("Tab", "Tab", 9)
-      expect(await page.evaluate(`document.activeElement.id`)).toBe("voice-lab-profile")
+      expect(await page.evaluate(`(() => { const line = document.querySelector('.voice-lab__profile-readonly'); line.scrollIntoView({ block: 'center' }); const box = line.getBoundingClientRect(); return box.left >= 0 && box.right <= innerWidth && document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === line })()`)).toBe(true)
       await capture(page, `voice-profile-${width}x${height}-dark`)
     } finally { await page.close() }
   }
@@ -350,17 +320,17 @@ test("a cue preview plays real audio, measures its envelope and advances only wi
 test("Cancel discards the draft, Save & try persists it and the reopened panel shows the saved choice", async () => {
   const page = await browser!.openPage()
   try {
-    await open(page, 1440, 900, "dark")
+    await open(page, 1440, 900, "dark", "?voiceReadiness=openai")
     await tab(page, "Persona")
     await page.evaluate(`[...document.querySelectorAll('.voice-lab__personas .voice-lab__choice')][2].click()`)
-    expect(await page.evaluate(`document.querySelector('.voice-lab__name').textContent`)).toBe("Kore · Coach")
+    expect(await page.evaluate(`document.querySelector('.voice-lab__name').textContent`)).toBe("vesper · Coach")
     await click(page, ".voice-lab__foot .voice-lab__lineup button")
     expect(await page.evaluate(`document.querySelector('dialog.voice-lab') === null`)).toBe(true)
     expect(await page.evaluate(`window.voiceSaved().persona`)).toBe("direct")
     await capture(page, "draft-cancelled-1440x900-dark")
     await page.evaluate(`window.voiceOpen()`)
     for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('dialog.voice-lab')?.open === true`); attempt++) await Bun.sleep(25)
-    expect(await page.evaluate(`document.querySelector('.voice-lab__name').textContent`)).toBe("Kore · Direct")
+    expect(await page.evaluate(`document.querySelector('.voice-lab__name').textContent`)).toBe("vesper · Direct")
     await page.evaluate(`document.querySelector('#voice-lab-source').value = 'openaiRealtime'; document.querySelector('#voice-lab-source').dispatchEvent(new Event('change', { bubbles: true }))`)
     await page.evaluate(`[...document.querySelectorAll('.voice-lab__voices .voice-lab__choice')].find((row) => row.textContent.startsWith('cedar')).click()`)
     expect(await page.evaluate(`document.querySelector('.voice-lab__error')?.textContent ?? ''`)).toContain("OpenAI Realtime previews play from the machine behind an open Session")
@@ -372,7 +342,7 @@ test("Cancel discards the draft, Save & try persists it and the reopened panel s
     expect(await page.evaluate(`localStorage.getItem('ycoding.voice.provider')`)).toBe("openaiRealtime")
     expect(await page.evaluate(`document.querySelector('.voice-lab__toast').textContent`)).toContain("OpenAI Realtime · cedar · Direct · 1.25×")
     await capture(page, "saved-toast-1440x900-dark")
-    await page.navigate(url)
+    await page.navigate(url + "?voiceReadiness=openai")
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`typeof window.voiceOpen === 'function'`); attempt++) await Bun.sleep(25)
     await page.evaluate(`window.voiceOpen()`)
     for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('dialog.voice-lab')?.open === true`); attempt++) await Bun.sleep(25)
@@ -388,7 +358,7 @@ test("Cancel discards the draft, Save & try persists it and the reopened panel s
 test("with a connected machine, choosing a provider voice auditions that voice and Save & try plays the saved combination without capture", async () => {
   const page = await browser!.openPage()
   try {
-    await open(page, 1440, 900, "dark")
+    await open(page, 1440, 900, "dark", "?voiceReadiness=openai")
     await page.evaluate(`window.voiceConnect()`)
     await page.evaluate(`document.querySelector('#voice-lab-source').value = 'openaiRealtime'; document.querySelector('#voice-lab-source').dispatchEvent(new Event('change', { bubbles: true }))`)
     const cedar = Number(await page.evaluate(`[...document.querySelectorAll('.voice-lab__voices .voice-lab__choice')].findIndex((row) => row.textContent.startsWith('cedar'))`))
@@ -400,7 +370,7 @@ test("with a connected machine, choosing a provider voice auditions that voice a
     await Bun.sleep(250)
     expect(Number(await page.evaluate(`document.querySelectorAll('.voice-lab__bars b.past').length`))).toBeGreaterThan(0)
     await capture(page, "voice-openai-cedar-preview-playing-1440x900-dark")
-    expect(await page.evaluate(`window.voiceStarts()`)).toEqual([{ sessionID: "ses_fixture", provider: "openaiRealtime", clientEpoch: expect.any(String), voice: "cedar", persona: "direct", locale: "en-US", speedPercent: 100, preview: true }])
+    expect(await page.evaluate(`window.voiceStarts()`)).toEqual([{ sessionID: "ses_fixture", provider: "openaiRealtime", clientEpoch: expect.any(String), voice: "cedar", persona: "direct", locale: "en-US", speedPercent: 100, profile: "work", preview: true }])
     for (let attempt = 0; attempt < 80 && await page.evaluate(`document.querySelector('.voice-lab__state').textContent`) !== "Ready"; attempt++) await Bun.sleep(25)
     await tab(page, "Persona")
     await press(page, ".voice-lab__personas .voice-lab__choice", 1)

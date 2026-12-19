@@ -17,10 +17,12 @@ panel 0 0 110 50
 ~107:-/10131b 2:adc6ff/10131b 1:-/10131b
 |
 ~110:-/10131b
-| ◉   Build
-~1:-/10131b 1:ffb4a1/10131bb 3:-/10131b 5:ffb4a1/10131b 100:-/10131b
-|     Provider authentication failed. Check the provider connection.
-~5:-/10131b 8:ffb4a1/10131b 1:-/10131b 14:ffb4a1/10131b 1:-/10131b 7:ffb4a1/10131b 1:-/10131b 5:ffb4a1/10131b 1:-/10131b 3:ffb4a1/10131b 1:-/10131b 8:ffb4a1/10131b 1:-/10131b 11:ffb4a1/10131b 43:-/10131b
+|   ╰─ YCoding  /  build
+~3:-/10131b 2:62dcad/10131bb 1:-/10131b 7:62dcad/10131bb 2:-/10131b 1:c2c6d6/10131b 2:-/10131b 5:c2c6d6/10131b 87:-/10131b
+|
+~110:-/10131b
+| ◉ Provider authentication failed. Check the provider connection.
+~1:-/10131b 1:ffb4a1/10131bb 1:-/10131b 8:ffb4a1/10131b 1:-/10131b 14:ffb4a1/10131b 1:-/10131b 7:ffb4a1/10131b 1:-/10131b 5:ffb4a1/10131b 1:-/10131b 3:ffb4a1/10131b 1:-/10131b 8:ffb4a1/10131b 1:-/10131b 11:ffb4a1/10131b 45:-/10131b
 |
 ~110:-/10131b
 |     test/Test Model · 1s
@@ -59,8 +61,6 @@ panel 0 0 110 50
 ~110:-/10131b
 |     Build · test/Test Model · 2s · interrupted
 ~5:-/10131b 5:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 9:c2c6d6/10131b 1:-/10131b 5:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 2:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 11:c2c6d6/10131b 63:-/10131b
-|
-~110:-/10131b
 |
 ~110:-/10131b
 |

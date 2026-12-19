@@ -2,10 +2,10 @@ import { expect, test } from "bun:test"
 import { renderToString } from "solid-js/web"
 import { PeerRole, ScopeKind, remotePayloadCodecs } from "@ycoding-ai/remote"
 import { transportFixture } from "../../../test/wire-peer"
-import { createMeetingWorkspace, canSpeak, phaseOf, validJoin } from "../meeting"
+import { createMeetingWorkspace, canSpeak, phaseOf, readMeetingReadiness, readVoiceReadiness, validJoin } from "../meeting"
 import type { RemoteRequestOutcome } from "../transport"
-import { MeetingBar, MeetingJoinFields, MeetingNotes, MeetingSetupForm } from "./meeting"
-import { MeetingSnapshotSchema } from "../../../../shared/src/protocol/generated/v5/ycoding/v5/meeting_pb"
+import { MeetingBar, MeetingJoinFields, MeetingNotes } from "./meeting"
+import { MeetingCapabilitiesSchema, MeetingSnapshotSchema } from "../../../../shared/src/protocol/generated/v5/ycoding/v5/meeting_pb"
 import { writeWireMessage } from "../wire"
 
 const scope = { deviceID: "machine", generation: 1 }
@@ -89,11 +89,6 @@ test("the binary Remote peer receives a workspace-bound meeting and switches the
     const inspection = await desk.inspect(scope, workspaceID)
     expect(inspection.latest?.meetingId).toBeUndefined()
     expect(inspection.capabilities.configured).toBe(true)
-    const setupHtml = renderToString(() => <MeetingSetupForm meeting={desk} capabilities={inspection.capabilities} onStart={() => { throw new Error("Rendering must not join") }} />)
-    for (const label of ["Agent", "Engineering model", "Live provider", "Live model", "Saved profile name", "Voice", "Participation", "Start private Session", "Join meeting"]) expect(setupHtml).toContain(label)
-    expect(setupHtml).toMatch(/<option value="when-addressed" selected[^>]*>When addressed<\/option>/)
-    expect(setupHtml).not.toMatch(/<option value="active" selected/)
-    expect(setupHtml).toMatch(/aria-label="Join meeting" disabled/)
     const opened: string[] = []
     expect(await desk.start(scope, workspaceID, setup, "architect", join, id => opened.push(id))).toBe(true)
     expect(calls).toEqual(["meeting.capabilities", "meeting.snapshot", "meeting.start", "session.switchAgent", "meeting.join"])
@@ -102,7 +97,47 @@ test("the binary Remote peer receives a workspace-bound meeting and switches the
     expect(canSpeak(desk.room()!.snapshot)).toBe(false)
     const bar = renderToString(() => <MeetingBar meeting={desk} connected generation={1} />)
     for (const label of ["waiting", "Private chat", "Mute", "Interrupt speech", "Leave"]) expect(bar).toContain(label)
+    const issue = "Meeting capture is off. Set meeting.enable to true and meeting.google.profile to an API-key profile in ycoding.json."
+    const gated = renderToString(() => <MeetingBar meeting={desk} connected generation={1} readiness={{ ready: false, enabled: false, configured: false, setupIssue: issue }} />)
+    expect(gated).toContain('aria-disabled="true"')
+    expect(gated).toContain(`data-tooltip="${issue}"`)
+    expect(gated).toMatch(/aria-label="Leave"|Leave<\/button>/)
+    expect(bar).toContain('aria-disabled="true"')
+    expect(bar).toContain("Checking this machine's meeting setup")
   } finally { f.transport.close() }
+})
+
+test("readMeetingReadiness and readVoiceReadiness decode server capabilities without fallback", () => {
+  const voiceIssue = "voice.openai.profile is not set. Add an OpenAI API-key profile in Integrations, then set voice.openai.profile in ycoding.json."
+  const meetingIssue = "Meeting capture is off. Set meeting.enable to true and meeting.google.profile to an API-key profile in ycoding.json."
+  const caps = writeWireMessage(MeetingCapabilitiesSchema, {
+    enabled: false,
+    configured: false,
+    providers: ["openai", "google"],
+    default_provider: "google",
+    default_model: "gemini-4-live-translate",
+    default_voice: "Charon",
+    setup_issue: meetingIssue,
+    voice_enabled: true,
+    voice_configured: false,
+    voice_provider: "openai",
+    voice_setup_issue: voiceIssue,
+  })
+  expect(readMeetingReadiness(caps)).toMatchObject({ ready: false, enabled: false, configured: false, provider: "google", setupIssue: meetingIssue })
+  expect(readVoiceReadiness(caps)).toMatchObject({ ready: false, enabled: true, configured: false, provider: "openai", choice: "openaiRealtime", setupIssue: voiceIssue })
+  const readyCaps = writeWireMessage(MeetingCapabilitiesSchema, {
+    enabled: true,
+    configured: true,
+    providers: ["openai", "google"],
+    default_provider: "google",
+    default_profile: "work-google",
+    voice_enabled: true,
+    voice_configured: true,
+    voice_provider: "google",
+    voice_profile: "work-google",
+  })
+  expect(readMeetingReadiness(readyCaps)).toMatchObject({ ready: true, profile: "work-google", setupIssue: undefined })
+  expect(readVoiceReadiness(readyCaps)).toMatchObject({ ready: true, provider: "google", choice: "geminiLive", profile: "work-google", setupIssue: undefined })
 })
 
 test("unknown speech is never replayed on reconnect; refresh is read-only and stale replies cannot replace the active Session", async () => {

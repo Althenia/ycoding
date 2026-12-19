@@ -134,7 +134,10 @@ impl Handlers for RuntimeHandlers {
 
     fn capture(&self, input: CaptureMessage) -> BoxFuture<'_, Result<Value, CallbackFailed>> {
         Box::pin(async move {
-            let starting = matches!(input, CaptureMessage::Start { .. });
+            let starting = matches!(
+                input,
+                CaptureMessage::Start { .. } | CaptureMessage::StartNative { .. }
+            );
             let stopping = matches!(input, CaptureMessage::Stop { .. });
             let result = self
                 .runtime
@@ -311,6 +314,10 @@ impl MeetingService {
 
     pub fn url(&self) -> &str {
         self.bridge.url()
+    }
+
+    pub fn view_url(&self) -> String {
+        self.bridge.view_url()
     }
 
     pub fn register_history(&self, registry: &Registry) -> Result<(), RegistrationError> {

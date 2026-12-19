@@ -106,6 +106,24 @@ impl LiveFixture {
         }
     }
 
+    fn set_voice_ready(&self) -> Result<(), String> {
+        let mut snapshot = self.state.borrow_mut();
+        let revision = snapshot
+            .connection
+            .revision()
+            .ok_or("Synthetic connection is not ready")?;
+        let state = Arc::make_mut(&mut snapshot);
+        state.meeting.capabilities_revision = Some(revision);
+        state.meeting.capabilities = Some(crate::meeting::Capabilities {
+            voice_enabled: Some(true),
+            voice_configured: Some(true),
+            voice_provider: Some("google".into()),
+            voice_profile: Some("studio-key".into()),
+            ..Default::default()
+        });
+        Ok(())
+    }
+
     fn executed(&self) -> Vec<Command> {
         self.commands
             .borrow()
@@ -427,6 +445,17 @@ impl Journey {
         })
         .await?;
         self.capture(cx, "03-active", Some(&base))?;
+        check(probe("live-voice-route").is_some(), || {
+            "The shared voice route is not shown while voice is not configured".into()
+        })?;
+        self.click(cx, "live-listen")?;
+        draw_scene(self.window.into(), cx)?;
+        check(self.fixture.listens.get() == 0, || {
+            "Listen started although voice is not configured".into()
+        })?;
+        self.capture(cx, "03b-voice-disabled", Some(&base))?;
+        self.fixture.set_voice_ready()?;
+        self.update(cx, |desktop, window, cx| desktop.refresh(window, cx))?;
         self.click(cx, "live-listen")?;
         self.until(cx, "listening", |_| self.fixture.listens.get() == 1)
             .await?;

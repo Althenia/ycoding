@@ -260,56 +260,32 @@ async fn meeting_private_composer_reconciles_a_lost_wake_without_replay_or_cross
         let mut app = oracle_app(Selection::Exact(SESSION.into()));
         app.bind_connection(app.location.clone(), client.source_epoch());
         typed(&mut app, "other session draft", SIZE);
-        app.run(Command::NewMeeting);
+        app.run(Command::Meetings);
         let job = meeting::due(&mut app, Instant::now()).unwrap();
         let (outcome, (name, body)) = futures_util::join!(
             job.perform(&client),
-            peer.answer(json!({"enabled":true,"configured":true,"providers":["openai"]}))
+            peer.answer(json!({"enabled":true,"configured":true,"default_provider":"openai","default_profile":"work-openai"}))
         );
         assert_eq!(name, "meeting.capabilities");
         assert_eq!(body, json!({"query":{}}));
         assert!(meeting::apply(&mut app, outcome).is_none());
-        app.edit(Key::Paste("abc-defg-hij".into()), SIZE);
-        for _ in 0..8 {
-            app.edit(Key::Down, SIZE);
-        }
+        let job = meeting::due(&mut app, Instant::now()).unwrap();
+        let (outcome, (name, body)) = futures_util::join!(
+            job.perform(&client),
+            peer.answer(json!({"phase":"idle","mode":"when-addressed","muted":false,"speaking_enabled":false,"speaking":false,"dropped_audio_ms":0,"revision":0}))
+        );
+        assert_eq!(name, "meeting.snapshot");
+        assert_eq!(body, json!({"query":{}}));
+        assert!(meeting::apply(&mut app, outcome).is_none());
         app.edit(Key::Enter, SIZE);
-        app.edit(Key::Down, SIZE);
-        app.edit(Key::Down, SIZE);
-        app.edit(Key::Down, SIZE);
-        assert!(meeting::due(&mut app, Instant::now()).is_none());
-        app.edit(Key::Enter, SIZE);
-        for (expected, response) in [
-            ("meeting.start", room("ready", 1)),
-            ("session.switchAgent", json!({"data":{}})),
-            ("meeting.join", room("listening", 2)),
-        ] {
-            let job = meeting::due(&mut app, Instant::now()).unwrap();
-            let (outcome, (name, body)) =
-                futures_util::join!(job.perform(&client), peer.answer(response));
-            assert_eq!(name, expected);
-            let selected = meeting::apply(&mut app, outcome);
-            if expected == "meeting.join" {
-                assert_eq!(
-                    body,
-                    json!({"query":{},"request_id":body["request_id"],
-                    "meeting_id":"meet_fixture","meet":"abc-defg-hij","mode":"when-addressed",
-                    "speaking_enabled":true})
-                );
-                assert_eq!(selected.as_deref(), Some(PRIVATE));
-                app.open_session(selected.unwrap(), true);
-            } else {
-                if expected == "session.switchAgent" {
-                    assert_eq!(
-                        body,
-                        json!({"params":{"sessionID":PRIVATE},"payload":{"agent":"build"}})
-                    );
-                } else {
-                    assert_eq!(body, json!({"query":{},"request_id":body["request_id"]}));
-                }
-                assert!(selected.is_none());
-            }
-        }
+        let job = meeting::due(&mut app, Instant::now()).unwrap();
+        let (outcome, (name, body)) =
+            futures_util::join!(job.perform(&client), peer.answer(room("listening", 2)));
+        assert_eq!(name, "meeting.start");
+        assert_eq!(body, json!({"query":{},"request_id":body["request_id"]}));
+        let selected = meeting::apply(&mut app, outcome);
+        assert_eq!(selected.as_deref(), Some(PRIVATE));
+        app.open_session(selected.unwrap(), true);
         let dispatch = Instant::now();
         sync(&mut app, PRIVATE, 3, json!([]));
         assert_eq!(

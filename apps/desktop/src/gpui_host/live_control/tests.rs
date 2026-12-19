@@ -67,6 +67,9 @@ struct Harness {
     transcript: Transcript,
     focus: FocusHandle,
     trace: Rc<RefCell<Vec<Action>>>,
+    voice_ready: bool,
+    voice_route: String,
+    voice_setup_issue: Option<String>,
 }
 
 impl Render for Harness {
@@ -88,6 +91,9 @@ impl Render for Harness {
                     transcript: &self.transcript,
                     microphone: Access::Unknown,
                     height: px(600.),
+                    voice_ready: self.voice_ready,
+                    voice_route: self.voice_route.clone(),
+                    voice_setup_issue: self.voice_setup_issue.clone(),
                 },
                 None,
                 presentation::shell_palette("dark", true),
@@ -117,6 +123,9 @@ fn mount(
             transcript: Transcript::default(),
             focus,
             trace: actions,
+            voice_ready: true,
+            voice_route: "OpenAI Live · work".into(),
+            voice_setup_issue: None,
         }
     });
     cx.run_until_parked();
@@ -261,6 +270,9 @@ fn status_lines_name_the_mode_target_and_who_has_control() {
             transcript: &Transcript::default(),
             microphone: Access::Unknown,
             height: px(600.),
+            voice_ready: true,
+            voice_route: "OpenAI Live · work".into(),
+            voice_setup_issue: None,
         };
         status_line(&model).0
     };
@@ -278,4 +290,28 @@ fn status_lines_name_the_mode_target_and_who_has_control() {
         "Work with me · Chrome tab · Stepped back"
     );
     assert_eq!(line(active(), Some(Mutation::Stop)), "Stopping control…");
+}
+
+#[gpui::test]
+fn disabled_voice_blocks_listen_and_keeps_stop_controls_reachable(cx: &mut gpui::TestAppContext) {
+    let issue = "voice.openai.profile is not set. Add an OpenAI API-key profile in Integrations, then set voice.openai.profile in ycoding.json.";
+    let (harness, cx, trace) = mount(cx, view(active(), None, None), true);
+    harness.update(cx, |harness, cx| {
+        harness.voice_ready = false;
+        harness.voice_route = format!("Disabled · {issue}");
+        harness.voice_setup_issue = Some(issue.into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("live-voice-route").is_some());
+    assert!(cx.debug_bounds("live-listen").is_some());
+    assert!(cx.debug_bounds("live-stop-control").is_some());
+    click(cx, "live-listen");
+    assert!(
+        !trace
+            .borrow()
+            .iter()
+            .any(|action| matches!(action, Action::Listen(_))),
+        "disabled voice must never emit Action::Listen"
+    );
 }

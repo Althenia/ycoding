@@ -14,7 +14,7 @@ ycoding-runtime serve --meeting
 
 `--meeting` combines with `--service` and `--stdio` (`apps/runtime/src/launch.rs:39`, `apps/runtime/tests/cutover_rehearsal.rs:141`). The runtime builds a Meeting service for each Location it composes and shuts every service down when the runtime stops (`apps/runtime/src/production/meeting.rs:112`).
 
-Live cloud transcription is the default: `transcription.provider` defaults to `google` with `gemini-4-live-translate` (`language: "en"`, seeded from `voice.interpreter` in `ycoding.json`), and also supports `openai` with `gpt-live-1.1` (configurable to models such as `gpt-live-1`, `gpt-realtime-2.1`, or `gemini-4-live`) (`apps/core/src/meeting/config.rs:5`, `apps/core/src/meeting/transcription.rs:50`). Live cloud transcription uses the runtime's saved API-key credential (or `GOOGLE_GENERATIVE_AI_API_KEY` / `OPENAI_API_KEY` fallback).
+Live cloud transcription is the default: `transcription.provider` defaults to `google` with `gemini-4-live-translate` (`language: "en"`, seeded from the `meeting` block in `ycoding.json`), and also supports `openai` with `gpt-live-1.1` (configurable to models such as `gpt-live-1`, `gpt-realtime-2.1`, or `gemini-4-live`) (`apps/core/src/meeting/config.rs:5`, `apps/core/src/meeting/transcription.rs:50`). Live cloud transcription uses only the API-key profile named by `meeting.<provider>.profile`; with `meeting.enable` false or no profile, capture does not start and `meeting.capabilities` carries the setup issue. There is no environment-key or active-profile fallback.
 
 Local Hugging Face Whisper (`transcription.provider: "huggingface"`) is an explicit opt-in. It needs a Python executable with `torch`, `transformers`, `numpy` and `huggingface_hub`. The runtime starts the executable named by `transcription.pythonExecutable` (default `python3`) with the embedded worker source passed through `-c`, and it installs no packages (`apps/core/src/meeting/config.rs`, `apps/core/src/meeting/transcription.rs`). The default Hugging Face model is `biodatlab/whisper-th-large-v3-combined` (`language: "th"`); `openai/whisper-large-v3` is the other registered Hugging Face model (`apps/core/src/meeting/transcription.rs:36`). Model weights download only through the `model-install` control action with `authorized: true`; plugin startup downloads nothing (`apps/core/src/meeting/runtime.rs:341`). Weights live in `transcription.cacheDir`, which defaults to `HF_HUB_CACHE` or `~/.cache/huggingface/hub` (`apps/core/src/meeting/config.rs`).
 
@@ -41,13 +41,13 @@ Use this path for a **separate visible participant**, not for capturing a tab. T
 }
 ```
 
-Replace the example origins and label. `attendeeUrl` and `callbackUrl` are required; `callbackPort` (default `8788`), `liveProvider`, `liveModel`, `liveProfile`, and `voice` are optional overrides (`apps/core/src/meeting/participant/setup.rs`). When omitted, `participant.json` inherits `voice.assistant` from `ycoding.json` (which defaults to `openai` / `gpt-live-1.1` / `vesper` with profile `"default"`; setting `liveProvider` to `google` without `liveModel` or `voice` defaults to `gemini-4-live` / `Charon`). `meeting.capabilities.enabled` indicates that the Location service started; `configured` means the local participant files validated, not that a provider or bot was contacted. The runtime checks the selected key profile before starting a bot. An absent or invalid setup does not disable private Session work or tab capture.
+Replace the example origins and label. `attendeeUrl` and `callbackUrl` are required; `callbackPort` (default `8788`), `liveProvider`, `liveModel`, `liveProfile`, and `voice` are optional overrides (`apps/core/src/meeting/participant/setup.rs`). When omitted, `participant.json` inherits the selected `meeting.<provider>` block from `ycoding.json` (provider, model, profile and voice; by default `google` / `gemini-4-live-translate` / `Charon`). `meeting.capabilities.enabled` reports `meeting.enable` and `configured` reports a nonblank selected `meeting.<provider>.profile`; neither means a provider or bot was contacted. `default_provider`, `default_model`, `default_profile`, `default_voice` and `setup_issue` report the selection, and `setup_issue` is the exact tooltip text for a disabled control. The runtime checks the selected key profile before starting a bot. An absent or invalid setup does not disable private Session work or tab capture.
 
 For OpenAI Live, use `liveProvider: "openai"`, `liveModel: "gpt-live-1.1"` (or `gpt-live-1` / `gpt-realtime-2.1`), and `voice: "vesper"` (or `marin` for Realtime). For Gemini Live, set `liveProvider` to `google`, `liveModel` to `gemini-4-live`, and `voice` to `Charon` (or `Kore`) with a matching Google API-key profile. Gemini receives 16 kHz PCM and uses input audio transcription; OpenAI Live and Realtime use 24 kHz PCM. Both paths require 24 kHz mono PCM16 output and a working outbound TLS WebSocket connection. The client cannot set a provider endpoint.
 
 ### Joining and operating
 
-Choose **New Meeting** from the Desktop or terminal command palette, or from the Web workspace. Choose the private engineering model independently of the live voice. Check the workspace, enter the Meet code or link and choose **Join** once. Opening setup or starting a private Session does not join. With valid settings, Join immediately requests admission through the self-hosted connector. Wait for the host to admit the visible bot and the status to reach `listening`. If you only want notes, leave speaking disabled. Use the ordinary chat composer for private work, the separate speech control for reviewed public text, and **Leave** to end participation without stopping private work.
+Send a Google Meet link in the normal chat composer. The `meeting` tool validates the link, arms local capture and returns the Meet and private live page links. Open the live page on the runtime machine and choose **Start** to begin recording. Sending a link alone neither records audio nor requests admission for a bot. When `meeting.enable` is false or the selected profile is missing, the meeting controls stay disabled with the setup instructions.
 
 In the [Desktop window](../specs/desktop.md#google-meet-workspace), **Work** and **Review** belong to the private Session. Use **Transcript** and **Notes** to compare the participant’s finalized segments with the sources for findings and proposals. In the terminal, **Activity** shows participant and private Session state; open private chat for Focus. On Web, keep private work in the Session or explicitly attach transcript context to a private meeting request. Treat source labels as audio paths, not verified speakers. Read a denial as final for that attempt. Refresh checks state without resending a request.
 
@@ -77,7 +77,7 @@ The `action` field selects one of `start`, `stop`, `status`, `summary`, `plan`, 
 
 The page is served only on the numeric loopback address and is authenticated by the view key in its URL fragment. It shows connection and capture readiness, the live transcript, findings, summary, plan, proposals, health and audio metrics. Keep the full address private; the page removes the fragment from the browser history on load (`extensions/meeting/view/app.js:21`).
 
-Capture runs in the page. The page asks for consent, optionally a separate microphone, and uses Chrome's native tab picker to share the meeting tab's audio. A cancelled picker, a selection without audio, or a denied microphone leaves capture stopped. Tab audio and microphone audio are separate sources; use headphones to limit acoustic echo. Stop explicitly when the meeting ends. The runtime ends a capture whose heartbeat has been missing for 15 seconds (`apps/core/src/meeting/runtime.rs:26`, `apps/core/src/meeting/service.rs:330`).
+On macOS 14.2 or later, **Start** without the microphone uses a CoreAudio Process Tap (`apps/core/src/meeting/macos_audio.m`) to capture system audio, including other applications, except the capturing process. If permission is denied or the tap cannot start, recording stays off. Choose **Share a tab instead** to select a single tab explicitly. Other platforms and sessions with microphone capture use the Chrome tab picker. Cancelling the picker, selecting a tab without audio or denying microphone access leaves capture stopped. Tab and microphone audio are separate sources; use headphones to limit echo. Choose **Stop** when the meeting ends. Audio packets do not substitute for the live page heartbeat; losing the heartbeat for 15 seconds ends capture.
 
 ### Bridge contract
 
@@ -94,7 +94,8 @@ View requests use `Authorization: Bearer <view-key>`, the exact host `127.0.0.1:
 
 | Type | Exact fields |
 | --- | --- |
-| Start | `{type:"start", captureID, microphone:boolean, consent:true}` |
+| Native Start | `{type:"startNative", captureID}` |
+| Tab Start | `{type:"start", captureID, microphone:boolean}` |
 | Audio | `{type:"audio", captureID, source:"remote"\|"microphone", sequence, startMs, sampleRate, pcm}` |
 | Stop | `{type:"stop", captureID, reason}` |
 | Heartbeat | `{type:"heartbeat", captureID}` |
@@ -105,7 +106,7 @@ Owner settings use `Authorization: Bearer <owner-key>` with the same host and or
 
 ## Configuration
 
-The service reads `settings.json` from its meeting directory and falls back to defaults seeded from `voice.interpreter` in `ycoding.json` when the file is absent; there is no top-level `meeting` key in `ycoding.json` (`apps/core/src/meeting/config.rs`, `apps/core/src/meeting/service.rs:334`, `apps/runtime/src/production/meeting.rs:153`). The configuration uses camelCase keys:
+The service reads `settings.json` from its meeting directory and falls back to defaults seeded from the `meeting` block in `ycoding.json` when the file is absent; `meeting.enable` and the selected profile still gate every start (`apps/core/src/meeting/config.rs`, `apps/core/src/meeting/service.rs:334`, `apps/runtime/src/production/meeting.rs:153`). The configuration uses camelCase keys:
 
 ```json
 {

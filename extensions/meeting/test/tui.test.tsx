@@ -162,7 +162,7 @@ async function render(
   return { app, commands: () => layers.flatMap((layer) => layer.commands ?? []) }
 }
 
-test("Meeting page renders actual original and corrected Thai transcript and keeps start consent-gated", async () => {
+test("Meeting page renders actual original and corrected Thai transcript and arms capture for one-click live Start", async () => {
   const calls: unknown[] = []
   const screen = await render(async (input) => {
     calls.push(input)

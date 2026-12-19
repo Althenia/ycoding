@@ -19,9 +19,6 @@ enum Tab {
 
 #[derive(Clone)]
 pub(super) enum Action {
-    Directory(String),
-    Agent(Option<String>),
-    Provider(String),
     Mode(Participation),
     Speaking,
     Transcript,
@@ -34,8 +31,6 @@ pub(super) enum Action {
 
 pub(super) struct Panel {
     pub directory: Option<String>,
-    agent: Option<String>,
-    provider: Option<String>,
     mode: Participation,
     speaking: bool,
     tab: Tab,
@@ -50,11 +45,10 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    #[cfg(any(test, feature = "visual-fixture"))]
     pub(super) fn new(directory: Option<String>) -> Self {
         Self {
             directory,
-            agent: None,
-            provider: None,
             mode: Participation::default(),
             speaking: false,
             tab: Tab::Transcript,
@@ -271,103 +265,6 @@ impl Controls<'_> {
 }
 
 impl Desktop {
-    pub(super) fn open_meeting(&mut self, window: &mut Window, cx: &mut Context<Root>) {
-        if self.meeting.is_some() {
-            return;
-        }
-        if self.atelier_switcher {
-            self.close_switcher(window, cx);
-        }
-        if let Some(handle) = self.meeting_window
-            && handle
-                .update(cx, |_, window, cx| activate_interactive_window(window, cx))
-                .is_ok()
-        {
-            return;
-        }
-        let Some(application) = self.application.meeting_window() else {
-            self.notice = Some("The Meeting workspace is unavailable.".into());
-            return;
-        };
-        let directory = if application.snapshot().meeting.directory.is_empty() {
-            self.state
-                .chat
-                .session
-                .as_ref()
-                .and_then(|s| s.directory.clone())
-                .or_else(|| self.draft.directory.clone())
-        } else {
-            Some(application.snapshot().meeting.directory.clone())
-        };
-        let path = self.layout_path.clone();
-        let (window_bounds, display_id) = super::workbench::window_options(
-            &path,
-            "meeting",
-            crate::workbench::DEFAULT_WINDOW,
-            cx,
-        );
-        let root = cx.entity();
-        cx.defer(move |cx| {
-            let error = Rc::new(RefCell::new(None));
-            let issue = error.clone();
-            let opened = cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(window_bounds),
-                    display_id,
-                    show: !offscreen_fixture(cx),
-                    focus: !offscreen_fixture(cx),
-                    window_min_size: Some(super::workbench::minimum_window()),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("YCoding · Meeting".into()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                move |window, cx| {
-                    cx.new(|cx| {
-                        Root(
-                            match Desktop::new_window(
-                                application,
-                                path,
-                                Some(Panel::new(directory)),
-                                window,
-                                cx,
-                            ) {
-                                Ok(desktop) => Some(desktop),
-                                Err(message) => {
-                                    *issue.borrow_mut() = Some(message);
-                                    None
-                                }
-                            },
-                        )
-                    })
-                },
-            );
-            let result = match opened {
-                Ok(handle) => {
-                    if let Some(message) = error.take() {
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
-                        Err(message)
-                    } else {
-                        Ok(handle)
-                    }
-                }
-                Err(error) => Err(error.to_string()),
-            };
-            root.update(cx, |root, cx| {
-                if let Some(desktop) = &mut root.0 {
-                    match result {
-                        Ok(handle) => desktop.meeting_window = Some(handle),
-                        Err(message) => {
-                            desktop.notice = Some(format!("Could not open Meeting: {message}"))
-                        }
-                    }
-                    cx.notify();
-                }
-            });
-        });
-    }
-
     pub(super) fn sync_meeting(&mut self, next: &State, window: &mut Window, cx: &mut App) {
         let Some(panel) = &mut self.meeting else {
             return;
@@ -381,27 +278,8 @@ impl Desktop {
             panel.speaking = false;
             self.inputs.remove("meeting-speech");
         }
-        if previous.capabilities != view.capabilities
-            && let Some(caps) = &view.capabilities
-            && panel.provider.is_none()
-        {
-            for (key, default) in [
-                ("meeting-model", &caps.default_model),
-                ("meeting-profile", &caps.default_profile),
-                ("meeting-voice", &caps.default_voice),
-            ] {
-                if let Some(input) = self.inputs.get(key)
-                    && input.text().is_empty()
-                    && let Some(value) = default.as_deref().filter(|v| label(v))
-                {
-                    input.set_text(value);
-                }
-            }
-        }
         if previous.id() != view.id() {
             if view.room.is_none() {
-                panel.agent = None;
-                panel.provider = None;
                 panel.mode = Participation::default();
                 self.inputs.retain(|k, _| !k.starts_with("meeting-"));
             }
@@ -499,21 +377,6 @@ impl Desktop {
         let state = self.state.clone();
         let view = &state.meeting;
         match action {
-            Action::Directory(path) => {
-                if !view.busy && !view.room.as_ref().is_some_and(Room::active) {
-                    panel = Panel::new(Some(path.clone()));
-                    self.draft.directory = Some(path);
-                    self.draft.model = None;
-                    self.inputs.retain(|k, _| !k.starts_with("meeting-"));
-                }
-            }
-            Action::Agent(agent) => panel.agent = agent,
-            Action::Provider(provider) => {
-                panel.provider = Some(provider);
-                for id in ["meeting-model", "meeting-profile", "meeting-voice"] {
-                    self.inputs.remove(id);
-                }
-            }
             Action::Speaking => panel.speaking = !panel.speaking,
             Action::Mode(mode) => panel.mode = mode,
             Action::Transcript => {
@@ -655,16 +518,6 @@ impl Desktop {
                     )
                     .text_color(rgb(p.danger_ink)),
             );
-        } else if room.is_some_and(Room::terminal) && current {
-            header = header.child(shell::text_action(
-                self.button(
-                    "meeting-another",
-                    "New Meeting",
-                    None,
-                    super::Action::Intent(Intent::NewChat),
-                ),
-                p,
-            ));
         }
         header.child(controls.submit(
             "refresh",
@@ -722,7 +575,7 @@ impl Desktop {
         let state = self.state.clone();
         let view = &state.meeting;
         if view.room.is_none() {
-            return self.meeting_setup(window, cx, p).into_any_element();
+            return self.meeting_empty(p).into_any_element();
         }
         let room = view.room.as_ref().unwrap();
         let mut private = column()
@@ -882,237 +735,64 @@ impl Desktop {
 }
 
 impl Desktop {
-    fn meeting_setup(
-        &mut self,
-        window: &mut Window,
-        cx: &mut App,
-        p: ShellPalette,
-    ) -> Stateful<Div> {
-        let state = self.state.clone();
-        let view = &state.meeting;
-        let rev = state.connection.revision();
-        let tx = self.sender.clone();
-        let controls = Controls {
-            tx: &tx,
-            palette: p,
+    pub(super) fn meeting_entry(&self, palette: ShellPalette) -> Option<Stateful<Div>> {
+        self.voice_scope()?;
+        let ready = self.meeting_ready();
+        let tooltip = if ready {
+            "Meeting capture ready. Send a Google Meet link in chat to start."
+        } else {
+            self.meeting_setup_issue()
         };
-        let panel = self.meeting.as_ref().unwrap();
-        let directory = panel.directory.clone().unwrap_or_default();
-        let mut workspaces = row();
-        let directories = view::visible(&state.chat.directories, rev);
-        for (index, d) in directories.into_iter().flatten().enumerate() {
-            workspaces = workspaces.child(controls.button(
-                &format!("workspace-{index}"),
-                &view::safe_text(&d.path),
-                Action::Directory(d.path.clone()),
-                !view.busy,
-                Some(d.path == directory),
-            ));
-        }
-        if directories.is_none_or(Vec::is_empty) {
-            workspaces = workspaces.child(if rev.is_none() {
-                "Connect a local runtime in the main window."
-            } else if matches!(state.chat.directories, Read::Loading) {
-                "Loading workspaces…"
-            } else {
-                "Open a workspace in the main window, then refresh."
-            });
-        }
-        let mut agents = row().child(controls.button(
-            "agent-default",
-            "Session default",
-            Action::Agent(None),
-            !view.busy,
-            Some(panel.agent.is_none()),
-        ));
-        if let Some(catalog) = view::visible(&state.composer, rev) {
-            for (i, agent) in catalog
-                .agents
-                .iter()
-                .filter(|a| matches!(a.mode.as_str(), "primary" | "all"))
-                .enumerate()
-            {
-                agents = agents.child(controls.button(
-                    &format!("agent-{i}"),
-                    &view::safe_text(&agent.name),
-                    Action::Agent(Some(agent.id.clone())),
-                    !view.busy,
-                    Some(panel.agent.as_ref() == Some(&agent.id)),
-                ));
-            }
-            if let Some(error) = &catalog.agent_error {
-                agents = agents.child(view::safe_text(error));
-            }
-        }
-        let mut session = column()
-            .flex_1()
-            .gap_3()
-            .child(caption("ENGINEERING AGENT", p))
-            .child(agents);
-        let model = self.staged_model_choice().cloned();
-        session = session
-            .child(caption("ENGINEERING MODEL", p))
-            .child(shell::text_action(
-                self.button(
-                    "meeting-engineering",
-                    model
-                        .as_ref()
-                        .map_or("Choose model · Session default", |m| {
-                            m.identity.id.as_str()
-                        }),
-                    None,
-                    super::Action::Pane(Pane::Models),
-                ),
-                p,
-            ));
-        let caps = view.capabilities.as_ref();
-        let provider = panel
-            .provider
-            .clone()
-            .or_else(|| caps.and_then(|caps| caps.default_provider.clone()));
-        let mut providers = row();
-        for option in ["openai", "google"] {
-            let available = caps.is_some_and(|c| c.providers.iter().any(|p| p == option));
-            providers = providers.child(controls.button(
-                option,
-                if option == "openai" {
-                    "OpenAI Realtime"
-                } else {
-                    "Gemini Live"
-                },
-                Action::Provider(option.into()),
-                available && !view.busy,
-                Some(provider.as_deref() == Some(option)),
-            ));
-        }
-        let defaults = caps.filter(|c| c.default_provider == provider);
-        let join_url =
-            self.meeting_field("meeting-url", "Google Meet link or code", "", p, window, cx);
-        let selections = div()
-            .flex()
-            .min_w_0()
-            .gap_5()
-            .child(
-                column()
-                    .flex_1()
-                    .gap_3()
-                    .child(caption("PRIVATE WORKSPACE", p))
-                    .child(workspaces),
-            )
-            .child(
-                column()
-                    .flex_1()
-                    .gap_3()
-                    .child(caption("LIVE PROVIDER", p))
-                    .child(providers),
-            );
-        let route = column()
-            .flex_1()
-            .gap_3()
-            .child(
-                self.meeting_field(
-                    "meeting-model",
-                    "Live model",
-                    defaults
-                        .and_then(|c| c.default_model.as_deref())
-                        .unwrap_or_default(),
-                    p,
-                    window,
-                    cx,
-                ),
-            )
-            .child(
-                self.meeting_field(
-                    "meeting-profile",
-                    "Stored profile label",
-                    defaults
-                        .and_then(|c| c.default_profile.as_deref())
-                        .unwrap_or_default(),
-                    p,
-                    window,
-                    cx,
-                ),
-            )
-            .child(
-                self.meeting_field(
-                    "meeting-voice",
-                    "Voice",
-                    defaults
-                        .and_then(|c| c.default_voice.as_deref())
-                        .unwrap_or_default(),
-                    p,
-                    window,
-                    cx,
-                ),
-            );
-        let panel = self.meeting.as_ref().unwrap();
-        let setup = Setup {
-            agent: panel.agent.clone(),
-            model: model.map(crate::application::native_model),
-            provider,
-            live_model: self.field_text("meeting-model"),
-            profile: self.field_text("meeting-profile"),
-            voice: self.field_text("meeting-voice"),
+        let label = if ready {
+            "Meeting capture ready".to_owned()
+        } else {
+            format!("Meeting capture unavailable: {tooltip}")
         };
-        let valid = [
-            (&setup.live_model, 256),
-            (&setup.profile, 128),
-            (&setup.voice, 128),
-        ]
-        .into_iter()
-        .all(|(text, max)| label(text) && text.encode_utf16().count() <= max);
-        let can_start = view.current(rev)
-            && view.directory == directory
-            && caps.is_some_and(|caps| caps.enabled)
-            && valid;
+        Some(
+            gpui_view::disabled_button("meeting-entry".into(), "", label)
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(26.))
+                .p_0()
+                .rounded(px(6.))
+                .bg(rgb(palette.sheet))
+                .when(!ready, |button| button.opacity(0.5))
+                .child(super::icons::icon(
+                    super::icons::Icon::Lines,
+                    16.,
+                    if ready {
+                        palette.success_graphic
+                    } else {
+                        palette.tertiary_ink
+                    },
+                ))
+                .tooltip(super::icons::hint(tooltip, palette)),
+        )
+    }
+
+    fn meeting_empty(&self, p: ShellPalette) -> Stateful<Div> {
+        let ready = self.meeting_ready();
+        let message = if ready {
+            "Send a Google Meet link in chat to start a meeting.".to_owned()
+        } else {
+            self.meeting_setup_issue().to_owned()
+        };
         let sheet = shell::paper(
             column()
-                .max_w(px(860.))
+                .max_w(px(640.))
                 .w_full()
                 .mx_auto()
                 .p_5()
                 .gap_3()
                 .rounded(px(8.)),
             p,
-        );
-        let start = controls.submit(
-            "start",
-            "Start private Session",
-            request(
-                &state,
-                &directory,
-                Command::Start(Box::new(setup.clone()), None),
-            ),
-            can_start,
-        );
-        let url = self.field_text("meeting-url");
-        let invalid_link = !url.is_empty() && meet_url(&url).is_none();
-        let join = controls.join(&state, panel, url, Some(setup), can_start);
-        let sheet = sheet
-            .child(caption("GOOGLE MEET  /  PRIVATE WORKSPACE", p))
-            .child(
-                div()
-                    .text_size(px(26.))
-                    .line_height(px(32.))
-                    .child("New Meeting"),
-            )
-            .child("YCoding AI joins as a visible participant. Your Session stays private.")
-            .child(join_url)
-            .when(invalid_link, |sheet| {
-                sheet.child("Enter a Google Meet link or a code like abc-defg-hij.")
-            })
-            .child(selections)
-            .child(caption("PARTICIPATION", p))
-            .child(controls.participation(panel, view.current(rev)))
-            .child(notices(view, p))
-            .when(!valid, |sheet| {
-                sheet.child("Use a model, profile label and voice only. Never paste credentials.")
-            })
-            .child(row().child(join).child(start))
-            .child(div().flex().min_w_0().gap_5().child(session).child(route));
-        scroll_panel("meeting-setup", div().p_4().child(sheet))
+        )
+        .child(caption("MEETING CAPTURE", p))
+        .child(message);
+        scroll_panel("meeting-empty", div().p_4().child(sheet))
             .role(Role::Group)
-            .aria_label("New Meeting setup")
+            .aria_label("Meeting capture")
     }
 
     fn join_panel(&mut self, window: &mut Window, cx: &mut App, p: ShellPalette) -> Stateful<Div> {

@@ -209,6 +209,8 @@ fn wire_error(error: VoiceError) -> v5::VoiceError {
         VoiceError::Provider => v5::VoiceError::Provider,
         VoiceError::Unavailable => v5::VoiceError::Unavailable,
         VoiceError::Unsupported => v5::VoiceError::Unsupported,
+        VoiceError::ProfileRequired => v5::VoiceError::ProfileRequired,
+        VoiceError::Disabled => v5::VoiceError::Disabled,
     }
 }
 

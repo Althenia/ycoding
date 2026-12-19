@@ -2,12 +2,73 @@ import { batch, createSignal } from "solid-js"
 import { decodeLossless, isSessionID, type LosslessString } from "@ycoding-ai/remote"
 import {
   MeetingCapabilitiesSchema, MeetingIntelligenceSchema, MeetingSnapshotSchema,
-  type MeetingIntelligence, type MeetingSnapshot,
+  type MeetingCapabilities, type MeetingIntelligence, type MeetingSnapshot,
 } from "../../../shared/src/protocol/generated/v5/ycoding/v5/meeting_pb"
 import type { ModelRefView } from "./projection"
 import { describeOutcome } from "./outcome"
 import type { QueryScope, RemoteLink } from "./queries"
+import type { VoiceReadiness } from "./voice-preference"
 import { writeWireMessage } from "./wire"
+
+export type MeetingReadiness = {
+  readonly ready: boolean
+  readonly enabled: boolean
+  readonly configured: boolean
+  readonly provider?: string
+  readonly model?: string
+  readonly profile?: string
+  readonly voice?: string
+  readonly setupIssue?: string
+}
+
+const [meetingReadiness, setMeetingReadiness] = createSignal<MeetingReadiness | undefined>()
+export { meetingReadiness, setMeetingReadiness }
+
+const nonBlank = (field?: LosslessString) => {
+  const value = field && decodeLossless(field).trim()
+  return value ? value : undefined
+}
+
+export function readMeetingReadiness(capabilities: MeetingCapabilities): MeetingReadiness {
+  const setupIssue = nonBlank(capabilities.setupIssue)
+  return {
+    ready: capabilities.enabled && capabilities.configured && !setupIssue,
+    enabled: capabilities.enabled,
+    configured: capabilities.configured,
+    provider: nonBlank(capabilities.defaultProvider),
+    model: nonBlank(capabilities.defaultModel),
+    profile: nonBlank(capabilities.defaultProfile),
+    voice: nonBlank(capabilities.defaultVoice),
+    setupIssue,
+  }
+}
+
+export const meetingOffIssue = "Meeting capture is off. Set meeting.enable to true and meeting.<provider>.profile to an API-key profile in ycoding.json."
+export const meetingCheckingIssue = "Checking this machine's meeting setup. Meeting capture stays off until it answers."
+export const meetingUnreadable: MeetingReadiness = { ready: false, enabled: false, configured: false, setupIssue: "This machine's meeting setup could not be read. Reconnect, then try again; meeting capture stays off." }
+
+export function meetingGate(readiness: MeetingReadiness | undefined): string | undefined {
+  if (!readiness) return meetingCheckingIssue
+  return readiness.ready ? undefined : readiness.setupIssue ?? meetingOffIssue
+}
+
+export function readVoiceReadiness(capabilities: MeetingCapabilities): VoiceReadiness {
+  const rawProvider = nonBlank(capabilities.voiceProvider)
+  const provider = rawProvider === "openai" || rawProvider === "google" ? rawProvider : undefined
+  const choice = provider === "openai" ? "openaiRealtime" : provider === "google" ? "geminiLive" : undefined
+  const setupIssue = nonBlank(capabilities.voiceSetupIssue)
+  const enabled = capabilities.voiceEnabled === true
+  const configured = capabilities.voiceConfigured === true
+  return {
+    ready: enabled && configured && choice !== undefined && !setupIssue,
+    enabled,
+    configured,
+    provider,
+    choice,
+    profile: nonBlank(capabilities.voiceProfile),
+    setupIssue,
+  }
+}
 
 export const participation = [
   { value: "listen", label: "Listen only" },

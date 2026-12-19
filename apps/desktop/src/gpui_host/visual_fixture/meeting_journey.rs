@@ -116,7 +116,7 @@ pub(super) async fn run(
             _ => return Err(format!("Unexpected admission at {id}")),
         };
         match (id, request) {
-            ("join", Some(Command::Start(_, Some(join))))
+            ("join", Some(Command::Join(join)))
                 if !join.speaking
                     && join.mode == Mode::WhenAddressed
                     && join.url == "abc-defg-hij" =>

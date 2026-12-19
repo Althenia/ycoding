@@ -8,8 +8,8 @@ use std::{
     },
 };
 use ycoding_core::resources::config::{
-    Configuration, LoadOptions, Mutation, MutationPolicy, Roots, Scope, VoiceAssistantSettings,
-    VoiceInterpreterSettings, VoiceRouteProvider, VoiceSettings,
+    Configuration, LoadOptions, MeetingRouteSettings, MeetingSettings, Mutation, MutationPolicy,
+    Roots, Scope, VoiceCloudProvider, VoiceRouteSettings, VoiceSettings,
 };
 use ycoding_schema::voice::VoicePersona;
 
@@ -80,49 +80,82 @@ impl Drop for Fixture {
 const GLOBAL: &str = "config/ycoding/ycoding.json";
 
 #[test]
-fn defaults_select_gpt_live_assistant_and_gemini_live_translate_interpreter() {
-    let settings = Fixture::new().config().voice();
-    assert_eq!(settings, VoiceSettings::default());
-    assert_eq!(settings.assistant.provider, VoiceRouteProvider::OpenAiLive);
-    assert_eq!(settings.assistant.model, "gpt-live-1.1");
-    assert_eq!(settings.assistant.voice, "vesper");
-    assert_eq!(settings.assistant.persona, VoicePersona::Direct);
-    assert_eq!(settings.assistant.locale, "en-US");
-    assert_eq!(settings.assistant.profile, None);
-
+fn defaults_disable_voice_and_meeting_and_set_provider_defaults() {
+    let config = Fixture::new().config();
+    let voice = config.voice();
+    assert_eq!(voice, VoiceSettings::default());
+    assert!(!voice.enable);
+    assert!(!voice.is_configured());
+    assert!(!voice.is_ready());
+    assert_eq!(voice.provider, VoiceCloudProvider::OpenAi);
+    assert_eq!(voice.openai.model, "gpt-live-1.1");
+    assert_eq!(voice.openai.voice, "vesper");
+    assert_eq!(voice.openai.persona, VoicePersona::Direct);
+    assert_eq!(voice.openai.locale, "en-US");
+    assert_eq!(voice.openai.profile, None);
+    assert_eq!(voice.google.model, "gemini-4-live");
+    assert_eq!(voice.google.voice, "Kore");
+    assert_eq!(voice.google.persona, VoicePersona::Direct);
+    assert_eq!(voice.google.locale, "en-US");
+    assert_eq!(voice.google.profile, None);
     assert_eq!(
-        settings.interpreter.provider,
-        VoiceRouteProvider::GeminiLive
+        voice.setup_issue().as_deref(),
+        Some(
+            "Voice is off. Set voice.enable to true and voice.openai.profile to an API-key profile in ycoding.json."
+        )
     );
-    assert_eq!(settings.interpreter.model, "gemini-4-live-translate");
-    assert_eq!(settings.interpreter.voice.as_deref(), Some("Charon"));
-    assert_eq!(settings.interpreter.target_language, "en");
-    assert!(!settings.interpreter.echo_target_language);
-    assert_eq!(settings.interpreter.profile, None);
+
+    let meeting = config.meeting();
+    assert_eq!(meeting, MeetingSettings::default());
+    assert!(!meeting.enable);
+    assert!(!meeting.is_configured());
+    assert!(!meeting.is_ready());
+    assert_eq!(meeting.provider, VoiceCloudProvider::Google);
+    assert_eq!(meeting.google.model, "gemini-4-live-translate");
+    assert_eq!(meeting.google.voice, "Charon");
+    assert_eq!(meeting.google.target_language, "en");
+    assert!(!meeting.google.echo_target_language);
+    assert_eq!(meeting.google.profile, None);
+    assert_eq!(meeting.openai.model, "gpt-live-1.1");
+    assert_eq!(meeting.openai.voice, "vesper");
+    assert_eq!(meeting.openai.target_language, "en");
+    assert_eq!(meeting.openai.profile, None);
+    assert_eq!(
+        meeting.setup_issue().as_deref(),
+        Some(
+            "Meeting capture is off. Set meeting.enable to true and meeting.google.profile to an API-key profile in ycoding.json."
+        )
+    );
 }
 
 #[test]
-fn voice_settings_merge_global_and_project_layers_and_allow_model_overrides() {
+fn voice_and_meeting_merge_global_and_project_layers_and_report_setup_issues() {
     let fixture = Fixture::new();
     fixture.write(
         GLOBAL,
         r#"{
   "voice": {
-    "assistant": {
-      "provider": "openai_live",
-      "model": "gpt-live-1",
+    "enable": true,
+    "provider": "openai",
+    "openai": {
+      "profile": "team-openai",
+      "model": "gpt-realtime-2.1",
       "voice": "marin",
       "persona": "guide",
-      "locale": "th-TH",
-      "profile": "team-openai"
+      "locale": "th-TH"
     },
-    "interpreter": {
-      "provider": "gemini_live",
-      "model": "gemini-4-live-translate",
-      "voice": "Kore",
+    "google": {
+      "model": "gemini-4-live",
+      "voice": "Puck"
+    }
+  },
+  "meeting": {
+    "enable": true,
+    "provider": "google",
+    "google": {
+      "profile": "team-google",
       "target_language": "th",
-      "echo_target_language": true,
-      "profile": "team-google"
+      "echo_target_language": true
     }
   }
 }"#,
@@ -131,47 +164,76 @@ fn voice_settings_merge_global_and_project_layers_and_allow_model_overrides() {
         "repo/ycoding.json",
         r#"{
   "voice": {
-    "assistant": {
-      "model": "gpt-live-1.1",
-      "voice": "meridian"
+    "provider": "google",
+    "openai": {
+      "voice": "cedar"
     }
+  },
+  "meeting": {
+    "provider": "openai"
   }
 }"#,
     );
     let config = fixture.config();
     assert!(config.diagnostics.is_empty(), "{:?}", config.diagnostics);
-    let settings = config.voice();
-    assert_eq!(settings.assistant.provider, VoiceRouteProvider::OpenAiLive);
-    assert_eq!(settings.assistant.model, "gpt-live-1.1");
-    assert_eq!(settings.assistant.voice, "meridian");
-    assert_eq!(settings.assistant.persona, VoicePersona::Guide);
-    assert_eq!(settings.assistant.locale, "th-TH");
-    assert_eq!(settings.assistant.profile.as_deref(), Some("team-openai"));
 
+    let voice = config.voice();
+    assert!(voice.enable);
+    assert_eq!(voice.provider, VoiceCloudProvider::Google);
+    assert!(!voice.is_configured());
+    assert!(!voice.is_ready());
     assert_eq!(
-        settings.interpreter.provider,
-        VoiceRouteProvider::GeminiLive
+        voice.setup_issue().as_deref(),
+        Some(
+            "voice.google.profile is not set. Add a Google API-key profile in Integrations, then set voice.google.profile in ycoding.json."
+        )
     );
-    assert_eq!(settings.interpreter.model, "gemini-4-live-translate");
-    assert_eq!(settings.interpreter.voice.as_deref(), Some("Kore"));
-    assert_eq!(settings.interpreter.target_language, "th");
-    assert!(settings.interpreter.echo_target_language);
-    assert_eq!(settings.interpreter.profile.as_deref(), Some("team-google"));
+    assert_eq!(voice.openai.profile.as_deref(), Some("team-openai"));
+    assert_eq!(voice.openai.model, "gpt-realtime-2.1");
+    assert_eq!(voice.openai.voice, "cedar");
+    assert_eq!(voice.openai.persona, VoicePersona::Guide);
+    assert_eq!(voice.openai.locale, "th-TH");
+    assert_eq!(voice.google.voice, "Puck");
+
+    let meeting = config.meeting();
+    assert!(meeting.enable);
+    assert_eq!(meeting.provider, VoiceCloudProvider::OpenAi);
+    assert!(!meeting.is_configured());
+    assert!(!meeting.is_ready());
+    assert_eq!(
+        meeting.setup_issue().as_deref(),
+        Some(
+            "meeting.openai.profile is not set. Add an OpenAI API-key profile in Integrations, then set meeting.openai.profile in ycoding.json."
+        )
+    );
+    assert_eq!(meeting.google.profile.as_deref(), Some("team-google"));
+    assert_eq!(meeting.google.target_language, "th");
+    assert!(meeting.google.echo_target_language);
 }
 
 #[test]
-fn changing_provider_without_model_uses_provider_default_and_invalid_units_recover() {
+fn legacy_draft_voice_keys_are_dropped_without_breaking_boot_and_invalid_units_recover() {
     let fixture = Fixture::new();
     fixture.write(
         GLOBAL,
         r#"{
   "voice": {
-    "assistant": {
-      "provider": "openai_realtime",
+    "enabled": true,
+    "assistant": { "provider": "openai_live", "profile": "old" },
+    "interpreter": { "provider": "gemini_live" },
+    "meeting": { "profile": "old", "persona": "coach" },
+    "enable": true,
+    "provider": "google",
+    "google": {
+      "profile": "work-google",
       "persona": "invalid-persona"
-    },
-    "interpreter": {
-      "provider": "openai_live",
+    }
+  },
+  "meeting": {
+    "enable": true,
+    "provider": "google",
+    "google": {
+      "profile": "work-google",
       "echo_target_language": "nope"
     }
   }
@@ -179,55 +241,69 @@ fn changing_provider_without_model_uses_provider_default_and_invalid_units_recov
     );
     let config = fixture.config();
     assert!(!config.diagnostics.is_empty());
-    let settings = config.voice();
-    assert_eq!(
-        settings.assistant.provider,
-        VoiceRouteProvider::OpenAiRealtime
+    assert!(
+        config
+            .diagnostics
+            .iter()
+            .all(|d| d.fail_closed != Some(true))
     );
-    assert_eq!(settings.assistant.model, "gpt-realtime-2.1");
-    assert_eq!(settings.assistant.voice, "marin");
-    assert_eq!(settings.assistant.persona, VoicePersona::Direct);
+    ycoding_core::extension::Configuration::reject_obsolete(&config).unwrap();
 
-    assert_eq!(
-        settings.interpreter.provider,
-        VoiceRouteProvider::OpenAiLive
-    );
-    assert_eq!(settings.interpreter.model, "gpt-live-1.1");
-    assert_eq!(settings.interpreter.voice.as_deref(), Some("vesper"));
-    assert!(!settings.interpreter.echo_target_language);
+    let voice = config.voice();
+    assert!(voice.enable);
+    assert_eq!(voice.provider, VoiceCloudProvider::Google);
+    assert_eq!(voice.google.profile.as_deref(), Some("work-google"));
+    assert_eq!(voice.google.persona, VoicePersona::Direct);
+    assert_eq!(voice.setup_issue(), None);
+
+    let meeting = config.meeting();
+    assert!(meeting.enable);
+    assert_eq!(meeting.provider, VoiceCloudProvider::Google);
+    assert_eq!(meeting.google.profile.as_deref(), Some("work-google"));
+    assert!(!meeting.google.echo_target_language);
+    assert_eq!(meeting.setup_issue(), None);
 }
 
 #[test]
-fn write_voice_preserves_comments_and_unrelated_keys() {
+fn write_voice_and_meeting_preserve_comments_and_unrelated_keys() {
     let fixture = Fixture::new();
     fixture.write(
         GLOBAL,
         "// keep this comment\n{\n  \"username\": \"tester\"\n}\n",
     );
-    let updated = VoiceSettings {
-        assistant: VoiceAssistantSettings {
-            provider: VoiceRouteProvider::OpenAiLive,
+    let updated_voice = VoiceSettings {
+        enable: true,
+        provider: VoiceCloudProvider::OpenAi,
+        openai: VoiceRouteSettings {
+            profile: Some("prod".into()),
             model: "gpt-live-1".into(),
             voice: "stone".into(),
             persona: VoicePersona::Coach,
             locale: "en-US".into(),
-            profile: Some("prod".into()),
         },
-        interpreter: VoiceInterpreterSettings {
-            provider: VoiceRouteProvider::GeminiLive,
+        google: VoiceRouteSettings::google_default(),
+    };
+    let updated_meeting = MeetingSettings {
+        enable: true,
+        provider: VoiceCloudProvider::Google,
+        google: MeetingRouteSettings {
+            profile: Some("meet-google".into()),
             model: "gemini-4-live-translate".into(),
-            voice: Some("Charon".into()),
+            voice: "Charon".into(),
             target_language: "ja".into(),
             echo_target_language: true,
-            profile: None,
         },
+        openai: MeetingRouteSettings::openai_default(),
     };
-    fixture
-        .writable()
-        .write_voice(Scope::Global, &updated)
+    let writable = fixture.writable();
+    writable.write_voice(Scope::Global, &updated_voice).unwrap();
+    writable
+        .write_meeting(Scope::Global, &updated_meeting)
         .unwrap();
     let raw = fixture.read(GLOBAL);
     assert!(raw.contains("// keep this comment"));
     assert!(raw.contains("\"username\": \"tester\""));
-    assert_eq!(fixture.config().voice(), updated);
+    let reloaded = fixture.config();
+    assert_eq!(reloaded.voice(), updated_voice);
+    assert_eq!(reloaded.meeting(), updated_meeting);
 }

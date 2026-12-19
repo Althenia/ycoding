@@ -117,6 +117,12 @@ impl Fixture {
                     );
                     return Some(Ok(json!({"data":{"items":[]}})));
                 }
+                "meeting.capabilities" => {
+                    assert_eq!(*request, json!({"query":{}}));
+                    return Some(Err(
+                        json!({"_tag":"InvalidRequestError","message":"Capabilities unavailable"}),
+                    ));
+                }
                 "session.usage" | "session.diagnostics" => {
                     let mut expected = json!({"params":{"sessionID":id}});
                     if name == "session.usage" {

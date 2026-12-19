@@ -4024,6 +4024,95 @@ async fn settled_empty_output_gets_one_text_only_recovery_without_an_extra_user_
     coordinator.shutdown().await.unwrap();
 }
 
+const RECOVERY_REQUEST: &str = "Give the response to the user's latest request now";
+
+#[compio::test]
+async fn recovery_after_tools_and_a_silent_thought_asks_for_the_final_answer_once() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let id = session::Id::new("ses_one").unwrap();
+    admit(&service).await;
+    let (tools, _registration) = admitting_echo(&store, Vec::new());
+    let (endpoint, requests, server) = server(vec![TOOL, REASONING_STOP, TEXT, TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, tools)));
+    coordinator.run(&id).await.unwrap();
+    let bodies = (0..3)
+        .map(|_| ycoding_schema::stringify_json(&requests.try_recv().unwrap()))
+        .collect::<Vec<_>>();
+    assert!(requests.try_recv().is_err());
+    assert!(!bodies[0].contains(RECOVERY_REQUEST));
+    assert!(!bodies[1].contains(RECOVERY_REQUEST));
+    let recovery = &bodies[2];
+    assert!(!recovery.contains("\"tools\""));
+    assert!(!recovery.contains("Thinking"));
+    assert_eq!(recovery.matches(RECOVERY_REQUEST).count(), 1);
+    assert!(
+        recovery.find(RECOVERY_REQUEST).unwrap() > recovery.rfind("call_fixture").unwrap(),
+        "the request follows the tool result: {recovery}"
+    );
+    let types = event_types(&store);
+    assert_eq!(
+        types
+            .iter()
+            .filter(|kind| *kind == "session.tool.success.1")
+            .count(),
+        1
+    );
+    let last = last_assistant(&service);
+    assert!(last.error.is_none());
+    assert!(last.content.iter().any(|part| {
+        matches!(part, ycoding_schema::session_message::AssistantContent::Text(part) if part.text.as_str() == Some("Answer"))
+    }));
+    let history = service.context(&id).unwrap();
+    assert!(
+        !history
+            .iter()
+            .any(|message| matches!(message, ycoding_schema::session_message::Info::Synthetic(_)))
+    );
+    assert_eq!(
+        history
+            .iter()
+            .filter(|message| matches!(message, ycoding_schema::session_message::Info::User(_)))
+            .count(),
+        1
+    );
+    admit_input(&service, "next", "Continue", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    let later = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
+    assert!(later.contains("Continue") && !later.contains(RECOVERY_REQUEST));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn recovery_request_follows_every_silent_or_unfinished_ending() {
+    const EMPTY_LENGTH: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Unfinished thought\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
+    for ending in [EMPTY, REASONING_STOP, PARTIAL_TEXT, EMPTY_LENGTH] {
+        let store = support::store();
+        let service = Service::new(store.client());
+        admit(&service).await;
+        let (endpoint, requests, server) = server(vec![ending, TEXT]).await;
+        let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+        coordinator
+            .run(&session::Id::new("ses_one").unwrap())
+            .await
+            .unwrap();
+        let first = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
+        let recovery = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
+        assert!(requests.try_recv().is_err());
+        assert!(!first.contains(RECOVERY_REQUEST));
+        assert_eq!(recovery.matches(RECOVERY_REQUEST).count(), 1, "{ending}");
+        assert!(
+            recovery.contains("in the format they asked for"),
+            "{ending}"
+        );
+        assert!(!recovery.contains("ended without"), "{ending}");
+        assert!(last_assistant(&service).error.is_none(), "{ending}");
+        server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+    }
+}
+
 #[compio::test]
 async fn output_limit_recovers_with_or_without_partial_text() {
     const EMPTY_LENGTH: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Unfinished thought\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
@@ -4462,7 +4551,7 @@ async fn reasoning_only_unknown_finish_recovers_once_then_closes_incomplete() {
     assert_eq!(
         error.message.as_str(),
         Some(
-            "The provider returned no answer after text-only recovery. Retry the request or choose another model."
+            "I couldn’t produce a final answer after two attempts. Check any tool results above before retrying; earlier actions may have completed."
         )
     );
     assert_eq!(
@@ -4578,7 +4667,7 @@ async fn text_only_recovery_keeps_tool_definitions_on_responses_routes() {
 }
 
 const RECOVERY_TOOLS_DISABLED: &str = "Tools are disabled for terminal response recovery";
-const NO_ANSWER_AFTER_RECOVERY: &str = "The provider returned no answer after text-only recovery. Retry the request or choose another model.";
+const NO_ANSWER_AFTER_RECOVERY: &str = "I couldn’t produce a final answer after two attempts. Check any tool results above before retrying; earlier actions may have completed.";
 const TOOL_DURING_RECOVERY: &str =
     "The provider tried to call a tool while recovering the answer. No local tool was run.";
 const PARTIAL_TEXT_TWO_TOOLS: &str = "data: {\"id\":\"tools\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Partial answer\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"tools\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_one\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"value\\\":\\\"one\\\"}\"}},{\"index\":1,\"id\":\"call_two\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"value\\\":\\\"two\\\"}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"tools\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";

@@ -258,7 +258,6 @@ type KeyResolver = Arc<dyn Fn() -> Result<String, TranscriptionError> + Send + S
 pub fn create_live_provider(
     config: &TranscriptionConfig,
     credentials: crate::resources::credential::Service,
-    env_key: Option<String>,
 ) -> Result<Arc<dyn TranscriptionProvider>, TranscriptionError> {
     if !is_live_provider(&config.provider) {
         return create_provider(config);
@@ -270,46 +269,36 @@ pub fn create_live_provider(
     let vendor = config.provider.clone();
     let profile = config.profile.clone();
     let resolve_key: KeyResolver = Arc::new(move || {
-        let selected = match &profile {
-            Some(name) => {
-                let mut matching = credentials
-                    .list(&vendor.as_str().into())
-                    .map_err(|_| TranscriptionError::failure("Unable to read saved API key"))?
-                    .into_iter()
-                    .filter(|row| row.label().as_str() == Some(name.as_str()));
-                match (matching.next(), matching.next()) {
-                    (Some(info), None) => Some(info),
-                    _ => {
-                        return Err(TranscriptionError::failure(
-                            "Live transcription API-key profile not found",
-                        ));
-                    }
-                }
-            }
-            None => credentials
-                .active(&vendor.as_str().into())
-                .map_err(|_| TranscriptionError::failure("Unable to read saved API key"))?,
+        let Some(name) = &profile else {
+            return Err(TranscriptionError::failure(format!(
+                "Meeting live transcription requires an API key profile. Set meeting.{vendor}.profile in ycoding.json."
+            )));
         };
-        if let Some(info) = selected {
-            let secret = info
-                .secret()
-                .domain()
-                .map_err(|_| TranscriptionError::failure("Invalid saved API key"))?;
-            if let ycoding_schema::credential::Value::Key(value) = secret
-                && let Some(key) = value.key.as_str().filter(|s| !s.trim().is_empty())
-            {
-                return Ok(key.to_owned());
+        let mut matching = credentials
+            .list(&vendor.as_str().into())
+            .map_err(|_| TranscriptionError::failure("Unable to read saved API key"))?
+            .into_iter()
+            .filter(|row| row.label().as_str() == Some(name.as_str()));
+        let info = match (matching.next(), matching.next()) {
+            (Some(info), None) => info,
+            _ => {
+                return Err(TranscriptionError::failure(format!(
+                    "Meeting API key profile not found. Check meeting.{vendor}.profile in ycoding.json."
+                )));
             }
-            return Err(TranscriptionError::failure(
-                "Live transcription requires an API-key credential",
-            ));
+        };
+        let secret = info
+            .secret()
+            .domain()
+            .map_err(|_| TranscriptionError::failure("Invalid saved API key"))?;
+        if let ycoding_schema::credential::Value::Key(value) = secret
+            && let Some(key) = value.key.as_str().filter(|s| !s.trim().is_empty())
+        {
+            return Ok(key.to_owned());
         }
-        env_key
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                TranscriptionError::failure("Missing API key for live meeting transcription")
-            })
+        Err(TranscriptionError::failure(
+            "Meeting live transcription requires an API-key credential",
+        ))
     });
     Ok(Arc::new(LiveTranscriptionProvider {
         config: config.clone(),

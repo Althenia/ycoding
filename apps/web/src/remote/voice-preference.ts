@@ -1,5 +1,5 @@
-import { voiceCatalog, type ProviderAuthInfo, type VoiceOptions, type VoiceRoute, type VoiceStream } from "@ycoding-ai/remote"
-import { createSignal, untrack } from "solid-js"
+import { voiceCatalog, type VoiceOptions, type VoiceRoute, type VoiceStream } from "@ycoding-ai/remote"
+import { createSignal } from "solid-js"
 import { browserStorage, readStored, writeStored, type StorageLike } from "../lib/storage"
 import type { VoiceChoice } from "./voice-session"
 
@@ -21,7 +21,6 @@ export type VoicePreferences = {
   readonly cue: VoiceCue
   readonly speed: number
   readonly voices: { readonly geminiLive: string; readonly openaiRealtime: string; readonly device: string }
-  readonly profiles: { readonly geminiLive?: string; readonly openaiRealtime?: string }
 }
 
 const routes: Record<VoiceSource, { readonly label: string } & Pick<VoiceRoute, "speed" | "voices" | "defaultVoice">> = {
@@ -73,14 +72,11 @@ export const defaultVoicePreferences: VoicePreferences = {
   cue: "glass",
   speed: 100,
   voices: { geminiLive: voiceCatalog.geminiLive.defaultVoice, openaiRealtime: voiceCatalog.openAiRealtime.defaultVoice, device: "" },
-  profiles: {},
 }
 
 const isProvider = (value: unknown): value is VoiceChoice => value === "geminiLive" || value === "openaiRealtime"
 const oneOf = <T extends string>(options: readonly { readonly id: T }[], value: unknown, fallback: T): T => options.find((option) => option.id === value)?.id ?? fallback
 const offered = (provider: VoiceChoice, value: unknown) => routes[provider].voices.some((voice) => voice.id === value) ? value as string : routes[provider].defaultVoice
-
-const profileName = (value: unknown) => typeof value === "string" && value.length > 0 && new TextEncoder().encode(value).length <= 128 ? value : undefined
 
 function decode(raw: string): VoicePreferences | undefined {
   const value: unknown = JSON.parse(raw)
@@ -92,9 +88,6 @@ function decode(raw: string): VoicePreferences | undefined {
   const source = oneOf(voiceSources, record.source, savedProvider)
   const chat = oneOf(voiceSources, record.chat, source)
   const provider = chat === "device" ? savedProvider : chat
-  const saved = typeof record.profiles === "object" && record.profiles !== null ? record.profiles as Record<string, unknown> : {}
-  const geminiLive = profileName(saved.geminiLive)
-  const openaiRealtime = profileName(saved.openaiRealtime)
   return {
     version: 2,
     source,
@@ -105,7 +98,6 @@ function decode(raw: string): VoicePreferences | undefined {
     cue: oneOf(cues, record.cue, "glass"),
     speed,
     voices: { geminiLive: offered("geminiLive", voices.geminiLive), openaiRealtime: offered("openaiRealtime", voices.openaiRealtime), device: typeof voices.device === "string" ? voices.device : "" },
-    profiles: { ...(geminiLive ? { geminiLive } : {}), ...(openaiRealtime ? { openaiRealtime } : {}) },
   }
 }
 
@@ -131,10 +123,9 @@ export function chooseVoicePreferences(preferences: VoicePreferences) {
   return saveVoicePreferences(browserStorage(), next)
 }
 
-export function voiceSelection(preferences: VoicePreferences, provider: VoiceChoice = preferences.provider): Pick<VoiceOptions, "voice" | "persona" | "locale" | "speedPercent" | "profile"> {
+export function voiceSelection(preferences: VoicePreferences, provider: VoiceChoice = preferences.provider): Pick<VoiceOptions, "voice" | "persona" | "locale" | "speedPercent"> {
   const locale = locales.find((item) => item.id === preferences.locale)!.tag
-  const profile = preferences.profiles[provider]
-  return { voice: preferences.voices[provider], persona: preferences.persona, locale, ...(routes[provider].speed ? { speedPercent: preferences.speed } : {}), ...(profile ? { profile } : {}) }
+  return { voice: preferences.voices[provider], persona: preferences.persona, locale, ...(routes[provider].speed ? { speedPercent: preferences.speed } : {}) }
 }
 
 const [voiceSettingsOpen, setVoiceSettingsOpen] = createSignal(false)
@@ -150,27 +141,63 @@ export { voicePreviewRoute, setVoicePreviewRoute }
 const [voiceBusy, setVoiceBusy] = createSignal(false)
 export { voiceBusy, setVoiceBusy }
 
-export type VoiceConnection = { readonly key: string; readonly machine: string; readonly loadProfiles: (sessionID: string) => Promise<readonly ProviderAuthInfo[] | undefined> }
+export type VoiceConnection = { readonly key: string; readonly machine: string }
 
 const [voiceConnection, setVoiceConnection] = createSignal<VoiceConnection | undefined>()
 
 export { voiceConnection, setVoiceConnection }
 
+export type VoiceReadiness = {
+  readonly ready: boolean
+  readonly enabled: boolean
+  readonly configured: boolean
+  readonly provider?: "openai" | "google"
+  readonly choice?: VoiceChoice
+  readonly profile?: string
+  readonly setupIssue?: string
+}
+
+const [voiceReadiness, setVoiceReadiness] = createSignal<VoiceReadiness | undefined>()
+
+export { voiceReadiness, setVoiceReadiness }
+
+export const voiceOffIssue = "Voice is off. Set voice.enable to true and voice.<provider>.profile to an API-key profile in ycoding.json."
+export const voiceCheckingIssue = "Checking this machine's voice setup. Voice and Live Control stay off until it answers."
+export const voiceUnreadableIssue = "This machine's voice setup could not be read. Reconnect, then try again; voice and Live Control stay off."
+export const voiceUnreadable: VoiceReadiness = { ready: false, enabled: false, configured: false, setupIssue: voiceUnreadableIssue }
+
+export function voiceGate(readiness: VoiceReadiness | undefined): string | undefined {
+  if (!readiness) return voiceCheckingIssue
+  return readiness.ready ? undefined : readiness.setupIssue ?? voiceOffIssue
+}
+
+export function clampVoicePreferences(preferences: VoicePreferences, readiness?: VoiceReadiness): VoicePreferences {
+  const allowed = readiness?.choice
+  if (!allowed) return preferences
+  const source = preferences.source === "device" ? "device" : allowed
+  const chat = preferences.chat === "device" ? "device" : allowed
+  if (source === preferences.source && chat === preferences.chat && preferences.provider === allowed) return preferences
+  return { ...preferences, source, chat, provider: allowed }
+}
+
 export type VoiceChatPlan =
   | { readonly kind: "cloud"; readonly provider: VoiceChoice; readonly key: string; readonly disclosure: string }
   | { readonly kind: "local"; readonly message: string }
+  | { readonly kind: "disabled"; readonly message: string }
 
-export function voiceChatPlan(preferences: VoicePreferences, machine: string | undefined): VoiceChatPlan {
+export function voiceChatPlan(preferences: VoicePreferences, machine: string | undefined, readiness: VoiceReadiness | undefined): VoiceChatPlan {
+  const issue = voiceGate(readiness)
+  if (issue) return { kind: "disabled", message: issue }
   if (preferences.chat === "device") return { kind: "local", message: "Session voice chat is set to local only, and this browser has no local voice chat, so nothing was started and no microphone was opened. Open Voice & audio and choose Gemini Live or OpenAI Realtime if you want cloud voice chat." }
-  const provider = preferences.chat
+  const provider = readiness!.choice ?? preferences.chat
   const voice = preferences.voices[provider]
-  const profile = preferences.profiles[provider]
+  const profile = readiness!.profile
   const where = machine ?? "the connected machine"
   return {
     kind: "cloud",
     provider,
     key: JSON.stringify([provider, voice, profile ?? "", where]),
-    disclosure: `Voice chat sends your microphone audio from ${where} to ${routes[provider].label} (voice ${voice}, ${profile ? `API key profile “${profile}”` : "the active profile"}). This is cloud speech and may be charged to that account. Press the microphone again to start.`,
+    disclosure: `Voice chat sends your microphone audio from ${where} to ${routes[provider].label} (voice ${voice}, ${profile ? `API key profile “${profile}”` : "the configured profile"}). This is cloud speech and may be charged to that account. Press the microphone again to start.`,
   }
 }
 
@@ -196,64 +223,3 @@ export function createVoiceDisclosureGate() {
     },
   }
 }
-
-export type VoiceProfileDirectory = { readonly phase: "unknown" | "loading" | "ready" | "failed"; readonly scope: string; readonly integrations: readonly ProviderAuthInfo[] }
-
-const integrationIDs: Record<VoiceChoice, string> = { geminiLive: "google", openaiRealtime: "openai" }
-
-const keyProfiles = (integrations: readonly ProviderAuthInfo[], provider: VoiceChoice) => {
-  const id = integrationIDs[provider]
-  return integrations.filter((item) => item.id === id || item.providers.includes(id)).flatMap((item) => item.profiles.filter((profile) => profile.kind === "key"))
-}
-
-export function voiceProfileChoices(integrations: readonly ProviderAuthInfo[], provider: VoiceChoice) {
-  return keyProfiles(integrations, provider).filter((profile) => profile.status === "connected").map((profile) => ({ name: profile.name, active: profile.active }))
-}
-
-export const voiceProfileScope = (connection: VoiceConnection, sessionID: string) => `${connection.key}|${sessionID}`
-
-export function voiceProfileReady(directory: VoiceProfileDirectory, scope: string, provider: VoiceChoice, profile: string | undefined) {
-  if (profile === undefined) return true
-  if (directory.phase !== "ready" || directory.scope !== scope) return false
-  const matches = keyProfiles(directory.integrations, provider).filter((item) => item.name === profile)
-  return matches.length === 1 && matches[0]!.status === "connected"
-}
-
-export function voiceProfileProblem(directory: VoiceProfileDirectory, scope: string, provider: VoiceChoice, profile: string | undefined) {
-  if (profile === undefined || directory.scope !== scope) return undefined
-  const label = routes[provider].label
-  if (directory.phase === "failed") return `The API key profile "${profile}" could not be checked on this machine. Retry, or choose another profile in Voice & audio.`
-  if (directory.phase !== "ready") return undefined
-  const matches = keyProfiles(directory.integrations, provider).filter((item) => item.name === profile)
-  if (matches.length > 1) return `More than one API key profile named "${profile}" matches ${label} on this machine. Choose a different profile in Voice & audio.`
-  if (matches[0] && matches[0].status !== "connected") return `The API key profile "${profile}" for ${label} has expired or is disconnected on this machine. Reconnect it or choose another profile in Voice & audio.`
-  if (matches.length === 0) return `The API key profile "${profile}" is not available for ${label} on this machine. Choose another profile or the active profile in Voice & audio.`
-  return undefined
-}
-
-export function createVoiceProfileResolver(current: () => VoiceConnection | undefined) {
-  const [directory, setDirectory] = createSignal<VoiceProfileDirectory>({ phase: "unknown", scope: "", integrations: [] })
-  const pending = new Map<string, Promise<VoiceProfileDirectory>>()
-  const resolve = (sessionID: string, options?: { readonly refresh?: boolean }): Promise<VoiceProfileDirectory> => {
-    const connection = current()
-    if (!connection) return Promise.resolve({ phase: "failed", scope: "", integrations: [] })
-    const scope = voiceProfileScope(connection, sessionID)
-    const known = untrack(directory)
-    if (!options?.refresh && known.phase === "ready" && known.scope === scope) return Promise.resolve(known)
-    const shared = pending.get(scope)
-    if (shared) return shared
-    if (!options?.refresh || known.scope !== scope) setDirectory({ phase: "loading", scope, integrations: [] })
-    const lookup = connection.loadProfiles(sessionID).catch(() => undefined).then((integrations): VoiceProfileDirectory => {
-      pending.delete(scope)
-      const fresh = current()?.key === connection.key
-      const next: VoiceProfileDirectory = integrations && fresh ? { phase: "ready", scope, integrations } : { phase: "failed", scope, integrations: [] }
-      if (fresh) setDirectory(next)
-      return next
-    })
-    pending.set(scope, lookup)
-    return lookup
-  }
-  return { directory, resolve }
-}
-
-export const voiceProfiles = createVoiceProfileResolver(voiceConnection)

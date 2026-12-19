@@ -1,4 +1,3 @@
-.meeting-new { margin-inline-start:auto; flex:none; }
 .meeting-body, .meeting-grid, .meeting-notes, .meeting-speech:not([hidden]), .meeting-work { display:grid; grid-template-columns:minmax(0, 1fr); gap:var(--yc-space-3); min-inline-size:0; }
 .meeting-body { padding:var(--yc-space-4); font:var(--yc-size-sm)/var(--yc-leading-sm) var(--yc-font-sans); overflow-wrap:anywhere; }
 .meeting-body p { margin:0; }
@@ -33,12 +32,11 @@
 }
 @media (max-width:767px), (pointer:coarse) {
   .meeting-body :is(.input, .select, .textarea) { font-size:var(--yc-size-md); min-block-size:var(--yc-hit-min); }
-  .meeting-controls, .meeting-bar .button, .meeting-new { min-block-size:var(--yc-hit-min); }
+  .meeting-controls, .meeting-bar .button { min-block-size:var(--yc-hit-min); }
 }
 @media (max-width:479px) {
   .meeting-controls { flex-basis:100%; }
   .meeting-controls .button { flex:auto; padding-inline:var(--yc-space-2); white-space:normal; }
   .landing .new-session-composer__repository { flex-wrap:wrap; }
   .landing .new-session-composer__repository > :is(.mini-picker, .loading-placeholder--repository) { flex:1 1 45%; }
-  .meeting-new { margin-inline-start:0; }
 }
