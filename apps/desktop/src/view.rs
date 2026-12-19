@@ -606,47 +606,55 @@ impl DraftEditor {
 
 pub(crate) const STALE_ANSWER: &str = "Draft kept. The referenced answer changed or is unavailable. Reopen it and select the part or scenario again.";
 
+pub(crate) struct AnswerBlock {
+    revision: u32,
+    parts: Vec<String>,
+}
+
+pub(crate) fn answer_block(
+    state: &State,
+    session: &str,
+    key: &crate::scenario_sync::Key,
+) -> Option<AnswerBlock> {
+    if state.chat.selected_session.as_deref() != Some(session) {
+        return None;
+    }
+    let message = visible(&state.chat.transcript, state.connection.revision())?
+        .iter()
+        .find(|message| !message.from_user && message.id == key.message)?;
+    transcript_blocks(message, Default::default())
+        .into_iter()
+        .find_map(|run| match run {
+            TranscriptBlock::Text { index, text } if index as u64 == key.part => {
+                ycoding_client::atelier::compile(&text)
+                    .block(&key.block)
+                    .map(|block| AnswerBlock {
+                        revision: block.revision,
+                        parts: block
+                            .spec
+                            .scene
+                            .as_ref()
+                            .map(|scene| scene.parts.iter().map(|part| part.id.clone()).collect())
+                            .unwrap_or_default(),
+                    })
+            }
+            _ => None,
+        })
+}
+
 pub(crate) fn answer_targets_current(
     state: &State,
     session: &str,
     targets: &[crate::ui::AnswerTarget],
 ) -> bool {
-    if targets.is_empty() {
-        return true;
-    }
-    if state.chat.selected_session.as_deref() != Some(session) {
-        return false;
-    }
-    let Some(messages) = visible(&state.chat.transcript, state.connection.revision()) else {
-        return false;
-    };
     targets.iter().all(|target| {
-        let Some(message) = messages
-            .iter()
-            .find(|message| !message.from_user && message.id == target.key.message)
-        else {
-            return false;
-        };
-        transcript_blocks(message, Default::default())
-            .into_iter()
-            .any(|run| {
-                let TranscriptBlock::Text { index, text } = run else {
-                    return false;
-                };
-                if index as u64 != target.key.part {
-                    return false;
-                }
-                ycoding_client::atelier::compile(&text)
-                    .block(&target.key.block)
-                    .is_some_and(|block| {
-                        block.revision == target.revision
-                            && target.part.as_ref().is_none_or(|id| {
-                                block.spec.scene.as_ref().is_some_and(|scene| {
-                                    scene.parts.iter().any(|part| &part.id == id)
-                                })
-                            })
-                    })
-            })
+        answer_block(state, session, &target.key).is_some_and(|block| {
+            block.revision == target.revision
+                && target
+                    .part
+                    .as_ref()
+                    .is_none_or(|id| block.parts.contains(id))
+        })
     })
 }
 

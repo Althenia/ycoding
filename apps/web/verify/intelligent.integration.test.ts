@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
+import { MutationClass, remotePayloadCodecs } from "@ycoding-ai/remote"
 import { decodeArray, decodeNumber, decodeString, launchBrowser, type Page } from "./cdp"
 
 const chrome = process.env.YCODING_WEB_CHROME
@@ -36,7 +37,8 @@ const capture = async (page: Page, name: string) => {
 const editor = el(".composer-resident:not([inert]) .composer__input")
 const requests = `window.remoteDeviceRequests.length`
 const privileged = `window.remoteMutationReport().length`
-const operationsSince = (before: number) => `JSON.stringify(window.remoteDeviceRequests.slice(${before}).map(r => r.operation).filter(op => !/(\\.(get|list|read)|usageReport)$/.test(op)))`
+const changes = (operations: readonly string[]) => operations.filter(operation => !operation.endsWith("usageReport") && remotePayloadCodecs.get(operation)?.operation.mutation !== MutationClass.READ)
+const operationsSince = async (page: Page, before: number) => JSON.stringify(changes(await page.evaluate(`window.remoteDeviceRequests.slice(${before}).map(r => r.operation)`, decodeArray(decodeString))))
 
 const open = async (width = 1440, height = 900, view = "focus") => {
   const page = await browser.openPage()
@@ -62,6 +64,8 @@ const drag = async (page: Page, from: readonly [number, number], to: readonly [n
   await page.mouse("mouseReleased", to[0], to[1])
 }
 const block = (id: string) => `[data-block="${id}"]`
+const focusBlock = (id: string) => `[data-message-id] ${block(id)}`
+const boardShown = (id: string) => `!!${el('[data-board-lane="result"]')} && !${el(focusBlock(id))}`
 const output = (id: string, node: string) => `${el(`${block(id)} [data-output="${node}"]`)}?.textContent`
 const quiet = (page: Page, expression: string) => page.evaluate(`new Promise((resolve, reject) => {
   const deadline = performance.now() + 20000
@@ -160,7 +164,7 @@ test("bicycle: a real WebGL assembly with selectable groups, linked gears and a 
     expect(await page.evaluate(yaw, decodeString)).not.toBe(start)
     await page.evaluate(`${el(`${block("bike")} [aria-label="Reset camera"]`)}.click()`)
     expect(await page.evaluate(yaw, decodeString)).toBe(start)
-    expect(await page.evaluate(operationsSince(before))).toBe("[]")
+    expect(await operationsSince(page, before)).toBe("[]")
     expect(await page.evaluate(privileged, decodeNumber)).toBe(0)
     await capture(page, "bicycle")
   } finally { await page.close() }
@@ -221,7 +225,7 @@ test("queue simulator: burst backlog, latency and overload from the shared fixtu
     for (let i = 0; i < 100; i++) await page.evaluate(`(() => { const r = ${el(`${block("queue")} [data-input="workers"] input[type=range]`)}; r.value = ${4 + (i % 3)}; r.dispatchEvent(new Event('input', {bubbles:true})) })()`)
     await setNumber(page, `${block("queue")} [data-input="workers"] input[type=number]`, 6)
     await until(page, `${output("queue", "capacity")} === '120 items/s' && ${output("queue", "peak")} === '0 items' && ${output("queue", "latency")} === '50 ms'`, "six workers")
-    expect(await page.evaluate(operationsSince(before))).toBe("[]")
+    expect(await operationsSince(page, before)).toBe("[]")
     expect(await page.evaluate(privileged, decodeNumber)).toBe(0)
     await capture(page, "queue")
   } finally { await page.close() }
@@ -382,7 +386,7 @@ test("companion link: #answer= opens the exact block in Focus, clears the fragme
     await completed(page, "cooler", "msg_link")
     await until(page, `!!${el(block("cooler"))}`, "linked answer")
     await tab(page, "board")
-    await until(page, `!${el(block("cooler"))}`, "board shown")
+    await until(page, boardShown("cooler"), "board shown")
     const session = await page.evaluate(`window.providerAuthState().activeSessionID`, decodeString)
     const link = (...segments: readonly string[]) => page.evaluate(`window.location.hash = ${JSON.stringify(`#answer=${segments.map(encodeURIComponent).join("/")}`)}`)
     const notice = `[...document.querySelectorAll('.notice-strip')].map(n => n.textContent).join(' | ')`
@@ -582,8 +586,8 @@ test("release gate §7: 100 slider updates send no relay, RPC or model frame, an
     await quiet(page, `JSON.stringify([window.requestLog.length, window.remoteDeviceRequests.length, window.__frames.ws, window.__frames.fetch, window.__frames.xhr, window.__frames.beacon])`)
     expect(await page.evaluate(`window.requestLog.filter(r => r.operation === 'telemetry.append').length`, decodeNumber)).toBe(0)
     expect(await page.evaluate(`window.requestLog.filter(r => r.operation === 'telemetry.consent.get').length`, decodeNumber)).toBeGreaterThan(0)
-    expect(await page.evaluate(operationsSince(beforeRequests))).toBe("[]")
-    expect(await page.evaluate(`window.requestLog.slice(${beforeLog}).map(r => r.operation).filter(op => !/(\\.(get|list|read)|usageReport)$/.test(op)).length`, decodeNumber)).toBe(0)
+    expect(await operationsSince(page, beforeRequests)).toBe("[]")
+    expect(changes(await page.evaluate(`window.requestLog.slice(${beforeLog}).map(r => r.operation)`, decodeArray(decodeString)))).toEqual([])
     expect(await page.evaluate(`window.__frames.ws`, decodeNumber)).toBe(JSON.parse(beforeFrames)[0])
     expect(await page.evaluate(`window.__frames.xhr + window.__frames.beacon`, decodeNumber)).toBe(JSON.parse(beforeFrames)[2] + JSON.parse(beforeFrames)[3])
     expect(await page.evaluate(privileged, decodeNumber)).toBe(beforeMutations)
@@ -597,7 +601,7 @@ test("release gate §7: 100 slider updates send no relay, RPC or model frame, an
       await until(page, `!!${el(numberInput("cooler", "fan"))}`, `open ${index}`)
       await setNumber(page, numberInput("cooler", "fan"), 30 + (index % 60))
       await tab(page, "board")
-      await until(page, `!${el(block("cooler"))}`, `switch ${index}`)
+      await until(page, boardShown("cooler"), `switch ${index}`)
       await tab(page, "focus")
       await completed(page, "queue", "msg_baseline")
       await until(page, `!${el(block("cooler"))} && !!${el(block("queue"))}`, `close ${index}`)
@@ -614,7 +618,10 @@ test("release gate §7: 100 slider updates send no relay, RPC or model frame, an
     expect(settled.detached).toBe(0)
     expect(settled.sites).toEqual(warm.sites)
     expect(settled.canvases).toBe(0)
-    expect(settled.contexts).toBe(0)
+    expect(settled.contexts).toBeLessThanOrEqual(Math.max(warm.contexts, 1))
+    const released = performance.now() + 25_000
+    while (await page.evaluate(`window.__frames.contexts`, decodeNumber) > 0 && performance.now() < released) await Bun.sleep(250)
+    expect(await page.evaluate(`window.__frames.contexts`, decodeNumber)).toBe(0)
     expect(settled.listeners).toBeLessThanOrEqual(warm.listeners + 2)
     expect(settled.observers).toBeLessThanOrEqual(warm.observers)
     expect(settled.nodes).toBeLessThanOrEqual(warm.nodes * 1.05)

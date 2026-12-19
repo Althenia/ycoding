@@ -5912,6 +5912,13 @@ mod tests {
         );
         assert_eq!(retained.text(), "Why this sprocket?");
         assert_eq!(store.asks().len(), 1);
+        store.remove_ask(&store.asks()[0].key);
+        let (released, _) = prepare_send_draft(&mut retained, &missing, None, &transcript_ui, ids);
+        assert!(
+            matches!(&released, Some(Intent::Send(draft)) if draft.text == "Why this sprocket?" && draft.answer_targets.is_empty()),
+            "removing the stale reference releases the retained draft without context"
+        );
+        store.ask_part(&key, &block, "sprocket-7");
 
         let mut with_ask = view::DraftEditor::default();
         with_ask.edit("Why this sprocket?".into());

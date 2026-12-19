@@ -576,6 +576,20 @@ impl Store {
         blocks.lineage_signature = Some(signature);
     }
 
+    pub(crate) fn detached_asks(&self, state: &crate::ui::State) -> Vec<Ask> {
+        let blocks = self.0.borrow();
+        blocks
+            .asks
+            .iter()
+            .filter(|ask| {
+                blocks.bindings.get(&ask.block).is_none_or(|key| {
+                    crate::view::answer_block(state, &blocks.session, key).is_none()
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn answer_targets(
         &self,
         state: &crate::ui::State,
@@ -1410,6 +1424,16 @@ pub(crate) fn store(ui: &super::TranscriptUi) -> Store {
 
 pub fn persist_scenarios(ui: &super::TranscriptUi, path: std::path::PathBuf) {
     store(ui).attach(path);
+}
+
+pub fn answer_tray(
+    ui: &super::TranscriptUi,
+    state: &crate::ui::State,
+    palette: crate::presentation::ShellPalette,
+) -> Option<gpui::Stateful<gpui::Div>> {
+    let store = store(ui);
+    let detached = store.detached_asks(state);
+    block::detached_tray(&store, detached, palette)
 }
 
 pub fn record_submission(ui: &super::TranscriptUi, message: &str) {

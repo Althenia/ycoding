@@ -327,6 +327,11 @@ impl Desktop {
                 composer = composer.child(report.status);
             }
         }
+        composer = composer.children(crate::gpui_view::intelligent::answer_tray(
+            &self.transcript_ui,
+            state,
+            palette,
+        ));
         let stopping = self.draft.action(state) == ComposerAction::Stop;
         let input = if self.mirror_inputs() {
             div()

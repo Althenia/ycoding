@@ -77,6 +77,11 @@ impl Render for FocusSheet {
                 },
                 &self.interaction,
             ))
+            .children(gpui_view::intelligent::answer_tray(
+                &self.interaction,
+                &self.state,
+                ycoding_desktop::presentation::shell_palette("dark", true),
+            ))
     }
 }
 
@@ -375,6 +380,36 @@ fn bicycle_gear_choice_snaps_and_updates_speed(cx: &mut TestAppContext) {
     assert!(!shows(cx, "readout-msg_a-bike-speed=20.16 km/h"));
     click(cx, "option-msg_a-bike-gear-4");
     assert!(shows(cx, "readout-msg_a-bike-speed=20.16 km/h"));
+}
+
+#[gpui::test]
+fn an_ask_whose_answer_left_the_conversation_stays_removable_until_cleared(
+    cx: &mut TestAppContext,
+) {
+    let (sheet, cx) = open(cx, BICYCLE, false);
+    click(cx, "part-msg_a-bike-sprocket-7");
+    click(cx, "ask-part-msg_a-bike");
+    assert!(shows(cx, "ask-chip-msg_a-bike/part"));
+    assert!(!shows(cx, "ask-detached"));
+
+    sheet.update(cx, |sheet, cx| {
+        let session = vec![
+            message("msg_q", true, "Show me how the cooler works"),
+            message("msg_b", false, BICYCLE),
+        ];
+        sheet.state = state(session.clone());
+        sheet.session = session;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(shows(cx, "ask-detached"));
+    assert!(shows(cx, "ask-chip-msg_a-bike/part"));
+    assert!(shows(cx, "ask-stale-msg_a-bike/part"));
+
+    click(cx, "ask-remove-msg_a-bike/part");
+    assert!(!shows(cx, "ask-detached"));
+    assert!(!shows(cx, "ask-chip-msg_a-bike/part"));
+    assert_eq!(sheet.read_with(cx, |sheet, _| sheet.outbound.get()), 0);
 }
 
 #[gpui::test]

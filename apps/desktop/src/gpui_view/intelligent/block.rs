@@ -111,6 +111,63 @@ fn button(
     )
 }
 
+fn ask_chip(store: &Store, ask: Ask, p: ShellPalette, detached: Option<String>) -> Stateful<Div> {
+    let (store, remove) = (store.clone(), ask.key.clone());
+    let reason = detached.or(ask.stale);
+    probe(format!("ask-chip-{}", ask.key))
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .rounded(px(6.))
+        .bg(rgb(p.recess))
+        .child(mono(&safe_text(&ask.label), p.ink))
+        .children(reason.map(|reason| {
+            probe(format!("ask-stale-{}", ask.key)).child(mono(&safe_text(&reason), p.warning_ink))
+        }))
+        .child(button(
+            format!("ask-remove-{}", ask.key),
+            "Remove",
+            format!("Remove {}", safe_text(&ask.label)),
+            None,
+            p,
+            move |cx| {
+                store.remove_ask(&remove);
+                cx.refresh_windows();
+            },
+        ))
+}
+
+pub(super) fn detached_tray(
+    store: &Store,
+    asks: Vec<Ask>,
+    p: ShellPalette,
+) -> Option<Stateful<Div>> {
+    if asks.is_empty() {
+        return None;
+    }
+    let chips = asks.into_iter().map(|ask| {
+        let reason = format!(
+            "{} is no longer in the answer · remove or reselect",
+            ask.label
+        );
+        ask_chip(store, ask, p, Some(reason))
+    });
+    Some(
+        probe("ask-detached".into())
+            .role(Role::Group)
+            .aria_label("Context that can no longer be sent")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(mono(
+                "The referenced answer left this conversation · your draft is kept until you remove it",
+                p.warning_ink,
+            ))
+            .child(div().flex().flex_wrap().gap_1().children(chips)),
+    )
+}
+
 #[derive(Clone, Copy)]
 enum AssemblyIcon {
     BookmarkPlus,
@@ -2565,33 +2622,9 @@ impl BlockView {
         if asks.is_empty() {
             return None;
         }
-        let chips = asks.into_iter().map(|ask| {
-            let (store, remove) = (self.store.clone(), ask.key.clone());
-            probe(format!("ask-chip-{}", ask.key))
-                .flex()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .rounded(px(6.))
-                .bg(rgb(p.recess))
-                .child(mono(&safe_text(&ask.label), p.ink))
-                .children(
-                    ask.stale
-                        .as_deref()
-                        .map(|reason| mono(&safe_text(reason), p.warning_ink)),
-                )
-                .child(button(
-                    format!("ask-remove-{}", ask.key),
-                    "Remove",
-                    format!("Remove {}", safe_text(&ask.label)),
-                    None,
-                    p,
-                    move |cx| {
-                        store.remove_ask(&remove);
-                        cx.refresh_windows();
-                    },
-                ))
-        });
+        let chips = asks
+            .into_iter()
+            .map(|ask| ask_chip(&self.store, ask, p, None));
         let store = self.store.clone();
         Some(
             probe(format!("ask-preview-{}", self.key))

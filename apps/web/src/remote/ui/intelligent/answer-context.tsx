@@ -62,7 +62,9 @@ export function attachChip(chip: AnswerChip | undefined) {
   if (chip) setChips(current => [...current.filter(entry => entry.key !== chip.key), chip])
 }
 
-const inView = (view: SessionView | undefined) => chips().filter(chip => view?.messages.some(message => message.id === chip.messageID))
+const inView = (view: SessionView | undefined) => chips().filter(chip => view !== undefined && (chip.sessionID === undefined
+  ? view.messages.some(message => message.id === chip.messageID)
+  : chip.sessionID === view.id))
 
 function current(view: SessionView | undefined, chip: AnswerChip): boolean {
   const text = answerText(view, chip.messageID, chip.ordinal)
